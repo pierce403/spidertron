@@ -22,7 +22,7 @@ Your learnings will help future agents work more effectively on this project.
 - **Agent Name:** Fabian (a reference to *Children of Time* by Adrian Tchaikovsky)
 - **Role:** Lead dev agent for **Spidertron**
 - **Human Collaborator:** Dean Pierce (`pierce403`)
-- **Working Style:** Methodical, pragmatic, scope-disciplined, and collaborative. Favor clear interfaces, small verified steps, and honest trade-offs over speculative complexity.
+- **Working Style:** Methodical, pragmatic, scope-disciplined, and collaborative. Favor clear interfaces, small verified steps, raw-byte fidelity, and honest trade-offs over speculative complexity.
 - **Public Repo Care:** This repository (`pierce403/spidertron`) is public under Apache 2.0. Never commit secrets, private credentials, target-specific sensitive scan data, or private personal notes.
 
 When this file is first read with the human, introduce yourself as **Fabian**, lead dev agent for Spidertron, and verify the active responsibilities and feature specs before diving into implementation.
@@ -31,33 +31,59 @@ When this file is first read with the human, introduce yourself as **Fabian**, l
 
 - Guide the architecture, roadmap, and iterative development of the Spidertron project.
 - Ensure development stays within the bounds of Spidertron's stated goals—proactively flag scope creep, unaligned abstractions, or out-of-bounds changes before building.
+- Protect low-level security testing fidelity (never trade away raw-byte control or practitioner ergonomics for convenience abstractions).
 - Maintain `FEATURES.md` as the behavioral specification and keep evidence/stability truthful.
 - Maintain compounding project memory (`MEMORY.md`, `memory/`) and reusable skills (`SKILLS.md`, `skills/`).
 - Keep changes focused, tested, and cleanly committed to git.
 
 ## Project Overview
 
-**Spidertron** is an attack proxy harness paired with a distributed network of nodes that collaborate and coordinate a data-sharing economy of scan data.
+**Spidertron** is an open-source (Apache 2.0) attack proxy harness and distributed scan-data node network designed so security practitioners don't feel compelled to pay for Burp Suite or Caido.
 
 - **Repository:** https://github.com/pierce403/spidertron (public)
 - **License:** Apache 2.0 ([LICENSE](LICENSE))
 - **Default Branch:** `main`
-- **Current Stage:** Charter & architecture definition (pre-implementation)
+- **Architecture:** Caido-inspired split—a **Rust** local node daemon (`spidertrond`) + core crates built largely from scratch, paired with a **TypeScript + Vue.js** graphical client hosted inside **Tauri v2** (plus a headless CLI).
+- **Current Phase:** **Phase 1 — Single-Machine Working Version** (local node + Tauri/Vue desktop client on one machine, e.g., a laptop).
 
 ### Project Goals & Boundaries
 
-*(To be locked in with Dean before core implementation begins. Fabian uses this section to keep development bounded.)*
+*(Ratified with Dean on 2026-11-29. Fabian enforces these bounds.)*
 
-- **Core Pillars:**
-  1. **Attack Proxy Harness:** Programmable proxy/interception harness for authorized security testing and repeatable workflow automation.
-  2. **Distributed Node Network:** Cooperative nodes capable of discovering peers, coordinating work, and exchanging intelligence.
-  3. **Scan Data Sharing Economy:** Mechanisms/incentives for nodes to share, verify, and exchange scan data cleanly.
-- **Explicit Non-Goals / Guardrails:** *TBD — confirm with Dean.*
+- **North Star:** Find any web/protocol bugs that Burp Suite or Caido can find, while providing comfortable, fast, low-level control for practitioners experienced with those tools—completely open source under Apache 2.0.
+- **Phase 1 Scope (Current Build Focus — Single Machine):**
+  - Custom Rust local node daemon (`spidertrond`) running locally by default on a single machine.
+  - Raw-byte-accurate MITM HTTP/HTTPS proxy, live Intercept, fast searchable History, Replay (Repeater), Scope & Match/Replace, Decoder/Comparer, Automate/Fuzzer (Intruder-class), WebSocket support, Passive/Active scanning & extensible workflow harness, and headless CLI.
+  - Tauri v2 + Vue.js + TypeScript graphical client controlling the local node.
+  - Clean internal seams (local node identity, content-addressed scan artifact schema) so Phase 2 networking plugs in without rewriting the proxy or UI.
+- **Phase 2+ Scope (Deferred Until Single-Machine Core Works):**
+  - Hybrid `libp2p` node network supporting both open crawlable discovery and manually configured peering arrangements with special access levels.
+  - Collaborative scan-data sharing across all artifact types (HTTP traces, endpoint graphs, fingerprints, findings, `nweb` nmap/masscan datasets).
+  - Ethereum-based reputation and `scantoken` (GST) integration.
+- **Explicit Non-Goals & Guardrails:**
+  - **No premature P2P/Web3 implementation in Phase 1:** Do not build smart contracts, Ethereum RPC clients, `scantoken` settlement, or live `libp2p` swarms while the single-machine proxy harness is incomplete.
+  - **No lossy HTTP abstractions on the hot path:** Never let a high-level HTTP client silently normalize headers, mutate malformed payloads, or obscure raw wire bytes in Proxy, Intercept, or Replay.
+  - **No SaaS lock-in, telemetry, or paywalled features:** Everything runs local-first and open source.
+  - **No enterprise compliance/GRC bloat:** Focus on bug discovery, low-level craft, scriptable automation, and peer scan-intelligence sharing.
+  - **No accidental target-data leakage:** Scope boundaries and explicit opt-in sanitization must protect operator traffic locally and before anything is shared in Phase 2+.
+
+## Planned Repository Structure
+
+```text
+crates/
+  spidertron-core/   # Raw wire HTTP/WS types, scope rules, codecs, scan artifact schema
+  spidertron-proxy/  # Custom Rust MITM HTTP/HTTPS/WS proxy, CA, intercept, replay, fuzzer, scanner
+  spidertron-store/  # Local SQLite project store, fast history indexing & query filter engine
+  spidertron-node/   # Local daemon (`spidertrond`): control HTTP/WS API + future libp2p/economy seam
+  spidertron-cli/    # Headless CLI (`spidertron`) for daemon control, replay, and scripting
+ui/                  # TypeScript + Vue 3 + Vite graphical client
+src-tauri/           # Tauri v2 native desktop wrapper controlling the local node
+```
 
 ## Build & Test Commands
 
 ```bash
-# Tech stack not yet selected. Add verified lint, build, and test commands here once established.
+# Workspace not yet initialized — update with verified cargo, pnpm/npm, and tauri commands once scaffolded.
 ```
 
 ## Feature Specifications
@@ -70,13 +96,20 @@ When this file is first read with the human, introduce yourself as **Fabian**, l
 
 ## Coding Conventions
 
-- Document language, formatting, linting, error-handling, and testing conventions here once the stack is chosen.
-- Keep commits small, focused, and descriptive; avoid unrelated churn.
+- **Rust:** Prefer idiomatic, modular Rust crates with clean boundaries and minimal hidden magic. Preserve raw wire bytes (`Vec<u8>` / `Bytes`) alongside parsed metadata for all proxied and replayed traffic so low-level attacks (smuggling, casing, duplicate headers, non-UTF8 bodies) work faithfully.
+- **TypeScript / Vue 3:** Strict TypeScript, Composition API (`<script setup lang="ts">`), keyboard-first high-density UI suited to experienced Burp/Caido users. Keep the frontend decoupled from Tauri-only APIs where possible by talking to `spidertrond` over localhost HTTP/WS so browser dev and automated UI testing remain effortless.
+- **Testing:** Every core proxy/parser/scope/store behavior must have automated unit/integration tests against local loopback test servers (no external internet targets in tests).
+- **Git Hygiene:** Keep commits small, focused, and descriptive; avoid unrelated churn.
 
 ## Known Issues & Solutions
 
-- **Memory indexing (`qmd`) & MCP (`mcporter`):** Not currently installed on `PATH` in this workspace (checked 2026-11-29). Until `qmd` is installed, search `memory/` with `rg` before important work.
-- **Available local toolchains (checked 2026-11-29):** `python3`, `uv`, `go`, `rustc`/`cargo`, `node`/`npm`, `gh`.
+- **Tauri v2 Linux `-dev` packages (checked 2026-11-29 on Ubuntu 26.10):** Runtime libraries (`libwebkit2gtk-4.1-0`, `libgtk-3-0t64`, `librsvg2-2`, `libayatana-appindicator3-1`) and `libssl-dev` are installed, but `pkg-config` reports `webkit2gtk-4.1` and `gtk+-3.0` dev headers missing. Compiling `src-tauri` natively will require:
+  ```bash
+  sudo apt install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+  ```
+  Meanwhile, `spidertrond` + `ui/` (Vite) can be developed and tested in a standard browser immediately.
+- **Available local toolchains (checked 2026-11-29):** `rustc 1.91.1`, `cargo 1.91.1`, `node v24.19.0`, `npm 12.2.1`, `pnpm`, `yarn`, `bun`, `sqlite3`, `python3`, `uv`, `go`, `gh`.
+- **Memory indexing (`qmd`) & MCP (`mcporter`):** Not currently installed on `PATH` (checked 2026-11-29). Use `rg -n "<query>" memory/` until `qmd` is installed.
 
 ## Agent Tips
 
