@@ -57,10 +57,12 @@ fn start_embedded_node() -> EmbeddedNodeState {
         .unwrap_or_else(|_| default_db_path());
 
     let node = rt.block_on(async {
+        let database_url = std::env::var("SPIDERTRON_DATABASE_URL").ok();
         let primary = NodeConfig {
             api_addr: "127.0.0.1:8443".into(),
             proxy_addr: "127.0.0.1:8080".into(),
             db_path: Some(db_path.clone()),
+            database_url: database_url.clone(),
             auth_token: Some(token.clone()),
             upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
             default_project_name: "default".into(),
@@ -73,6 +75,7 @@ fn start_embedded_node() -> EmbeddedNodeState {
                     api_addr: "127.0.0.1:0".into(),
                     proxy_addr: "127.0.0.1:0".into(),
                     db_path: Some(db_path),
+                    database_url,
                     auth_token: Some(token.clone()),
                     upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
                     default_project_name: "default".into(),

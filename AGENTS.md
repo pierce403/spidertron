@@ -90,8 +90,10 @@ wrangler.jsonc       # Cloudflare Workers Static Assets config serving ./site on
 cargo test --workspace
 cargo build --bins
 
-# Run local node daemon + headless CLI
+# Run local node daemon + headless CLI (SQLite default, or PostgreSQL scale-out)
 ./target/debug/spidertrond --api-addr 127.0.0.1:8443 --proxy-addr 127.0.0.1:8080
+./target/debug/spidertrond --database-url postgres://user:pass@127.0.0.1/spidertron
+./target/debug/spidertrond --db ~/.spidertron/spidertron.db --migrate-to-postgres postgres://user:pass@127.0.0.1/spidertron
 ./target/debug/spidertron --token <TOKEN> status
 
 # Frontend UI (MANDATORY: pnpm only, never npm/yarn)

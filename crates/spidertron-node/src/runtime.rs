@@ -5,7 +5,7 @@ use spidertron_proxy::{
     AutomateRunner, CertificateAuthority, InterceptController, NodeEvent, ProxyContext,
     ProxyServer, WsActiveRegistry,
 };
-use spidertron_store::{ActionRecord, ProjectStore, SqliteStore};
+use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, StorageConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -18,6 +18,8 @@ pub struct NodeConfig {
     pub api_addr: String,
     pub proxy_addr: String,
     pub db_path: Option<PathBuf>,
+    /// Optional PostgreSQL connection string (`postgres://...`); takes precedence over `db_path`.
+    pub database_url: Option<String>,
     pub auth_token: Option<String>,
     pub upstream_proxy: Option<String>,
     pub default_project_name: String,
@@ -29,6 +31,7 @@ impl Default for NodeConfig {
             api_addr: "127.0.0.1:8443".into(),
             proxy_addr: "127.0.0.1:8080".into(),
             db_path: None,
+            database_url: None,
             auth_token: None,
             upstream_proxy: None,
             default_project_name: "default".into(),
@@ -86,9 +89,15 @@ pub struct RunningNode {
 
 impl RunningNode {
     pub async fn start(config: NodeConfig) -> anyhow::Result<Self> {
-        let store: Arc<dyn ProjectStore> = match &config.db_path {
-            Some(path) => Arc::new(SqliteStore::open(path)?),
-            None => Arc::new(SqliteStore::open_in_memory()?),
+        let store: Arc<dyn ProjectStore> = if let Some(ref url) = config.database_url {
+            open_store(&StorageConfig::Postgres {
+                database_url: url.clone(),
+            })?
+        } else {
+            match &config.db_path {
+                Some(path) => open_store(&StorageConfig::sqlite(path.clone()))?,
+                None => Arc::new(SqliteStore::open_in_memory()?),
+            }
         };
 
         let identity = NodeIdentity::load_or_create(store.as_ref())

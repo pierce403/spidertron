@@ -186,15 +186,17 @@
 ## Features — Phase 2+: Distributed Node Network & Scan Data Economy
 
 ### PostgreSQL Storage Backend Driver
-- **Stability**: planned
-- **Description**: Native `PostgresStore` implementation of `ProjectStore` (`postgres://...`) for large multi-gigabyte scan datasets using the already PostgreSQL-compatible SQL schema.
+- **Stability**: in-progress
+- **Description**: Native `PostgresStore` implementation of `ProjectStore` (`postgres://...`) for large multi-gigabyte scan datasets using the PostgreSQL-compatible SQL schema, plus lossless `migrate_store` SQLite-to-PostgreSQL migration via `spidertrond --migrate-to-postgres`.
 - **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store
 - **Properties**:
-  - Connects via `StorageConfig::Postgres` and applies `migration_statements(SqlDialect::Postgres)` (`BYTEA` raw blobs)
-  - Supports seamless migration/export from local SQLite project databases into PostgreSQL
+  - Connects via `StorageConfig::Postgres` (`--database-url` / `SPIDERTRON_DATABASE_URL`) and applies `migration_statements(SqlDialect::Postgres)` (`BYTEA` raw blobs)
+  - Implements full `ProjectStore` parity across projects, tasks, raw exchanges, WebSocket frames, replay, scope/rewrite rules, fuzz jobs/results, findings, and named action audits
+  - Migrates existing SQLite databases (`node_meta`, projects, tasks, exact raw outbound/inbound bytes, attributions, audits) via `migrate_store` and `spidertrond --migrate-to-postgres <URL>`
 - **Test Criteria**:
-  - [ ] `PostgresStore` passes the shared `ProjectStore` compliance suite against a local PostgreSQL test instance
-  - [ ] SQLite-to-PostgreSQL project migration preserves exact raw bytes, attributions, and task references
+  - [x] `PostgresStore` and `spidertrond --database-url` / `--migrate-to-postgres` compile cleanly across workspace and Tauri desktop builds
+  - [x] Lossless `migrate_store` roundtrip preserves node identity, binary request/response bytes, actor attributions, tasks, and scope rules (`spidertron-store::compliance_tests`)
+  - [ ] `SPIDERTRON_TEST_PG_URL` compliance suite verified against a live PostgreSQL server instance
 
 ### Hybrid libp2p Node Discovery & Crawling
 - **Stability**: planned

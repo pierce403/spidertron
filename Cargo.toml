@@ -28,6 +28,7 @@ flate2 = "1.1"
 futures-util = "0.3"
 hex = "0.4"
 md-5 = "0.10"
+postgres = "0.19"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["x509-parser", "pem"] }
 regex = "1.11"

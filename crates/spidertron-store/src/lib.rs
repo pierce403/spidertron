@@ -1,9 +1,149 @@
+pub mod migrate;
 pub mod models;
+pub mod postgres;
 pub mod schema;
 pub mod sqlite;
 pub mod traits;
 
+pub use migrate::{migrate_store, MigrationReport};
 pub use models::*;
+pub use postgres::PostgresStore;
 pub use schema::{SqlDialect, StorageConfig};
 pub use sqlite::SqliteStore;
 pub use traits::{ProjectStore, StoreError, StoreResult};
+
+use std::sync::Arc;
+
+/// Open either a local SQLite database or a PostgreSQL database behind the unified `ProjectStore` trait.
+pub fn open_store(config: &StorageConfig) -> StoreResult<Arc<dyn ProjectStore>> {
+    match config {
+        StorageConfig::Sqlite { path } => Ok(Arc::new(SqliteStore::open(path)?)),
+        StorageConfig::Postgres { database_url } => Ok(Arc::new(PostgresStore::connect(database_url)?)),
+    }
+}
+
+#[cfg(test)]
+mod compliance_tests {
+    use super::*;
+    use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
+    use spidertron_core::scope::{ScopeRule, ScopeRuleType};
+
+    fn run_store_compliance(store: &dyn ProjectStore) {
+        let p1 = store.create_project(&format!("p1-{}", new_id()), "desc", "dean").unwrap();
+        let p2 = store.create_project(&format!("p2-{}", new_id()), "desc", "dean").unwrap();
+
+        let task = store
+            .create_task(&TaskRecord {
+                id: new_id(),
+                project_id: p1.id.clone(),
+                title: "Verify auth".into(),
+                description: "Check tokens".into(),
+                status: "open".into(),
+                assignee: "fabian".into(),
+                external_ref: "GH-7".into(),
+                created_by: "dean".into(),
+                created_at_ms: now_ms(),
+                updated_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let req_raw = b"POST /v1/login HTTP/1.1\r\nHost: demo.local\r\nx-Raw: 1\r\nContent-Length: 4\r\n\r\n\x00\xffab".to_vec();
+        let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+
+        let ex = store
+            .insert_exchange(&NewExchange {
+                id: new_id(),
+                project_id: p1.id.clone(),
+                scheme: "https".into(),
+                host: "demo.local".into(),
+                port: 443,
+                method: "POST".into(),
+                path: "/v1/login".into(),
+                query: String::new(),
+                http_version: "HTTP/1.1".into(),
+                status_code: Some(200),
+                content_type: "text/plain".into(),
+                duration_ms: 5,
+                req_raw: req_raw.clone(),
+                resp_raw: resp_raw.clone(),
+                req_headers: vec![],
+                resp_headers: vec![],
+                source: TrafficSource::Proxy,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task.id.clone())),
+                parent_exchange_id: None,
+                in_scope: true,
+                intercepted: false,
+                modified: false,
+                is_websocket: false,
+                tags: vec!["auth".into()],
+                notes: "binary body check".into(),
+                error_text: String::new(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let detail = store.get_exchange(&p1.id, &ex.id).unwrap().unwrap();
+        assert_eq!(detail.req_raw, req_raw);
+        assert_eq!(detail.resp_raw, resp_raw);
+        assert_eq!(detail.summary.actor_name, "fabian");
+        assert_eq!(detail.summary.task_id.as_deref(), Some(task.id.as_str()));
+        assert!(store.list_exchanges(&p2.id, &ExchangeFilter::default()).unwrap().is_empty());
+
+        store
+            .upsert_scope_rule(
+                &ScopeRule {
+                    id: new_id(),
+                    project_id: p1.id.clone(),
+                    rule_type: ScopeRuleType::Include,
+                    scheme: Some("https".into()),
+                    host_pattern: "*.demo.local".into(),
+                    port: None,
+                    path_pattern: None,
+                    is_regex: false,
+                    enabled: true,
+                    priority: 0,
+                },
+                "fabian",
+            )
+            .unwrap();
+        assert_eq!(store.list_scope_rules(&p1.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sqlite_compliance_and_lossless_migration_roundtrip() {
+        let src = SqliteStore::open_in_memory().unwrap();
+        src.set_meta("node_ed25519_secret_hex", "deadbeef").unwrap();
+        run_store_compliance(&src);
+
+        let dst = SqliteStore::open_in_memory().unwrap();
+        let report = migrate_store(&src, &dst).unwrap();
+        assert_eq!(report.projects, 2);
+        assert_eq!(report.tasks, 1);
+        assert_eq!(report.exchanges, 1);
+        assert_eq!(report.scope_rules, 1);
+        assert_eq!(
+            dst.get_meta("node_ed25519_secret_hex").unwrap().as_deref(),
+            Some("deadbeef")
+        );
+
+        let dst_projects = dst.list_projects().unwrap();
+        let p1 = dst_projects.iter().find(|p| p.name.starts_with("p1-")).unwrap();
+        let list = dst.list_exchanges(&p1.id, &ExchangeFilter::default()).unwrap();
+        assert_eq!(list.len(), 1);
+        let detail = dst.get_exchange(&p1.id, &list[0].id).unwrap().unwrap();
+        assert!(detail.req_raw.ends_with(b"\x00\xffab"));
+        assert_eq!(detail.summary.actor_name, "fabian");
+    }
+
+    /// Runs full `PostgresStore` compliance + SQLite-to-PostgreSQL migration test
+    /// whenever `SPIDERTRON_TEST_PG_URL` is provided in the environment.
+    #[test]
+    fn postgres_compliance_when_url_configured() {
+        let Ok(url) = std::env::var("SPIDERTRON_TEST_PG_URL") else {
+            return;
+        };
+        let pg = PostgresStore::connect(&url).expect("connect to SPIDERTRON_TEST_PG_URL");
+        assert_eq!(pg.backend_name(), "postgres");
+        run_store_compliance(&pg);
+    }
+}

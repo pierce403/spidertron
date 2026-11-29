@@ -1,5 +1,6 @@
 use clap::Parser;
 use spidertron_node::{NodeConfig, RunningNode};
+use spidertron_store::{migrate_store, PostgresStore, SqliteStore};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -17,6 +18,14 @@ struct Args {
     /// SQLite database path (defaults to ~/.spidertron/spidertron.db)
     #[arg(long, env = "SPIDERTRON_DB")]
     db: Option<PathBuf>,
+
+    /// PostgreSQL connection URL (e.g. postgres://user:pass@localhost/spidertron) to use instead of SQLite
+    #[arg(long, env = "SPIDERTRON_DATABASE_URL")]
+    database_url: Option<String>,
+
+    /// One-shot migration: copy all projects, raw traffic, tasks & audits from `--db` SQLite into this PostgreSQL URL and exit
+    #[arg(long)]
+    migrate_to_postgres: Option<String>,
 
     /// Bearer token for authenticating Control API requests
     #[arg(long, env = "SPIDERTRON_TOKEN")]
@@ -50,6 +59,19 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let db_path = args.db.unwrap_or_else(default_db_path);
+
+    if let Some(ref pg_url) = args.migrate_to_postgres {
+        let src = SqliteStore::open(&db_path)?;
+        let dst = PostgresStore::connect(pg_url)?;
+        let report = migrate_store(&src, &dst)?;
+        println!(
+            "Migrated SQLite ({}) -> PostgreSQL: {}",
+            db_path.display(),
+            serde_json::to_string_pretty(&report)?
+        );
+        return Ok(());
+    }
+
     let auth_token = if args.no_auth {
         None
     } else {
@@ -64,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
         api_addr: args.api_addr,
         proxy_addr: args.proxy_addr,
         db_path: Some(db_path),
+        database_url: args.database_url,
         auth_token,
         upstream_proxy: args.upstream_proxy,
         default_project_name: args.project,
@@ -71,8 +94,11 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     println!(
-        "spidertrond running (node_id={}, api=http://{}, proxy=http://{})",
-        node.runtime.identity.node_id, node.api_addr, node.proxy_addr
+        "spidertrond running (node_id={}, backend={}, api=http://{}, proxy=http://{})",
+        node.runtime.identity.node_id,
+        node.runtime.store.backend_name(),
+        node.api_addr,
+        node.proxy_addr
     );
 
     tokio::signal::ctrl_c().await?;

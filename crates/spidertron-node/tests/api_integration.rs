@@ -48,6 +48,7 @@ async fn control_api_enforces_auth_isolates_projects_and_audits_attributed_actio
         api_addr: "127.0.0.1:0".into(),
         proxy_addr: "127.0.0.1:0".into(),
         db_path: None,
+        database_url: None,
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "default".into(),

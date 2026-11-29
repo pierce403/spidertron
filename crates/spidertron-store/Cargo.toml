@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+postgres.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
