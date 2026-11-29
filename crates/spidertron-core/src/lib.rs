@@ -6,6 +6,7 @@ pub mod comparer;
 pub mod crawl;
 pub mod fuzzer;
 pub mod http;
+pub mod httpql;
 pub mod inspector;
 pub mod rewrite;
 pub mod routing;

@@ -1401,3 +1401,234 @@ async fn par28_scoped_tokens_event_cursor_reconnect_idempotency_and_version_nego
     target_task.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par04_httpql_saved_presets_live_parity_and_capture_policy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = target.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, ct, body) = if path.contains("admin") {
+                    ("403 Forbidden", "application/json", r#"{"err":"denied"}"#)
+                } else if path.ends_with(".css") {
+                    ("200 OK", "text/css", "body{color:#fff}")
+                } else {
+                    ("200 OK", "application/json", r#"{"ok":true,"needle":"matchme"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "par04-tok";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par04-proj".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+
+    let (_, st_body) = http_call(node.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid = serde_json::from_str::<serde_json::Value>(&st_body).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Validate HTTPQL catalog & syntax diagnostics
+    let (cat_code, cat_body) = http_call(node.api_addr, "GET", "/api/query/catalog", Some(token), None, None, None).await;
+    assert_eq!(cat_code, 200);
+    assert!(cat_body.contains("req.method") && cat_body.contains("ws.opcode"));
+
+    let (val_bad_code, val_bad_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/query/validate",
+        Some(token),
+        None,
+        None,
+        Some(r#"{"query":"req.path.regex:\"[bad\""}"#),
+    )
+    .await;
+    assert_eq!(val_bad_code, 200);
+    let vb: serde_json::Value = serde_json::from_str(&val_bad_body).unwrap();
+    assert_eq!(vb["valid"], false);
+    assert_eq!(vb["detail"]["kind"], "invalid_regex");
+
+    // 2. Save & list HTTPQL preset
+    let preset_query = r#"(req.method.eq:"POST" OR resp.code.gte:400) AND NOT req.ext.eq:".css""#;
+    let (sq_code, sq_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/queries"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "name": "Interesting API",
+            "query": preset_query,
+            "target": "http"
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(sq_code, 200, "sq_body={sq_body}");
+
+    // 3. Configure CapturePolicy excluding `.css` via proxy (while preserving failures!) + bounded queue
+    let (cp_code, cp_body) = http_call(
+        node.api_addr,
+        "PUT",
+        &format!("/api/projects/{pid}/capture"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(
+            r#"{"max_intercept_queue":32,"intercept_timeout_secs":15,"queue_overflow_action":"auto_forward","capture_rules":[{"id":"no-css","name":"Exclude CSS","enabled":true,"priority":5,"action":"exclude","httpql":"req.ext.eq:\".css\""}],"intercept_rules":[]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(cp_code, 200, "cp_body={cp_body}");
+    assert_eq!(node.runtime.proxy_ctx.intercept.max_queue_len(), 32);
+
+    // Send 3 requests via Replay + 1 `.css` request via Proxy (should be excluded by capture rule!)
+    let mut eids = Vec::new();
+    for (method, path) in [
+        ("GET", "/api/items.json"),
+        ("POST", "/api/submit"),
+        ("GET", "/admin/secret"),
+    ] {
+        let (rc, rb) = http_call(
+            node.api_addr,
+            "POST",
+            &format!("/api/projects/{pid}/replay/oneshot"),
+            Some(token),
+            Some("fabian"),
+            None,
+            Some(&format!(
+                r#"{{"target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"raw_request_text":"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(rc, 200);
+        eids.push(
+            serde_json::from_str::<serde_json::Value>(&rb).unwrap()["exchange"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    // Send a `.css` request directly through the HTTP proxy — excluded cleanly by capture rule!
+    {
+        let mut ps = TcpStream::connect(node.proxy_addr).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{target_port}/assets/app.css HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        ps.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = ps.read_to_end(&mut buf).await;
+        assert!(String::from_utf8_lossy(&buf).contains("200 OK"));
+    }
+
+    // 4. Historical HTTPQL fetch + `/query/eval` live predicate MUST return the exact same set!
+    let encoded_q = String::from_utf8(
+        spidertron_core::codec::apply_single(
+            preset_query.as_bytes(),
+            &spidertron_core::codec::CodecOp::UrlEncode,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let (h_code, h_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/exchanges?httpql={encoded_q}&sort_by=seq&sort_dir=asc"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(h_code, 200, "h_body={h_body}");
+    let hist_items: Vec<serde_json::Value> = serde_json::from_str(&h_body).unwrap();
+    let hist_ids: Vec<String> = hist_items
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(hist_ids, vec![eids[1].clone(), eids[2].clone()]);
+
+    let (ev_code, ev_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/query/eval"),
+        Some(token),
+        None,
+        None,
+        Some(&serde_json::json!({ "query": preset_query, "exchange_ids": eids }).to_string()),
+    )
+    .await;
+    assert_eq!(ev_code, 200);
+    let eval_ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&ev_body).unwrap()["matched_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(hist_ids, eval_ids, "stored query and live evaluator must return identical matching set");
+
+    // Verify excluded `.css` request was NOT stored in History
+    let (_, all_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/exchanges?limit=50"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(!all_body.contains("/assets/app.css"), "CSS capture exclusion rule did not suppress clean .css storage");
+
+    // Invalid HTTPQL query returns explicit 400 `invalid_httpql` (never silently returns all rows!)
+    let (bad_h_code, bad_h_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/exchanges?httpql=req.unknown.eq:foo"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bad_h_code, 400);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&bad_h_body).unwrap()["code"],
+        "invalid_httpql"
+    );
+
+    target_task.abort();
+    node.shutdown();
+}

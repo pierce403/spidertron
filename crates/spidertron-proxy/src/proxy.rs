@@ -962,6 +962,10 @@ where
         .as_ref()
         .map(|p| p.path.clone())
         .unwrap_or_else(|| "/".into());
+    let initial_query = initial_parsed
+        .as_ref()
+        .map(|p| p.query.clone())
+        .unwrap_or_default();
     let initial_method = initial_parsed
         .as_ref()
         .map(|p| p.method.clone())
@@ -975,11 +979,54 @@ where
     transforms.extend(req_rewrites);
     let mut intercepted = false;
 
-    // 2. Request Intercept
-    if ctx
+    // 2. Request Intercept (honoring ordered PAR-04 HTTPQL intercept rules when configured)
+    let capture_policy: spidertron_core::httpql::CapturePolicy = ctx
+        .store
+        .get_meta(&format!("capture_policy:{project_id}"))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut do_intercept = ctx
         .intercept
-        .should_intercept(InterceptKind::HttpRequest, in_scope)
-    {
+        .should_intercept(InterceptKind::HttpRequest, in_scope);
+    if do_intercept && !capture_policy.intercept_rules.is_empty() {
+        let req_text_lossy = String::from_utf8_lossy(&req_bytes);
+        let req_view = spidertron_core::httpql::HttpExchangeView {
+            sequence_num: 0,
+            scheme,
+            host,
+            port,
+            method: &initial_method,
+            path: &initial_path,
+            query: &initial_query,
+            protocol: "HTTP/1.1",
+            status_code: None,
+            content_type: "",
+            req_len: req_bytes.len() as i64,
+            resp_len: 0,
+            duration_ms: 0,
+            source: "proxy",
+            actor_name: &attribution.actor_name,
+            actor_kind: attribution.actor_kind.as_str(),
+            task_id: attribution.task_id.as_deref(),
+            tags: &[],
+            note: "",
+            in_scope,
+            is_websocket: false,
+            attempt_state: "completed",
+            failure_stage: "",
+            error_text: "",
+            req_text: &req_text_lossy,
+            resp_text: "",
+            req_headers_text: &req_text_lossy,
+            resp_headers_text: "",
+        };
+        if let Some(action) = capture_policy.evaluate_intercept_rules(&req_view) {
+            do_intercept = action == spidertron_core::httpql::InterceptRuleAction::Intercept;
+        }
+    }
+    if do_intercept {
         intercepted = true;
         match ctx
             .intercept
@@ -1923,6 +1970,70 @@ fn record_exchange_and_scan(ctx: &Arc<ProxyContext>, meta: ExchangeCaptureMeta<'
         truncated: meta.truncated,
         created_at_ms: now_ms(),
     };
+
+    // Evaluate ordered PAR-04 capture exclusion rules ONLY on clean completed attempts
+    // so capture exclusions NEVER hide transport, TLS, framing, or storage failures!
+    if new_ex.error_text.is_empty() && new_ex.attempt_state == "completed" {
+        if let Ok(Some(policy_json)) = ctx
+            .store
+            .get_meta(&format!("capture_policy:{}", meta.project_id))
+        {
+            if let Ok(policy) =
+                serde_json::from_str::<spidertron_core::httpql::CapturePolicy>(&policy_json)
+            {
+                if !policy.capture_rules.is_empty() {
+                    let req_t = String::from_utf8_lossy(&new_ex.req_raw);
+                    let resp_t = String::from_utf8_lossy(&new_ex.resp_raw);
+                    let req_h = new_ex
+                        .req_headers
+                        .iter()
+                        .map(|h| format!("{}: {}", h.name, h.value))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let resp_h = new_ex
+                        .resp_headers
+                        .iter()
+                        .map(|h| format!("{}: {}", h.name, h.value))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let view = spidertron_core::httpql::HttpExchangeView {
+                        sequence_num: 0,
+                        scheme: &new_ex.scheme,
+                        host: &new_ex.host,
+                        port: new_ex.port,
+                        method: &new_ex.method,
+                        path: &new_ex.path,
+                        query: &new_ex.query,
+                        protocol: &new_ex.http_version,
+                        status_code: new_ex.status_code,
+                        content_type: &new_ex.content_type,
+                        req_len: new_ex.req_raw.len() as i64,
+                        resp_len: new_ex.resp_raw.len() as i64,
+                        duration_ms: new_ex.duration_ms,
+                        source: new_ex.source.as_str(),
+                        actor_name: &new_ex.attribution.actor_name,
+                        actor_kind: new_ex.attribution.actor_kind.as_str(),
+                        task_id: new_ex.attribution.task_id.as_deref(),
+                        tags: &new_ex.tags,
+                        note: &new_ex.notes,
+                        in_scope: new_ex.in_scope,
+                        is_websocket: new_ex.is_websocket,
+                        attempt_state: &new_ex.attempt_state,
+                        failure_stage: &new_ex.failure_stage,
+                        error_text: &new_ex.error_text,
+                        req_text: &req_t,
+                        resp_text: &resp_t,
+                        req_headers_text: &req_h,
+                        resp_headers_text: &resp_h,
+                    };
+                    let (should_keep, _rule) = policy.should_capture(&view);
+                    if !should_keep {
+                        return exchange_id;
+                    }
+                }
+            }
+        }
+    }
 
     match ctx.store.insert_exchange(&new_ex) {
         Ok(summary) => {

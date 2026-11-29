@@ -24,6 +24,10 @@ use spidertron_core::codec::{
 use spidertron_core::comparer::{compare_messages, CompareResult, DiffMode, MaskConfig};
 use spidertron_core::fuzzer::AttackMode;
 use spidertron_core::http::DEFAULT_MAX_DECODED_BYTES;
+use spidertron_core::httpql::{
+    parse_httpql, CapturePolicy, HttpExchangeView, SavedQueryPreset, WsFrameView,
+    HTTPQL_FIELDS, HTTPQL_GRAMMAR_VERSION,
+};
 use spidertron_core::inspector::{
     apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
 };
@@ -200,6 +204,19 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             get(get_resource_pools).put(put_resource_pools),
         )
         .route("/api/projects/{pid}/pools/stats", get(get_resource_pool_stats))
+        // HTTPQL Query Language, Saved Presets & Capture Policy (PAR-04)
+        .route("/api/query/catalog", get(httpql_catalog_handler))
+        .route("/api/query/validate", post(httpql_validate_handler))
+        .route("/api/projects/{pid}/query/eval", post(httpql_eval_handler))
+        .route(
+            "/api/projects/{pid}/queries",
+            get(list_saved_queries).post(save_query_preset),
+        )
+        .route("/api/projects/{pid}/queries/{qid}", delete(delete_saved_query))
+        .route(
+            "/api/projects/{pid}/capture",
+            get(get_capture_policy).put(put_capture_policy),
+        )
         // Decoder, Inspector & Comparer Workbench (PAR-05)
         .route("/api/decoder/apply", post(apply_decoder))
         .route("/api/decoder/smart-decode", post(smart_decode_handler))
@@ -1265,8 +1282,98 @@ struct ExchangeQuery {
     websockets_only: Option<bool>,
     search: Option<String>,
     is_regex: Option<bool>,
+    httpql: Option<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+}
+
+fn format_headers_for_httpql(headers: &[spidertron_core::http::RawHeader]) -> String {
+    let mut out = String::new();
+    for h in headers {
+        out.push_str(&h.name);
+        out.push_str(": ");
+        out.push_str(&h.value);
+        out.push('\n');
+    }
+    out
+}
+
+fn eval_httpql_for_summary(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+    compiled: &spidertron_core::httpql::HttpqlQuery,
+    summary: &spidertron_store::ExchangeSummary,
+) -> bool {
+    if compiled.needs_raw_bodies() {
+        if let Ok(Some(detail)) = store.get_exchange(pid, &summary.id) {
+            let req_hdrs = format_headers_for_httpql(&detail.req_headers);
+            let resp_hdrs = format_headers_for_httpql(&detail.resp_headers);
+            let view = HttpExchangeView {
+                sequence_num: detail.summary.sequence_num,
+                scheme: &detail.summary.scheme,
+                host: &detail.summary.host,
+                port: detail.summary.port,
+                method: &detail.summary.method,
+                path: &detail.summary.path,
+                query: &detail.summary.query,
+                protocol: &detail.summary.http_version,
+                status_code: detail.summary.status_code,
+                content_type: &detail.summary.content_type,
+                req_len: detail.summary.req_len,
+                resp_len: detail.summary.resp_len,
+                duration_ms: detail.summary.duration_ms,
+                source: detail.summary.source.as_str(),
+                actor_name: &detail.summary.actor_name,
+                actor_kind: detail.summary.actor_kind.as_str(),
+                task_id: detail.summary.task_id.as_deref(),
+                tags: &detail.summary.tags,
+                note: &detail.summary.notes,
+                in_scope: detail.summary.in_scope,
+                is_websocket: detail.summary.is_websocket,
+                attempt_state: &detail.summary.attempt_state,
+                failure_stage: &detail.summary.failure_stage,
+                error_text: &detail.summary.error_text,
+                req_text: &detail.req_text,
+                resp_text: &detail.resp_text,
+                req_headers_text: &req_hdrs,
+                resp_headers_text: &resp_hdrs,
+            };
+            return compiled.matches_http(&view);
+        }
+    }
+    let view = HttpExchangeView {
+        sequence_num: summary.sequence_num,
+        scheme: &summary.scheme,
+        host: &summary.host,
+        port: summary.port,
+        method: &summary.method,
+        path: &summary.path,
+        query: &summary.query,
+        protocol: &summary.http_version,
+        status_code: summary.status_code,
+        content_type: &summary.content_type,
+        req_len: summary.req_len,
+        resp_len: summary.resp_len,
+        duration_ms: summary.duration_ms,
+        source: summary.source.as_str(),
+        actor_name: &summary.actor_name,
+        actor_kind: summary.actor_kind.as_str(),
+        task_id: summary.task_id.as_deref(),
+        tags: &summary.tags,
+        note: &summary.notes,
+        in_scope: summary.in_scope,
+        is_websocket: summary.is_websocket,
+        attempt_state: &summary.attempt_state,
+        failure_stage: &summary.failure_stage,
+        error_text: &summary.error_text,
+        req_text: "",
+        resp_text: "",
+        req_headers_text: "",
+        resp_headers_text: "",
+    };
+    compiled.matches_http(&view)
 }
 
 async fn list_exchanges(
@@ -1274,6 +1381,26 @@ async fn list_exchanges(
     Path(pid): Path<String>,
     Query(q): Query<ExchangeQuery>,
 ) -> Result<Json<Vec<spidertron_store::ExchangeSummary>>, ApiErr> {
+    let compiled_httpql = match q.httpql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expr) => Some(
+            parse_httpql(expr).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "code": "invalid_httpql",
+                        "error": e.to_string(),
+                        "detail": e,
+                    })),
+                )
+            })?,
+        ),
+        None => None,
+    };
+
+    let req_limit = q.limit.unwrap_or(250);
+    let req_offset = q.offset.unwrap_or(0);
+    let has_custom_post = compiled_httpql.is_some() || q.sort_by.is_some();
+
     let filter = ExchangeFilter {
         scheme: q.scheme,
         host: q.host,
@@ -1292,13 +1419,44 @@ async fn list_exchanges(
         websockets_only: q.websockets_only.unwrap_or(false),
         search: q.search,
         is_regex: q.is_regex.unwrap_or(false),
-        limit: q.limit.unwrap_or(250),
-        offset: q.offset.unwrap_or(0),
+        limit: if has_custom_post { 10_000 } else { req_limit },
+        offset: if has_custom_post { 0 } else { req_offset },
     };
-    let rows = rt
+    let mut rows = rt
         .store
         .list_exchanges(&pid, &filter)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    if let Some(ref compiled) = compiled_httpql {
+        rows.retain(|s| eval_httpql_for_summary(rt.store.as_ref(), &pid, compiled, s));
+    }
+
+    if let Some(ref sort_by) = q.sort_by {
+        let asc = q
+            .sort_dir
+            .as_deref()
+            .map(|d| d.eq_ignore_ascii_case("asc"))
+            .unwrap_or(false);
+        rows.sort_by(|a, b| {
+            let ord = match sort_by.to_ascii_lowercase().as_str() {
+                "seq" | "sequence_num" => a.sequence_num.cmp(&b.sequence_num),
+                "code" | "status" | "status_code" => a.status_code.cmp(&b.status_code),
+                "len" | "resp_len" => a.resp_len.cmp(&b.resp_len),
+                "time" | "duration" | "duration_ms" => a.duration_ms.cmp(&b.duration_ms),
+                "host" => a.host.cmp(&b.host),
+                "path" => a.path.cmp(&b.path),
+                _ => a.sequence_num.cmp(&b.sequence_num),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
+    }
+
+    if has_custom_post {
+        let end = req_offset.saturating_add(req_limit).min(rows.len());
+        let start = req_offset.min(rows.len());
+        rows = rows[start..end].to_vec();
+    }
+
     Ok(Json(rows))
 }
 
@@ -1480,14 +1638,41 @@ async fn export_exchange_artifact(
 
 // --- WebSockets ---
 
+#[derive(Deserialize, Default)]
+struct WsFramesQuery {
+    httpql: Option<String>,
+}
+
 async fn list_ws_frames(
     State(rt): State<Arc<NodeRuntime>>,
     Path((pid, eid)): Path<(String, String)>,
+    Query(q): Query<WsFramesQuery>,
 ) -> Result<Json<Vec<spidertron_store::WsFrameRecord>>, ApiErr> {
-    let frames = rt
+    let compiled = match q.httpql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expr) => Some(
+            parse_httpql(expr)
+                .map_err(|e| typed_err(StatusCode::BAD_REQUEST, "invalid_httpql", e.to_string()))?,
+        ),
+        None => None,
+    };
+    let mut frames = rt
         .store
         .list_ws_frames(&pid, &eid)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(ref query) = compiled {
+        frames.retain(|f| {
+            let v = WsFrameView {
+                direction: f.direction.as_str(),
+                opcode: f.opcode,
+                payload_len: f.payload_raw.len() as i64,
+                payload_text: &f.payload_text,
+                masked: f.direction == WsDirection::ClientToServer,
+                actor_name: &f.actor_name,
+                task_id: f.task_id.as_deref(),
+            };
+            query.matches_ws(&v)
+        });
+    }
     Ok(Json(frames))
 }
 
@@ -2884,6 +3069,235 @@ async fn cancel_quickscan(
         serde_json::json!({ "job_id": jid, "host": job.host }),
     );
     Ok(Json(job))
+}
+
+// --- PAR-04: HTTPQL Catalog, Validation, Live Eval, Saved Presets & Capture Policy ---
+
+const META_SAVED_QUERIES_PREFIX: &str = "saved_queries:";
+const META_CAPTURE_POLICY_PREFIX: &str = "capture_policy:";
+
+async fn httpql_catalog_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "grammar_version": HTTPQL_GRAMMAR_VERSION,
+        "fields": HTTPQL_FIELDS,
+        "operators": {
+            "string": ["eq", "ne", "cont", "ncont", "like", "nlike", "regex", "nregex", "==", "!="],
+            "int": ["eq", "ne", "gt", "gte", "lt", "lte", "==", "!=", ">", ">=", "<", "<="],
+            "bool": ["eq", "ne", "==", "!="]
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+struct ValidateHttpqlReq {
+    query: String,
+}
+
+async fn httpql_validate_handler(Json(body): Json<ValidateHttpqlReq>) -> Json<serde_json::Value> {
+    match parse_httpql(&body.query) {
+        Ok(q) => Json(serde_json::json!({
+            "valid": true,
+            "grammar_version": HTTPQL_GRAMMAR_VERSION,
+            "needs_raw_bodies": q.needs_raw_bodies(),
+        })),
+        Err(err) => Json(serde_json::json!({
+            "valid": false,
+            "grammar_version": HTTPQL_GRAMMAR_VERSION,
+            "error": err.to_string(),
+            "detail": err,
+        })),
+    }
+}
+
+#[derive(Deserialize)]
+struct EvalHttpqlReq {
+    query: String,
+    #[serde(default)]
+    exchange_ids: Vec<String>,
+}
+
+async fn httpql_eval_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Json(body): Json<EvalHttpqlReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let compiled = parse_httpql(&body.query)
+        .map_err(|e| typed_err(StatusCode::BAD_REQUEST, "invalid_httpql", e.to_string()))?;
+    let mut matched = Vec::new();
+    for eid in &body.exchange_ids {
+        if let Ok(Some(detail)) = rt.store.get_exchange(&pid, eid) {
+            if eval_httpql_for_summary(rt.store.as_ref(), &pid, &compiled, &detail.summary) {
+                matched.push(eid.clone());
+            }
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "matched_ids": matched,
+        "evaluated": body.exchange_ids.len(),
+    })))
+}
+
+fn load_saved_queries(store: &dyn spidertron_store::ProjectStore, pid: &str) -> Vec<SavedQueryPreset> {
+    store
+        .get_meta(&format!("{META_SAVED_QUERIES_PREFIX}{pid}"))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<SavedQueryPreset>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn store_saved_queries(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+    items: &[SavedQueryPreset],
+) -> Result<(), String> {
+    let json = serde_json::to_string(items).map_err(|e| e.to_string())?;
+    store
+        .set_meta(&format!("{META_SAVED_QUERIES_PREFIX}{pid}"), &json)
+        .map_err(|e| e.to_string())
+}
+
+async fn list_saved_queries(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<SavedQueryPreset>> {
+    Json(load_saved_queries(rt.store.as_ref(), &pid))
+}
+
+#[derive(Deserialize)]
+struct SaveQueryReq {
+    name: String,
+    #[serde(default)]
+    description: String,
+    query: String,
+    #[serde(default = "default_query_target")]
+    target: String,
+}
+
+fn default_query_target() -> String {
+    "http".into()
+}
+
+async fn save_query_preset(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SaveQueryReq>,
+) -> Result<Json<SavedQueryPreset>, ApiErr> {
+    if body.name.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "query preset name must not be empty"));
+    }
+    parse_httpql(&body.query)
+        .map_err(|e| typed_err(StatusCode::BAD_REQUEST, "invalid_httpql", e.to_string()))?;
+    let preset = SavedQueryPreset {
+        id: new_id(),
+        name: body.name.trim().to_string(),
+        description: body.description,
+        query: body.query.trim().to_string(),
+        target: body.target,
+        created_at_ms: now_ms(),
+    };
+    let mut items = load_saved_queries(rt.store.as_ref(), &pid);
+    items.push(preset.clone());
+    store_saved_queries(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "query.save",
+        "query_preset",
+        &preset.id,
+        format!("Saved HTTPQL preset '{}'", preset.name),
+        serde_json::json!({ "query": preset.query, "target": preset.target }),
+    );
+    Ok(Json(preset))
+}
+
+async fn delete_saved_query(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, qid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let mut items = load_saved_queries(rt.store.as_ref(), &pid);
+    let before = items.len();
+    items.retain(|q| q.id != qid);
+    if items.len() == before {
+        return Err(err_resp(StatusCode::NOT_FOUND, format!("query preset '{qid}' not found")));
+    }
+    store_saved_queries(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "query.delete",
+        "query_preset",
+        &qid,
+        format!("Deleted HTTPQL preset {qid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+fn load_capture_policy(store: &dyn spidertron_store::ProjectStore, pid: &str) -> CapturePolicy {
+    store
+        .get_meta(&format!("{META_CAPTURE_POLICY_PREFIX}{pid}"))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<CapturePolicy>(&s).ok())
+        .unwrap_or_default()
+}
+
+async fn get_capture_policy(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<CapturePolicy> {
+    Json(load_capture_policy(rt.store.as_ref(), &pid))
+}
+
+async fn put_capture_policy(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(policy): Json<CapturePolicy>,
+) -> Result<Json<CapturePolicy>, ApiErr> {
+    policy
+        .validate()
+        .map_err(|e| typed_err(StatusCode::BAD_REQUEST, "invalid_capture_policy", e))?;
+    let json = serde_json::to_string(&policy)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    rt.store
+        .set_meta(&format!("{META_CAPTURE_POLICY_PREFIX}{pid}"), &json)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if pid == rt.proxy_ctx.current_project_id() {
+        rt.proxy_ctx.intercept.set_queue_policy(
+            policy.max_intercept_queue,
+            policy.intercept_timeout_secs,
+            policy.queue_overflow_action,
+        );
+    }
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "capture.update",
+        "project",
+        &pid,
+        format!(
+            "Updated capture policy ({} capture rules, {} intercept rules, max_queue={})",
+            policy.capture_rules.len(),
+            policy.intercept_rules.len(),
+            policy.max_intercept_queue
+        ),
+        serde_json::json!({
+            "capture_rules": policy.capture_rules.len(),
+            "intercept_rules": policy.intercept_rules.len(),
+            "max_intercept_queue": policy.max_intercept_queue,
+            "intercept_timeout_secs": policy.intercept_timeout_secs,
+        }),
+    );
+    Ok(Json(policy))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

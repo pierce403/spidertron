@@ -25,12 +25,15 @@ const emit = defineEmits<{
 const filterHost = ref("");
 const filterMethod = ref("");
 const filterSearch = ref("");
+const filterHttpql = ref("");
 const filterActor = ref("");
 const filterSource = ref("");
 const filterTask = ref("");
 const filterRegex = ref(false);
 const filterInScope = ref(false);
 const filterWsOnly = ref(false);
+const savedQueries = ref<{ id: string; name: string; query: string }[]>([]);
+const httpqlError = ref("");
 
 const detail = ref<ExchangeDetail | null>(null);
 const reqTab = ref<"raw" | "original" | "inspector" | "headers" | "hex">("raw");
@@ -53,11 +56,64 @@ function statusClass(code: number | null): string {
   return "status-5xx";
 }
 
-function applyFilters() {
+async function loadSavedQueries() {
+  if (!props.projectId) return;
+  try {
+    savedQueries.value = await props.client.get<{ id: string; name: string; query: string }[]>(
+      `/api/projects/${props.projectId}/queries`
+    );
+  } catch {
+    savedQueries.value = [];
+  }
+}
+
+async function saveCurrentPreset() {
+  const q = filterHttpql.value.trim();
+  if (!q) return;
+  const name = window.prompt("Name for saved HTTPQL preset:", q.slice(0, 32));
+  if (!name?.trim()) return;
+  try {
+    await props.client.post(`/api/projects/${props.projectId}/queries`, {
+      name: name.trim(),
+      query: q,
+      target: "http",
+    });
+    await loadSavedQueries();
+    emit("notify", `Saved HTTPQL preset '${name.trim()}'`);
+  } catch (err) {
+    emit("notify", `Failed to save preset: ${String(err)}`);
+  }
+}
+
+function applyPreset(ev: Event) {
+  const sel = (ev.target as HTMLSelectElement).value;
+  if (!sel) return;
+  filterHttpql.value = sel;
+  void applyFilters();
+}
+
+async function applyFilters() {
+  httpqlError.value = "";
   const q: Record<string, string> = {};
   if (filterHost.value.trim()) q.host = filterHost.value.trim();
   if (filterMethod.value) q.method = filterMethod.value;
   if (filterSearch.value.trim()) q.search = filterSearch.value.trim();
+  if (filterHttpql.value.trim()) {
+    try {
+      const check = await props.client.post<{ valid: boolean; error?: string }>(
+        "/api/query/validate",
+        { query: filterHttpql.value.trim() }
+      );
+      if (!check.valid) {
+        httpqlError.value = check.error || "Invalid HTTPQL expression";
+        return;
+      }
+      q.httpql = filterHttpql.value.trim();
+    } catch (err) {
+      httpqlError.value = String(err);
+      return;
+    }
+  }
   if (filterActor.value.trim()) q.actor_name = filterActor.value.trim();
   if (filterSource.value) q.source = filterSource.value;
   if (filterTask.value) q.task_id = filterTask.value;
@@ -66,6 +122,8 @@ function applyFilters() {
   if (filterWsOnly.value) q.websockets_only = "true";
   emit("refresh", q);
 }
+
+watch(() => props.projectId, loadSavedQueries, { immediate: true });
 
 async function loadDetail(id: string | null) {
   artifactPreview.value = "";
@@ -157,6 +215,22 @@ async function exportArtifact() {
       <input v-model="filterWsOnly" type="checkbox" /> WS
     </label>
     <button type="submit" class="btn btn-primary">Filter</button>
+  </form>
+  <form class="toolbar" @submit.prevent="applyFilters">
+    <input
+      v-model="filterHttpql"
+      class="input mono"
+      placeholder='HTTPQL: req.method.eq:"POST" AND resp.code.gte:400 AND in_scope'
+      style="flex: 1; min-width: 240px"
+    />
+    <select class="select" @change="applyPreset" style="max-width: 170px">
+      <option value="">Saved Presets ({{ savedQueries.length }})</option>
+      <option v-for="p in savedQueries" :key="p.id" :value="p.query">{{ p.name }}</option>
+    </select>
+    <button type="button" class="btn" :disabled="!filterHttpql.trim()" @click="saveCurrentPreset">
+      Save Preset
+    </button>
+    <span v-if="httpqlError" class="badge badge-danger">{{ httpqlError }}</span>
   </form>
 
   <div class="split-v">

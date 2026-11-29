@@ -4,9 +4,11 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution};
 use spidertron_core::http::recalculate_content_length;
+use spidertron_core::httpql::QueueOverflowAction;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +55,9 @@ pub struct InterceptController {
     enabled: AtomicBool,
     intercept_responses: AtomicBool,
     scope_only: AtomicBool,
+    max_queue_len: AtomicUsize,
+    timeout_secs: AtomicU64,
+    overflow_drop: AtomicBool,
     pending: Mutex<HashMap<String, PendingEntry>>,
     events: broadcast::Sender<NodeEvent>,
 }
@@ -63,9 +68,34 @@ impl InterceptController {
             enabled: AtomicBool::new(false),
             intercept_responses: AtomicBool::new(false),
             scope_only: AtomicBool::new(false),
+            max_queue_len: AtomicUsize::new(128),
+            timeout_secs: AtomicU64::new(0),
+            overflow_drop: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
             events,
         }
+    }
+
+    pub fn set_queue_policy(
+        &self,
+        max_queue_len: usize,
+        timeout_secs: u64,
+        overflow_action: QueueOverflowAction,
+    ) {
+        self.max_queue_len.store(max_queue_len.clamp(1, 4096), Ordering::SeqCst);
+        self.timeout_secs.store(timeout_secs, Ordering::SeqCst);
+        self.overflow_drop.store(
+            overflow_action == QueueOverflowAction::AutoDrop,
+            Ordering::SeqCst,
+        );
+    }
+
+    pub fn max_queue_len(&self) -> usize {
+        self.max_queue_len.load(Ordering::SeqCst)
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout_secs.load(Ordering::SeqCst)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -178,6 +208,25 @@ impl InterceptController {
                     modified: false,
                 };
             }
+            if guard.len() >= self.max_queue_len.load(Ordering::SeqCst) {
+                let drop_on_overflow = self.overflow_drop.load(Ordering::SeqCst);
+                let _ = self.events.send(NodeEvent::InterceptResolved {
+                    id: id.clone(),
+                    action: if drop_on_overflow {
+                        "queue_overflow_drop".into()
+                    } else {
+                        "queue_overflow_forward".into()
+                    },
+                });
+                return if drop_on_overflow {
+                    InterceptDecision::Drop
+                } else {
+                    InterceptDecision::Forward {
+                        raw,
+                        modified: false,
+                    }
+                };
+            }
             guard.insert(
                 id.clone(),
                 PendingEntry {
@@ -189,9 +238,39 @@ impl InterceptController {
         }
         let _ = self.events.send(NodeEvent::InterceptQueued(view));
 
-        match rx.await {
-            Ok(decision) => decision,
-            Err(_) => InterceptDecision::Forward {
+        let timeout_secs = self.timeout_secs.load(Ordering::SeqCst);
+        let awaited = if timeout_secs > 0 {
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+                Ok(res) => Some(res),
+                Err(_) => {
+                    // Timeout elapsed: remove from pending queue and apply configured overflow policy
+                    let _ = self.pending.lock().unwrap().remove(&id);
+                    let drop_on_timeout = self.overflow_drop.load(Ordering::SeqCst);
+                    let _ = self.events.send(NodeEvent::InterceptResolved {
+                        id: id.clone(),
+                        action: if drop_on_timeout {
+                            "timeout_drop".into()
+                        } else {
+                            "timeout_forward".into()
+                        },
+                    });
+                    return if drop_on_timeout {
+                        InterceptDecision::Drop
+                    } else {
+                        InterceptDecision::Forward {
+                            raw,
+                            modified: false,
+                        }
+                    };
+                }
+            }
+        } else {
+            Some(rx.await)
+        };
+
+        match awaited {
+            Some(Ok(decision)) => decision,
+            _ => InterceptDecision::Forward {
                 raw,
                 modified: false,
             },

@@ -102,6 +102,9 @@ enum Commands {
         method: Option<String>,
         #[arg(long)]
         search: Option<String>,
+        /// HTTPQL predicate expression (e.g. 'req.method.eq:"POST" AND resp.code.gte:400')
+        #[arg(long)]
+        httpql: Option<String>,
         #[arg(long)]
         filter_actor: Option<String>,
         #[arg(long)]
@@ -110,6 +113,16 @@ enum Commands {
         in_scope: bool,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Manage saved HTTPQL query presets and validate expressions (PAR-04)
+    Queries {
+        #[command(subcommand)]
+        cmd: QueryCmd,
+    },
+    /// Manage project capture rules, ordered intercept rules, and queue bounds (PAR-04)
+    Capture {
+        #[command(subcommand)]
+        cmd: CaptureCmd,
     },
     /// Display hierarchical target Site Map built from project exchanges and findings
     Sitemap {
@@ -412,6 +425,30 @@ enum SessionCmd {
 enum PoolCmd {
     Show,
     Stats,
+    SetJson { file: PathBuf },
+    Clear,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum QueryCmd {
+    List,
+    Catalog,
+    Validate { query: String },
+    Save {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "http")]
+        target: String,
+        query: String,
+    },
+    Delete { preset_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum CaptureCmd {
+    Show,
     SetJson { file: PathBuf },
     Clear,
 }
@@ -1022,6 +1059,7 @@ async fn main() -> Result<()> {
             host,
             method,
             search,
+            httpql,
             filter_actor,
             filter_task,
             in_scope,
@@ -1037,6 +1075,9 @@ async fn main() -> Result<()> {
             }
             if let Some(s) = search {
                 qs.push(format!("search={}", urlencode(&s)));
+            }
+            if let Some(hq) = httpql {
+                qs.push(format!("httpql={}", urlencode(&hq)));
             }
             if let Some(a) = filter_actor {
                 qs.push(format!("actor_name={}", urlencode(&a)));
@@ -1068,6 +1109,84 @@ async fn main() -> Result<()> {
                         row["actor_name"].as_str().unwrap_or(""),
                         row["source"].as_str().unwrap_or(""),
                     );
+                }
+            }
+        }
+        Commands::Queries { cmd } => match cmd {
+            QueryCmd::Catalog => {
+                let val = client.request_json("GET", "/api/query/catalog", None).await?;
+                print_output(cli.json, &val);
+            }
+            QueryCmd::Validate { query } => {
+                let val = client
+                    .request_json("POST", "/api/query/validate", Some(json!({ "query": query })))
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            QueryCmd::List => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json("GET", &format!("/api/projects/{pid}/queries"), None)
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            QueryCmd::Save {
+                name,
+                description,
+                target,
+                query,
+            } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json(
+                        "POST",
+                        &format!("/api/projects/{pid}/queries"),
+                        Some(json!({
+                            "name": name,
+                            "description": description,
+                            "target": target,
+                            "query": query,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            QueryCmd::Delete { preset_id } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json(
+                        "DELETE",
+                        &format!("/api/projects/{pid}/queries/{preset_id}"),
+                        None,
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+        },
+        Commands::Capture { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                CaptureCmd::Show => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/capture"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                CaptureCmd::SetJson { file } => {
+                    let txt = std::fs::read_to_string(file)?;
+                    let body: Value = serde_json::from_str(&txt)?;
+                    let val = client
+                        .request_json("PUT", &format!("/api/projects/{pid}/capture"), Some(body))
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                CaptureCmd::Clear => {
+                    let body =
+                        serde_json::to_value(spidertron_core::httpql::CapturePolicy::default())?;
+                    let val = client
+                        .request_json("PUT", &format!("/api/projects/{pid}/capture"), Some(body))
+                        .await?;
+                    print_output(cli.json, &val);
                 }
             }
         }

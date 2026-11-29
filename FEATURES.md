@@ -360,18 +360,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-04"></a>
 ### PAR-04 — Capture Rules, History, and Query Language
 
-- **Stability**: planned
-- **Priority**: P1; fix live-filter correctness in the P0 reliability slice
+- **Stability**: in-progress
+- **Priority**: P1; live-filter correctness completed in P0
 - **Dependencies**: PAR-01
 - **Properties**:
-  - Separate capture, interception, tool/audit scope, display filters, and generated-traffic logging. Add ordered AND/OR/NOT request/response/WebSocket predicates and bounded intercept-queue timeout policies.
-  - Implement a documented HTTPQL-compatible query subset with a pinned public grammar/reference corpus, typed fields, Boolean grouping, reusable presets, regex diagnostics, escaping, and autocomplete. Document missing fields, case rules, length units, and compatibility extensions.
-  - Query raw/decoded content, headers/parameters, protocol, timing, source tool, actor, task, project, scope, tags, and notes. Add equivalent WebSocket connection/message queries.
-  - Keep live and stored predicates identical; support saved queries, custom columns, pagination, sort, faceting, project-wide search, and clear retention/truncation indicators. Add metadata/content indexing; PAR-30 measures storage/query performance.
+  - Separates ordered Capture Rules (`CapturePolicy.capture_rules`, excluding only clean completed responses so transport/framing failures are never hidden), ordered HTTPQL Intercept Rules (`intercept_rules`), and bounded Intercept queue limits + timeout auto-resolution (`max_intercept_queue`, `intercept_timeout_secs`, `queue_overflow_action` in `crates/spidertron-proxy/src/intercept.rs` & `/api/projects/{pid}/capture`).
+  - Implements a formal, typed HTTPQL-compatible query engine (`crates/spidertron-core/src/httpql.rs`, grammar version `1`, documented in [docs/HTTPQL.md](docs/HTTPQL.md)) with `NOT > AND > OR` precedence, parentheses, escaped literals, typed HTTP (`req.*`, `resp.*`, `source`, `actor`, `task`, `tag`, `note`, `protocol`, `state`, `in_scope`, `has_error`, `is_ws`, `seq`) and WebSocket (`ws.*`) fields, SQL `like`/`nlike`, regex diagnostics, autocomplete catalog (`/api/query/catalog`), and live validation (`/api/query/validate`).
+  - Evaluates historical fetches (`GET /api/projects/{pid}/exchanges?httpql=...&sort_by=...&sort_dir=...`), WebSocket frame queries (`GET .../ws-frames?httpql=...`), live updates (`POST /api/projects/{pid}/query/eval` + `App.vue`), saved query presets (`/api/projects/{pid}/queries`, `HistoryView.vue`), and CLI (`spidertron history --httpql`, `spidertron queries`, `spidertron capture`) through the identical compiled predicate engine, avoiding raw blob loads when a query inspects metadata only.
+  - Remaining beyond core P1: full-text content inverted index & large-store query latency benchmarks (PAR-30), custom configurable History table columns.
 - **Test Criteria**:
-  - [ ] Historical fetches, live updates, reconnects, and pagination return the same matching set under a shared predicate fixture.
-  - [ ] A versioned query conformance corpus checks precedence, escaping, absent fields, numeric boundaries, regex errors, and unsupported syntax without silently changing meaning.
-  - [ ] Capture exclusions, rule ordering, queue limits, and per-tool source filters are distinguishable in UI/API and do not hide capture failures.
+  - [x] Historical fetches, live evaluation (`/query/eval`), and sorted/paginated queries return the exact same matching set under a shared HTTPQL predicate fixture (`spidertron-node::api_integration::par04_httpql_saved_presets_live_parity_and_capture_policy`).
+  - [x] Versioned HTTPQL conformance corpus verifies precedence, grouping, escaped quotes, absent numeric fields (`resp.code` on failed attempts), numeric boundaries, `like`, `regex`, WebSocket predicates, and explicit error diagnostics (`UnknownField`, `TypeMismatch`, `InvalidRegex`, `SyntaxError`) (`spidertron-core::httpql::tests`).
+  - [x] Ordered capture exclusions, intercept queue bounds, and invalid query rejection are verified without hiding capture failures (`spidertron-core::httpql::tests`, `spidertron-node::api_integration::par04_*`).
 
 <a id="par-05"></a>
 ### PAR-05 — Byte-Safe Editors, Inspector, Comparer, and Codecs

@@ -202,7 +202,11 @@ async function fetchExchanges(query: Record<string, string>): Promise<ExchangeSu
 }
 
 async function refreshHistory(query: Record<string, string>) {
-  exchanges.value = await fetchExchanges(query);
+  try {
+    exchanges.value = await fetchExchanges(query);
+  } catch (err) {
+    notify(`History query error: ${String(err)}`);
+  }
 }
 
 function matchesActiveHistoryFilter(ex: ExchangeSummary, q: Record<string, string>): boolean {
@@ -221,8 +225,8 @@ function onNodeEvent(ev: NodeEvent) {
     const ex = ev.data as ExchangeSummary;
     if (ex.project_id === activeProjectId.value) {
       sitemapRefreshTick.value += 1;
-      if (lastHistoryQuery.search) {
-        // Raw body/header search must be evaluated against stored wire bytes on the server.
+      if (lastHistoryQuery.search || lastHistoryQuery.httpql) {
+        // Raw body/header & HTTPQL queries must be evaluated identically against stored bytes on the server.
         if (historyRefetchTimer) window.clearTimeout(historyRefetchTimer);
         historyRefetchTimer = window.setTimeout(() => {
           refreshHistory(lastHistoryQuery).catch(() => {});

@@ -188,7 +188,9 @@ pub fn authorize_request(
     match ctx.role {
         ApiTokenRole::Admin => Ok(()),
         ApiTokenRole::ReadOnly => {
-            if is_read {
+            let is_stateless_query = path == "/api/query/validate"
+                || path.ends_with("/query/eval");
+            if is_read || is_stateless_query {
                 Ok(())
             } else {
                 Err((
@@ -208,6 +210,7 @@ pub fn authorize_request(
             // Request-generating & analysis endpoints permitted for `request_gen` role
             let allowed_mutation = path.starts_with("/api/decoder/")
                 || path.starts_with("/api/inspector/")
+                || path.starts_with("/api/query/")
                 || path == "/api/compare"
                 || path.starts_with("/api/intercept/")
                 || path.contains("/replay")
@@ -215,6 +218,8 @@ pub fn authorize_request(
                 || path.contains("/quickscan")
                 || path.contains("/scan/")
                 || path.contains("/intercept/")
+                || path.contains("/queries")
+                || path.ends_with("/query/eval")
                 || path.ends_with("/ws-inject")
                 || (path.contains("/exchanges/") && method_upper == "PATCH")
                 || (path.contains("/findings/") && method_upper == "PATCH")
