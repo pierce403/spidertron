@@ -9,6 +9,7 @@ pub mod fuzzer;
 pub mod http;
 pub mod httpql;
 pub mod inspector;
+pub mod payloads;
 pub mod replay_groups;
 pub mod rewrite;
 pub mod routing;

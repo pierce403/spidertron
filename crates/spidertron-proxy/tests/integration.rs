@@ -3112,6 +3112,8 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
             session_id: None,
             require_in_scope: true,
             pause_reason: None,
+            payload_specs: Vec::new(),
+            extract_columns: Vec::new(),
             updated_at_ms: now_ms(),
         },
     );
@@ -3158,6 +3160,8 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
             session_id: None,
             require_in_scope: true,
             pause_reason: None,
+            payload_specs: Vec::new(),
+            extract_columns: Vec::new(),
             updated_at_ms: now_ms(),
         },
     );
@@ -3640,4 +3644,217 @@ async fn par07_replay_sequences_single_conn_last_byte_sync_h2_burst_and_curl() {
     assert!(execute_replay_group(store, events, &pid, &bad_mixed, attr, None)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn par09_payload_generators_processors_recursive_grep_chain_and_concurrency_guard() {
+    use spidertron_core::codec::CodecOp;
+    use spidertron_core::payloads::{
+        FuzzExtractColumn, PayloadProcessor, PayloadSetSpec, PayloadSource,
+    };
+    use spidertron_proxy::automate::build_fuzz_analysis;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Loopback target requiring sequential rotating token (`seed-0` -> `tok-1` -> `tok-2` -> `tok-3`)
+    let seen_tokens: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = listener.local_addr().unwrap().port();
+    {
+        let seen = Arc::clone(&seen_tokens);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let path = line.split_whitespace().nth(1).unwrap_or("/");
+                    let tok = path.split("tok=").nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(tok.clone());
+                    let next = match tok.as_str() {
+                        "seed-0" => "tok-1",
+                        "tok-1" => "tok-2",
+                        "tok-2" => "tok-3",
+                        _ => "tok-final",
+                    };
+                    let body = format!("accepted={tok};next_token={next};score=99");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    }
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let proj = store.create_project("par09-test", "PAR-09", "fabian").unwrap();
+    let pid = proj.id.clone();
+    let (events, _) = broadcast::channel::<NodeEvent>(256);
+    let runner = Arc::new(AutomateRunner::new());
+
+    let rec_specs = vec![PayloadSetSpec {
+        source: PayloadSource::RecursiveGrep {
+            initial_value: "seed-0".into(),
+            extractor_regex: r"next_token=([a-z0-9-]+)".into(),
+            group: 1,
+            max_iterations: 4,
+        },
+        processors: Vec::new(),
+    }];
+
+    // 1. RecursiveGrep with concurrency > 1 MUST be rejected!
+    let bad = runner.start_job_with_specs(
+        Arc::clone(&store),
+        events.clone(),
+        StartFuzzRequest {
+            project_id: pid.clone(),
+            name: "bad-conc".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: app_port,
+            use_tls: false,
+            attack_mode: AttackMode::Sniper,
+            template_raw: format!(
+                "GET /chain?tok=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            payload_sets: Vec::new(),
+            grep_pattern: String::new(),
+            concurrency: 2,
+            delay_ms: 0,
+            auto_content_length: false,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            session_id: None,
+            pool_id: None,
+            require_in_scope: false,
+        },
+        rec_specs.clone(),
+        Vec::new(),
+    );
+    assert!(bad.is_err(), "RecursiveGrep must reject concurrency > 1");
+
+    // 2. RecursiveGrep with concurrency = 1 chains response-extracted tokens deterministically + extracts columns!
+    let chain_job = runner
+        .start_job_with_specs(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "token-chain".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                attack_mode: AttackMode::Sniper,
+                template_raw: format!(
+                    "GET /chain?tok=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                payload_sets: Vec::new(),
+                grep_pattern: "score=99".into(),
+                concurrency: 1,
+                delay_ms: 0,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: None,
+                require_in_scope: false,
+            },
+            rec_specs,
+            vec![FuzzExtractColumn {
+                name: "next_tok".into(),
+                pattern: r"next_token=([a-z0-9-]+)".into(),
+                group: 1,
+            }],
+        )
+        .unwrap();
+
+    for _ in 0..80 {
+        if store.get_fuzz_job(&pid, &chain_job.id).unwrap().unwrap().status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(store.get_fuzz_job(&pid, &chain_job.id).unwrap().unwrap().status, "completed");
+    assert_eq!(
+        *seen_tokens.lock().unwrap(),
+        vec!["seed-0", "tok-1", "tok-2", "tok-3"]
+    );
+
+    let analysis = build_fuzz_analysis(store.as_ref(), &pid, &chain_job.id).unwrap();
+    assert_eq!(analysis.len(), 4);
+    assert!(analysis.iter().all(|r| r.payload_reflected));
+    assert_eq!(
+        analysis[0].extracted.get("next_tok").and_then(|v| v.as_deref()),
+        Some("tok-1")
+    );
+    assert_eq!(
+        analysis[2].extracted.get("next_tok").and_then(|v| v.as_deref()),
+        Some("tok-3")
+    );
+
+    // 3. Numbers generator + ordered Prefix -> Base64 processor pipeline!
+    seen_tokens.lock().unwrap().clear();
+    let proc_job = runner
+        .start_job_with_specs(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "proc-pipeline".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                attack_mode: AttackMode::Sniper,
+                template_raw: format!(
+                    "GET /proc?tok=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                payload_sets: Vec::new(),
+                grep_pattern: String::new(),
+                concurrency: 2,
+                delay_ms: 0,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: None,
+                require_in_scope: false,
+            },
+            vec![PayloadSetSpec {
+                source: PayloadSource::Numbers {
+                    start: 1,
+                    end: 3,
+                    step: 1,
+                    zero_pad_width: 2,
+                    hex: false,
+                },
+                processors: vec![
+                    PayloadProcessor::Prefix { value: "id:".into() },
+                    PayloadProcessor::Encode {
+                        op: CodecOp::Base64Encode,
+                    },
+                ],
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+    for _ in 0..80 {
+        if store.get_fuzz_job(&pid, &proc_job.id).unwrap().unwrap().status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut got_proc = seen_tokens.lock().unwrap().clone();
+    got_proc.sort();
+    // Base64("id:01") = "aWQ6MDE=", Base64("id:02") = "aWQ6MDI=", Base64("id:03") = "aWQ6MDM="
+    assert_eq!(got_proc, vec!["aWQ6MDE=", "aWQ6MDI=", "aWQ6MDM="]);
 }

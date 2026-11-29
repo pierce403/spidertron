@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, TrafficSource};
 use spidertron_core::fuzzer::{estimate_total_cases, AttackMode, FuzzCaseIter};
 use spidertron_core::http::parse_raw_request;
+use spidertron_core::payloads::{
+    estimate_specs_cardinality, extract_fuzz_columns, synthesize_spec_case_at,
+    validate_payload_specs, FuzzExtractColumn, PayloadSetSpec, PayloadSource,
+};
 use spidertron_core::sessions::detect_fuzz_protected_fields;
 use spidertron_store::{FuzzJobRecord, FuzzResultRecord, ProjectStore};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -51,7 +55,22 @@ pub struct FuzzCheckpoint {
     pub session_id: Option<String>,
     pub require_in_scope: bool,
     pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub payload_specs: Vec<PayloadSetSpec>,
+    #[serde(default)]
+    pub extract_columns: Vec<FuzzExtractColumn>,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuzzResultAnalysisRow {
+    pub iteration: i64,
+    pub exchange_id: Option<String>,
+    pub status_code: Option<u16>,
+    pub resp_len: i64,
+    pub delta_len_from_baseline: i64,
+    pub payload_reflected: bool,
+    pub extracted: HashMap<String, Option<String>>,
 }
 
 struct JobControl {
@@ -65,6 +84,9 @@ enum IterTaskOutcome {
     Done {
         iteration: u64,
         pause_trigger: Option<String>,
+        next_recursive_value: Option<Vec<u8>>,
+        extracted: HashMap<String, Option<String>>,
+        payload_reflected: bool,
     },
     Blocked {
         iteration: u64,
@@ -89,6 +111,42 @@ pub fn save_fuzz_checkpoint(store: &dyn ProjectStore, cp: &FuzzCheckpoint) {
     if let Ok(json) = serde_json::to_string(cp) {
         let _ = store.set_meta(&key, &json);
     }
+}
+
+/// Build baseline-delta + reflection + custom-extractor analysis rows for a fuzz job (PAR-09).
+pub fn build_fuzz_analysis(
+    store: &dyn ProjectStore,
+    project_id: &str,
+    job_id: &str,
+) -> Result<Vec<FuzzResultAnalysisRow>, String> {
+    let results = store
+        .list_fuzz_results(project_id, job_id)
+        .map_err(|e| e.to_string())?;
+    let meta_map: HashMap<u64, (HashMap<String, Option<String>>, bool)> = store
+        .get_meta(&format!("fuzz_analysis:{job_id}"))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let baseline_len = results.first().map(|r| r.resp_len).unwrap_or(0);
+    Ok(results
+        .into_iter()
+        .map(|r| {
+            let (extracted, reflected) = meta_map
+                .get(&(r.iteration.max(0) as u64))
+                .cloned()
+                .unwrap_or_default();
+            FuzzResultAnalysisRow {
+                iteration: r.iteration,
+                exchange_id: r.exchange_id,
+                status_code: r.status_code,
+                resp_len: r.resp_len,
+                delta_len_from_baseline: r.resp_len - baseline_len,
+                payload_reflected: reflected,
+                extracted,
+            }
+        })
+        .collect())
 }
 
 /// Inspect HTTP method in raw template to enforce PAR-10 restart/resume idempotency policy.
@@ -178,6 +236,8 @@ impl AutomateRunner {
             session_id: None,
             require_in_scope: false,
             pause_reason: None,
+            payload_specs: Vec::new(),
+            extract_columns: Vec::new(),
             updated_at_ms: now_ms(),
         });
         cp.pool_id = cleaned;
@@ -216,6 +276,8 @@ impl AutomateRunner {
                         session_id: None,
                         require_in_scope: false,
                         pause_reason: None,
+                        payload_specs: Vec::new(),
+                        extract_columns: Vec::new(),
                         updated_at_ms: now_ms(),
                     });
                     cp.pause_reason = Some("interrupted by node restart".into());
@@ -234,7 +296,24 @@ impl AutomateRunner {
         events: broadcast::Sender<NodeEvent>,
         req: StartFuzzRequest,
     ) -> Result<FuzzJobRecord, String> {
-        let total_u128 = estimate_total_cases(&req.template_raw, req.attack_mode, &req.payload_sets);
+        self.start_job_with_specs(store, events, req, Vec::new(), Vec::new())
+    }
+
+    pub fn start_job_with_specs(
+        self: &Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        events: broadcast::Sender<NodeEvent>,
+        req: StartFuzzRequest,
+        payload_specs: Vec<PayloadSetSpec>,
+        extract_columns: Vec<FuzzExtractColumn>,
+    ) -> Result<FuzzJobRecord, String> {
+        let concurrency = req.concurrency.clamp(1, 64);
+        let total_u128 = if !payload_specs.is_empty() {
+            validate_payload_specs(&payload_specs, concurrency)?;
+            estimate_specs_cardinality(&req.template_raw, req.attack_mode, &payload_specs)?.0
+        } else {
+            estimate_total_cases(&req.template_raw, req.attack_mode, &req.payload_sets)
+        };
         if total_u128 == 0 {
             return Err("no fuzz cases generated (ensure §markers§ and non-empty payload sets)".into());
         }
@@ -248,7 +327,6 @@ impl AutomateRunner {
             )
         };
 
-        let concurrency = req.concurrency.clamp(1, 64);
         let job_id = new_id();
         let total_i64 = i64::try_from(total_u128).unwrap_or(i64::MAX);
         let job = FuzzJobRecord {
@@ -290,6 +368,8 @@ impl AutomateRunner {
             session_id: req.session_id.clone(),
             require_in_scope: req.require_in_scope,
             pause_reason: None,
+            payload_specs,
+            extract_columns,
             updated_at_ms: now_ms(),
         };
         save_fuzz_checkpoint(store.as_ref(), &checkpoint);
@@ -367,6 +447,8 @@ impl AutomateRunner {
             session_id: None,
             require_in_scope: false,
             pause_reason: None,
+            payload_specs: Vec::new(),
+            extract_columns: Vec::new(),
             updated_at_ms: now_ms(),
         });
         cp.completed_requests = cp.completed_requests.max(done_iters.len() as u64);
@@ -435,6 +517,27 @@ impl AutomateRunner {
         let delay_ms = job_meta.delay_ms;
         let session_id = initial_cp.session_id.clone();
         let require_in_scope = initial_cp.require_in_scope;
+        let payload_specs = initial_cp.payload_specs.clone();
+        let extract_columns = initial_cp.extract_columns.clone();
+        let recursive_extractor: Option<(Regex, usize)> = payload_specs.iter().find_map(|s| {
+            if let PayloadSource::RecursiveGrep {
+                extractor_regex,
+                group,
+                ..
+            } = &s.source
+            {
+                Regex::new(extractor_regex).ok().map(|re| (re, *group))
+            } else {
+                None
+            }
+        });
+        let specs_total = if !payload_specs.is_empty() {
+            estimate_specs_cardinality(&job_meta.template_raw, job_meta.attack_mode, &payload_specs)
+                .map(|(t, _)| t)
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         tokio::spawn(async move {
             let mut iter = FuzzCaseIter::starting_at(
@@ -443,6 +546,10 @@ impl AutomateRunner {
                 job_meta.payload_sets.clone(),
                 initial_cp.next_iteration as u128,
             );
+            let mut spec_cursor: u128 = initial_cp.next_iteration as u128;
+            let mut recursive_override: Option<Vec<u8>> = None;
+            let mut analysis_rows: HashMap<u64, (HashMap<String, Option<String>>, bool)> =
+                HashMap::new();
             let mut join_set: JoinSet<IterTaskOutcome> = JoinSet::new();
             let mut in_flight_iters: BTreeSet<u64> = BTreeSet::new();
             let mut completed_count = initial_cp.completed_requests;
@@ -467,6 +574,8 @@ impl AutomateRunner {
                         session_id: session_id.clone(),
                         require_in_scope,
                         pause_reason: reason,
+                        payload_specs: payload_specs.clone(),
+                        extract_columns: extract_columns.clone(),
                         updated_at_ms: now_ms(),
                     },
                 );
@@ -534,13 +643,37 @@ impl AutomateRunner {
                     }
                 }
 
-                // Fill up to bounded `concurrency` slots lazily from `FuzzCaseIter`
+                // Fill up to bounded `concurrency` slots lazily from `PayloadSetSpec`s or `FuzzCaseIter`
                 while !exhausted
                     && join_set.len() < concurrency
                     && !ctrl.paused.load(Ordering::SeqCst)
                     && !ctrl.cancelled.load(Ordering::SeqCst)
                 {
-                    let Some(case) = iter.next() else {
+                    let next_case = if !payload_specs.is_empty() {
+                        let mut found = None;
+                        while spec_cursor < specs_total {
+                            let idx = spec_cursor;
+                            spec_cursor += 1;
+                            match synthesize_spec_case_at(
+                                &job_meta.template_raw,
+                                job_meta.attack_mode,
+                                &payload_specs,
+                                idx,
+                                recursive_override.as_deref(),
+                            ) {
+                                Ok(Some(c)) => {
+                                    found = Some(c);
+                                    break;
+                                }
+                                Ok(None) => continue, // filtered by SkipIfRegex
+                                Err(_) => break,
+                            }
+                        }
+                        found
+                    } else {
+                        iter.next()
+                    };
+                    let Some(case) = next_case else {
                         exhausted = true;
                         break;
                     };
@@ -572,6 +705,8 @@ impl AutomateRunner {
                     let events_c = events.clone();
                     let ctrl_c = Arc::clone(&ctrl);
                     let grep_c = grep_re.clone();
+                    let ext_cols_c = extract_columns.clone();
+                    let rec_ext_c = recursive_extractor.clone();
                     let pid = job_meta.project_id.clone();
                     let jid = job_meta.id.clone();
                     let host = job_meta.target_host.clone();
@@ -672,6 +807,19 @@ impl AutomateRunner {
                             .as_ref()
                             .map(|re| re.is_match(&resp_str))
                             .unwrap_or(false);
+                        let payload_reflected = case
+                            .payloads
+                            .iter()
+                            .any(|p| !p.is_empty() && resp_str.contains(p.as_str()));
+                        let extracted: HashMap<String, Option<String>> =
+                            extract_fuzz_columns(&resp_str, &ext_cols_c)
+                                .into_iter()
+                                .collect();
+                        let next_recursive_value = rec_ext_c.as_ref().and_then(|(re, grp)| {
+                            re.captures(&resp_str)
+                                .and_then(|caps| caps.get(*grp).or_else(|| caps.get(0)))
+                                .map(|m| m.as_str().as_bytes().to_vec())
+                        });
 
                         let rec = FuzzResultRecord {
                             id: new_id(),
@@ -697,6 +845,9 @@ impl AutomateRunner {
                         IterTaskOutcome::Done {
                             iteration: iter_idx,
                             pause_trigger,
+                            next_recursive_value,
+                            extracted,
+                            payload_reflected,
                         }
                     });
                 }
@@ -731,9 +882,24 @@ impl AutomateRunner {
                     Ok(IterTaskOutcome::Done {
                         iteration,
                         pause_trigger,
+                        next_recursive_value,
+                        extracted,
+                        payload_reflected,
                     }) => {
                         in_flight_iters.remove(&iteration);
                         completed_count += 1;
+                        if let Some(next_val) = next_recursive_value {
+                            recursive_override = Some(next_val);
+                        }
+                        if !extracted.is_empty() || payload_reflected {
+                            analysis_rows.insert(iteration, (extracted, payload_reflected));
+                            if let Ok(j) = serde_json::to_string(&analysis_rows) {
+                                let _ = store.set_meta(
+                                    &format!("fuzz_analysis:{}", job_meta.id),
+                                    &j,
+                                );
+                            }
+                        }
                         let watermark =
                             in_flight_iters.first().copied().unwrap_or(next_dispatch);
                         let pool_now = ctrl.pool_id.read().unwrap().clone();

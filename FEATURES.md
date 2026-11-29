@@ -439,18 +439,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-09"></a>
 ### PAR-09 — Payload Sources, Processing, and Fuzz Analysis
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-05, PAR-10; response-dependent sessions use PAR-08
 - **Properties**:
-  - Preserve all four existing placement strategies while adding streaming wordlists, manual/binary inputs, numbers/dates, repeated/null payloads, brute-force iterators, character/case/Unicode/bit mutations, username and block transforms, and extension generators.
-  - Compose ordered prefix/suffix/replace/substring/encode/hash/filter processors, copy/derive other positions, and feed extracted response values into subsequent payloads with explicit sequential dependencies.
-  - Add multiple match/extract/reflect columns, baseline comparison, selected raw/decoded regions, timing/error/cookie/redirect fields, filtering, notes, export, and handoff to Replay/Comparer/findings.
-  - Expose exact workload cardinality or a bounded estimate; retain empty/whitespace payloads and distinguish run configuration from edits to a future run.
+  - Preserves all four placement strategies (Sniper, Battering Ram, Pitchfork, Cluster Bomb) while adding 13 payload sources (`crates/spidertron-core/src/payloads.rs`): `SimpleList` (preserving empty & whitespace payloads), `BinaryList` (lossless Base64 arbitrary bytes), O(1)-memory lazy `Numbers`, `Dates`, `NullPayloads`, `CharacterFrobber`, `BitFlipper`, `CaseMutations`, O(1)-memory lazy `BruteForcer`, `UsernameGenerator`, `ExtensionGenerator`, `WordlistFile`, and sequential response-derived `RecursiveGrep` (failing closed if `concurrency > 1`).
+  - Composes ordered payload processor pipelines (`Prefix`, `Suffix`, `Replace` literal/regex, `Substring`, `Encode` via shared PAR-05 `CodecOp`, `Hash` SHA-256/SHA-1/MD5, `Lowercase`, `Uppercase`, and `SkipIfRegex` filters).
+  - Exposes exact O(positions) workload cardinality & dry-run sample previews (`POST /api/fuzz/preview`) plus multi-column regex extraction, payload reflection flags, and baseline length deltas (`GET /api/projects/{pid}/fuzz/{jid}/analysis`).
+  - Remaining beyond core P1: visual generator/processor builder controls in `AutomateView.vue` and copy-other-position payload links.
 - **Test Criteria**:
-  - [ ] Golden fixtures verify each generator, transform order, strategy cardinality, shortest-list behavior, and preservation of binary/empty/whitespace inputs.
-  - [ ] A response-derived token chain produces deterministic requests; invalid dependency/concurrency combinations are rejected.
-  - [ ] Large runtime wordlists and Cartesian spaces begin work with bounded memory and reproducible result ordering/identifiers.
+  - [x] Golden fixtures verify all payload generators, transform order sensitivity (`Prefix -> Base64 != Base64 -> Prefix`), filter processors, exact cardinality, and preservation of binary/empty/whitespace payloads (`spidertron-core::payloads::tests`).
+  - [x] Response-derived `RecursiveGrep` token chain executes deterministically at `concurrency = 1`, rejects `concurrency > 1`, and populates multi-column response extractions + reflection flags (`spidertron-proxy::integration::par09_payload_generators_processors_recursive_grep_chain_and_concurrency_guard`).
+  - [x] Large lazy `BruteForcer` (`1,111,110` items) and `10^9` Cluster Bomb spaces compute exact cardinality and seek in O(1) memory (`spidertron-core::payloads::tests`, `spidertron-core::fuzzer::tests`).
 
 <a id="par-10"></a>
 ### PAR-10 — Durable Jobs and Shared Resource Budgets

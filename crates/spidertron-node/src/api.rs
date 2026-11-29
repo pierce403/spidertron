@@ -32,6 +32,9 @@ use spidertron_core::httpql::{
 use spidertron_core::inspector::{
     apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
 };
+use spidertron_core::payloads::{
+    preview_workload, FuzzExtractColumn, FuzzWorkloadPreview, PayloadSetSpec,
+};
 use spidertron_core::replay_groups::{ReplayCollection, ReplayGroupRunResult};
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
@@ -242,8 +245,10 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/inspector/edit", post(inspector_edit_handler))
         .route("/api/compare", post(compare_handler))
         // Automate / Fuzzer
+        .route("/api/fuzz/preview", post(fuzz_preview_handler))
         .route("/api/projects/{pid}/fuzz", get(list_fuzz_jobs).post(start_fuzz_job))
         .route("/api/projects/{pid}/fuzz/{jid}/results", get(list_fuzz_results))
+        .route("/api/projects/{pid}/fuzz/{jid}/analysis", get(get_fuzz_analysis))
         .route(
             "/api/projects/{pid}/fuzz/{jid}/checkpoint",
             get(get_fuzz_checkpoint_handler),
@@ -2598,7 +2603,12 @@ struct StartFuzzApiReq {
     attack_mode: AttackMode,
     template_text: Option<String>,
     template_base64: Option<String>,
+    #[serde(default)]
     payload_sets: Vec<Vec<String>>,
+    #[serde(default)]
+    payload_specs: Vec<PayloadSetSpec>,
+    #[serde(default)]
+    extract_columns: Vec<FuzzExtractColumn>,
     #[serde(default)]
     grep_pattern: String,
     #[serde(default = "default_concurrency")]
@@ -2653,7 +2663,7 @@ async fn start_fuzz_job(
     let attr = attribution_from_headers(&headers, &rt, None, None, None);
     let job = rt
         .automate
-        .start_job(
+        .start_job_with_specs(
             Arc::clone(&rt.store),
             rt.proxy_ctx.events.clone(),
             StartFuzzRequest {
@@ -2674,6 +2684,8 @@ async fn start_fuzz_job(
                 pool_id: body.pool_id,
                 require_in_scope: body.require_in_scope,
             },
+            body.payload_specs,
+            body.extract_columns,
         )
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
 
@@ -3485,6 +3497,40 @@ async fn run_replay_group(
         }),
     );
     Ok(Json(run))
+}
+
+#[derive(Deserialize)]
+struct FuzzPreviewReq {
+    attack_mode: AttackMode,
+    template_text: Option<String>,
+    template_base64: Option<String>,
+    payload_specs: Vec<PayloadSetSpec>,
+    #[serde(default = "default_concurrency")]
+    concurrency: u32,
+    #[serde(default = "default_preview_limit")]
+    sample_limit: usize,
+}
+
+fn default_preview_limit() -> usize {
+    10
+}
+
+async fn fuzz_preview_handler(
+    Json(body): Json<FuzzPreviewReq>,
+) -> Result<Json<FuzzWorkloadPreview>, ApiErr> {
+    let tpl = decode_raw_input(body.template_base64, body.template_text)?;
+    preview_workload(&tpl, body.attack_mode, &body.payload_specs, body.concurrency, body.sample_limit)
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))
+}
+
+async fn get_fuzz_analysis(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+) -> Result<Json<Vec<spidertron_proxy::automate::FuzzResultAnalysisRow>>, ApiErr> {
+    spidertron_proxy::automate::build_fuzz_analysis(rt.store.as_ref(), &pid, &jid)
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {
