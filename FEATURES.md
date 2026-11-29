@@ -9,7 +9,7 @@
 ## Features — Project Infrastructure
 
 ### Build Identity & Per-Push CI Pipeline
-- **Stability**: in-progress
+- **Stability**: stable
 - **Description**: Reproducible build metadata (`--version`, `--about`, `SOURCE_DATE_EPOCH`, git commit hash) embedded across `spidertron`, `spidertrond`, and `spidertron-desktop`, plus GitHub Actions CI running on every push to `main` and pull request.
 - **Properties**:
   - `spidertron`, `spidertrond`, and `spidertron-desktop` expose consistent `--version` (`<bin> <major.minor.patch>`) and `--about` (version, commit hash, UTC compile timestamp honoring `SOURCE_DATE_EPOCH`)
@@ -18,7 +18,7 @@
 - **Test Criteria**:
   - [x] `spidertron`, `spidertrond`, and `spidertron-desktop` print valid `--version` and `--about` locally (with `SOURCE_DATE_EPOCH` override)
   - [x] `python3 tools/check-site.py`, `cargo test --workspace`, `pnpm --dir ui build`, and `cargo build --manifest-path src-tauri/Cargo.toml` pass locally
-  - [ ] GitHub Actions `CI — Build & Verify` workflow completes green on `main`
+  - [x] GitHub Actions `CI — Build & Verify` workflow completes green on `main` (run `46268659333`: UI/site 13s, Rust workspace 1m8s, Linux Tauri desktop 2m55s)
 
 ### Project Website (spidertron.org)
 - **Stability**: in-progress
