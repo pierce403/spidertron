@@ -7,6 +7,7 @@ pub mod pools;
 pub mod proxy;
 pub mod quickscan;
 pub mod replay;
+pub mod replay_groups;
 pub mod scanner;
 pub mod sessions;
 pub mod transport;
@@ -24,6 +25,9 @@ pub use proxy::{ProxyConfig, ProxyContext, ProxyServer, WsActiveRegistry};
 pub use quickscan::{QuickScanJobRecord, QuickScanRunner, StartQuickScanRequest};
 pub use replay::{
     send_raw_request, send_raw_request_with_limits, ReplayRequestParams, ReplaySendOutcome,
+};
+pub use replay_groups::{
+    execute_replay_group, load_replay_collections, save_replay_collections,
 };
 pub use scanner::{
     run_active_scan, run_passive_checks, run_passive_checks_with_dedup, ActiveScanRequest,

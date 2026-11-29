@@ -22,6 +22,7 @@ use spidertron_core::codec::{
     apply_pipeline, reencode_layers, smart_decode, CodecOp, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES,
 };
 use spidertron_core::comparer::{compare_messages, CompareResult, DiffMode, MaskConfig};
+use spidertron_core::curl::{parse_curl_command, to_curl_command};
 use spidertron_core::fuzzer::AttackMode;
 use spidertron_core::http::DEFAULT_MAX_DECODED_BYTES;
 use spidertron_core::httpql::{
@@ -31,6 +32,7 @@ use spidertron_core::httpql::{
 use spidertron_core::inspector::{
     apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
 };
+use spidertron_core::replay_groups::{ReplayCollection, ReplayGroupRunResult};
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
@@ -42,11 +44,11 @@ use spidertron_core::ws::WsDirection;
 use spidertron_proxy::automate::load_fuzz_checkpoint;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
-    global_pool_manager, load_project_pools, load_project_routing_config, load_session_workspace,
-    run_active_scan, save_project_pools, save_project_routing_config,
-    save_session_workspace_preserving_secrets, send_raw_request, ActiveScanRequest, CaInfo,
-    FuzzCheckpoint, PoolStats, QuickScanJobRecord, ReplayRequestParams, ResourcePoolConfig,
-    StartFuzzRequest, StartQuickScanRequest,
+    execute_replay_group, global_pool_manager, load_project_pools, load_project_routing_config,
+    load_replay_collections, load_session_workspace, run_active_scan, save_project_pools,
+    save_project_routing_config, save_replay_collections, save_session_workspace_preserving_secrets,
+    send_raw_request, ActiveScanRequest, CaInfo, FuzzCheckpoint, PoolStats, QuickScanJobRecord,
+    ReplayRequestParams, ResourcePoolConfig, StartFuzzRequest, StartQuickScanRequest,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
@@ -173,6 +175,21 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route(
             "/api/projects/{pid}/replay/{sid}/entries",
             get(list_replay_entries),
+        )
+        // Replay Collections, Sequences, Sync Race Groups & cURL Interchange (PAR-07)
+        .route("/api/replay/curl/import", post(curl_import_handler))
+        .route("/api/replay/curl/export", post(curl_export_handler))
+        .route(
+            "/api/projects/{pid}/replay-groups",
+            get(list_replay_groups).post(upsert_replay_group),
+        )
+        .route(
+            "/api/projects/{pid}/replay-groups/{gid}",
+            delete(delete_replay_group),
+        )
+        .route(
+            "/api/projects/{pid}/replay-groups/{gid}/run",
+            post(run_replay_group),
         )
         // Scope & Match/Replace
         .route(
@@ -3298,6 +3315,176 @@ async fn put_capture_policy(
         }),
     );
     Ok(Json(policy))
+}
+
+// --- PAR-07: Replay Collections, Sequences, Sync Race Groups & cURL ---
+
+#[derive(Deserialize)]
+struct CurlImportReq {
+    command: String,
+}
+
+async fn curl_import_handler(
+    Json(body): Json<CurlImportReq>,
+) -> Result<Json<spidertron_core::curl::ParsedCurlRequest>, ApiErr> {
+    parse_curl_command(&body.command)
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct CurlExportReq {
+    #[serde(default = "default_scheme_http")]
+    scheme: String,
+    host: String,
+    #[serde(default = "default_port_80")]
+    port: u16,
+    raw_request_base64: Option<String>,
+    raw_request_text: Option<String>,
+}
+
+fn default_scheme_http() -> String {
+    "http".into()
+}
+fn default_port_80() -> u16 {
+    80
+}
+
+async fn curl_export_handler(
+    Json(body): Json<CurlExportReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let raw = decode_raw_input(body.raw_request_base64, body.raw_request_text)?;
+    let cmd = to_curl_command(&body.scheme, &body.host, body.port, &raw)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "command": cmd })))
+}
+
+async fn list_replay_groups(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<ReplayCollection>> {
+    Json(load_replay_collections(rt.store.as_ref(), &pid))
+}
+
+async fn upsert_replay_group(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(mut col): Json<ReplayCollection>,
+) -> Result<Json<ReplayCollection>, ApiErr> {
+    if col.id.trim().is_empty() {
+        col.id = new_id();
+    }
+    col.project_id = pid.clone();
+    let now = now_ms();
+    if col.created_at_ms == 0 {
+        col.created_at_ms = now;
+    }
+    col.updated_at_ms = now;
+    for s in &mut col.steps {
+        if s.id.trim().is_empty() {
+            s.id = new_id();
+        }
+    }
+    col.validate()
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let mut items = load_replay_collections(rt.store.as_ref(), &pid);
+    items.retain(|existing| existing.id != col.id);
+    items.push(col.clone());
+    save_replay_collections(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay_group.save",
+        "replay_group",
+        &col.id,
+        format!(
+            "Saved replay group '{}' ({:?}, {} steps)",
+            col.name,
+            col.execution_mode,
+            col.steps.len()
+        ),
+        serde_json::json!({ "execution_mode": col.execution_mode, "steps": col.steps.len() }),
+    );
+    Ok(Json(col))
+}
+
+async fn delete_replay_group(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, gid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let mut items = load_replay_collections(rt.store.as_ref(), &pid);
+    let before = items.len();
+    items.retain(|c| c.id != gid);
+    if items.len() == before {
+        return Err(err_resp(StatusCode::NOT_FOUND, format!("replay group '{gid}' not found")));
+    }
+    save_replay_collections(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay_group.delete",
+        "replay_group",
+        &gid,
+        format!("Deleted replay group {gid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct RunReplayGroupReq {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+async fn run_replay_group(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, gid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<RunReplayGroupReq>,
+) -> Result<Json<ReplayGroupRunResult>, ApiErr> {
+    let items = load_replay_collections(rt.store.as_ref(), &pid);
+    let col = items
+        .into_iter()
+        .find(|c| c.id == gid)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("replay group '{gid}' not found")))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let run = execute_replay_group(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        &pid,
+        &col,
+        attr.clone(),
+        body.session_id,
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay_group.run",
+        "replay_group",
+        &gid,
+        format!(
+            "Executed replay group '{}' ({:?}, {}/{} steps)",
+            col.name, col.execution_mode, run.executed_steps, run.total_steps
+        ),
+        serde_json::json!({
+            "execution_mode": col.execution_mode,
+            "executed_steps": run.executed_steps,
+            "sync_spread_us": run.sync_spread_us,
+        }),
+    );
+    Ok(Json(run))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

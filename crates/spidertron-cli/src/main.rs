@@ -175,6 +175,16 @@ enum Commands {
         #[command(subcommand)]
         cmd: ReplaySessionCmd,
     },
+    /// Manage persisted Replay collections, sequences, and synchronized parallel race groups (PAR-07)
+    ReplayGroups {
+        #[command(subcommand)]
+        cmd: ReplayGroupCmd,
+    },
+    /// Convert between cURL commands and raw HTTP wire requests (offline-capable, PAR-07)
+    Curl {
+        #[command(subcommand)]
+        cmd: CurlCmd,
+    },
     /// Start, monitor, pause, resume, reassign, or cancel Automate fuzz jobs
     Fuzz {
         #[command(subcommand)]
@@ -498,6 +508,33 @@ enum ReplaySessionCmd {
     },
     Entries { session_id: String },
     Delete { session_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ReplayGroupCmd {
+    List,
+    SaveJson { file: PathBuf },
+    Run {
+        group_id: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    Delete { group_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum CurlCmd {
+    Import { command: String },
+    Export {
+        #[arg(long, default_value = "http")]
+        scheme: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 80)]
+        port: u16,
+        #[arg(long)]
+        raw_file: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1383,6 +1420,68 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::ReplayGroups { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                ReplayGroupCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/replay-groups"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ReplayGroupCmd::SaveJson { file } => {
+                    let txt = std::fs::read_to_string(file)?;
+                    let body: Value = serde_json::from_str(&txt)?;
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/replay-groups"),
+                            Some(body),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ReplayGroupCmd::Run { group_id, session } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/replay-groups/{group_id}/run"),
+                            Some(json!({ "session_id": session })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ReplayGroupCmd::Delete { group_id } => {
+                    let val = client
+                        .request_json(
+                            "DELETE",
+                            &format!("/api/projects/{pid}/replay-groups/{group_id}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Curl { cmd } => match cmd {
+            CurlCmd::Import { command } => {
+                let parsed = spidertron_core::curl::parse_curl_command(&command)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let val = serde_json::to_value(parsed)?;
+                print_output(cli.json, &val);
+            }
+            CurlCmd::Export {
+                scheme,
+                host,
+                port,
+                raw_file,
+            } => {
+                let bytes = std::fs::read(raw_file)?;
+                let cmd_str = spidertron_core::curl::to_curl_command(&scheme, &host, port, &bytes)
+                    .map_err(|e| anyhow!("{e}"))?;
+                print_output(cli.json, &json!({ "command": cmd_str }));
+            }
+        },
         Commands::Fuzz { cmd } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             match cmd {

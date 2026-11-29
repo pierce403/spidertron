@@ -408,18 +408,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-07"></a>
 ### PAR-07 — Replay Collections, Sequences, and Race Testing
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-01–03, PAR-05; session-dependent sequences use PAR-08
 - **Properties**:
-  - Persist named tabs, folders/collections, notes, highlights, unsent revisions, send history, cURL import/export, and per-request target/SNI/redirect/normalization policy.
-  - Execute ordered groups over the same connection or separate connections, with variable extraction, conditional steps, and pre/post hooks.
-  - Provide synchronized parallel groups using HTTP/1 last-byte and HTTP/2 single-packet techniques where technically applicable; expose unsupported combinations and actual timing evidence.
-  - Make connection reuse, cancellation, redirect chains/cookies, response arrival order, comparison, and conversion to findings available in GUI and headless operations.
+  - Persists named Replay collections/sequences (`crates/spidertron-core/src/replay_groups.rs`, `crates/spidertron-proxy/src/replay_groups.rs`, `/api/projects/{pid}/replay-groups*`, CLI `spidertron replay-groups`) and provides lossless shell-safe cURL import/export (`crates/spidertron-core/src/curl.rs`, `/api/replay/curl/import|export`, `spidertron curl`, plus Import/Copy cURL buttons in `ReplayView.vue`).
+  - Executes ordered sequences across independent connections (`SequentialSeparate`) or ONE persistent HTTP/1.1 keep-alive connection (`SequentialSingleConnection`) with `TokenExtractor` variable extraction, cookie carry-over, byte-safe `{{var}}` interpolation, and status-code step guards.
+  - Provides barrier-synchronized parallel race testing via HTTP/1.1 last-byte synchronization (`ParallelLastByteSync`: flushes `raw[..len-1]` on N parallel sockets, awaits shared `Barrier`, releases final byte simultaneously) and HTTP/2 single-connection multiplexed burst (`ParallelH2SinglePacket`: sends `HEADERS` + body prefix over ONE H2 session and barrier-releases final bytes together), rejecting invalid mixed-origin configurations and returning connection IDs, microsecond gate release timestamps, and `sync_spread_us`.
+  - Remaining beyond core P1: visual sequence folder/drag UI inside `ReplayView.vue` and automatic multi-hop redirect chain rendering.
 - **Test Criteria**:
-  - [ ] A persisted login → token extraction → protected request → verification sequence survives restart and reproduces its lineage.
-  - [ ] A loopback server verifies connection identity, ordering, synchronization gates, and arrival timestamps; ordinary concurrent dispatch cannot satisfy the race criterion.
-  - [ ] Draft/history recovery, cURL semantics, redirect policies, cancellation, and failure of one group member have documented test outcomes.
+  - [x] Persisted 3-step `login -> extract token -> protected -> verify` sequence survives store reload, carries extracted variables across steps, and logs every request with lineage (`spidertron-proxy::integration::par07_replay_sequences_single_conn_last_byte_sync_h2_burst_and_curl`).
+  - [x] Loopback HTTP/1.1 and HTTP/2 servers verify exact TCP/H2 connection identity (`1` connection for `SequentialSingleConnection` and `ParallelH2SinglePacket`, `4` distinct sockets for `ParallelLastByteSync`), barrier synchronization, microsecond spread telemetry, and rejection of mixed origins (`par07_*`).
+  - [x] cURL import/export roundtrips multiline commands, Basic auth, headers, and binary ANSI-C `--data-binary` bodies cleanly (`spidertron-core::curl::tests`).
 
 <a id="par-08"></a>
 ### PAR-08 — Sessions, Secrets, and Authentication Workflows

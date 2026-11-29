@@ -3243,3 +3243,401 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     let post_paths: Vec<String> = seen_paths.lock().unwrap().clone();
     assert_eq!(post_paths, vec!["/mutate?i=1", "/mutate?i=2"]);
 }
+
+#[tokio::test]
+async fn par07_replay_sequences_single_conn_last_byte_sync_h2_burst_and_curl() {
+    use spidertron_core::attribution::{new_id, now_ms};
+    use spidertron_core::replay_groups::{GroupExecutionMode, ReplayCollection, ReplayGroupStep};
+    use spidertron_core::sessions::{ExtractorSource, TokenExtractor};
+    use spidertron_proxy::{
+        execute_replay_group, load_replay_collections, save_replay_collections,
+    };
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Keep-alive HTTP/1.1 server recording exact TCP peer port + request arrival sequence
+    let conn_ports: Arc<StdMutex<Vec<(String, u16)>>> = Arc::new(StdMutex::new(Vec::new()));
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_port = h1_listener.local_addr().unwrap().port();
+    {
+        let ports_c = Arc::clone(&conn_ports);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, peer)) = h1_listener.accept().await else {
+                    break;
+                };
+                let ports_c = Arc::clone(&ports_c);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some((_, hdr_end, _)) = spidertron_core::http::find_header_end(&buf) {
+                            let req_head = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                            let cl: usize = req_head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() < hdr_end + cl {
+                                break;
+                            }
+                            let full_req: Vec<u8> = buf.drain(..hdr_end + cl).collect();
+                            let req_str = String::from_utf8_lossy(&full_req).to_string();
+                            let first = req_str.lines().next().unwrap_or("");
+                            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            ports_c.lock().unwrap().push((path.clone(), peer.port()));
+
+                            let (status, body) = if path == "/seq/login" {
+                                ("200 OK", r#"{"access_token":"tok-seq-777"}"#.to_string())
+                            } else if path == "/seq/protected" {
+                                if req_str.contains("Bearer tok-seq-777") {
+                                    ("200 OK", r#"{"secret":"granted","step":2}"#.to_string())
+                                } else {
+                                    ("401 Unauthorized", r#"{"err":"no-token"}"#.to_string())
+                                }
+                            } else if path == "/seq/verify" {
+                                if req_str.contains("granted") {
+                                    ("200 OK", "verified-ok".to_string())
+                                } else {
+                                    ("400 Bad Request", "missing-secret".to_string())
+                                }
+                            } else {
+                                ("200 OK", format!("ok:{path}:peer={}", peer.port()))
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if s.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // 2. Prior-knowledge h2c server counting TCP connections & concurrent streams
+    let h2_conns = Arc::new(AtomicUsize::new(0));
+    let h2_streams = Arc::new(AtomicUsize::new(0));
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_port = h2_listener.local_addr().unwrap().port();
+    {
+        let h2_conns_c = Arc::clone(&h2_conns);
+        let h2_streams_c = Arc::clone(&h2_streams);
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = h2_listener.accept().await else {
+                    break;
+                };
+                h2_conns_c.fetch_add(1, Ordering::SeqCst);
+                let h2_streams_c = Arc::clone(&h2_streams_c);
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(s).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let streams = Arc::clone(&h2_streams_c);
+                        tokio::spawn(async move {
+                            let idx = streams.fetch_add(1, Ordering::SeqCst) + 1;
+                            let path = req.uri().path().to_string();
+                            let mut body = req.into_body();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                            }
+                            let resp = http::Response::builder().status(200).body(()).unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(
+                                    bytes::Bytes::from(format!("h2-burst:{path}:stream={idx}")),
+                                    true,
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let proj = store.create_project("par07-test", "PAR-07", "fabian").unwrap();
+    let pid = proj.id.clone();
+    let (events, _) = broadcast::channel::<NodeEvent>(256);
+    let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
+
+    // --- A. Persisted 3-step login -> token extract -> protected -> verify sequence ---
+    let seq_col = ReplayCollection {
+        id: "seq-auth".into(),
+        project_id: pid.clone(),
+        name: "Auth Sequence".into(),
+        description: "Login -> Extract -> Protected -> Verify".into(),
+        execution_mode: GroupExecutionMode::SequentialSeparate,
+        follow_redirects: false,
+        max_redirects: 5,
+        stop_on_failure: true,
+        steps: vec![
+            ReplayGroupStep {
+                id: "s1".into(),
+                name: "Login".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: h1_port,
+                use_tls: false,
+                raw_request_text: format!(
+                    "POST /seq/login HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                ),
+                raw_request_base64: None,
+                auto_content_length: true,
+                connect_ip: None,
+                sni_override: None,
+                protocol: Default::default(),
+                extractors: vec![TokenExtractor {
+                    var_name: "jwt".into(),
+                    source: ExtractorSource::ResponseJsonField {
+                        path: "access_token".into(),
+                    },
+                    is_secret: true,
+                }],
+                require_prev_status_min: None,
+                require_prev_status_max: None,
+            },
+            ReplayGroupStep {
+                id: "s2".into(),
+                name: "Protected".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: h1_port,
+                use_tls: false,
+                raw_request_text: format!(
+                    "GET /seq/protected HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nAuthorization: Bearer {{{{jwt}}}}\r\nConnection: close\r\n\r\n"
+                ),
+                raw_request_base64: None,
+                auto_content_length: false,
+                connect_ip: None,
+                sni_override: None,
+                protocol: Default::default(),
+                extractors: vec![TokenExtractor {
+                    var_name: "sec".into(),
+                    source: ExtractorSource::ResponseJsonField {
+                        path: "secret".into(),
+                    },
+                    is_secret: false,
+                }],
+                require_prev_status_min: Some(200),
+                require_prev_status_max: Some(299),
+            },
+            ReplayGroupStep {
+                id: "s3".into(),
+                name: "Verify".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: h1_port,
+                use_tls: false,
+                raw_request_text: format!(
+                    "POST /seq/verify HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\nval={{{{sec}}}}"
+                ),
+                raw_request_base64: None,
+                auto_content_length: true,
+                connect_ip: None,
+                sni_override: None,
+                protocol: Default::default(),
+                extractors: Vec::new(),
+                require_prev_status_min: Some(200),
+                require_prev_status_max: Some(299),
+            },
+        ],
+        created_at_ms: now_ms(),
+        updated_at_ms: now_ms(),
+    };
+    save_replay_collections(store.as_ref(), &pid, &[seq_col]).unwrap();
+    let reloaded = load_replay_collections(store.as_ref(), &pid);
+    assert_eq!(reloaded.len(), 1);
+
+    let seq_res = execute_replay_group(
+        Arc::clone(&store),
+        events.clone(),
+        &pid,
+        &reloaded[0],
+        attr.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(seq_res.executed_steps, 3);
+    assert_eq!(seq_res.results[0].status_code, Some(200));
+    assert_eq!(seq_res.results[1].status_code, Some(200));
+    assert_eq!(seq_res.results[2].status_code, Some(200));
+    assert_eq!(seq_res.final_vars.get("jwt").map(String::as_str), Some("tok-seq-777"));
+    assert_eq!(seq_res.final_vars.get("sec").map(String::as_str), Some("granted"));
+
+    // --- B. Single-Connection Sequential mode proves ALL 3 steps ride ONE TCP socket ---
+    conn_ports.lock().unwrap().clear();
+    let single_col = ReplayCollection {
+        id: new_id(),
+        project_id: pid.clone(),
+        name: "Single Keep-Alive".into(),
+        description: String::new(),
+        execution_mode: GroupExecutionMode::SequentialSingleConnection,
+        follow_redirects: false,
+        max_redirects: 0,
+        stop_on_failure: true,
+        steps: (1..=3)
+            .map(|i| ReplayGroupStep {
+                id: format!("sc-{i}"),
+                name: format!("Step {i}"),
+                target_host: "127.0.0.1".into(),
+                target_port: h1_port,
+                use_tls: false,
+                raw_request_text: format!(
+                    "GET /single/{i} HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nConnection: keep-alive\r\n\r\n"
+                ),
+                raw_request_base64: None,
+                auto_content_length: false,
+                connect_ip: None,
+                sni_override: None,
+                protocol: Default::default(),
+                extractors: Vec::new(),
+                require_prev_status_min: None,
+                require_prev_status_max: None,
+            })
+            .collect(),
+        created_at_ms: now_ms(),
+        updated_at_ms: now_ms(),
+    };
+    let sc_res = execute_replay_group(
+        Arc::clone(&store),
+        events.clone(),
+        &pid,
+        &single_col,
+        attr.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sc_res.executed_steps, 3);
+    let recorded_ports: HashSet<u16> = conn_ports.lock().unwrap().iter().map(|(_, p)| *p).collect();
+    assert_eq!(
+        recorded_ports.len(),
+        1,
+        "SequentialSingleConnection MUST reuse exactly 1 TCP connection; saw ports: {recorded_ports:?}"
+    );
+    assert_eq!(sc_res.results[0].connection_id, sc_res.results[2].connection_id);
+
+    // --- C. Parallel Last-Byte Synchronization opens 4 distinct connections + barrier-releases ---
+    conn_ports.lock().unwrap().clear();
+    let race_col = ReplayCollection {
+        id: new_id(),
+        project_id: pid.clone(),
+        name: "Last-Byte Race".into(),
+        description: String::new(),
+        execution_mode: GroupExecutionMode::ParallelLastByteSync,
+        follow_redirects: false,
+        max_redirects: 0,
+        stop_on_failure: false,
+        steps: (1..=4)
+            .map(|i| ReplayGroupStep {
+                id: format!("lb-{i}"),
+                name: format!("Race {i}"),
+                target_host: "127.0.0.1".into(),
+                target_port: h1_port,
+                use_tls: false,
+                raw_request_text: format!(
+                    "POST /race/{i} HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nbody={i}"
+                ),
+                raw_request_base64: None,
+                auto_content_length: true,
+                connect_ip: None,
+                sni_override: None,
+                protocol: Default::default(),
+                extractors: Vec::new(),
+                require_prev_status_min: None,
+                require_prev_status_max: None,
+            })
+            .collect(),
+        created_at_ms: now_ms(),
+        updated_at_ms: now_ms(),
+    };
+    let lb_res = execute_replay_group(
+        Arc::clone(&store),
+        events.clone(),
+        &pid,
+        &race_col,
+        attr.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lb_res.executed_steps, 4);
+    assert!(lb_res.results.iter().all(|r| r.status_code == Some(200)));
+    assert!(lb_res.sync_spread_us.is_some());
+    let race_ports: HashSet<u16> = conn_ports.lock().unwrap().iter().map(|(_, p)| *p).collect();
+    assert_eq!(race_ports.len(), 4, "last-byte sync uses 4 distinct parallel sockets");
+
+    // --- D. Parallel HTTP/2 Single-Packet Burst sends all 4 streams over ONE H2 connection ---
+    let h2_col = ReplayCollection {
+        id: new_id(),
+        project_id: pid.clone(),
+        name: "H2 Single-Packet Burst".into(),
+        description: String::new(),
+        execution_mode: GroupExecutionMode::ParallelH2SinglePacket,
+        follow_redirects: false,
+        max_redirects: 0,
+        stop_on_failure: false,
+        steps: (1..=4)
+            .map(|i| ReplayGroupStep {
+                id: format!("h2-{i}"),
+                name: format!("H2 {i}"),
+                target_host: "127.0.0.1".into(),
+                target_port: h2_port,
+                use_tls: false,
+                raw_request_text: format!(
+                    "POST /h2race/{i} HTTP/1.1\r\nHost: 127.0.0.1:{h2_port}\r\nContent-Length: 4\r\n\r\npay{i}"
+                ),
+                raw_request_base64: None,
+                auto_content_length: true,
+                connect_ip: None,
+                sni_override: None,
+                protocol: Default::default(),
+                extractors: Vec::new(),
+                require_prev_status_min: None,
+                require_prev_status_max: None,
+            })
+            .collect(),
+        created_at_ms: now_ms(),
+        updated_at_ms: now_ms(),
+    };
+    let h2_res = execute_replay_group(
+        Arc::clone(&store),
+        events.clone(),
+        &pid,
+        &h2_col,
+        attr.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(h2_res.executed_steps, 4);
+    assert!(h2_res.results.iter().all(|r| r.status_code == Some(200)));
+    assert_eq!(h2_conns.load(Ordering::SeqCst), 1, "all 4 H2 burst streams must ride ONE TCP/H2 connection");
+    assert_eq!(h2_streams.load(Ordering::SeqCst), 4);
+    assert!(h2_res.sync_spread_us.is_some());
+
+    // Mixed origins in ParallelH2SinglePacket must fail closed with explicit validation error
+    let mut bad_mixed = h2_col.clone();
+    bad_mixed.steps[1].target_port = h1_port;
+    assert!(execute_replay_group(store, events, &pid, &bad_mixed, attr, None)
+        .await
+        .is_err());
+}

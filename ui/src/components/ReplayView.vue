@@ -176,6 +176,58 @@ async function deleteTab(sid: string) {
   emit("refresh-sessions");
 }
 
+async function importFromCurl() {
+  const cmd = window.prompt("Paste cURL command to import into a new Replay tab:");
+  if (!cmd?.trim()) return;
+  try {
+    const parsed = await props.client.post<{
+      host: string;
+      port: number;
+      use_tls: boolean;
+      raw_request_base64: string;
+      method: string;
+      path_and_query: string;
+    }>("/api/replay/curl/import", { command: cmd.trim() });
+    const created = await props.client.post<ReplaySession>(
+      `/api/projects/${props.projectId}/replay`,
+      {
+        name: `${parsed.method} ${parsed.path_and_query.slice(0, 24)}`,
+        target_host: parsed.host,
+        target_port: parsed.port,
+        use_tls: parsed.use_tls,
+        raw_request_base64: parsed.raw_request_base64,
+        auto_content_length: true,
+      }
+    );
+    emit("refresh-sessions");
+    emit("select-session", created.id);
+    emit("notify", `Imported cURL into Replay tab '${created.name}'`);
+  } catch (err) {
+    emit("notify", `cURL import failed: ${String(err)}`);
+  }
+}
+
+async function copyAsCurl() {
+  if (!activeSession.value) return;
+  try {
+    const res = await props.client.post<{ command: string }>("/api/replay/curl/export", {
+      scheme: tlsDraft.value ? "https" : "http",
+      host: hostDraft.value.trim(),
+      port: Number(portDraft.value),
+      raw_request_base64: reqEditMode.value === "hex" ? hexPairsToBase64(hexDraft.value) : undefined,
+      raw_request_text: reqEditMode.value === "hex" ? undefined : rawDraft.value,
+    });
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(res.command);
+      emit("notify", "Copied cURL command to clipboard");
+    } else {
+      window.prompt("cURL command:", res.command);
+    }
+  } catch (err) {
+    emit("notify", `cURL export failed: ${String(err)}`);
+  }
+}
+
 async function sendNow() {
   if (!activeSession.value || sending.value) return;
   sending.value = true;
@@ -248,6 +300,7 @@ function onEditorKeydown(e: KeyboardEvent) {
         >×</span>
       </button>
       <button type="button" class="btn" @click="createTab">+ Tab</button>
+      <button type="button" class="btn" @click="importFromCurl">Import cURL</button>
     </div>
   </div>
 
@@ -270,6 +323,7 @@ function onEditorKeydown(e: KeyboardEvent) {
     </select>
     <label class="check-label"><input v-model="autoClDraft" type="checkbox" /> Auto CL</label>
     <div class="spacer"></div>
+    <button type="button" class="btn" @click="copyAsCurl">Copy cURL</button>
     <button type="button" class="btn btn-primary" :disabled="sending" @click="sendNow">
       {{ sending ? "Sending..." : "Send (Ctrl+Enter)" }}
     </button>
