@@ -467,6 +467,76 @@ export interface ComparerSeed {
   rawText: string;
 }
 
+export interface RouteRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  host_pattern: string;
+  port: number | null;
+  kind: "direct" | "http_proxy" | "https_proxy" | "socks5";
+  proxy_host: string | null;
+  proxy_port: number | null;
+  proxy_auth_mode: "none" | "basic";
+  proxy_username: string | null;
+  proxy_password: string | null;
+  proxy_verify_tls: boolean;
+  remote_dns: boolean;
+}
+
+export interface DnsOverride {
+  host_pattern: string;
+  connect_ip: string;
+  enabled: boolean;
+}
+
+export interface TlsPassThroughRule {
+  host_pattern: string;
+  port: number | null;
+  enabled: boolean;
+}
+
+export interface MtlsClientProfile {
+  id: string;
+  name: string;
+  host_pattern: string;
+  port: number | null;
+  enabled: boolean;
+  cert_pem: string;
+  key_pem: string;
+}
+
+export interface RoutingConfig {
+  routes: RouteRule[];
+  dns_overrides: DnsOverride[];
+  tls_passthrough: TlsPassThroughRule[];
+  mtls_profiles: MtlsClientProfile[];
+  tls_trust: {
+    verify_upstream_certs: boolean;
+    custom_ca_pems: string[];
+  };
+  ip_preference: "auto" | "ipv4_only" | "ipv6_only";
+  connect_timeout_ms: number;
+  io_timeout_ms: number;
+}
+
+export interface ListenerSpec {
+  id: string;
+  name: string;
+  listen_addr: string;
+  invisible_mode: boolean;
+  redirect_host: string | null;
+  redirect_port: number | null;
+  redirect_tls: boolean | null;
+}
+
+export interface CaInfo {
+  sha256_fingerprint: string;
+  cert_der_len: number;
+  cached_leaf_count: number;
+  cert_pem: string;
+}
+
 export interface NodeEvent {
   type: string;
   data: unknown;

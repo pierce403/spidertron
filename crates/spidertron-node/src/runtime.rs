@@ -1,6 +1,7 @@
 use crate::api::build_router;
 use crate::identity::{NodeIdentity, PeerLayerStatus};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution};
+use spidertron_core::routing::ListenerSpec;
 use spidertron_core::updater::{
     self, ApplyOutcome, CheckOutcome, UpdateEvent, UpdatePhase, UpdateStatusSnapshot,
 };
@@ -9,9 +10,10 @@ use spidertron_proxy::{
     ProxyServer, QuickScanRunner, WireReadLimits, WsActiveRegistry,
 };
 use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, StorageConfig};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -56,12 +58,74 @@ pub struct NodeRuntime {
     pub peer_status: PeerLayerStatus,
     pub auth_token: Option<String>,
     pub proxy_listen_addr: RwLock<String>,
+    pub extra_listeners: Mutex<HashMap<String, ProxyServer>>,
     pub update_status: RwLock<UpdateStatusSnapshot>,
     pub update_target_exe: Option<PathBuf>,
     update_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl NodeRuntime {
+    pub fn list_listeners(&self) -> Vec<ListenerSpec> {
+        let mut out = vec![ListenerSpec {
+            id: "primary".to_string(),
+            name: "Primary Proxy".to_string(),
+            listen_addr: self.proxy_listen_addr.read().unwrap().clone(),
+            invisible_mode: false,
+            redirect_host: None,
+            redirect_port: None,
+            redirect_tls: None,
+        }];
+        if let Ok(map) = self.extra_listeners.lock() {
+            let mut extras: Vec<ListenerSpec> =
+                map.values().map(|srv| srv.spec().clone()).collect();
+            extras.sort_by(|a, b| a.id.cmp(&b.id));
+            out.extend(extras);
+        }
+        out
+    }
+
+    pub async fn add_listener(&self, mut spec: ListenerSpec) -> Result<ListenerSpec, String> {
+        if spec.id.trim().is_empty() {
+            spec.id = new_id();
+        }
+        if spec.id == "primary" {
+            return Err("listener id 'primary' is reserved".to_string());
+        }
+        if spec.name.trim().is_empty() {
+            spec.name = format!("Listener {}", spec.listen_addr);
+        }
+        let srv = ProxyServer::start_with_spec(spec, Arc::clone(&self.proxy_ctx))
+            .await
+            .map_err(|e| format!("failed to bind listener: {e}"))?;
+        let active_spec = srv.spec().clone();
+        let mut map = self.extra_listeners.lock().unwrap();
+        if let Some(prev) = map.insert(active_spec.id.clone(), srv) {
+            prev.shutdown();
+        }
+        Ok(active_spec)
+    }
+
+    pub fn remove_listener(&self, id: &str) -> Result<(), String> {
+        if id == "primary" {
+            return Err("cannot remove primary listener".to_string());
+        }
+        let mut map = self.extra_listeners.lock().unwrap();
+        match map.remove(id) {
+            Some(srv) => {
+                srv.shutdown();
+                Ok(())
+            }
+            None => Err(format!("listener '{id}' not found")),
+        }
+    }
+
+    pub fn shutdown_extra_listeners(&self) {
+        if let Ok(mut map) = self.extra_listeners.lock() {
+            for (_, srv) in map.drain() {
+                srv.shutdown();
+            }
+        }
+    }
     pub fn update_snapshot(&self) -> UpdateStatusSnapshot {
         self.update_status.read().unwrap().clone()
     }
@@ -298,6 +362,13 @@ impl RunningNode {
             wire_limits: RwLock::new(WireReadLimits::default()),
         });
 
+        // Sync optional node-level fallback upstream proxy to store so Replay/Fuzz/Quickscan/Scanner
+        // honor the exact same route contract as ProxyServer.
+        let _ = store.set_meta(
+            "node_fallback_upstream_proxy",
+            config.upstream_proxy.as_deref().unwrap_or(""),
+        );
+
         let proxy_server = ProxyServer::start(&config.proxy_addr, Arc::clone(&proxy_ctx)).await?;
         let proxy_addr = proxy_server.local_addr();
 
@@ -316,6 +387,7 @@ impl RunningNode {
             peer_status: PeerLayerStatus::default(),
             auth_token: config.auth_token.clone(),
             proxy_listen_addr: RwLock::new(proxy_addr.to_string()),
+            extra_listeners: Mutex::new(HashMap::new()),
             update_status: RwLock::new(UpdateStatusSnapshot::initial(auto_update_enabled)),
             update_target_exe: current_exe,
             update_mutex: Arc::new(tokio::sync::Mutex::new(())),
@@ -371,6 +443,7 @@ impl RunningNode {
     }
 
     pub fn shutdown(mut self) {
+        self.runtime.shutdown_extra_listeners();
         if let Some(h) = self.updater_task.take() {
             h.abort();
         }

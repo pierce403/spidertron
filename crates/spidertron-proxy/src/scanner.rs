@@ -505,6 +505,8 @@ pub async fn run_active_scan(
                     attribution: req.attribution.clone(),
                     parent_exchange_id: Some(base.summary.id.clone()),
                     run_passive: false,
+                    connect_ip: None,
+                    sni_override: None,
                 },
             )
             .await;

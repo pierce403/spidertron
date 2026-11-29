@@ -22,6 +22,7 @@ use spidertron_core::inspector::{
     apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
 };
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
+use spidertron_core::routing::{ListenerSpec, RoutingConfig};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
 use spidertron_core::sitemap::{
     build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
@@ -29,8 +30,9 @@ use spidertron_core::sitemap::{
 use spidertron_core::ws::WsDirection;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
-    run_active_scan, send_raw_request, ActiveScanRequest, QuickScanJobRecord, ReplayRequestParams,
-    StartFuzzRequest, StartQuickScanRequest,
+    load_project_routing_config, run_active_scan, save_project_routing_config, send_raw_request,
+    ActiveScanRequest, CaInfo, QuickScanJobRecord, ReplayRequestParams, StartFuzzRequest,
+    StartQuickScanRequest,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
@@ -57,6 +59,11 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/update/apply", post(trigger_update_apply))
         .route("/api/ca.pem", get(get_ca_pem))
         .route("/api/ca.der", get(get_ca_der))
+        .route("/api/ca/info", get(get_ca_info))
+        .route("/api/ca/import", post(import_ca_pem))
+        .route("/api/ca/rotate", post(rotate_ca))
+        .route("/api/listeners", get(list_listeners).post(add_listener))
+        .route("/api/listeners/{lid}", delete(delete_listener))
         .route("/api/ws", get(ws_events))
         // Projects
         .route("/api/projects", get(list_projects).post(create_project))
@@ -131,6 +138,11 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route(
             "/api/projects/{pid}/rewrites/{rid}",
             delete(delete_rewrite_rule),
+        )
+        // Routing, DNS, Pass-Through, TLS Trust & mTLS Profiles (PAR-02)
+        .route(
+            "/api/projects/{pid}/routing",
+            get(get_routing_config).put(put_routing_config),
         )
         // Decoder, Inspector & Comparer Workbench (PAR-05)
         .route("/api/decoder/apply", post(apply_decoder))
@@ -364,7 +376,7 @@ async fn get_ca_pem(State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
                 "attachment; filename=\"spidertron-ca.pem\"",
             ),
         ],
-        rt.proxy_ctx.ca.cert_pem().to_string(),
+        rt.proxy_ctx.ca.cert_pem(),
     )
 }
 
@@ -377,8 +389,201 @@ async fn get_ca_der(State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
                 "attachment; filename=\"spidertron-ca.der\"",
             ),
         ],
-        rt.proxy_ctx.ca.cert_der().to_vec(),
+        rt.proxy_ctx.ca.cert_der(),
     )
+}
+
+async fn get_ca_info(State(rt): State<Arc<NodeRuntime>>) -> Json<CaInfo> {
+    Json(rt.proxy_ctx.ca.info())
+}
+
+#[derive(Deserialize)]
+struct ImportCaReq {
+    cert_pem: String,
+    key_pem: String,
+}
+
+async fn import_ca_pem(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<ImportCaReq>,
+) -> Result<Json<CaInfo>, ApiErr> {
+    let info = rt
+        .proxy_ctx
+        .ca
+        .import_pem(rt.store.as_ref(), &body.cert_pem, &body.key_pem)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let pid = rt.proxy_ctx.current_project_id();
+    rt.record_action(
+        &pid,
+        &attr,
+        "ca.import",
+        "ca",
+        &info.sha256_fingerprint,
+        format!("Imported Root CA ({})", &info.sha256_fingerprint[..12]),
+        serde_json::json!({ "sha256_fingerprint": info.sha256_fingerprint }),
+    );
+    Ok(Json(info))
+}
+
+async fn rotate_ca(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+) -> Result<Json<CaInfo>, ApiErr> {
+    let info = rt
+        .proxy_ctx
+        .ca
+        .rotate(rt.store.as_ref())
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let pid = rt.proxy_ctx.current_project_id();
+    rt.record_action(
+        &pid,
+        &attr,
+        "ca.rotate",
+        "ca",
+        &info.sha256_fingerprint,
+        format!("Rotated Root CA ({})", &info.sha256_fingerprint[..12]),
+        serde_json::json!({ "sha256_fingerprint": info.sha256_fingerprint }),
+    );
+    Ok(Json(info))
+}
+
+async fn list_listeners(State(rt): State<Arc<NodeRuntime>>) -> Json<Vec<ListenerSpec>> {
+    Json(rt.list_listeners())
+}
+
+#[derive(Deserialize)]
+struct AddListenerReq {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    listen_addr: String,
+    #[serde(default)]
+    invisible_mode: bool,
+    #[serde(default)]
+    redirect_host: Option<String>,
+    #[serde(default)]
+    redirect_port: Option<u16>,
+    #[serde(default)]
+    redirect_tls: Option<bool>,
+}
+
+async fn add_listener(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<AddListenerReq>,
+) -> Result<Json<ListenerSpec>, ApiErr> {
+    let spec = ListenerSpec {
+        id: body.id,
+        name: body.name,
+        listen_addr: body.listen_addr,
+        invisible_mode: body.invisible_mode,
+        redirect_host: body.redirect_host,
+        redirect_port: body.redirect_port,
+        redirect_tls: body.redirect_tls,
+    };
+    let active = rt
+        .add_listener(spec)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let pid = rt.proxy_ctx.current_project_id();
+    rt.record_action(
+        &pid,
+        &attr,
+        "listener.add",
+        "listener",
+        &active.id,
+        format!("Started proxy listener '{}' on {}", active.name, active.listen_addr),
+        serde_json::json!({
+            "listen_addr": active.listen_addr,
+            "invisible_mode": active.invisible_mode,
+            "redirect_host": active.redirect_host,
+            "redirect_port": active.redirect_port,
+        }),
+    );
+    Ok(Json(active))
+}
+
+async fn delete_listener(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(lid): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.remove_listener(&lid)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let pid = rt.proxy_ctx.current_project_id();
+    rt.record_action(
+        &pid,
+        &attr,
+        "listener.delete",
+        "listener",
+        &lid,
+        format!("Stopped proxy listener {lid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn get_routing_config(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<RoutingConfig> {
+    let cfg = load_project_routing_config(rt.store.as_ref(), &pid);
+    Json(cfg.redacted())
+}
+
+async fn put_routing_config(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(mut cfg): Json<RoutingConfig>,
+) -> Result<Json<RoutingConfig>, ApiErr> {
+    // Preserve previously stored secret credentials when caller echoes back `<REDACTED>`.
+    let existing = load_project_routing_config(rt.store.as_ref(), &pid);
+    for r in &mut cfg.routes {
+        if r.proxy_password.as_deref() == Some("<REDACTED>") {
+            if let Some(prev) = existing.routes.iter().find(|p| p.id == r.id) {
+                r.proxy_password = prev.proxy_password.clone();
+            }
+        }
+    }
+    for m in &mut cfg.mtls_profiles {
+        if m.key_pem == "<REDACTED>" {
+            if let Some(prev) = existing.mtls_profiles.iter().find(|p| p.id == m.id) {
+                m.key_pem = prev.key_pem.clone();
+            }
+        }
+    }
+
+    save_project_routing_config(rt.store.as_ref(), &pid, &cfg)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "routing.update",
+        "routing",
+        &pid,
+        format!(
+            "Updated routing profile ({} route(s), {} DNS override(s), {} pass-through, {} mTLS)",
+            cfg.routes.len(),
+            cfg.dns_overrides.len(),
+            cfg.tls_passthrough.len(),
+            cfg.mtls_profiles.len(),
+        ),
+        serde_json::json!({
+            "verify_upstream_certs": cfg.tls_trust.verify_upstream_certs,
+            "ip_preference": cfg.ip_preference,
+            "connect_timeout_ms": cfg.connect_timeout_ms,
+            "io_timeout_ms": cfg.io_timeout_ms,
+        }),
+    );
+    Ok(Json(cfg.redacted()))
 }
 
 async fn ws_events(ws: WebSocketUpgrade, State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
@@ -1232,6 +1437,8 @@ struct SendReplayOverride {
     raw_request_text: Option<String>,
     raw_request_base64: Option<String>,
     auto_content_length: Option<bool>,
+    connect_ip: Option<String>,
+    sni_override: Option<String>,
 }
 
 async fn send_replay_session(
@@ -1281,6 +1488,8 @@ async fn send_replay_session(
             attribution: attr.clone(),
             parent_exchange_id: sess.source_exchange_id.clone(),
             run_passive: true,
+            connect_ip: body.connect_ip,
+            sni_override: body.sni_override,
         },
     )
     .await;
@@ -1354,6 +1563,10 @@ struct OneShotReplayReq {
     auto_content_length: bool,
     parent_exchange_id: Option<String>,
     source: Option<String>,
+    #[serde(default)]
+    connect_ip: Option<String>,
+    #[serde(default)]
+    sni_override: Option<String>,
 }
 
 async fn replay_oneshot(
@@ -1384,6 +1597,8 @@ async fn replay_oneshot(
             attribution: attr.clone(),
             parent_exchange_id: body.parent_exchange_id,
             run_passive: true,
+            connect_ip: body.connect_ip,
+            sni_override: body.sni_override,
         },
     )
     .await;

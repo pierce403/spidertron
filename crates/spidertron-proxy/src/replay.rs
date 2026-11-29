@@ -1,23 +1,21 @@
-use crate::ca::build_upstream_tls_config;
 use crate::events::NodeEvent;
 use crate::scanner::run_passive_checks;
+use crate::transport::{connect_target, load_project_routing_config, TargetEndpoint};
 use crate::wire::{
     read_raw_http_response_detailed, WireCompleteness, WireMessageRead, WireReadLimits,
 };
-use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, TrafficSource};
 use spidertron_core::http::{
     header_value, parse_raw_request, parse_raw_response, recalculate_content_length_with_trace,
 };
+use spidertron_core::routing::RoutingConfig;
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeSummary, NewExchange, ProjectStore};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio::sync::broadcast;
-use tokio_rustls::TlsConnector;
 use tracing::warn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +30,12 @@ pub struct ReplayRequestParams {
     pub attribution: ActorAttribution,
     pub parent_exchange_id: Option<String>,
     pub run_passive: bool,
+    /// Optional per-request connect IP overriding DNS / project DNS overrides (distinct from Host/SNI).
+    #[serde(default)]
+    pub connect_ip: Option<String>,
+    /// Optional per-request TLS SNI overriding `target_host` (distinct from Host/connect IP).
+    #[serde(default)]
+    pub sni_override: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,15 +47,24 @@ pub struct ReplaySendOutcome {
     pub error_text: String,
 }
 
+struct TransmitSuccess {
+    msg: WireMessageRead,
+    route_transforms: Vec<String>,
+}
+
 struct TransmitFailure {
     stage: &'static str,
     message: String,
     partial_raw: Vec<u8>,
     interim_raw: Vec<Vec<u8>>,
+    route_transforms: Vec<String>,
 }
 
-/// Send raw HTTP wire bytes directly over TCP or TLS without high-level client header normalization,
-/// and persist EVERY outbound+inbound attempt (including failures, timeouts, and partial reads) into `store`.
+/// Send raw HTTP wire bytes through Spidertron's shared PAR-02 transport/routing engine
+/// (honoring project direct/HTTP CONNECT/HTTPS-proxy/SOCKS5 routes, DNS overrides, explicit
+/// connect IP/Host/SNI separation, TLS verification, host-scoped mTLS, and deadlines) without
+/// high-level client header normalization, and persist EVERY attempt (including failures,
+/// timeouts, and partial reads) into `store`.
 pub async fn send_raw_request(
     store: Arc<dyn ProjectStore>,
     events: broadcast::Sender<NodeEvent>,
@@ -115,19 +128,32 @@ pub async fn send_raw_request_with_limits(
         true,
     );
 
+    let routing_cfg = load_project_routing_config(store.as_ref(), &params.project_id);
+    let fallback_upstream = store
+        .get_meta("node_fallback_upstream_proxy")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+
+    let mut endpoint = TargetEndpoint::new(&params.target_host, params.target_port, params.use_tls);
+    endpoint.connect_ip_override = params.connect_ip.clone();
+    endpoint.sni_override = params.sni_override.clone();
+
     let start = Instant::now();
     let (resp_bytes, interim_raw, attempt_state, failure_stage, truncated, error_text) =
         match transmit_raw(
-            &params.target_host,
-            params.target_port,
-            params.use_tls,
+            &endpoint,
+            &routing_cfg,
+            fallback_upstream.as_deref(),
             &req_bytes,
             &method,
             limits,
         )
         .await
         {
-            Ok(msg) => {
+            Ok(ok) => {
+                transforms.extend(ok.route_transforms);
+                let msg = ok.msg;
                 if !msg.interim_raw.is_empty() {
                     transforms.push(format!("wire.interim_responses:{}", msg.interim_raw.len()));
                 }
@@ -140,14 +166,17 @@ pub async fn send_raw_request_with_limits(
                 let err = msg.completeness.describe();
                 (msg.raw, msg.interim_raw, state, stage, trunc, err)
             }
-            Err(fail) => (
-                fail.partial_raw,
-                fail.interim_raw,
-                "failed".to_string(),
-                fail.stage.to_string(),
-                false,
-                fail.message,
-            ),
+            Err(fail) => {
+                transforms.extend(fail.route_transforms);
+                (
+                    fail.partial_raw,
+                    fail.interim_raw,
+                    "failed".to_string(),
+                    fail.stage.to_string(),
+                    false,
+                    fail.message,
+                )
+            }
         };
     let duration_ms = start.elapsed().as_millis() as i64;
 
@@ -269,133 +298,70 @@ pub async fn send_raw_request_with_limits(
 }
 
 async fn transmit_raw(
-    host: &str,
-    port: u16,
-    use_tls: bool,
+    endpoint: &TargetEndpoint,
+    routing: &RoutingConfig,
+    fallback_upstream: Option<&str>,
     req_bytes: &[u8],
     method: &str,
     limits: WireReadLimits,
-) -> Result<WireMessageRead, TransmitFailure> {
-    let addr = format!("{host}:{port}");
-    let tcp = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        TcpStream::connect(&addr),
-    )
+) -> Result<TransmitSuccess, TransmitFailure> {
+    let mut connected = connect_target(endpoint, routing, fallback_upstream)
+        .await
+        .map_err(|e| TransmitFailure {
+            stage: e.stage,
+            message: e.message,
+            partial_raw: Vec::new(),
+            interim_raw: Vec::new(),
+            route_transforms: Vec::new(),
+        })?;
+
+    let io_timeout = Duration::from_millis(routing.io_timeout_ms.max(100));
+
+    tokio::time::timeout(io_timeout, async {
+        connected.stream.write_all(req_bytes).await?;
+        connected.stream.flush().await
+    })
     .await
     .map_err(|_| TransmitFailure {
         stage: "timeout",
-        message: format!("connect timeout to {addr}"),
+        message: format!("request write timeout ({}ms)", routing.io_timeout_ms),
         partial_raw: Vec::new(),
         interim_raw: Vec::new(),
+        route_transforms: connected.transforms.clone(),
     })?
     .map_err(|e| TransmitFailure {
-        stage: "upstream_connect",
-        message: format!("connect failed to {addr}: {e}"),
+        stage: "upstream_write",
+        message: format!("upstream write failed: {e}"),
         partial_raw: Vec::new(),
         interim_raw: Vec::new(),
+        route_transforms: connected.transforms.clone(),
     })?;
 
-    if use_tls {
-        let tls_cfg = build_upstream_tls_config();
-        let connector = TlsConnector::from(tls_cfg);
-        let server_name =
-            ServerName::try_from(host.to_string()).map_err(|_| TransmitFailure {
-                stage: "upstream_tls",
-                message: format!("invalid TLS server name: {host}"),
-                partial_raw: Vec::new(),
-                interim_raw: Vec::new(),
-            })?;
-        let mut tls_stream = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| TransmitFailure {
+    let mut leftover = Vec::new();
+    match tokio::time::timeout(
+        io_timeout,
+        read_raw_http_response_detailed(&mut connected.stream, &mut leftover, method, limits),
+    )
+    .await
+    {
+        Ok(Ok(msg)) => Ok(TransmitSuccess {
+            msg,
+            route_transforms: connected.transforms,
+        }),
+        Ok(Err(e)) => Err(TransmitFailure {
+            stage: "upstream_read",
+            message: format!("response read failed: {e}"),
+            partial_raw: leftover,
+            interim_raw: Vec::new(),
+            route_transforms: connected.transforms,
+        }),
+        Err(_) => Err(TransmitFailure {
             stage: "timeout",
-            message: format!("TLS handshake timeout to {addr}"),
-            partial_raw: Vec::new(),
+            message: format!("response read timeout ({}ms)", routing.io_timeout_ms),
+            partial_raw: leftover,
             interim_raw: Vec::new(),
-        })?
-        .map_err(|e| TransmitFailure {
-            stage: "upstream_tls",
-            message: format!("TLS handshake failed to {addr}: {e}"),
-            partial_raw: Vec::new(),
-            interim_raw: Vec::new(),
-        })?;
-
-        tls_stream
-            .write_all(req_bytes)
-            .await
-            .map_err(|e| TransmitFailure {
-                stage: "upstream_write",
-                message: format!("TLS write failed: {e}"),
-                partial_raw: Vec::new(),
-                interim_raw: Vec::new(),
-            })?;
-        tls_stream.flush().await.map_err(|e| TransmitFailure {
-            stage: "upstream_write",
-            message: format!("TLS flush failed: {e}"),
-            partial_raw: Vec::new(),
-            interim_raw: Vec::new(),
-        })?;
-
-        let mut leftover = Vec::new();
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            read_raw_http_response_detailed(&mut tls_stream, &mut leftover, method, limits),
-        )
-        .await
-        {
-            Ok(Ok(msg)) => Ok(msg),
-            Ok(Err(e)) => Err(TransmitFailure {
-                stage: "upstream_read",
-                message: format!("TLS response read failed: {e}"),
-                partial_raw: leftover,
-                interim_raw: Vec::new(),
-            }),
-            Err(_) => Err(TransmitFailure {
-                stage: "timeout",
-                message: "response read timeout".to_string(),
-                partial_raw: leftover,
-                interim_raw: Vec::new(),
-            }),
-        }
-    } else {
-        let mut tcp = tcp;
-        tcp.write_all(req_bytes).await.map_err(|e| TransmitFailure {
-            stage: "upstream_write",
-            message: format!("TCP write failed: {e}"),
-            partial_raw: Vec::new(),
-            interim_raw: Vec::new(),
-        })?;
-        tcp.flush().await.map_err(|e| TransmitFailure {
-            stage: "upstream_write",
-            message: format!("TCP flush failed: {e}"),
-            partial_raw: Vec::new(),
-            interim_raw: Vec::new(),
-        })?;
-
-        let mut leftover = Vec::new();
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            read_raw_http_response_detailed(&mut tcp, &mut leftover, method, limits),
-        )
-        .await
-        {
-            Ok(Ok(msg)) => Ok(msg),
-            Ok(Err(e)) => Err(TransmitFailure {
-                stage: "upstream_read",
-                message: format!("TCP response read failed: {e}"),
-                partial_raw: leftover,
-                interim_raw: Vec::new(),
-            }),
-            Err(_) => Err(TransmitFailure {
-                stage: "timeout",
-                message: "response read timeout".to_string(),
-                partial_raw: leftover,
-                interim_raw: Vec::new(),
-            }),
-        }
+            route_transforms: connected.transforms,
+        }),
     }
 }
 

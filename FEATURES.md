@@ -328,18 +328,17 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-02"></a>
 ### PAR-02 — Listeners, Routing, DNS, and TLS Profiles
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P0 for a shared route contract; advanced adapters may follow
 - **Dependencies**: PAR-01
 - **Properties**:
-  - Configure multiple listeners, destination redirection, non-proxy-aware client capture, selective TLS pass-through, and explicit connect-IP/Host/SNI choices.
-  - Share destination-based direct/HTTP CONNECT/SOCKS routes across Proxy, Replay, fuzzing, crawling, scanners, and extensions. Support proxy credentials, TLS-to-proxy, remote DNS, IPv4/IPv6 selection, and DNS overrides/cache controls.
-  - Expose CA import/export/rotation, per-host certificates, target trust stores/verification, protocol/cipher compatibility, TLS session reuse, certificate inspection, and host-scoped mTLS. Plan PKCS#12 files and an optional PKCS#11 provider.
-  - Specify destination Basic/Digest/NTLM support and route authentication separately from application login. Reject unsupported schemes and authentication modes clearly.
+  - Supports multiple proxy listeners (`ProxyServer::start_with_spec`, `/api/listeners`, `spidertron listeners`), destination redirection & invisible non-proxy-aware client capture, selective TLS pass-through (`attempt_state = "passthrough"`, `tls.passthrough_opaque`, zero fake plaintext HTTP), and explicit connect-IP / `Host` / TLS SNI separation.
+  - Shares destination-based `Direct` / `HttpProxy` (CONNECT + optional Basic auth) / `HttpsProxy` (TLS-to-proxy) / `Socks5` (RFC 1928/1929 user/pass + remote DNS) routes across Proxy, Replay, Automate/Fuzzer, Quickscan, and Scanner (`crates/spidertron-core/src/routing.rs`, `crates/spidertron-proxy/src/transport.rs`, `/api/projects/{pid}/routing`, `spidertron route`), with IPv4/IPv6 preference, DNS overrides, and explicit connect/IO deadlines.
+  - Exposes CA inspection/import/rotation (`/api/ca/info`, `/api/ca/import`, `/api/ca/rotate`, `spidertron ca`), per-host leaf certificates, configurable target certificate verification (`verify_upstream_certs` + WebPKI + custom CA PEMs), and host-scoped PEM mTLS client certificates (wildcard `*` rejected to prevent cross-target credential reuse). PKCS#12/PKCS#11 and destination Digest/NTLM adapters remain planned and fail closed with explicit unsupported-mode errors.
 - **Test Criteria**:
-  - [ ] Every request-generating tool follows the same selected route in direct, chained, authenticated, DNS-override, and TLS-proxy loopback fixtures.
-  - [ ] Distinct connect IP, Host, and SNI values are observable at the receiver; mTLS selection and trust rejection work without cross-target credential reuse.
-  - [ ] Listener binding, pass-through, deadlines, and unsupported-mode errors are tested; pass-through is labeled as opaque traffic, not captured HTTP content.
+  - [x] Every request-generating tool follows the same selected route in direct, chained, authenticated, DNS-override, and TLS-proxy loopback fixtures (`spidertron-proxy::integration::par02_*`).
+  - [x] Distinct connect IP, Host, and SNI values are observable at the receiver; mTLS selection and trust rejection work without cross-target credential reuse (`spidertron-proxy::integration::par02_*`, `spidertron-core::routing`).
+  - [x] Listener binding, pass-through, deadlines, and unsupported-mode errors are tested; pass-through is labeled as opaque traffic, not captured HTTP content (`spidertron-proxy::integration::par02_*`, `spidertron-node::api_integration::par02_*`).
 
 <a id="par-03"></a>
 ### PAR-03 — HTTP/2 and Streaming Transport

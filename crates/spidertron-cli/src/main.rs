@@ -124,6 +124,27 @@ enum Commands {
         raw_file: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         no_auto_cl: bool,
+        /// Optional explicit connect IP (distinct from Host header and TLS SNI)
+        #[arg(long)]
+        connect_ip: Option<String>,
+        /// Optional explicit TLS SNI (distinct from Host header and connect IP)
+        #[arg(long)]
+        sni: Option<String>,
+    },
+    /// Manage shared project routing, DNS overrides, TLS pass-through, and trust policy
+    Route {
+        #[command(subcommand)]
+        cmd: RouteCmd,
+    },
+    /// Manage proxy and invisible/redirect listeners
+    Listeners {
+        #[command(subcommand)]
+        cmd: ListenerCmd,
+    },
+    /// Inspect or rotate Spidertron's local Root CA
+    Ca {
+        #[command(subcommand)]
+        cmd: CaCmd,
     },
     /// Control live traffic interception
     Intercept {
@@ -276,6 +297,41 @@ enum ScopeCmd {
         regex: bool,
     },
     Delete { rule_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum RouteCmd {
+    Show,
+    SetJson {
+        /// Path to a RoutingConfig JSON file
+        file: PathBuf,
+    },
+    Clear,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ListenerCmd {
+    List,
+    Add {
+        listen_addr: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value_t = false)]
+        invisible: bool,
+        #[arg(long)]
+        redirect_host: Option<String>,
+        #[arg(long)]
+        redirect_port: Option<u16>,
+        #[arg(long)]
+        redirect_tls: Option<bool>,
+    },
+    Delete { listener_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum CaCmd {
+    Info,
+    Rotate,
 }
 
 struct ApiClient {
@@ -830,6 +886,8 @@ async fn main() -> Result<()> {
             tls,
             raw_file,
             no_auto_cl,
+            connect_ip,
+            sni,
         } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             let raw_bytes = if let Some(path) = raw_file {
@@ -850,12 +908,89 @@ async fn main() -> Result<()> {
                         "use_tls": tls,
                         "raw_request_base64": b64,
                         "auto_content_length": !no_auto_cl,
+                        "connect_ip": connect_ip,
+                        "sni_override": sni,
                         "source": "cli"
                     })),
                 )
                 .await?;
             print_output(cli.json, &val);
         }
+        Commands::Route { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                RouteCmd::Show => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/routing"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                RouteCmd::SetJson { file } => {
+                    let txt = std::fs::read_to_string(file)?;
+                    let body: Value = serde_json::from_str(&txt)?;
+                    let val = client
+                        .request_json("PUT", &format!("/api/projects/{pid}/routing"), Some(body))
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                RouteCmd::Clear => {
+                    let body =
+                        serde_json::to_value(spidertron_core::routing::RoutingConfig::default())?;
+                    let val = client
+                        .request_json("PUT", &format!("/api/projects/{pid}/routing"), Some(body))
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Listeners { cmd } => match cmd {
+            ListenerCmd::List => {
+                let val = client.request_json("GET", "/api/listeners", None).await?;
+                print_output(cli.json, &val);
+            }
+            ListenerCmd::Add {
+                listen_addr,
+                name,
+                invisible,
+                redirect_host,
+                redirect_port,
+                redirect_tls,
+            } => {
+                let val = client
+                    .request_json(
+                        "POST",
+                        "/api/listeners",
+                        Some(json!({
+                            "name": name,
+                            "listen_addr": listen_addr,
+                            "invisible_mode": invisible,
+                            "redirect_host": redirect_host,
+                            "redirect_port": redirect_port,
+                            "redirect_tls": redirect_tls,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            ListenerCmd::Delete { listener_id } => {
+                let val = client
+                    .request_json("DELETE", &format!("/api/listeners/{listener_id}"), None)
+                    .await?;
+                print_output(cli.json, &val);
+            }
+        },
+        Commands::Ca { cmd } => match cmd {
+            CaCmd::Info => {
+                let val = client.request_json("GET", "/api/ca/info", None).await?;
+                print_output(cli.json, &val);
+            }
+            CaCmd::Rotate => {
+                let val = client
+                    .request_json("POST", "/api/ca/rotate", Some(json!({})))
+                    .await?;
+                print_output(cli.json, &val);
+            }
+        },
         Commands::Intercept { cmd } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             match cmd {

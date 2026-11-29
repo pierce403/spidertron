@@ -7,6 +7,7 @@ pub mod fuzzer;
 pub mod http;
 pub mod inspector;
 pub mod rewrite;
+pub mod routing;
 pub mod scope;
 pub mod sitemap;
 pub mod updater;

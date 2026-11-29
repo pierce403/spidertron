@@ -590,6 +590,8 @@ async fn fetch_crawl_url(
             attribution: attribution.clone(),
             parent_exchange_id: None,
             run_passive: false, // QuickScan runs deduped passive checks synchronously for accurate counts
+            connect_ip: None,
+            sni_override: None,
         },
     )
     .await

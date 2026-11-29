@@ -36,6 +36,8 @@ const nameDraft = ref("New Replay");
 const hostDraft = ref("127.0.0.1");
 const portDraft = ref(80);
 const tlsDraft = ref(false);
+const connectIpDraft = ref("");
+const sniDraft = ref("");
 const autoClDraft = ref(true);
 const reqEditMode = ref<"text" | "hex" | "inspector">("text");
 const rawDraft = ref("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -165,6 +167,8 @@ async function sendNow() {
       use_tls: tlsDraft.value,
       auto_content_length: autoClDraft.value,
     };
+    if (connectIpDraft.value.trim()) body.connect_ip = connectIpDraft.value.trim();
+    if (sniDraft.value.trim()) body.sni_override = sniDraft.value.trim();
     if (!reqDirty.value && baselineBase64.value) {
       // Untouched: send exact original base64 bytes so binary/non-UTF-8 payloads are never mangled.
       body.raw_request_base64 = baselineBase64.value;
@@ -226,11 +230,13 @@ function onEditorKeydown(e: KeyboardEvent) {
     </div>
   </div>
 
-  <div v-if="activeSession" class="toolbar">
-    <input v-model="hostDraft" class="input mono" placeholder="Host" style="width: 170px" />
-    <input v-model.number="portDraft" type="number" class="input mono" style="width: 80px" />
+  <div v-if="activeSession" class="toolbar" style="flex-wrap: wrap">
+    <input v-model="hostDraft" class="input mono" placeholder="Host" style="width: 155px" />
+    <input v-model.number="portDraft" type="number" class="input mono" style="width: 72px" />
     <label class="check-label"><input v-model="tlsDraft" type="checkbox" /> TLS</label>
-    <label class="check-label"><input v-model="autoClDraft" type="checkbox" /> Auto Content-Length</label>
+    <input v-model="connectIpDraft" class="input mono" placeholder="Connect IP (opt)" style="width: 125px" title="Override TCP connect IP separately from Host/SNI" />
+    <input v-model="sniDraft" class="input mono" placeholder="TLS SNI (opt)" style="width: 125px" title="Override TLS SNI separately from Host/Connect IP" />
+    <label class="check-label"><input v-model="autoClDraft" type="checkbox" /> Auto CL</label>
     <div class="spacer"></div>
     <button type="button" class="btn btn-primary" :disabled="sending" @click="sendNow">
       {{ sending ? "Sending..." : "Send (Ctrl+Enter)" }}

@@ -320,6 +320,8 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
             attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
             parent_exchange_id: None,
             run_passive: true,
+            connect_ip: None,
+            sni_override: None,
         },
     )
     .await;
@@ -578,6 +580,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
             parent_exchange_id: None,
             run_passive: false,
+            connect_ip: None,
+            sni_override: None,
         },
     )
     .await;
@@ -603,6 +607,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
             parent_exchange_id: None,
             run_passive: false,
+            connect_ip: None,
+            sni_override: None,
         },
     )
     .await;
@@ -628,6 +634,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
             parent_exchange_id: None,
             run_passive: false,
+            connect_ip: None,
+            sni_override: None,
         },
         WireReadLimits {
             max_header_bytes: 4096,
@@ -698,6 +706,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
             parent_exchange_id: None,
             run_passive: false,
+            connect_ip: None,
+            sni_override: None,
         },
     )
     .await;
@@ -706,5 +716,763 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
     assert!(store_fail.error_text.contains("storage persist failed"));
 
     raw_srv.abort();
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_listeners() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, KeyPair, KeyUsagePurpose, SanType,
+    };
+    use rustls::pki_types::CertificateDer;
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::{RootCertStore, ServerConfig};
+    use spidertron_core::routing::{
+        DnsOverride, ListenerSpec, MtlsClientProfile, ProxyAuthMode, RouteRule, RoutingConfig,
+        TlsPassThroughRule, TlsTrustPolicy, UpstreamKind,
+    };
+    use spidertron_proxy::{save_project_routing_config, AutomateRunner, StartFuzzRequest, WireReadLimits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_rustls::TlsAcceptor;
+
+    spidertron_proxy::ca::ensure_crypto_provider();
+
+    // --- Helper: generate a test CA + signed leaf (server or client) ---
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "PAR-02 Test Root CA");
+    ca_params.distinguished_name = ca_dn;
+    let test_ca_key = KeyPair::generate().unwrap();
+    let test_ca_cert = ca_params.self_signed(&test_ca_key).unwrap();
+    let test_ca_pem = test_ca_cert.pem();
+
+    let sign_leaf = |dns_names: &[&str], eku: ExtendedKeyUsagePurpose| -> (Vec<u8>, String, String) {
+        let mut p = CertificateParams::default();
+        p.is_ca = IsCa::NoCa;
+        p.extended_key_usages = vec![eku];
+        p.subject_alt_names = dns_names
+            .iter()
+            .map(|n| SanType::DnsName((*n).to_string().try_into().unwrap()))
+            .collect();
+        let k = KeyPair::generate().unwrap();
+        let c = p.signed_by(&k, &test_ca_cert, &test_ca_key).unwrap();
+        (c.der().to_vec(), c.pem(), k.serialize_pem())
+    };
+
+    let (srv_der, _srv_pem, srv_key_pem) = sign_leaf(
+        &[
+            "sni-host.local",
+            "mtls.local",
+            "other.local",
+            "opaque.local",
+            "proxy-tls.local",
+        ],
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let (_cli_der, cli_cert_pem, cli_key_pem) =
+        sign_leaf(&["client.mtls.local"], ExtendedKeyUsagePurpose::ClientAuth);
+
+    // Build TLS server accepting optional client cert (so we can observe BOTH mTLS presence AND absence!).
+    let mut client_roots = RootCertStore::empty();
+    client_roots
+        .add(CertificateDer::from(test_ca_cert.der().to_vec()))
+        .unwrap();
+    let client_verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+    let srv_key_der = rustls_pemfile::private_key(&mut std::io::Cursor::new(srv_key_pem.as_bytes()))
+        .unwrap()
+        .unwrap();
+    let tls_srv_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(srv_der.clone()),
+                    CertificateDer::from(test_ca_cert.der().to_vec()),
+                ],
+                srv_key_der,
+            )
+            .unwrap(),
+    );
+
+    // 1. Loopback HTTPS server echoing observed SNI, Host header, and client-cert count!
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_srv_cfg_c = Arc::clone(&tls_srv_cfg);
+    let tls_srv = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(tls_srv_cfg_c);
+        while let Ok((tcp, _)) = tls_listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut s) = acc.accept(tcp).await else {
+                    return;
+                };
+                let sni = s
+                    .get_ref()
+                    .1
+                    .server_name()
+                    .unwrap_or("")
+                    .to_string();
+                let client_certs = s
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .map(|c| c.len())
+                    .unwrap_or(0);
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let host_hdr = req_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("host") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                let body = format!("sni={sni};host={host_hdr};client_certs={client_certs}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    // 2. Plain HTTP echo target (also used for SOCKS5/HTTP proxy/HTTPS proxy/Redirect listener tests)
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = http_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body = format!("plain_ok:{req_line}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 3. Loopback Authenticated HTTP CONNECT upstream proxy (also serves TLS-to-proxy on a second port!)
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let expected_basic = format!("Basic {}", STANDARD.encode("puser:ppass"));
+    let http_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_proxy_port = http_proxy_listener.local_addr().unwrap().port();
+    let auth_hits_c = Arc::clone(&auth_hits);
+    let expected_basic_c = expected_basic.clone();
+    let http_proxy_srv = tokio::spawn(async move {
+        while let Ok((mut c, _)) = http_proxy_listener.accept().await {
+            let hits = Arc::clone(&auth_hits_c);
+            let exp = expected_basic_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                let n = c.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if !req.contains(&format!("Proxy-Authorization: {exp}")) {
+                    let _ = c
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let Ok(mut up) = TcpStream::connect(target).await else {
+                    let _ = c
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+            });
+        }
+    });
+
+    // 4. Loopback TLS-to-HTTPS upstream proxy (encrypted outer tunnel!)
+    let https_proxy_hits = Arc::new(AtomicUsize::new(0));
+    let https_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_proxy_port = https_proxy_listener.local_addr().unwrap().port();
+    let https_proxy_hits_c = Arc::clone(&https_proxy_hits);
+    let https_proxy_key = rustls_pemfile::private_key(&mut std::io::Cursor::new(srv_key_pem.as_bytes()))
+        .unwrap()
+        .unwrap();
+    let https_proxy_tls_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(srv_der.clone()),
+                    CertificateDer::from(test_ca_cert.der().to_vec()),
+                ],
+                https_proxy_key,
+            )
+            .unwrap(),
+    );
+    let https_proxy_srv = tokio::spawn(async move {
+        let acc = TlsAcceptor::from(https_proxy_tls_cfg);
+        while let Ok((tcp, _)) = https_proxy_listener.accept().await {
+            let acc_c = acc.clone();
+            let hits = Arc::clone(&https_proxy_hits_c);
+            tokio::spawn(async move {
+                let Ok(mut c) = acc_c.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = c.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let Ok(mut up) = TcpStream::connect(target).await else {
+                    return;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+            });
+        }
+    });
+
+    // 5. Loopback Authenticated SOCKS5 proxy supporting remote DNS (`ATYP=0x03`)!
+    let socks_hits = Arc::new(AtomicUsize::new(0));
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let socks_hits_c = Arc::clone(&socks_hits);
+    let socks_srv = tokio::spawn(async move {
+        while let Ok((mut c, _)) = socks_listener.accept().await {
+            let hits = Arc::clone(&socks_hits_c);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                if c.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                    return;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if c.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                // Select RFC 1929 username/password (0x02)
+                if !methods.contains(&0x02) {
+                    let _ = c.write_all(&[0x05, 0xff]).await;
+                    return;
+                }
+                let _ = c.write_all(&[0x05, 0x02]).await;
+
+                // Read RFC 1929 auth
+                let mut ah = [0u8; 2];
+                if c.read_exact(&mut ah).await.is_err() {
+                    return;
+                }
+                let mut u = vec![0u8; ah[1] as usize];
+                let _ = c.read_exact(&mut u).await;
+                let mut pl = [0u8; 1];
+                let _ = c.read_exact(&mut pl).await;
+                let mut p = vec![0u8; pl[0] as usize];
+                let _ = c.read_exact(&mut p).await;
+                if u != b"suser" || p != b"spass" {
+                    let _ = c.write_all(&[0x01, 0x01]).await;
+                    return;
+                }
+                let _ = c.write_all(&[0x01, 0x00]).await;
+
+                // Read CONNECT request
+                let mut req = [0u8; 4];
+                if c.read_exact(&mut req).await.is_err() || req[1] != 0x01 {
+                    return;
+                }
+                let target_host = match req[3] {
+                    0x01 => {
+                        let mut ip = [0u8; 4];
+                        let _ = c.read_exact(&mut ip).await;
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    0x03 => {
+                        let mut dlen = [0u8; 1];
+                        let _ = c.read_exact(&mut dlen).await;
+                        let mut d = vec![0u8; dlen[0] as usize];
+                        let _ = c.read_exact(&mut d).await;
+                        // Remote DNS resolution inside SOCKS5 server: map virtual `.socks.local` -> 127.0.0.1!
+                        let name = String::from_utf8_lossy(&d).to_string();
+                        if name.ends_with(".socks.local") {
+                            "127.0.0.1".to_string()
+                        } else {
+                            name
+                        }
+                    }
+                    _ => return,
+                };
+                let mut port_b = [0u8; 2];
+                let _ = c.read_exact(&mut port_b).await;
+                let target_port = u16::from_be_bytes(port_b);
+
+                let Ok(mut up) = TcpStream::connect((target_host.as_str(), target_port)).await else {
+                    let _ = c.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    return;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let _ = c
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+            });
+        }
+    });
+
+    // 6. Stalling loopback server for timeout deadline test
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_port = stall_listener.local_addr().unwrap().port();
+    let stall_srv = tokio::spawn(async move {
+        while let Ok((s, _)) = stall_listener.accept().await {
+            tokio::spawn(async move {
+                let _hold_open = s;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            });
+        }
+    });
+
+    // Boot Spidertron ProxyContext + primary proxy server
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let proj = store.create_project("par02-proj", "", "test").unwrap();
+    let pid = proj.id.clone();
+    let ca = Arc::new(CertificateAuthority::load_or_create(store.as_ref()).unwrap());
+    let (events, _) = broadcast::channel::<NodeEvent>(256);
+    let intercept = Arc::new(InterceptController::new(events.clone()));
+    let ctx = Arc::new(ProxyContext {
+        store: Arc::clone(&store),
+        ca,
+        intercept,
+        events: events.clone(),
+        ws_registry: Arc::new(WsActiveRegistry::default()),
+        active_project_id: RwLock::new(pid.clone()),
+        active_task_id: RwLock::new(None),
+        default_actor_name: RwLock::new("fabian".into()),
+        upstream_proxy: RwLock::new(None),
+        wire_limits: RwLock::new(WireReadLimits::default()),
+    });
+    let proxy = ProxyServer::start("127.0.0.1:0", Arc::clone(&ctx))
+        .await
+        .unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    // --- TEST A: Target TLS verification rejection (before adding custom CA) ---
+    let strict_no_ca = RoutingConfig {
+        dns_overrides: vec![
+            DnsOverride {
+                host_pattern: "mtls.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            DnsOverride {
+                host_pattern: "other.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            DnsOverride {
+                host_pattern: "opaque.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+        ],
+        tls_trust: TlsTrustPolicy {
+            verify_upstream_certs: true,
+            custom_ca_pems: Vec::new(),
+        },
+        ..Default::default()
+    };
+    save_project_routing_config(store.as_ref(), &pid, &strict_no_ca).unwrap();
+
+    let untrusted_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "mtls.local".into(),
+            target_port: tls_port,
+            use_tls: true,
+            raw_request: b"GET /untrusted HTTP/1.1\r\nHost: mtls.local\r\nConnection: close\r\n\r\n".to_vec(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+        },
+    )
+    .await;
+    assert_eq!(untrusted_out.exchange.attempt_state, "failed");
+    assert_eq!(untrusted_out.exchange.failure_stage, "upstream_tls");
+
+    // --- TEST B: Distinct connect IP, Host header, SNI + Custom CA trust + Host-scoped mTLS (no cross-host leak!) ---
+    let full_routing = RoutingConfig {
+        routes: vec![
+            RouteRule {
+                id: "auth-http".into(),
+                name: "auth-http-proxy".into(),
+                enabled: true,
+                priority: 10,
+                host_pattern: "via-http.local".into(),
+                port: None,
+                kind: UpstreamKind::HttpProxy,
+                proxy_host: Some("127.0.0.1".into()),
+                proxy_port: Some(http_proxy_port),
+                proxy_auth_mode: ProxyAuthMode::Basic,
+                proxy_username: Some("puser".into()),
+                proxy_password: Some("ppass".into()),
+                proxy_verify_tls: false,
+                remote_dns: true,
+            },
+            RouteRule {
+                id: "https-up".into(),
+                name: "tls-to-proxy".into(),
+                enabled: true,
+                priority: 10,
+                host_pattern: "via-https-proxy.local".into(),
+                port: None,
+                kind: UpstreamKind::HttpsProxy,
+                proxy_host: Some("127.0.0.1".into()),
+                proxy_port: Some(https_proxy_port),
+                proxy_auth_mode: ProxyAuthMode::None,
+                proxy_username: None,
+                proxy_password: None,
+                proxy_verify_tls: false,
+                remote_dns: true,
+            },
+            RouteRule {
+                id: "socks5-up".into(),
+                name: "auth-socks5".into(),
+                enabled: true,
+                priority: 10,
+                host_pattern: "*.socks.local".into(),
+                port: None,
+                kind: UpstreamKind::Socks5,
+                proxy_host: Some("127.0.0.1".into()),
+                proxy_port: Some(socks_port),
+                proxy_auth_mode: ProxyAuthMode::Basic,
+                proxy_username: Some("suser".into()),
+                proxy_password: Some("spass".into()),
+                proxy_verify_tls: false,
+                remote_dns: true,
+            },
+        ],
+        dns_overrides: vec![
+            DnsOverride {
+                host_pattern: "mtls.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            DnsOverride {
+                host_pattern: "other.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            DnsOverride {
+                host_pattern: "opaque.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            DnsOverride {
+                host_pattern: "via-http.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            DnsOverride {
+                host_pattern: "via-https-proxy.local".into(),
+                connect_ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+        ],
+        tls_passthrough: vec![TlsPassThroughRule {
+            host_pattern: "opaque.local".into(),
+            port: None,
+            enabled: true,
+        }],
+        mtls_profiles: vec![MtlsClientProfile {
+            id: "mtls-1".into(),
+            name: "mtls-only".into(),
+            host_pattern: "mtls.local".into(),
+            port: None,
+            enabled: true,
+            cert_pem: cli_cert_pem,
+            key_pem: cli_key_pem,
+        }],
+        tls_trust: TlsTrustPolicy {
+            verify_upstream_certs: true,
+            custom_ca_pems: vec![test_ca_pem.clone()],
+        },
+        io_timeout_ms: 400,
+        ..Default::default()
+    };
+    save_project_routing_config(store.as_ref(), &pid, &full_routing).unwrap();
+
+    // B1: Distinct connect_ip ("127.0.0.1"), Host ("header-host.local"), and SNI ("sni-host.local")!
+    let split_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "other.local".into(),
+            target_port: tls_port,
+            use_tls: true,
+            raw_request: b"GET /split HTTP/1.1\r\nHost: header-host.local\r\nConnection: close\r\n\r\n".to_vec(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: Some("127.0.0.1".into()),
+            sni_override: Some("sni-host.local".into()),
+        },
+    )
+    .await;
+    assert_eq!(split_out.exchange.status_code, Some(200), "err={}", split_out.error_text);
+    let split_body = String::from_utf8_lossy(&split_out.raw_response);
+    assert!(split_body.contains("sni=sni-host.local;host=header-host.local;client_certs=0"), "body={split_body}");
+
+    // B2: Host-scoped mTLS sends client cert ONLY to `mtls.local`!
+    let mtls_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "mtls.local".into(),
+            target_port: tls_port,
+            use_tls: true,
+            raw_request: b"GET /mtls HTTP/1.1\r\nHost: mtls.local\r\nConnection: close\r\n\r\n".to_vec(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+        },
+    )
+    .await;
+    assert_eq!(mtls_out.exchange.status_code, Some(200), "err={}", mtls_out.error_text);
+    let mtls_body = String::from_utf8_lossy(&mtls_out.raw_response);
+    assert!(mtls_body.contains("sni=mtls.local;host=mtls.local;client_certs=1"), "body={mtls_body}");
+    assert!(mtls_out.exchange.transforms.contains(&"tls.mtls:mtls-only".to_string()));
+
+    // --- TEST C: Every request-generating tool follows the shared routes (HTTP Auth Proxy, HTTPS Proxy, SOCKS5 Remote DNS) ---
+    // C1: Replay -> Auth HTTP CONNECT proxy
+    let via_http_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "via-http.local".into(),
+            target_port: http_port,
+            use_tls: false,
+            raw_request: b"GET /from-replay HTTP/1.1\r\nHost: via-http.local\r\nConnection: close\r\n\r\n".to_vec(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+        },
+    )
+    .await;
+    assert_eq!(via_http_out.exchange.status_code, Some(200), "err={}", via_http_out.error_text);
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+
+    // C2: Proxy -> same Auth HTTP CONNECT proxy!
+    {
+        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!("GET http://via-http.local:{http_port}/from-proxy HTTP/1.1\r\nHost: via-http.local:{http_port}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+        assert!(String::from_utf8_lossy(&resp).contains("plain_ok:GET /from-proxy"));
+    }
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 2, "Proxy must follow the exact same project route");
+
+    // C3: Automate/Fuzzer -> TLS-to-HTTPS upstream proxy!
+    let runner = Arc::new(AutomateRunner::new());
+    let fjob = runner
+        .start_job(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "route-fuzz".into(),
+                target_host: "via-https-proxy.local".into(),
+                target_port: http_port,
+                use_tls: false,
+                attack_mode: spidertron_core::fuzzer::AttackMode::Sniper,
+                template_raw: "GET /fuzz/§p§ HTTP/1.1\r\nHost: via-https-proxy.local\r\nConnection: close\r\n\r\n"
+                    .as_bytes()
+                    .to_vec(),
+                payload_sets: vec![vec!["one".into(), "two".into()]],
+                grep_pattern: "plain_ok".into(),
+                concurrency: 2,
+                delay_ms: 0,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            },
+        )
+        .unwrap();
+    for _ in 0..60 {
+        let jobs = store.list_fuzz_jobs(&pid).unwrap();
+        if jobs.iter().find(|j| j.id == fjob.id).unwrap().status != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(https_proxy_hits.load(Ordering::SeqCst), 2, "Automate must follow the TLS-to-HTTPS upstream proxy route");
+
+    // C4: Replay -> Authenticated SOCKS5 proxy with remote DNS resolution (`app.socks.local` is unresolvable locally!)
+    let socks_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "app.socks.local".into(),
+            target_port: http_port,
+            use_tls: false,
+            raw_request: b"GET /via-socks5 HTTP/1.1\r\nHost: app.socks.local\r\nConnection: close\r\n\r\n".to_vec(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+        },
+    )
+    .await;
+    assert_eq!(socks_out.exchange.status_code, Some(200), "err={}", socks_out.error_text);
+    assert_eq!(socks_hits.load(Ordering::SeqCst), 1);
+    assert!(String::from_utf8_lossy(&socks_out.raw_response).contains("plain_ok:GET /via-socks5"));
+
+    // --- TEST D: Selective TLS Pass-Through labeled as opaque (client sees real origin cert, NOT MITM CA!) ---
+    {
+        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+        let creq = format!("CONNECT opaque.local:{tls_port} HTTP/1.1\r\nHost: opaque.local:{tls_port}\r\n\r\n");
+        s.write_all(creq.as_bytes()).await.unwrap();
+        let mut line = vec![0u8; 64];
+        let n = s.read(&mut line).await.unwrap();
+        assert!(String::from_utf8_lossy(&line[..n]).contains("200 Connection Established"));
+
+        // Trust ONLY `test_ca_cert` (NOT Spidertron's MITM CA!) — succeeds ONLY if proxy truly passed TLS through!
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(test_ca_cert.der().to_vec()))
+            .unwrap();
+        let cli_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let sn = rustls::pki_types::ServerName::try_from("opaque.local".to_string()).unwrap();
+        let mut tls_s = tokio_rustls::TlsConnector::from(Arc::new(cli_cfg))
+            .connect(sn, s)
+            .await
+            .expect("TLS pass-through must present origin certificate directly without MITM");
+        tls_s
+            .write_all(b"GET /secret HTTP/1.1\r\nHost: opaque.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = tls_s.read_to_end(&mut resp).await;
+        assert!(String::from_utf8_lossy(&resp).contains("sni=opaque.local"));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let pt_ex = store
+        .list_exchanges(&pid, &ExchangeFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.host == "opaque.local")
+        .expect("pass-through tunnel must be recorded");
+    assert_eq!(pt_ex.attempt_state, "passthrough");
+    assert!(pt_ex.transforms.contains(&"tls.passthrough_opaque".to_string()));
+    assert_eq!(pt_ex.req_len, 0, "opaque pass-through must not pretend to have captured plaintext HTTP");
+    assert_eq!(pt_ex.resp_len, 0);
+
+    // --- TEST E: Additional Redirect / Invisible Listener for non-proxy-aware clients ---
+    let redir_listener = ProxyServer::start_with_spec(
+        ListenerSpec {
+            id: "redir-1".into(),
+            name: "Invisible HTTP Redirect".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            invisible_mode: true,
+            redirect_host: Some("127.0.0.1".into()),
+            redirect_port: Some(http_port),
+            redirect_tls: Some(false),
+        },
+        Arc::clone(&ctx),
+    )
+    .await
+    .unwrap();
+    {
+        let mut s = TcpStream::connect(redir_listener.local_addr()).await.unwrap();
+        s.write_all(b"GET /non-proxy-client HTTP/1.1\r\nHost: legacy.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+        assert!(String::from_utf8_lossy(&resp).contains("plain_ok:GET /non-proxy-client"));
+    }
+    redir_listener.shutdown();
+
+    // --- TEST F: IO Deadline timeout recorded cleanly ---
+    let timeout_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: stall_port,
+            use_tls: false,
+            raw_request: b"GET /stall HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_vec(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+        },
+    )
+    .await;
+    assert_eq!(timeout_out.exchange.attempt_state, "failed");
+    assert_eq!(timeout_out.exchange.failure_stage, "timeout");
+
+    tls_srv.abort();
+    http_srv.abort();
+    http_proxy_srv.abort();
+    https_proxy_srv.abort();
+    socks_srv.abort();
+    stall_srv.abort();
     proxy.shutdown();
 }

@@ -1,14 +1,15 @@
-use crate::ca::{build_upstream_tls_config, CertificateAuthority};
+use crate::ca::CertificateAuthority;
 use crate::events::NodeEvent;
 use crate::intercept::{InterceptController, InterceptDecision, InterceptKind};
 use crate::scanner::run_passive_checks;
+use crate::transport::{
+    connect_target, connect_target_tcp, load_project_routing_config, TargetEndpoint,
+};
 use crate::wire::{
-    read_raw_http_request_detailed, read_raw_http_response, read_raw_http_response_detailed,
-    WireReadLimits,
+    read_raw_http_request_detailed, read_raw_http_response_detailed, WireReadLimits,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::http::{
@@ -16,6 +17,7 @@ use spidertron_core::http::{
     rewrite_proxy_request_for_origin_with_trace, split_host_port,
 };
 use spidertron_core::rewrite::{apply_rewrite_rules_with_trace, RewriteDirection};
+use spidertron_core::routing::ListenerSpec;
 use spidertron_core::scope::is_in_scope;
 use spidertron_core::ws::{WsDirection, WsError, WsFrame};
 use spidertron_store::{NewExchange, ProjectStore, WsFrameRecord};
@@ -27,7 +29,7 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,29 +143,52 @@ impl ProxyContext {
 
 pub struct ProxyServer {
     local_addr: SocketAddr,
+    spec: ListenerSpec,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl ProxyServer {
     pub async fn start(listen_addr: &str, ctx: Arc<ProxyContext>) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(listen_addr).await?;
+        let spec = ListenerSpec {
+            id: "primary".to_string(),
+            name: "Primary Proxy".to_string(),
+            listen_addr: listen_addr.to_string(),
+            invisible_mode: false,
+            redirect_host: None,
+            redirect_port: None,
+            redirect_tls: None,
+        };
+        Self::start_with_spec(spec, ctx).await
+    }
+
+    pub async fn start_with_spec(
+        mut spec: ListenerSpec,
+        ctx: Arc<ProxyContext>,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(&spec.listen_addr).await?;
         let local_addr = listener.local_addr()?;
+        spec.listen_addr = local_addr.to_string();
+        let spec_arc = Arc::new(spec.clone());
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
-        info!("Spidertron MITM proxy listening on {local_addr}");
+        info!(
+            "Spidertron MITM proxy listener '{}' ({}) listening on {local_addr}",
+            spec.name, spec.id
+        );
 
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => {
-                        info!("Spidertron MITM proxy shutting down");
+                        info!("Spidertron MITM proxy listener '{}' shutting down", spec_arc.id);
                         break;
                     }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer)) => {
                                 let ctx_c = Arc::clone(&ctx);
+                                let spec_c = Arc::clone(&spec_arc);
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_client_connection(stream, ctx_c).await {
+                                    if let Err(err) = handle_client_connection(stream, ctx_c, spec_c).await {
                                         debug!("proxy client {peer} closed: {err}");
                                     }
                                 });
@@ -179,12 +204,17 @@ impl ProxyServer {
 
         Ok(Self {
             local_addr,
+            spec,
             shutdown_tx: Some(shutdown_tx),
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn spec(&self) -> &ListenerSpec {
+        &self.spec
     }
 
     pub fn shutdown(mut self) {
@@ -253,7 +283,43 @@ struct ExchangeCaptureMeta<'a> {
     truncated: bool,
 }
 
-async fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) -> Result<(), String> {
+async fn handle_client_connection(
+    mut client: TcpStream,
+    ctx: Arc<ProxyContext>,
+    spec: Arc<ListenerSpec>,
+) -> Result<(), String> {
+    // Invisible TLS redirect mode for non-proxy-aware HTTPS clients connecting directly to listener.
+    if spec.invisible_mode && spec.redirect_tls == Some(true) {
+        let target_host = spec
+            .redirect_host
+            .clone()
+            .ok_or_else(|| "invisible TLS listener requires redirect_host".to_string())?;
+        let target_port = spec.redirect_port.unwrap_or(443);
+        let conn_attr = ActorAttribution::new(
+            ctx.current_default_actor(),
+            ActorKind::Browser,
+            ctx.current_task_id(),
+        );
+        let server_cfg = ctx
+            .ca
+            .server_config_for_host(&target_host)
+            .map_err(|e| format!("invisible TLS leaf cert failed: {e}"))?;
+        let tls_client = TlsAcceptor::from(server_cfg)
+            .accept(client)
+            .await
+            .map_err(|e| format!("invisible TLS accept failed: {e}"))?;
+        return serve_http_session(
+            tls_client,
+            "https",
+            &target_host,
+            target_port,
+            true,
+            conn_attr,
+            ctx,
+        )
+        .await;
+    }
+
     let mut client_buf = Vec::new();
     let limits = ctx.current_wire_limits();
     let first_read = match read_raw_http_request_detailed(&mut client, &mut client_buf, limits).await
@@ -390,6 +456,119 @@ async fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>)
     if parsed.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&parsed.target, 443);
         let connect_start = Instant::now();
+        let pid = ctx.current_project_id();
+        let routing_cfg = load_project_routing_config(ctx.store.as_ref(), &pid);
+
+        // Selective TLS Pass-Through: opaque TCP tunnel with NO MITM decryption; explicitly logged
+        // as `attempt_state = "passthrough"` so operators never mistake it for inspected HTTP.
+        if routing_cfg.should_passthrough_tls(&host, port) {
+            let endpoint = TargetEndpoint::new(&host, port, false);
+            let scope_rules = ctx.store.list_scope_rules(&pid).unwrap_or_default();
+            let in_scope = is_in_scope(&scope_rules, "https", &host, port, "/", true);
+            match connect_target_tcp(
+                &endpoint,
+                &routing_cfg,
+                ctx.current_upstream_proxy().as_deref(),
+            )
+            .await
+            {
+                Ok(mut upstream) => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    client.flush().await.map_err(|e| e.to_string())?;
+                    let copy_res =
+                        tokio::io::copy_bidirectional(&mut client, &mut upstream.stream).await;
+                    let (c2s, s2c, err_txt) = match copy_res {
+                        Ok((a, b)) => (a, b, String::new()),
+                        Err(e) => (0, 0, format!("passthrough tunnel closed: {e}")),
+                    };
+                    let mut tr = vec!["tls.passthrough_opaque".to_string()];
+                    tr.extend(upstream.transforms);
+                    let ex = NewExchange {
+                        id: new_id(),
+                        project_id: pid.clone(),
+                        scheme: "https".to_string(),
+                        host: host.clone(),
+                        port,
+                        method: "CONNECT".to_string(),
+                        path: "/".to_string(),
+                        query: String::new(),
+                        http_version: parsed.version.clone(),
+                        status_code: None,
+                        content_type: "application/octet-stream".to_string(),
+                        duration_ms: connect_start.elapsed().as_millis() as i64,
+                        req_raw: Vec::new(),
+                        resp_raw: Vec::new(),
+                        req_original_raw: Vec::new(),
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        req_headers: Vec::new(),
+                        resp_headers: Vec::new(),
+                        source: TrafficSource::Proxy,
+                        attribution: conn_attr.clone(),
+                        parent_exchange_id: None,
+                        in_scope,
+                        intercepted: false,
+                        modified: false,
+                        is_websocket: false,
+                        tags: vec!["tls-passthrough".to_string(), "opaque".to_string()],
+                        notes: format!(
+                            "Opaque TLS pass-through (not decrypted; client->origin {c2s} B, origin->client {s2c} B)"
+                        ),
+                        error_text: err_txt,
+                        attempt_state: "passthrough".to_string(),
+                        failure_stage: String::new(),
+                        transforms: tr,
+                        truncated: false,
+                        created_at_ms: now_ms(),
+                    };
+                    if let Ok(saved) = ctx.store.insert_exchange(&ex) {
+                        let _ = ctx.events.send(NodeEvent::ExchangeRecorded(saved));
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    let msg = err.message.clone();
+                    let err_resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    )
+                    .into_bytes();
+                    let _ = client.write_all(&err_resp).await;
+                    let _ = client.flush().await;
+                    record_exchange_and_scan(
+                        &ctx,
+                        ExchangeCaptureMeta {
+                            exchange_id: new_id(),
+                            project_id: &pid,
+                            scheme: "https",
+                            host: &host,
+                            port,
+                            req_bytes: &first_req,
+                            resp_bytes: &err_resp,
+                            req_original_raw: Vec::new(),
+                            resp_original_raw: Vec::new(),
+                            interim_responses_raw: Vec::new(),
+                            duration_ms: connect_start.elapsed().as_millis() as i64,
+                            attribution: &conn_attr,
+                            in_scope,
+                            intercepted: false,
+                            modified: false,
+                            is_websocket: false,
+                            error_text: msg.clone(),
+                            attempt_state: "failed".into(),
+                            failure_stage: err.stage.into(),
+                            transforms: vec!["tls.passthrough_opaque".to_string()],
+                            truncated: false,
+                        },
+                    );
+                    return Err(msg);
+                }
+            }
+        }
+
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -473,13 +652,14 @@ async fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>)
 
         serve_http_session(tls_client, "https", &host, port, true, conn_attr, ctx).await
     } else {
-        // Explicit plain HTTP proxy request(s)
+        // Explicit plain HTTP proxy (or invisible/redirect listener) request(s)
         let upgraded = process_single_plain_exchange(
             &mut client,
             &mut client_buf,
             first_req,
             conn_attr.clone(),
             Arc::clone(&ctx),
+            &spec,
         )
         .await?;
         if upgraded {
@@ -543,7 +723,16 @@ async fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>)
                 Err(_) => break,
             };
             let attr = extract_proxy_attribution(&parsed_next.headers, &ctx);
-            match process_single_plain_exchange(&mut client, &mut client_buf, next, attr, Arc::clone(&ctx)).await {
+            match process_single_plain_exchange(
+                &mut client,
+                &mut client_buf,
+                next,
+                attr,
+                Arc::clone(&ctx),
+                &spec,
+            )
+            .await
+            {
                 Ok(true) | Err(_) => break,
                 Ok(false) => {}
             }
@@ -558,18 +747,29 @@ async fn process_single_plain_exchange(
     raw_req: Vec<u8>,
     attribution: ActorAttribution,
     ctx: Arc<ProxyContext>,
+    spec: &ListenerSpec,
 ) -> Result<bool, String> {
     let parsed = parse_raw_request(&raw_req).map_err(|e| e.to_string())?;
-    let (host, port) = extract_plain_target(&parsed);
-    let (origin_req, hop_transforms) = rewrite_proxy_request_for_origin_with_trace(&raw_req);
+    let (mut host, mut port) = extract_plain_target(&parsed);
+    let mut use_tls = false;
+    let (origin_req, mut hop_transforms) = rewrite_proxy_request_for_origin_with_trace(&raw_req);
+    if let Some(ref rh) = spec.redirect_host {
+        if !rh.trim().is_empty() {
+            host = rh.trim().to_string();
+            port = spec.redirect_port.unwrap_or(if spec.redirect_tls == Some(true) { 443 } else { 80 });
+            use_tls = spec.redirect_tls.unwrap_or(false);
+            hop_transforms.push(format!("listener.redirect:{host}:{port}"));
+        }
+    }
+    let scheme = if use_tls { "https" } else { "http" };
 
     execute_mitm_exchange_on_stream(
         client,
         client_buf,
-        "http",
+        scheme,
         &host,
         port,
-        false,
+        use_tls,
         raw_req,
         origin_req,
         hop_transforms,
@@ -845,14 +1045,23 @@ where
         .map(|p| is_websocket_upgrade(&p.headers))
         .unwrap_or(false);
 
-    // 3. Connect upstream & forward exact wire bytes
+    // 3. Connect upstream via shared PAR-02 routing/DNS/TLS/mTLS transport & forward exact wire bytes
     let start = Instant::now();
-    let upstream_tcp = match connect_upstream(host, port, ctx.current_upstream_proxy().as_deref()).await {
-        Ok(s) => s,
+    let routing_cfg = load_project_routing_config(ctx.store.as_ref(), &project_id);
+    let endpoint = TargetEndpoint::new(host, port, use_tls);
+    let mut connected = match connect_target(
+        &endpoint,
+        &routing_cfg,
+        ctx.current_upstream_proxy().as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
         Err(err) => {
+            let msg = err.message.clone();
             let err_resp = format!(
-                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
-                err.len()
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                msg.len()
             )
             .into_bytes();
             let _ = client.write_all(&err_resp).await;
@@ -876,150 +1085,41 @@ where
                     intercepted,
                     modified,
                     is_websocket: false,
-                    error_text: err.clone(),
+                    error_text: msg.clone(),
                     attempt_state: "failed".into(),
-                    failure_stage: "upstream_connect".into(),
+                    failure_stage: err.stage.into(),
                     transforms,
                     truncated: false,
                 },
             );
-            return Err(err);
+            return Err(msg);
         }
     };
+    transforms.extend(connected.transforms);
 
-    if use_tls {
-        let tls_cfg = build_upstream_tls_config();
-        let connector = TlsConnector::from(tls_cfg);
-        let server_name = match ServerName::try_from(host.to_string()) {
-            Ok(sn) => sn,
-            Err(_) => {
-                let err = format!("invalid TLS server name: {host}");
-                let err_resp = format!(
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
-                    err.len()
-                )
-                .into_bytes();
-                let _ = client.write_all(&err_resp).await;
-                let _ = client.flush().await;
-                record_exchange_and_scan(
-                    &ctx,
-                    ExchangeCaptureMeta {
-                        exchange_id,
-                        project_id: &project_id,
-                        scheme,
-                        host,
-                        port,
-                        req_bytes: &req_bytes,
-                        resp_bytes: &err_resp,
-                        req_original_raw,
-                        resp_original_raw: Vec::new(),
-                        interim_responses_raw: Vec::new(),
-                        duration_ms: start.elapsed().as_millis() as i64,
-                        attribution: &attribution,
-                        in_scope,
-                        intercepted,
-                        modified,
-                        is_websocket: false,
-                        error_text: err.clone(),
-                        attempt_state: "failed".into(),
-                        failure_stage: "upstream_tls".into(),
-                        transforms,
-                        truncated: false,
-                    },
-                );
-                return Err(err);
-            }
-        };
-        let mut upstream = match connector.connect(server_name, upstream_tcp).await {
-            Ok(s) => s,
-            Err(e) => {
-                let err = format!("upstream TLS connect failed: {e}");
-                let err_resp = format!(
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
-                    err.len()
-                )
-                .into_bytes();
-                let _ = client.write_all(&err_resp).await;
-                let _ = client.flush().await;
-                record_exchange_and_scan(
-                    &ctx,
-                    ExchangeCaptureMeta {
-                        exchange_id,
-                        project_id: &project_id,
-                        scheme,
-                        host,
-                        port,
-                        req_bytes: &req_bytes,
-                        resp_bytes: &err_resp,
-                        req_original_raw,
-                        resp_original_raw: Vec::new(),
-                        interim_responses_raw: Vec::new(),
-                        duration_ms: start.elapsed().as_millis() as i64,
-                        attribution: &attribution,
-                        in_scope,
-                        intercepted,
-                        modified,
-                        is_websocket: false,
-                        error_text: err.clone(),
-                        attempt_state: "failed".into(),
-                        failure_stage: "upstream_tls".into(),
-                        transforms,
-                        truncated: false,
-                    },
-                );
-                return Err(err);
-            }
-        };
-
-        finish_upstream_roundtrip(
-            client,
-            client_leftover,
-            &mut upstream,
-            exchange_id,
-            scheme,
-            host,
-            port,
-            &project_id,
-            &req_bytes,
-            req_original_raw,
-            transforms,
-            &method,
-            wants_ws,
-            &rewrite_rules,
-            in_scope,
-            intercepted,
-            modified,
-            start,
-            &attribution,
-            &ctx,
-        )
-        .await
-    } else {
-        let mut upstream = upstream_tcp;
-        finish_upstream_roundtrip(
-            client,
-            client_leftover,
-            &mut upstream,
-            exchange_id,
-            scheme,
-            host,
-            port,
-            &project_id,
-            &req_bytes,
-            req_original_raw,
-            transforms,
-            &method,
-            wants_ws,
-            &rewrite_rules,
-            in_scope,
-            intercepted,
-            modified,
-            start,
-            &attribution,
-            &ctx,
-        )
-        .await
-    }
+    finish_upstream_roundtrip(
+        client,
+        client_leftover,
+        &mut connected.stream,
+        exchange_id,
+        scheme,
+        host,
+        port,
+        &project_id,
+        &req_bytes,
+        req_original_raw,
+        transforms,
+        &method,
+        wants_ws,
+        &rewrite_rules,
+        in_scope,
+        intercepted,
+        modified,
+        start,
+        &attribution,
+        &ctx,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1683,42 +1783,4 @@ async fn process_ws_buffer<W: AsyncWrite + Unpin>(
             Err(WsError::Invalid(e)) => return Err(e),
         }
     }
-}
-
-async fn connect_upstream(
-    host: &str,
-    port: u16,
-    upstream_proxy: Option<&str>,
-) -> Result<TcpStream, String> {
-    if let Some(proxy_addr) = upstream_proxy.filter(|s| !s.trim().is_empty()) {
-        let cleaned = proxy_addr
-            .trim()
-            .strip_prefix("http://")
-            .or_else(|| proxy_addr.trim().strip_prefix("https://"))
-            .unwrap_or(proxy_addr.trim());
-        let mut s = TcpStream::connect(cleaned)
-            .await
-            .map_err(|e| format!("upstream proxy connect failed ({cleaned}): {e}"))?;
-        let connect_req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
-        s.write_all(connect_req.as_bytes())
-            .await
-            .map_err(|e| format!("upstream proxy CONNECT write: {e}"))?;
-        let mut buf = Vec::new();
-        let resp = read_raw_http_response(&mut s, &mut buf, "CONNECT")
-            .await
-            .map_err(|e| format!("upstream proxy CONNECT read: {e}"))?;
-        let parsed = parse_raw_response(&resp).map_err(|e| e.to_string())?;
-        if parsed.status_code != 200 {
-            return Err(format!(
-                "upstream proxy rejected CONNECT with status {}",
-                parsed.status_code
-            ));
-        }
-        return Ok(s);
-    }
-
-    let addr = format!("{host}:{port}");
-    TcpStream::connect(&addr)
-        .await
-        .map_err(|e| format!("upstream connect failed ({addr}): {e}"))
 }

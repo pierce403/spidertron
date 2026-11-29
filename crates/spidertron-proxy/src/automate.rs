@@ -192,6 +192,8 @@ impl AutomateRunner {
                             attribution: attr_c,
                             parent_exchange_id: None,
                             run_passive: false,
+                            connect_ip: None,
+                            sni_override: None,
                         },
                     )
                     .await;

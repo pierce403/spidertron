@@ -806,3 +806,106 @@ async fn par05_inspector_span_edit_smart_decode_and_comparer_api() {
 
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par02_routing_listeners_and_ca_api() {
+    let token = "par02-api-token";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par02-api".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+
+    // 1. Unsupported SOCKS4 route rejected with 400
+    let (bad_code, bad_body) = http_call(
+        node.api_addr,
+        "PUT",
+        &format!("/api/projects/{pid}/routing"),
+        Some(token),
+        None,
+        None,
+        Some(
+            r#"{"routes":[{"id":"r1","name":"s4","enabled":true,"priority":1,"host_pattern":"*","kind":"socks4","proxy_host":"127.0.0.1","proxy_port":1080}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(bad_code, 400, "bad_body={bad_body}");
+    assert!(bad_body.contains("SOCKS4"));
+
+    // 2. Valid authenticated route stores secret and returns redacted view on GET
+    let (ok_code, ok_body) = http_call(
+        node.api_addr,
+        "PUT",
+        &format!("/api/projects/{pid}/routing"),
+        Some(token),
+        None,
+        None,
+        Some(
+            r#"{"routes":[{"id":"r1","name":"socks","enabled":true,"priority":1,"host_pattern":"*.corp","kind":"socks5","proxy_host":"127.0.0.1","proxy_port":1080,"proxy_auth_mode":"basic","proxy_username":"op","proxy_password":"topsecret"}],"dns_overrides":[{"host_pattern":"api.corp","connect_ip":"127.0.0.1","enabled":true}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(ok_code, 200, "ok_body={ok_body}");
+    assert!(ok_body.contains("<REDACTED>"));
+    assert!(!ok_body.contains("topsecret"));
+
+    // 3. Multi-listener add, list, and stop
+    let (add_l_code, add_l_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/listeners",
+        Some(token),
+        None,
+        None,
+        Some(r#"{"name":"Extra Redirect","listen_addr":"127.0.0.1:0","invisible_mode":true,"redirect_host":"127.0.0.1","redirect_port":8080,"redirect_tls":false}"#),
+    )
+    .await;
+    assert_eq!(add_l_code, 200, "add_l_body={add_l_body}");
+    let added: serde_json::Value = serde_json::from_str(&add_l_body).unwrap();
+    let lid = added["id"].as_str().unwrap().to_string();
+
+    let (ls_code, ls_body) = http_call(
+        node.api_addr,
+        "GET",
+        "/api/listeners",
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ls_code, 200);
+    let ls: Vec<serde_json::Value> = serde_json::from_str(&ls_body).unwrap();
+    assert_eq!(ls.len(), 2);
+
+    let (del_code, _) = http_call(
+        node.api_addr,
+        "DELETE",
+        &format!("/api/listeners/{lid}"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_code, 200);
+
+    // 4. CA info + live CA rotation changes SHA-256 fingerprint
+    let (ci1_code, ci1_body) = http_call(node.api_addr, "GET", "/api/ca/info", Some(token), None, None, None).await;
+    assert_eq!(ci1_code, 200);
+    let ci1: serde_json::Value = serde_json::from_str(&ci1_body).unwrap();
+    let (rot_code, rot_body) = http_call(node.api_addr, "POST", "/api/ca/rotate", Some(token), None, None, Some("{}")).await;
+    assert_eq!(rot_code, 200);
+    let ci2: serde_json::Value = serde_json::from_str(&rot_body).unwrap();
+    assert_ne!(ci1["sha256_fingerprint"], ci2["sha256_fingerprint"]);
+
+    node.shutdown();
+}
