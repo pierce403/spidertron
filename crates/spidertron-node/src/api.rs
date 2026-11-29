@@ -22,7 +22,7 @@ use spidertron_core::inspector::{
     apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
 };
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
-use spidertron_core::routing::{ListenerSpec, RoutingConfig};
+use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
 use spidertron_core::sitemap::{
     build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
@@ -1439,6 +1439,10 @@ struct SendReplayOverride {
     auto_content_length: Option<bool>,
     connect_ip: Option<String>,
     sni_override: Option<String>,
+    #[serde(default)]
+    protocol: ProtocolOverride,
+    #[serde(default)]
+    raw_h2_headers: Option<Vec<(String, String)>>,
 }
 
 async fn send_replay_session(
@@ -1490,6 +1494,8 @@ async fn send_replay_session(
             run_passive: true,
             connect_ip: body.connect_ip,
             sni_override: body.sni_override,
+            protocol: body.protocol,
+            raw_h2_headers: body.raw_h2_headers,
         },
     )
     .await;
@@ -1567,6 +1573,10 @@ struct OneShotReplayReq {
     connect_ip: Option<String>,
     #[serde(default)]
     sni_override: Option<String>,
+    #[serde(default)]
+    protocol: ProtocolOverride,
+    #[serde(default)]
+    raw_h2_headers: Option<Vec<(String, String)>>,
 }
 
 async fn replay_oneshot(
@@ -1599,6 +1609,8 @@ async fn replay_oneshot(
             run_passive: true,
             connect_ip: body.connect_ip,
             sni_override: body.sni_override,
+            protocol: body.protocol,
+            raw_h2_headers: body.raw_h2_headers,
         },
     )
     .await;

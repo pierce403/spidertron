@@ -515,6 +515,11 @@ export interface RoutingConfig {
     verify_upstream_certs: boolean;
     custom_ca_pems: string[];
   };
+  http_protocol?: {
+    enable_h2_client: boolean;
+    enable_h2_upstream: boolean;
+    allow_downgrade: boolean;
+  };
   ip_preference: "auto" | "ipv4_only" | "ipv6_only";
   connect_timeout_ms: number;
   io_timeout_ms: number;

@@ -1,6 +1,7 @@
 pub mod automate;
 pub mod ca;
 pub mod events;
+pub mod h2_transport;
 pub mod intercept;
 pub mod proxy;
 pub mod quickscan;

@@ -26,7 +26,9 @@ clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 flate2 = "1.1"
 futures-util = "0.3"
+h2 = "0.4"
 hex = "0.4"
+http = "1"
 libc = "0.2"
 md-5 = "0.10"
 postgres = "0.19"

@@ -1,5 +1,8 @@
 use crate::ca::CertificateAuthority;
 use crate::events::NodeEvent;
+use crate::h2_transport::{
+    http1_raw_to_h2_spec, send_h2_over_stream, serve_h2_client_session, StreamRelayMsg,
+};
 use crate::intercept::{InterceptController, InterceptDecision, InterceptKind};
 use crate::scanner::run_passive_checks;
 use crate::transport::{
@@ -13,7 +16,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::http::{
-    header_value, is_websocket_upgrade, parse_raw_request, parse_raw_response,
+    find_header_end, header_value, is_websocket_upgrade, parse_raw_request, parse_raw_response,
     rewrite_proxy_request_for_origin_with_trace, split_host_port,
 };
 use spidertron_core::rewrite::{apply_rewrite_rules_with_trace, RewriteDirection};
@@ -576,7 +579,13 @@ async fn handle_client_connection(
         client.flush().await.map_err(|e| e.to_string())?;
 
         // Perform TLS MITM handshake with dynamically signed leaf cert for `host`
-        let server_cfg = match ctx.ca.server_config_for_host(&host) {
+        // Advertising h2 alongside http/1.1 when enabled in project HTTP protocol policy.
+        let client_alpn: &[&[u8]] = if routing_cfg.http_protocol.enable_h2_client {
+            &[b"h2", b"http/1.1"]
+        } else {
+            &[b"http/1.1"]
+        };
+        let server_cfg = match ctx.ca.server_config_for_host_with_alpn(&host, client_alpn) {
             Ok(cfg) => cfg,
             Err(e) => {
                 let pid = ctx.current_project_id();
@@ -650,7 +659,12 @@ async fn handle_client_connection(
             }
         };
 
-        serve_http_session(tls_client, "https", &host, port, true, conn_attr, ctx).await
+        let negotiated_h2 = tls_client.get_ref().1.alpn_protocol() == Some(b"h2");
+        if negotiated_h2 {
+            serve_h2_client_session(tls_client, &host, port, conn_attr, ctx).await
+        } else {
+            serve_http_session(tls_client, "https", &host, port, true, conn_attr, ctx).await
+        }
     } else {
         // Explicit plain HTTP proxy (or invisible/redirect listener) request(s)
         let upgraded = process_single_plain_exchange(
@@ -1048,7 +1062,10 @@ where
     // 3. Connect upstream via shared PAR-02 routing/DNS/TLS/mTLS transport & forward exact wire bytes
     let start = Instant::now();
     let routing_cfg = load_project_routing_config(ctx.store.as_ref(), &project_id);
-    let endpoint = TargetEndpoint::new(host, port, use_tls);
+    let mut endpoint = TargetEndpoint::new(host, port, use_tls);
+    if use_tls && !wants_ws && routing_cfg.http_protocol.enable_h2_upstream {
+        endpoint.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
     let mut connected = match connect_target(
         &endpoint,
         &routing_cfg,
@@ -1096,6 +1113,187 @@ where
         }
     };
     transforms.extend(connected.transforms);
+
+    // Cross-leg HTTP/1.1 client -> HTTP/2 upstream upgrade when origin negotiates ALPN `h2`
+    if connected.negotiated_alpn.as_deref() == Some("h2") && !wants_ws {
+        let authority = if (use_tls && port == 443) || (!use_tls && port == 80) {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        let (h2_spec, h2_tr) = match http1_raw_to_h2_spec(&req_bytes, scheme, &authority) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let err_resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{e}",
+                    e.len()
+                )
+                .into_bytes();
+                let _ = client.write_all(&err_resp).await;
+                let _ = client.flush().await;
+                record_exchange_and_scan(
+                    &ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id,
+                        project_id: &project_id,
+                        scheme,
+                        host,
+                        port,
+                        req_bytes: &req_bytes,
+                        resp_bytes: &err_resp,
+                        req_original_raw,
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: start.elapsed().as_millis() as i64,
+                        attribution: &attribution,
+                        in_scope,
+                        intercepted,
+                        modified,
+                        is_websocket: false,
+                        error_text: e.clone(),
+                        attempt_state: "failed".into(),
+                        failure_stage: "h2_framing".into(),
+                        transforms,
+                        truncated: false,
+                    },
+                );
+                return Err(e);
+            }
+        };
+        transforms.push("h2.client_leg:http/1.1".to_string());
+        transforms.push("h2.upstream_leg:h2".to_string());
+        transforms.push("h2.upgrade:http/1.1->h2".to_string());
+        transforms.extend(h2_tr);
+
+        let limits = ctx.current_wire_limits();
+        let io_timeout = std::time::Duration::from_millis(routing_cfg.io_timeout_ms.max(100));
+        let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<StreamRelayMsg>();
+
+        let h2_fut = send_h2_over_stream(
+            connected.stream,
+            &h2_spec,
+            limits,
+            io_timeout,
+            Some(&ctx.events),
+            &exchange_id,
+            &project_id,
+            Some(relay_tx),
+        );
+        let client_relay_fut = async {
+            let mut sent_headers = false;
+            let mut client_write_err: Option<String> = None;
+            while let Some(msg) = relay_rx.recv().await {
+                match msg {
+                    StreamRelayMsg::Headers {
+                        status,
+                        headers,
+                        end_stream,
+                    } => {
+                        let reason = status.canonical_reason().unwrap_or("");
+                        let mut head = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason);
+                        for (k, v) in &headers {
+                            if !k.as_str().eq_ignore_ascii_case("transfer-encoding")
+                                && !k.as_str().eq_ignore_ascii_case("content-length")
+                                && !k.as_str().eq_ignore_ascii_case("connection")
+                            {
+                                head.push_str(&format!(
+                                    "{}: {}\r\n",
+                                    k.as_str(),
+                                    String::from_utf8_lossy(v.as_bytes())
+                                ));
+                            }
+                        }
+                        if end_stream {
+                            head.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else {
+                            head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                        }
+                        if let Err(e) = client.write_all(head.as_bytes()).await {
+                            client_write_err = Some(e.to_string());
+                            break;
+                        }
+                        let _ = client.flush().await;
+                        sent_headers = true;
+                    }
+                    StreamRelayMsg::Data(chunk) => {
+                        if sent_headers && !chunk.is_empty() {
+                            let prefix = format!("{:x}\r\n", chunk.len());
+                            if let Err(e) = client.write_all(prefix.as_bytes()).await {
+                                client_write_err = Some(e.to_string());
+                                break;
+                            }
+                            if let Err(e) = client.write_all(&chunk).await {
+                                client_write_err = Some(e.to_string());
+                                break;
+                            }
+                            if let Err(e) = client.write_all(b"\r\n").await {
+                                client_write_err = Some(e.to_string());
+                                break;
+                            }
+                            let _ = client.flush().await;
+                        }
+                    }
+                    StreamRelayMsg::Trailers(_) => {}
+                    StreamRelayMsg::End => {
+                        if sent_headers {
+                            let _ = client.write_all(b"0\r\n\r\n").await;
+                            let _ = client.flush().await;
+                        }
+                        break;
+                    }
+                    StreamRelayMsg::Reset(_) => break,
+                }
+            }
+            client_write_err
+        };
+
+        let (h2_res, client_err) = tokio::join!(h2_fut, client_relay_fut);
+        for t in h2_res.transforms {
+            if !transforms.contains(&t) {
+                transforms.push(t);
+            }
+        }
+        let (attempt_state, failure_stage, error_text) = if let Some(ce) = client_err {
+            (
+                "incomplete".to_string(),
+                "client_write".to_string(),
+                format!("client write failed during H2 relay: {ce}"),
+            )
+        } else {
+            (
+                h2_res.attempt_state,
+                h2_res.failure_stage,
+                h2_res.error_text,
+            )
+        };
+        record_exchange_and_scan(
+            &ctx,
+            ExchangeCaptureMeta {
+                exchange_id,
+                project_id: &project_id,
+                scheme,
+                host,
+                port,
+                req_bytes: &req_bytes,
+                resp_bytes: &h2_res.reconstructed_raw,
+                req_original_raw,
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: Vec::new(),
+                duration_ms: start.elapsed().as_millis() as i64,
+                attribution: &attribution,
+                in_scope,
+                intercepted,
+                modified,
+                is_websocket: false,
+                error_text,
+                attempt_state,
+                failure_stage,
+                transforms,
+                truncated: h2_res.truncated,
+            },
+        );
+        return Ok(true);
+    }
 
     finish_upstream_roundtrip(
         client,
@@ -1226,6 +1424,193 @@ where
 
     let mut upstream_leftover = Vec::new();
     let limits = ctx.current_wire_limits();
+
+    // Live SSE / streaming HTTP/1.1 pass-through: when response intercept and response rewrites
+    // are inactive, inspect response headers first so `text/event-stream` flushes live to client
+    // and UI BEFORE upstream EOF while enforcing bounded storage retention!
+    let has_resp_rewrites = rewrite_rules
+        .iter()
+        .any(|r| r.enabled && r.direction == RewriteDirection::Response);
+    let can_live_stream = !wants_ws
+        && !has_resp_rewrites
+        && !ctx
+            .intercept
+            .should_intercept(InterceptKind::HttpResponse, in_scope);
+
+    if can_live_stream {
+        let mut hdr_chunk = [0u8; 4096];
+        let mut header_end_pos = None;
+        while upstream_leftover.len() < limits.max_header_bytes {
+            if let Some((_, body_off, _)) = find_header_end(&upstream_leftover) {
+                header_end_pos = Some(body_off);
+                break;
+            }
+            match upstream.read(&mut hdr_chunk).await {
+                Ok(0) => break,
+                Ok(n) => upstream_leftover.extend_from_slice(&hdr_chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        if let Some(body_off) = header_end_pos {
+            let is_sse = parse_raw_response(&upstream_leftover[..body_off])
+                .ok()
+                .map(|r| {
+                    header_value(&r.headers, "content-type")
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains("text/event-stream")
+                })
+                .unwrap_or(false);
+            if is_sse {
+                transforms.push("stream.sse_live_passthrough".to_string());
+                let mut captured = upstream_leftover[..body_off].to_vec();
+                let mut client_write_err: Option<String> = None;
+                if let Err(e) = client.write_all(&upstream_leftover).await {
+                    client_write_err = Some(e.to_string());
+                } else {
+                    let _ = client.flush().await;
+                }
+                let initial_body = &upstream_leftover[body_off..];
+                let mut body_captured_len = 0usize;
+                let mut total_body_seen = initial_body.len();
+                let mut truncated = false;
+                let mut seq = 0u64;
+
+                if !initial_body.is_empty() {
+                    let take = limits.max_body_bytes.min(initial_body.len());
+                    captured.extend_from_slice(&initial_body[..take]);
+                    body_captured_len += take;
+                    if take < initial_body.len() {
+                        truncated = true;
+                    }
+                    seq += 1;
+                    let _ = ctx.events.send(NodeEvent::StreamChunk {
+                        exchange_id: exchange_id.clone(),
+                        project_id: project_id.to_string(),
+                        seq,
+                        bytes_received: total_body_seen,
+                        chunk_preview: String::from_utf8_lossy(
+                            &initial_body[..initial_body.len().min(256)],
+                        )
+                        .to_string(),
+                        done: false,
+                        truncated,
+                    });
+                }
+
+                let mut read_buf = [0u8; 4096];
+                let mut stream_err: Option<String> = None;
+                if client_write_err.is_none() {
+                    loop {
+                        match upstream.read(&mut read_buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let slice = &read_buf[..n];
+                                total_body_seen += n;
+                                if let Err(e) = client.write_all(slice).await {
+                                    client_write_err = Some(e.to_string());
+                                    break;
+                                }
+                                let _ = client.flush().await;
+                                if body_captured_len < limits.max_body_bytes {
+                                    let take = (limits.max_body_bytes - body_captured_len).min(n);
+                                    captured.extend_from_slice(&slice[..take]);
+                                    body_captured_len += take;
+                                    if take < n {
+                                        truncated = true;
+                                    }
+                                } else {
+                                    truncated = true;
+                                }
+                                seq += 1;
+                                let _ = ctx.events.send(NodeEvent::StreamChunk {
+                                    exchange_id: exchange_id.clone(),
+                                    project_id: project_id.to_string(),
+                                    seq,
+                                    bytes_received: total_body_seen,
+                                    chunk_preview: String::from_utf8_lossy(
+                                        &slice[..slice.len().min(256)],
+                                    )
+                                    .to_string(),
+                                    done: false,
+                                    truncated,
+                                });
+                            }
+                            Err(e) => {
+                                stream_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let _ = ctx.events.send(NodeEvent::StreamChunk {
+                    exchange_id: exchange_id.clone(),
+                    project_id: project_id.to_string(),
+                    seq: seq + 1,
+                    bytes_received: total_body_seen,
+                    chunk_preview: String::new(),
+                    done: true,
+                    truncated,
+                });
+
+                let (attempt_state, failure_stage, error_text) = if let Some(ce) = client_write_err
+                {
+                    (
+                        "incomplete".to_string(),
+                        "client_write".to_string(),
+                        format!("client disconnected during SSE stream: {ce}"),
+                    )
+                } else if let Some(se) = stream_err {
+                    (
+                        "incomplete".to_string(),
+                        "upstream_read".to_string(),
+                        format!("upstream error during SSE stream: {se}"),
+                    )
+                } else if truncated {
+                    (
+                        "truncated".to_string(),
+                        "limit".to_string(),
+                        format!(
+                            "SSE stream exceeded retention limit ({} bytes); partial transcript saved",
+                            limits.max_body_bytes
+                        ),
+                    )
+                } else {
+                    ("completed".to_string(), String::new(), String::new())
+                };
+
+                record_exchange_and_scan(
+                    ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id,
+                        project_id,
+                        scheme,
+                        host,
+                        port,
+                        req_bytes,
+                        resp_bytes: &captured,
+                        req_original_raw,
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: start.elapsed().as_millis() as i64,
+                        attribution,
+                        in_scope,
+                        intercepted,
+                        modified,
+                        is_websocket: false,
+                        error_text,
+                        attempt_state,
+                        failure_stage,
+                        transforms,
+                        truncated,
+                    },
+                );
+                return Ok(true);
+            }
+        }
+    }
+
     let wire_resp = match read_raw_http_response_detailed(
         upstream,
         &mut upstream_leftover,

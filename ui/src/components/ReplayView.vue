@@ -36,6 +36,7 @@ const nameDraft = ref("New Replay");
 const hostDraft = ref("127.0.0.1");
 const portDraft = ref(80);
 const tlsDraft = ref(false);
+const protocolDraft = ref<"auto" | "http1" | "http2" | "h2c" | "http2_no_alpn">("auto");
 const connectIpDraft = ref("");
 const sniDraft = ref("");
 const autoClDraft = ref(true);
@@ -166,6 +167,7 @@ async function sendNow() {
       target_port: Number(portDraft.value),
       use_tls: tlsDraft.value,
       auto_content_length: autoClDraft.value,
+      protocol: protocolDraft.value,
     };
     if (connectIpDraft.value.trim()) body.connect_ip = connectIpDraft.value.trim();
     if (sniDraft.value.trim()) body.sni_override = sniDraft.value.trim();
@@ -234,6 +236,13 @@ function onEditorKeydown(e: KeyboardEvent) {
     <input v-model="hostDraft" class="input mono" placeholder="Host" style="width: 155px" />
     <input v-model.number="portDraft" type="number" class="input mono" style="width: 72px" />
     <label class="check-label"><input v-model="tlsDraft" type="checkbox" /> TLS</label>
+    <select v-model="protocolDraft" class="select mono" title="HTTP transport protocol">
+      <option value="auto">Auto (H2/H1)</option>
+      <option value="http1">HTTP/1.1</option>
+      <option value="http2">HTTP/2 (ALPN)</option>
+      <option value="h2c">h2c (Plain H2)</option>
+      <option value="http2_no_alpn">H2 (No ALPN)</option>
+    </select>
     <input v-model="connectIpDraft" class="input mono" placeholder="Connect IP (opt)" style="width: 125px" title="Override TCP connect IP separately from Host/SNI" />
     <input v-model="sniDraft" class="input mono" placeholder="TLS SNI (opt)" style="width: 125px" title="Override TLS SNI separately from Host/Connect IP" />
     <label class="check-label"><input v-model="autoClDraft" type="checkbox" /> Auto CL</label>

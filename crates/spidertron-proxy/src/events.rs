@@ -23,4 +23,13 @@ pub enum NodeEvent {
     QuickScanUpdated(QuickScanJobRecord),
     FindingRecorded(FindingRecord),
     ActionRecorded(ActionRecord),
+    StreamChunk {
+        exchange_id: String,
+        project_id: String,
+        seq: u64,
+        bytes_received: usize,
+        chunk_preview: String,
+        done: bool,
+        truncated: bool,
+    },
 }

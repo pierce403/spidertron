@@ -711,15 +711,11 @@ pub async fn connect_target(
         transforms.push(format!("tls.mtls:{name}"));
     }
 
-    let alpn_refs: Vec<&[u8]> = if endpoint.alpn_protocols.is_empty() {
-        vec![b"http/1.1"]
-    } else {
-        endpoint
-            .alpn_protocols
-            .iter()
-            .map(|v| v.as_slice())
-            .collect()
-    };
+    let alpn_refs: Vec<&[u8]> = endpoint
+        .alpn_protocols
+        .iter()
+        .map(|v| v.as_slice())
+        .collect();
 
     let tls_cfg = build_upstream_tls_config_for_target(&routing.tls_trust, mtls, &alpn_refs)
         .map_err(|e| TransportError {

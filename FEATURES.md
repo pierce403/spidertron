@@ -343,19 +343,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-03"></a>
 ### PAR-03 — HTTP/2 and Streaming Transport
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P0 for HTTP/1 correctness and HTTP/2; advanced frame research follows
 - **Dependencies**: PAR-01, PAR-02
 - **Properties**:
-  - Support independently negotiated client/proxy and proxy/origin HTTP/1.1 or HTTP/2, h2c where explicitly selected, deliberate HTTP/2 attempts without advertised ALPN, and visible upgrade/downgrade policy.
-  - Retain HTTP/2 connection/stream metadata, ordered header fields/pseudoheaders, trailers, resets, and flow-control events; distinguish wire frames from a reconstructed message view.
-  - Provide a research mode for unusual/duplicate pseudoheaders and frame-level experiments without silently converting them through HTTP/1 text. Reject unsupported representations per tool with reasons.
-  - Stream uploads, downloads, SSE, and long-lived responses with bounded storage, cancellation, deadlines, and live views. Scanner/check compatibility with streaming is declared separately.
-  - Track HTTP/3/QUIC as an exploratory transport adapter, not a verified competitor parity requirement or a blocker for HTTP/2.
+  - Supports independently negotiated client/proxy and proxy/origin HTTP/1.1 or HTTP/2 (`crates/spidertron-proxy/src/h2_transport.rs`, `HttpProtocolPolicy` in `RoutingConfig`), explicit `h2c` prior-knowledge and `http2_no_alpn` in Replay/CLI, and visible upgrade/downgrade policy (`h2.downgrade:h2->http/1.1`, `h2.upgrade:http/1.1->h2`, or `failure_stage = "protocol_policy"` when `allow_downgrade = false`).
+  - Retains HTTP/2 stream IDs, ordered pseudoheaders (`:method`, `:scheme`, `:authority`, `:path`, `:status`) and regular headers, response trailers, flow-control release counts, `RST_STREAM` (`h2_reset`), and `GOAWAY` (`h2_goaway`), clearly tagging reconstructed message views (`protocol.h2_reconstructed_view`) separately from HTTP/1 wire bytes.
+  - Provides raw HTTP/2 frame research mode (`raw_h2_headers` -> raw RFC 7541 literal HPACK + RFC 9113 `HEADERS`/`DATA` frames via `send_raw_h2_research_frames`) allowing duplicate/unusual pseudoheaders and frame-level experiments with zero hidden normalization.
+  - Streams HTTP/2 DATA chunks and HTTP/1.1 SSE (`text/event-stream`) live to the client and emits `NodeEvent::StreamChunk` events BEFORE upstream EOF while enforcing `WireReadLimits` bounded storage retention and truthful `truncated`/`incomplete` transcripts; HTTP/3/QUIC remains deferred as exploratory.
 - **Test Criteria**:
-  - [ ] Loopback tests cover both protocol legs, multiplexing, HPACK/header representation, flow control, stream reset, GOAWAY, and explicit downgrade behavior.
-  - [ ] Streaming bytes reach client and UI before EOF; cancellation and retention limits preserve a truthful partial transcript.
-  - [ ] Unsupported or deliberately malformed inputs are retained or explicitly rejected; no hidden normalization passes a fidelity test.
+  - [x] Loopback tests cover both protocol legs (H2↔H2, H2↔H1.1, H1.1↔H2, h2c), multiplexing, HPACK/header representation, flow control, trailers, stream reset (`RST_STREAM`), `GOAWAY`, and explicit downgrade/refusal behavior (`spidertron-proxy::integration::par03_*`).
+  - [x] Streaming bytes (HTTP/2 & HTTP/1.1 SSE) reach client and event bus before EOF via barrier-synchronized loopback fixtures; retention limits and disconnect paths preserve truthful transcripts (`spidertron-proxy::integration::par03_*`).
+  - [x] Deliberately malformed duplicate `:path` pseudoheader raw HTTP/2 frames are sent verbatim without hidden normalization and peer protocol rejections are captured explicitly (`spidertron-proxy::integration::par03_*`).
 
 <a id="par-04"></a>
 ### PAR-04 — Capture Rules, History, and Query Language

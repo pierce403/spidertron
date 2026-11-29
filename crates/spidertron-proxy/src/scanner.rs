@@ -507,6 +507,8 @@ pub async fn run_active_scan(
                     run_passive: false,
                     connect_ip: None,
                     sni_override: None,
+                    protocol: Default::default(),
+                    raw_h2_headers: None,
                 },
             )
             .await;

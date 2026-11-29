@@ -135,6 +135,41 @@ pub struct ListenerSpec {
     pub redirect_tls: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolOverride {
+    #[default]
+    Auto,
+    Http1,
+    Http2,
+    H2c,
+    /// Deliberately attempt HTTP/2 over TLS without advertising `h2` in ALPN.
+    Http2NoAlpn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpProtocolPolicy {
+    /// Advertise `h2` alongside `http/1.1` on MITM client<->proxy TLS handshakes.
+    #[serde(default = "default_true")]
+    pub enable_h2_client: bool,
+    /// Advertise `h2` alongside `http/1.1` on proxy<->origin TLS handshakes.
+    #[serde(default = "default_true")]
+    pub enable_h2_upstream: bool,
+    /// When false, refuse silent downgrade from HTTP/2 to HTTP/1.1 if the peer only speaks HTTP/1.1.
+    #[serde(default = "default_true")]
+    pub allow_downgrade: bool,
+}
+
+impl Default for HttpProtocolPolicy {
+    fn default() -> Self {
+        Self {
+            enable_h2_client: true,
+            enable_h2_upstream: true,
+            allow_downgrade: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
     #[serde(default)]
@@ -147,6 +182,8 @@ pub struct RoutingConfig {
     pub mtls_profiles: Vec<MtlsClientProfile>,
     #[serde(default)]
     pub tls_trust: TlsTrustPolicy,
+    #[serde(default)]
+    pub http_protocol: HttpProtocolPolicy,
     #[serde(default)]
     pub ip_preference: IpPreference,
     #[serde(default = "default_connect_timeout_ms")]
@@ -163,6 +200,7 @@ impl Default for RoutingConfig {
             tls_passthrough: Vec::new(),
             mtls_profiles: Vec::new(),
             tls_trust: TlsTrustPolicy::default(),
+            http_protocol: HttpProtocolPolicy::default(),
             ip_preference: IpPreference::Auto,
             connect_timeout_ms: default_connect_timeout_ms(),
             io_timeout_ms: default_io_timeout_ms(),

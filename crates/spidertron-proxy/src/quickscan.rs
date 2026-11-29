@@ -592,6 +592,8 @@ async fn fetch_crawl_url(
             run_passive: false, // QuickScan runs deduped passive checks synchronously for accurate counts
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await

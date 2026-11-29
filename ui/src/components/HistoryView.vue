@@ -191,7 +191,10 @@ async function exportArtifact() {
             >
               <td class="mono muted">#{{ ex.sequence_num }}</td>
               <td class="mono muted">{{ formatTime(ex.created_at_ms) }}</td>
-              <td class="mono">{{ ex.method }}</td>
+              <td class="mono">
+                {{ ex.method }}
+                <span v-if="ex.http_version === 'HTTP/2'" class="tree-tag" style="margin-left: 4px">H2</span>
+              </td>
               <td class="mono">{{ ex.scheme }}://{{ ex.host }}:{{ ex.port }}</td>
               <td class="mono">{{ ex.path }}{{ ex.query ? "?" + ex.query : "" }}</td>
               <td class="mono" :class="statusClass(ex.status_code)">

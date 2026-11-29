@@ -322,6 +322,8 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
             run_passive: true,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -582,6 +584,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -609,6 +613,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -636,6 +642,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
         WireReadLimits {
             max_header_bytes: 4096,
@@ -708,6 +716,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -1127,6 +1137,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -1252,6 +1264,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             run_passive: false,
             connect_ip: Some("127.0.0.1".into()),
             sni_override: Some("sni-host.local".into()),
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -1276,6 +1290,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -1302,6 +1318,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -1370,6 +1388,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -1462,6 +1482,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             run_passive: false,
             connect_ip: None,
             sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
         },
     )
     .await;
@@ -1474,5 +1496,533 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
     https_proxy_srv.abort();
     socks_srv.abort();
     stall_srv.abort();
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn par03_http2_dual_leg_multiplex_trailers_resets_raw_frames_and_live_sse_streaming() {
+    use bytes::Bytes;
+    use h2::Reason;
+    use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Version};
+    use rcgen::{CertificateParams, KeyPair, SanType};
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{ClientConfig, RootCertStore, ServerConfig};
+    use spidertron_core::routing::{HttpProtocolPolicy, ProtocolOverride, RoutingConfig};
+    use spidertron_proxy::{save_project_routing_config, WireReadLimits};
+    use tokio::sync::Notify;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    spidertron_proxy::ca::ensure_crypto_provider();
+
+    // Generate self-signed cert for loopback H2 & H1 TLS servers
+    let mut cert_p = CertificateParams::default();
+    cert_p.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = cert_p.self_signed(&srv_key).unwrap();
+    let cert_chain = vec![CertificateDer::from(srv_cert.der().to_vec())];
+    let key_der_bytes = srv_key.serialize_der();
+
+    // 1. Loopback TLS ALPN `h2` origin server (supports multiplexing, trailers, RST_STREAM, GOAWAY, and barrier-synced streaming!)
+    let mut h2_tls_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            cert_chain.clone(),
+            rustls::pki_types::PrivateKeyDer::try_from(key_der_bytes.clone()).unwrap(),
+        )
+        .unwrap();
+    h2_tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let h2_acceptor = TlsAcceptor::from(Arc::new(h2_tls_cfg));
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_port = h2_listener.local_addr().unwrap().port();
+    let h2_stream_gate = Arc::new(Notify::new());
+    let h2_stream_gate_srv = Arc::clone(&h2_stream_gate);
+    let h2_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = h2_listener.accept().await {
+            let acc = h2_acceptor.clone();
+            let gate = Arc::clone(&h2_stream_gate_srv);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut conn) = h2::server::handshake(tls).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let path = req.uri().path().to_string();
+                    if path == "/goaway" {
+                        conn.graceful_shutdown();
+                        respond.send_reset(Reason::ENHANCE_YOUR_CALM);
+                        break;
+                    }
+                    let gate_c = Arc::clone(&gate);
+                    tokio::spawn(async move {
+                        match path.as_str() {
+                            "/multi/1" | "/multi/2" => {
+                                let resp = Response::builder()
+                                    .status(StatusCode::OK)
+                                    .version(Version::HTTP_2)
+                                    .header("x-origin-proto", "h2")
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut ss) = respond.send_response(resp, false) {
+                                    let _ = ss.send_data(Bytes::from(format!("ok:{path}")), true);
+                                }
+                            }
+                            "/trailers" => {
+                                let resp = Response::builder()
+                                    .status(StatusCode::OK)
+                                    .version(Version::HTTP_2)
+                                    .header("content-type", "text/plain")
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut ss) = respond.send_response(resp, false) {
+                                    let _ = ss.send_data(Bytes::from("body-with-trailers"), false);
+                                    let mut tr = HeaderMap::new();
+                                    tr.insert("x-trailer-sig", HeaderValue::from_static("verified"));
+                                    let _ = ss.send_trailers(tr);
+                                }
+                            }
+                            "/reset" => {
+                                respond.send_reset(Reason::CANCEL);
+                            }
+                            "/stream-h2" => {
+                                let resp = Response::builder()
+                                    .status(StatusCode::OK)
+                                    .version(Version::HTTP_2)
+                                    .header("content-type", "text/event-stream")
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut ss) = respond.send_response(resp, false) {
+                                    let _ = ss.send_data(Bytes::from("data: h2-chunk-1\n\n"), false);
+                                    // Wait until client actually receives chunk 1 before sending chunk 2 & EOF!
+                                    gate_c.notified().await;
+                                    let _ = ss.send_data(Bytes::from("data: h2-chunk-2\n\n"), true);
+                                }
+                            }
+                            _ => {
+                                let resp = Response::builder()
+                                    .status(StatusCode::OK)
+                                    .version(Version::HTTP_2)
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut ss) = respond.send_response(resp, false) {
+                                    let _ = ss.send_data(Bytes::from("h2-default"), true);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    // 2. Loopback TLS ALPN `http/1.1`-only server (for H2 -> HTTP/1.1 downgrade & policy refusal tests)
+    let mut h1_tls_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            cert_chain,
+            rustls::pki_types::PrivateKeyDer::try_from(key_der_bytes).unwrap(),
+        )
+        .unwrap();
+    h1_tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let h1_acceptor = TlsAcceptor::from(Arc::new(h1_tls_cfg));
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_port = h1_listener.local_addr().unwrap().port();
+    let h1_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = h1_listener.accept().await {
+            let acc = h1_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 2048];
+                let _ = tls.read(&mut buf).await;
+                let body = "origin-http1-only";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.flush().await;
+            });
+        }
+    });
+
+    // 3. Loopback plaintext `h2c` server (tests Replay `ProtocolOverride::H2c` + raw H2 duplicate-pseudoheader research!)
+    let h2c_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2c_port = h2c_listener.local_addr().unwrap().port();
+    let h2c_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = h2c_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let p = req.uri().path().to_string();
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .version(Version::HTTP_2)
+                        .body(())
+                        .unwrap();
+                    if let Ok(mut ss) = respond.send_response(resp, false) {
+                        let _ = ss.send_data(Bytes::from(format!("h2c_ok:{p}")), true);
+                    }
+                }
+            });
+        }
+    });
+
+    // 4. Loopback HTTP/1.1 SSE server with synchronization barrier proving live delivery BEFORE EOF!
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_port = sse_listener.local_addr().unwrap().port();
+    let sse_gate = Arc::new(Notify::new());
+    let sse_gate_srv = Arc::clone(&sse_gate);
+    let sse_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = sse_listener.accept().await {
+            let gate = Arc::clone(&sse_gate_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: sse-first\n\n")
+                    .await;
+                let _ = s.flush().await;
+                // Block until client receives `sse-first` before sending `sse-second` & closing!
+                gate.notified().await;
+                let _ = s.write_all(b"data: sse-second\n\n").await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    // Start Spidertron MITM proxy
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let proj = store.create_project("par03-proj", "", "test").unwrap();
+    let pid = proj.id.clone();
+    let ca = Arc::new(CertificateAuthority::load_or_create(store.as_ref()).unwrap());
+    let (events, _) = broadcast::channel::<NodeEvent>(256);
+    let intercept = Arc::new(InterceptController::new(events.clone()));
+    let ctx = Arc::new(ProxyContext {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        intercept,
+        events: events.clone(),
+        ws_registry: Arc::new(WsActiveRegistry::default()),
+        active_project_id: RwLock::new(pid.clone()),
+        active_task_id: RwLock::new(None),
+        default_actor_name: RwLock::new("fabian".into()),
+        upstream_proxy: RwLock::new(None),
+        wire_limits: RwLock::new(WireReadLimits::default()),
+    });
+    let proxy = ProxyServer::start("127.0.0.1:0", Arc::clone(&ctx))
+        .await
+        .unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    // Helper: open CONNECT tunnel to `target_port` and negotiate TLS with Spidertron MITM CA + requested client ALPN
+    let connect_mitm_tls = |target_port: u16, alpn: Vec<Vec<u8>>| {
+        let ca_der = ca.cert_der();
+        async move {
+            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            let creq = format!(
+                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+            );
+            tcp.write_all(creq.as_bytes()).await.unwrap();
+            let mut resp = vec![0u8; 64];
+            let n = tcp.read(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp[..n]).contains("200 Connection Established"));
+
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(ca_der)).unwrap();
+            let mut cfg = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = alpn;
+            let sn = ServerName::try_from("127.0.0.1".to_string()).unwrap();
+            TlsConnector::from(Arc::new(cfg)).connect(sn, tcp).await.unwrap()
+        }
+    };
+
+    // --- TEST 1: Dual-leg H2 <-> H2 with concurrent multiplexing, trailers, live H2 streaming before EOF, and RST_STREAM ---
+    {
+        let mut ev_rx = events.subscribe();
+        let tls = connect_mitm_tls(h2_port, vec![b"h2".to_vec()]).await;
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        let (mut send_req, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // Multiplexed concurrent requests on ONE H2 connection
+        let r1 = Request::builder()
+            .uri(format!("https://127.0.0.1:{h2_port}/multi/1"))
+            .body(())
+            .unwrap();
+        let r2 = Request::builder()
+            .uri(format!("https://127.0.0.1:{h2_port}/multi/2"))
+            .body(())
+            .unwrap();
+        let (f1, _) = send_req.send_request(r1, true).unwrap();
+        let (f2, _) = send_req.send_request(r2, true).unwrap();
+        let (resp1, resp2) = tokio::join!(f1, f2);
+        let mut b1 = resp1.unwrap().into_body();
+        let mut b2 = resp2.unwrap().into_body();
+        let d1 = b1.data().await.unwrap().unwrap();
+        let d2 = b2.data().await.unwrap().unwrap();
+        assert_eq!(d1, Bytes::from("ok:/multi/1"));
+        assert_eq!(d2, Bytes::from("ok:/multi/2"));
+
+        // Trailers over H2 <-> H2
+        let r_tr = Request::builder()
+            .uri(format!("https://127.0.0.1:{h2_port}/trailers"))
+            .body(())
+            .unwrap();
+        let (f_tr, _) = send_req.send_request(r_tr, true).unwrap();
+        let mut b_tr = f_tr.await.unwrap().into_body();
+        let d_tr = b_tr.data().await.unwrap().unwrap();
+        assert_eq!(d_tr, Bytes::from("body-with-trailers"));
+        let tr_map = b_tr.trailers().await.unwrap().expect("H2 trailers must relay end-to-end");
+        assert_eq!(tr_map.get("x-trailer-sig").unwrap(), "verified");
+
+        // Live H2 streaming before EOF (barrier proves chunk 1 arrives BEFORE server sends chunk 2!)
+        let r_st = Request::builder()
+            .uri(format!("https://127.0.0.1:{h2_port}/stream-h2"))
+            .body(())
+            .unwrap();
+        let (f_st, _) = send_req.send_request(r_st, true).unwrap();
+        let mut b_st = f_st.await.unwrap().into_body();
+        let chunk1 = tokio::time::timeout(std::time::Duration::from_secs(2), b_st.data())
+            .await
+            .expect("chunk 1 must arrive BEFORE server EOF")
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk1, Bytes::from("data: h2-chunk-1\n\n"));
+        // Release server to send chunk 2 & EOF
+        h2_stream_gate.notify_one();
+        let chunk2 = b_st.data().await.unwrap().unwrap();
+        assert_eq!(chunk2, Bytes::from("data: h2-chunk-2\n\n"));
+
+        // Stream reset (`RST_STREAM`) recorded cleanly
+        let r_rst = Request::builder()
+            .uri(format!("https://127.0.0.1:{h2_port}/reset"))
+            .body(())
+            .unwrap();
+        let (f_rst, _) = send_req.send_request(r_rst, true).unwrap();
+        let rst_err = f_rst.await.unwrap_err();
+        assert!(rst_err.is_reset(), "expected H2 reset, got {rst_err}");
+
+        // Verify live StreamChunk event arrived on broadcast bus
+        let mut saw_stream_chunk = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, NodeEvent::StreamChunk { .. }) {
+                saw_stream_chunk = true;
+            }
+        }
+        assert!(saw_stream_chunk, "expected NodeEvent::StreamChunk during H2 stream");
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let ex_list = store.list_exchanges(&pid, &ExchangeFilter::default()).unwrap();
+    let tr_ex = ex_list.iter().find(|e| e.path == "/trailers").expect("/trailers recorded");
+    assert_eq!(tr_ex.http_version, "HTTP/2");
+    assert!(tr_ex.transforms.contains(&"protocol.h2_reconstructed_view".to_string()));
+    assert!(tr_ex.transforms.contains(&"h2.trailers:1".to_string()));
+    let rst_ex = ex_list.iter().find(|e| e.path == "/reset").expect("/reset recorded");
+    assert_eq!(rst_ex.attempt_state, "failed");
+    assert_eq!(rst_ex.failure_stage, "h2_reset");
+
+    // --- TEST 2: Cross-leg H2 client -> HTTP/1.1 origin (explicit downgrade + refused downgrade policy) ---
+    {
+        let tls = connect_mitm_tls(h1_port, vec![b"h2".to_vec()]).await;
+        let (mut send_req, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .uri(format!("https://127.0.0.1:{h1_port}/downgraded"))
+            .body(())
+            .unwrap();
+        let (f, _) = send_req.send_request(req, true).unwrap();
+        let mut body = f.await.unwrap().into_body();
+        let data = body.data().await.unwrap().unwrap();
+        assert_eq!(data, Bytes::from("origin-http1-only"));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let dg_ex = store
+        .list_exchanges(&pid, &ExchangeFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == "/downgraded")
+        .expect("downgraded exchange");
+    assert!(dg_ex.transforms.contains(&"h2.downgrade:h2->http/1.1".to_string()));
+
+    // Now set `allow_downgrade = false` -> H2 client to H1-only origin MUST fail with `protocol_policy`!
+    save_project_routing_config(
+        store.as_ref(),
+        &pid,
+        &RoutingConfig {
+            http_protocol: HttpProtocolPolicy {
+                enable_h2_client: true,
+                enable_h2_upstream: true,
+                allow_downgrade: false,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    {
+        let tls = connect_mitm_tls(h1_port, vec![b"h2".to_vec()]).await;
+        let (mut send_req, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .uri(format!("https://127.0.0.1:{h1_port}/no-downgrade"))
+            .body(())
+            .unwrap();
+        let (f, _) = send_req.send_request(req, true).unwrap();
+        assert!(f.await.is_err(), "downgrade must be refused when allow_downgrade=false");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let ndg_ex = store
+        .list_exchanges(&pid, &ExchangeFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == "/no-downgrade")
+        .expect("refused downgrade must be recorded");
+    assert_eq!(ndg_ex.attempt_state, "failed");
+    assert_eq!(ndg_ex.failure_stage, "protocol_policy");
+
+    // Restore default allow_downgrade=true
+    save_project_routing_config(store.as_ref(), &pid, &RoutingConfig::default()).unwrap();
+
+    // --- TEST 3: Cross-leg HTTP/1.1 client -> HTTP/2 origin upgrade ---
+    {
+        let mut tls = connect_mitm_tls(h2_port, vec![b"http/1.1".to_vec()]).await;
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+        tls.write_all(
+            format!("GET /multi/1 HTTP/1.1\r\nHost: 127.0.0.1:{h2_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        let _ = tls.read_to_end(&mut resp).await;
+        assert!(String::from_utf8_lossy(&resp).contains("ok:/multi/1"));
+    }
+
+    // --- TEST 4: Replay explicit `h2c` prior-knowledge + Raw HTTP/2 Frame Research Mode (duplicate `:path`!) ---
+    let h2c_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: h2c_port,
+            use_tls: false,
+            raw_request: b"GET /prior-knowledge HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+            protocol: ProtocolOverride::H2c,
+            raw_h2_headers: None,
+        },
+    )
+    .await;
+    assert_eq!(h2c_out.exchange.status_code, Some(200), "err={}", h2c_out.error_text);
+    assert_eq!(h2c_out.exchange.http_version, "HTTP/2");
+    assert!(String::from_utf8_lossy(&h2c_out.raw_response).contains("h2c_ok:/prior-knowledge"));
+
+    // Raw HTTP/2 frame research mode sending deliberate duplicate `:path` pseudoheader (NO hidden normalization!)
+    let dup_pseudo_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: h2c_port,
+            use_tls: false,
+            raw_request: Vec::new(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+            protocol: ProtocolOverride::H2c,
+            raw_h2_headers: Some(vec![
+                (":method".into(), "GET".into()),
+                (":scheme".into(), "http".into()),
+                (":authority".into(), "127.0.0.1".into()),
+                (":path".into(), "/first".into()),
+                (":path".into(), "/duplicate".into()),
+            ]),
+        },
+    )
+    .await;
+    assert_eq!(dup_pseudo_out.exchange.attempt_state, "failed");
+    assert!(
+        dup_pseudo_out.exchange.failure_stage == "h2_reset"
+            || dup_pseudo_out.exchange.failure_stage == "h2_goaway",
+        "expected H2 protocol rejection on duplicate :path, got stage={} transforms={:?}",
+        dup_pseudo_out.exchange.failure_stage,
+        dup_pseudo_out.exchange.transforms
+    );
+    assert!(dup_pseudo_out
+        .exchange
+        .transforms
+        .contains(&"h2.raw_frame_research_mode".to_string()));
+
+    // --- TEST 5: Live HTTP/1.1 SSE Streaming reaching client & UI BEFORE upstream EOF ---
+    {
+        let mut ev_rx = events.subscribe();
+        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET http://127.0.0.1:{sse_port}/events HTTP/1.1\r\nHost: 127.0.0.1:{sse_port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        // Read until `sse-first` arrives while server is STILL BLOCKED on `sse_gate`!
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !String::from_utf8_lossy(&received).contains("data: sse-first") {
+            let n = tokio::time::timeout_at(deadline, s.read(&mut buf))
+                .await
+                .expect("SSE event 1 must reach client BEFORE upstream EOF!")
+                .unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&buf[..n]);
+        }
+        // Release server to send event 2 & close
+        sse_gate.notify_one();
+        let _ = s.read_to_end(&mut received).await;
+        let full = String::from_utf8_lossy(&received);
+        assert!(full.contains("data: sse-first") && full.contains("data: sse-second"), "full={full}");
+
+        let mut saw_sse_event = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let NodeEvent::StreamChunk { chunk_preview, .. } = ev {
+                if chunk_preview.contains("sse-first") {
+                    saw_sse_event = true;
+                }
+            }
+        }
+        assert!(saw_sse_event, "expected live StreamChunk event for SSE before EOF");
+    }
+
+    h2_srv.abort();
+    h1_srv.abort();
+    h2c_srv.abort();
+    sse_srv.abort();
     proxy.shutdown();
 }

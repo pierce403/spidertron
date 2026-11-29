@@ -130,6 +130,9 @@ enum Commands {
         /// Optional explicit TLS SNI (distinct from Host header and connect IP)
         #[arg(long)]
         sni: Option<String>,
+        /// HTTP protocol mode: auto, http1, http2, h2c, http2_no_alpn
+        #[arg(long, default_value = "auto")]
+        protocol: String,
     },
     /// Manage shared project routing, DNS overrides, TLS pass-through, and trust policy
     Route {
@@ -888,6 +891,7 @@ async fn main() -> Result<()> {
             no_auto_cl,
             connect_ip,
             sni,
+            protocol,
         } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             let raw_bytes = if let Some(path) = raw_file {
@@ -910,6 +914,7 @@ async fn main() -> Result<()> {
                         "auto_content_length": !no_auto_cl,
                         "connect_ip": connect_ip,
                         "sni_override": sni,
+                        "protocol": protocol,
                         "source": "cli"
                     })),
                 )
