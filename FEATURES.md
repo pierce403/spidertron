@@ -6,6 +6,20 @@
 > **Phase 1 Focus:** Single-machine working version (local Rust node + Tauri/Vue desktop client + CLI) delivering Burp/Caido-caliber low-level bug-hunting workflows.
 > **Phase 2+ Focus:** Hybrid `libp2p` node network, manual peering/access tiers, `nweb` & multi-artifact scan sharing, and Ethereum reputation / `scantoken` integration.
 
+## Features — Project Infrastructure
+
+### Project Website (spidertron.org)
+- **Stability**: in-progress
+- **Description**: Zero-dependency static project homepage hosted via GitHub Pages for `spidertron.org`, presenting Spidertron's mission, Phase 1/2+ roadmap, downloads/releases, and calls for contributors.
+- **Properties**:
+  - Serves semantic, accessible, responsive static HTML/CSS/SVG from `site/` with zero third-party runtime dependencies or trackers
+  - Provides honest download status linked to GitHub Releases plus copyable source clone instructions
+  - Deploys automatically to GitHub Pages via `.github/workflows/pages.yml` with `site/CNAME` pinned to `spidertron.org`
+- **Test Criteria**:
+  - [x] `site/index.html`, `site/404.html`, `site/CNAME`, `site/assets/spidertron.svg`, and `site/assets/og-card.svg` pass semantic HTML, XML, and local HTTP serving checks
+  - [x] Desktop and mobile viewport renders inspected with zero broken links, skipped heading levels, or layout overflow
+  - [ ] GitHub Pages workflow deploys cleanly and `https://spidertron.org` resolves over HTTPS once DNS records are pointed
+
 ## Features — Phase 1: Single-Machine Attack Proxy Harness
 
 ### Local Node Daemon & Control API

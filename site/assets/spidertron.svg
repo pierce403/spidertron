@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Spidertron geometric spider-node emblem">
+  <title>Spidertron</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111927"/>
+      <stop offset="100%" stop-color="#070a10"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="mesh" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#bg)" stroke="#243247" stroke-width="2.5"/>
+
+  <!-- Subtle outer orbital web ring -->
+  <polygon points="64,16 106,40 106,88 64,112 22,88 22,40" fill="none" stroke="#1e2d42" stroke-width="1.75"/>
+  <polygon points="64,29 94,46 94,82 64,99 34,82 34,46" fill="none" stroke="#22354f" stroke-width="1.25" stroke-dasharray="3 3"/>
+
+  <!-- Eight articulated cyber-Portiid legs reaching peer nodes -->
+  <g fill="none" stroke="url(#mesh)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left four legs -->
+    <polyline points="54,56 36,38 22,40"/>
+    <polyline points="52,63 32,57 20,64"/>
+    <polyline points="52,71 33,77 22,88"/>
+    <polyline points="56,79 42,95 36,104"/>
+    <!-- Right four legs -->
+    <polyline points="74,56 92,38 106,40"/>
+    <polyline points="76,63 96,57 108,64"/>
+    <polyline points="76,71 95,77 106,88"/>
+    <polyline points="72,79 86,95 92,104"/>
+  </g>
+
+  <!-- Peer endpoint nodes -->
+  <g fill="#34d399">
+    <circle cx="22" cy="40" r="3.4"/>
+    <circle cx="20" cy="64" r="3.4"/>
+    <circle cx="22" cy="88" r="3.4"/>
+    <circle cx="36" cy="104" r="3.2"/>
+    <circle cx="106" cy="40" r="3.4"/>
+    <circle cx="108" cy="64" r="3.4"/>
+    <circle cx="106" cy="88" r="3.4"/>
+    <circle cx="92" cy="104" r="3.2"/>
+  </g>
+
+  <!-- Spider cephalothorax + abdomen (hex core) -->
+  <polygon points="64,39 76,47 76,63 64,70 52,63 52,47" fill="url(#accent)"/>
+  <polygon points="64,71 78,80 74,97 64,104 54,97 50,80" fill="#172334" stroke="url(#accent)" stroke-width="2.5"/>
+
+  <!-- Portiid primary + secondary eyes -->
+  <circle cx="59" cy="51" r="3.2" fill="#090d14"/>
+  <circle cx="69" cy="51" r="3.2" fill="#090d14"/>
+  <circle cx="59" cy="51" r="1.2" fill="#34d399"/>
+  <circle cx="69" cy="51" r="1.2" fill="#34d399"/>
+  <circle cx="54.5" cy="55" r="1.5" fill="#090d14"/>
+  <circle cx="73.5" cy="55" r="1.5" fill="#090d14"/>
+
+  <!-- Core packet chevron on abdomen -->
+  <polyline points="58,84 64,90 70,84" fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

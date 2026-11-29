@@ -78,6 +78,7 @@ crates/
   spidertron-cli/    # Headless CLI (`spidertron`) for daemon control, replay, and scripting
 ui/                  # TypeScript + Vue 3 + Vite graphical client
 src-tauri/           # Tauri v2 native desktop wrapper controlling the local node
+site/                # Zero-dependency static website for spidertron.org (deployed via GitHub Pages)
 ```
 
 ## Build & Test Commands

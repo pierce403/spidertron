@@ -1,0 +1,1044 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Spidertron — Open-Source Attack Proxy &amp; Distributed Scan-Data Network</title>
+  <meta name="description" content="Spidertron is an Apache 2.0 attack proxy harness in Rust, Vue.js, and Tauri paired with a distributed network of nodes sharing scan data—built so practitioners don't feel compelled to pay for Burp Suite or Caido.">
+  <link rel="canonical" href="https://spidertron.org/">
+  <meta name="theme-color" content="#090d14">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Spidertron">
+  <meta property="og:url" content="https://spidertron.org/">
+  <meta property="og:title" content="Spidertron — Open-Source Attack Proxy &amp; Distributed Scan-Data Network">
+  <meta property="og:description" content="Raw-byte MITM attack proxy in Rust + Vue 3 + Tauri, evolving into a hybrid libp2p scan-data sharing economy. Free and open source under Apache 2.0.">
+  <meta property="og:image" content="https://spidertron.org/assets/og-card.svg">
+  <meta property="og:image:type" content="image/svg+xml">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Spidertron emblem and tagline: Open-source attack proxy harness and distributed scan-data node network.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Spidertron — Open-Source Attack Proxy &amp; Distributed Scan-Data Network">
+  <meta name="twitter:description" content="Raw-byte MITM attack proxy in Rust + Vue 3 + Tauri, evolving into a hybrid libp2p scan-data sharing economy. Apache 2.0.">
+  <meta name="twitter:image" content="https://spidertron.org/assets/og-card.svg">
+  <meta name="twitter:image:alt" content="Spidertron emblem and tagline: Open-source attack proxy harness and distributed scan-data node network.">
+  <link rel="icon" type="image/svg+xml" href="/assets/spidertron.svg">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090d14;
+      --surface: #0f1623;
+      --surface-raised: #141e30;
+      --ink: #f2f5f9;
+      --muted: #a6b4c6;
+      --line: #233146;
+      --line-strong: #354a68;
+      --amber: #fbbf24;
+      --amber-deep: #f59e0b;
+      --amber-ink: #120d02;
+      --mint: #34d399;
+      --sky: #38bdf8;
+      --radius: 12px;
+      --max-w: 1120px;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      overflow-x: clip;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+      *,
+      *::before,
+      *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(circle at 82% -8%, rgba(251, 191, 36, 0.11), transparent 42%),
+        radial-gradient(circle at 12% 14%, rgba(52, 211, 153, 0.08), transparent 36%),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.04) 1px, transparent 1px),
+        linear-gradient(0deg, rgba(56, 189, 248, 0.04) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 44px 44px, 44px 44px;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 1.0625rem;
+      line-height: 1.65;
+    }
+
+    body::before {
+      content: "";
+      display: block;
+      height: 4px;
+      background: linear-gradient(90deg, var(--mint), var(--sky), var(--amber));
+    }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    .skip-link:focus-visible {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 100;
+      padding: 10px 16px;
+      background: var(--amber);
+      color: var(--amber-ink);
+      font-weight: 700;
+      border-radius: 8px;
+      text-decoration: none;
+    }
+
+    a {
+      color: var(--amber);
+      text-underline-offset: 4px;
+      text-decoration-thickness: 1.5px;
+    }
+
+    a:hover {
+      color: #fde68a;
+    }
+
+    :where(a, button, summary, [tabindex]):focus-visible {
+      outline: 3px solid var(--amber);
+      outline-offset: 3px;
+      border-radius: 6px;
+    }
+
+    .wrap {
+      width: min(100%, var(--max-w));
+      margin-inline: auto;
+      padding-inline: clamp(1rem, 3vw, 2rem);
+    }
+
+    /* Header */
+    .site-header {
+      border-bottom: 1px solid var(--line);
+      background: rgba(9, 13, 20, 0.84);
+      backdrop-filter: blur(10px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .header-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.25rem;
+      padding-block: 0.9rem;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.7rem;
+      color: var(--ink);
+      text-decoration: none;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+    }
+
+    .brand:hover {
+      color: var(--amber);
+    }
+
+    .brand img {
+      width: 34px;
+      height: 34px;
+      aspect-ratio: 1;
+      display: block;
+    }
+
+    .nav-list {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem 1.25rem;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      flex-wrap: wrap;
+    }
+
+    .nav-list a {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 36px;
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.95rem;
+      font-weight: 500;
+    }
+
+    .nav-list a:hover {
+      color: var(--ink);
+      text-decoration: underline;
+    }
+
+    /* Hero */
+    .hero {
+      padding-block: clamp(2.5rem, 6vw, 4.75rem) clamp(2.5rem, 5vw, 4rem);
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+      gap: clamp(1.75rem, 4vw, 3rem);
+      align-items: center;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--mint);
+      margin: 0 0 0.85rem;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--mint);
+      display: inline-block;
+      box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.2);
+    }
+
+    h1 {
+      margin: 0 0 1rem;
+      font-size: clamp(2.35rem, 1.4rem + 3.4vw, 4.2rem);
+      line-height: 1.06;
+      letter-spacing: -0.04em;
+      text-wrap: balance;
+    }
+
+    .hero-lead {
+      font-size: clamp(1.08rem, 0.96rem + 0.45vw, 1.28rem);
+      color: #d6e0ec;
+      margin: 0 0 1.25rem;
+      max-width: 58ch;
+    }
+
+    .hero-sub {
+      color: var(--muted);
+      margin: 0 0 1.75rem;
+      max-width: 60ch;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      align-items: center;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      min-block-size: 44px;
+      padding: 0.68rem 1.25rem;
+      border-radius: 9px;
+      font-weight: 700;
+      font-size: 0.98rem;
+      text-decoration: none;
+      border: 1.5px solid transparent;
+      cursor: pointer;
+      transition: transform 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--amber);
+      color: var(--amber-ink);
+    }
+
+    .btn-primary:hover {
+      background: #fcd34d;
+      color: var(--amber-ink);
+      transform: translateY(-1px);
+    }
+
+    .btn-secondary {
+      background: var(--surface-raised);
+      color: var(--ink);
+      border-color: var(--line-strong);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--amber);
+      color: var(--amber);
+      transform: translateY(-1px);
+    }
+
+    .status-banner {
+      margin-top: 1.5rem;
+      padding: 0.9rem 1.1rem;
+      border: 1px solid var(--line-strong);
+      border-left: 4px solid var(--amber);
+      border-radius: 8px;
+      background: rgba(20, 30, 48, 0.72);
+      font-size: 0.93rem;
+      color: #d6e0ec;
+    }
+
+    .status-banner strong {
+      color: var(--amber);
+    }
+
+    /* Wire Inspector Preview Panel */
+    .wire-panel {
+      margin: 0;
+      background: var(--surface);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+
+    .wire-panel figcaption {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.7rem 1rem;
+      background: var(--surface-raised);
+      border-bottom: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .wire-tag {
+      color: var(--mint);
+      font-weight: 700;
+    }
+
+    .wire-panel pre {
+      margin: 0;
+      padding: 1.15rem 1.2rem;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      line-height: 1.65;
+      color: #e2e8f0;
+    }
+
+    .tok-method { color: var(--amber); font-weight: 700; }
+    .tok-key { color: var(--sky); }
+    .tok-mint { color: var(--mint); }
+    .tok-dim { color: #7f91a8; }
+
+    .wire-footer {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+      padding: 0.65rem 1rem;
+      border-top: 1px solid var(--line);
+      background: #0c121e;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+
+    /* Sections */
+    .band {
+      padding-block: clamp(2.5rem, 5vw, 4rem);
+      border-top: 1px solid var(--line);
+    }
+
+    .section-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--sky);
+      margin: 0 0 0.4rem;
+    }
+
+    h2 {
+      margin: 0 0 0.85rem;
+      font-size: clamp(1.6rem, 1.2rem + 1.35vw, 2.3rem);
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+    }
+
+    .section-intro {
+      margin: 0 0 2rem;
+      color: var(--muted);
+      max-width: 68ch;
+    }
+
+    h3 {
+      margin: 0 0 0.55rem;
+      font-size: 1.15rem;
+      line-height: 1.3;
+      color: var(--ink);
+    }
+
+    /* Card Grids */
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+      gap: 1.15rem;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+      gap: 1.35rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 1.35rem 1.4rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.96rem;
+    }
+
+    .card-kicker {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--amber);
+    }
+
+    .card-kicker.mint {
+      color: var(--mint);
+    }
+
+    .card-kicker.sky {
+      color: var(--sky);
+    }
+
+    .feature-list {
+      margin: 0.5rem 0 0;
+      padding-left: 1.2rem;
+      color: #d6e0ec;
+      font-size: 0.95rem;
+    }
+
+    .feature-list li {
+      margin-bottom: 0.45rem;
+    }
+
+    /* Downloads */
+    .download-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+      gap: 1.1rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .download-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 1.3rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .dl-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.4rem;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+      flex-shrink: 0;
+      border: 1px solid var(--line-strong);
+      color: var(--amber);
+      background: rgba(251, 191, 36, 0.1);
+    }
+
+    .badge.live {
+      color: var(--mint);
+      border-color: rgba(52, 211, 153, 0.45);
+      background: rgba(52, 211, 153, 0.12);
+    }
+
+    .dl-formats {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .dl-desc {
+      margin: 0.65rem 0 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    .stack-gap {
+      margin-bottom: 1.5rem;
+    }
+
+    .clone-box {
+      background: var(--surface-raised);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius);
+      padding: 1.1rem 1.25rem;
+    }
+
+    .clone-label {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin: 0 0 0.65rem;
+    }
+
+    .clone-row {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+      flex-wrap: wrap;
+    }
+
+    .clone-row pre {
+      margin: 0;
+      flex: 1 1 280px;
+      overflow-x: auto;
+      padding: 0.65rem 0.85rem;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.88rem;
+      color: var(--mint);
+    }
+
+    .copy-feedback {
+      margin: 0.55rem 0 0;
+      min-height: 1.3em;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--mint);
+    }
+
+    /* Architecture table */
+    .arch-table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 0.94rem;
+    }
+
+    caption {
+      text-align: left;
+      padding: 0.95rem 1.15rem;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: var(--muted);
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-raised);
+    }
+
+    th,
+    td {
+      padding: 0.85rem 1.15rem;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+
+    tbody tr:last-child th,
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    th[scope="col"] {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--sky);
+    }
+
+    td code,
+    p code,
+    li code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      padding: 0.12rem 0.36rem;
+      border-radius: 4px;
+      background: rgba(56, 189, 248, 0.1);
+      color: #bae6fd;
+    }
+
+    /* Footer */
+    .site-footer {
+      border-top: 1px solid var(--line);
+      padding-block: 2rem 2.75rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1.5rem;
+      flex-wrap: wrap;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.65rem 1.35rem;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    .footer-note {
+      margin: 0.4rem 0 0;
+      font-size: 0.84rem;
+      max-width: 58ch;
+    }
+
+    .hero > * {
+      min-width: 0;
+    }
+
+    @media (max-width: 860px) {
+      .hero {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    @media (pointer: coarse) {
+      .nav-list a,
+      .btn {
+        min-block-size: 44px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/">
+        <img src="/assets/spidertron.svg" alt="" width="34" height="34" fetchpriority="high">
+        <span>spidertron</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="nav-list">
+          <li><a href="#why">Why Spidertron</a></li>
+          <li><a href="#architecture">Architecture</a></li>
+          <li><a href="#downloads">Downloads</a></li>
+          <li><a href="#contribute">Contribute</a></li>
+          <li><a href="https://github.com/pierce403/spidertron/blob/main/FEATURES.md">FEATURES.md</a></li>
+          <li><a href="https://github.com/pierce403/spidertron">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div>
+        <p class="eyebrow"><span class="pulse-dot" aria-hidden="true"></span> Apache 2.0 · Rust · Vue 3 · Tauri</p>
+        <h1 id="main-content" tabindex="-1">Spidertron</h1>
+        <p class="hero-lead">
+          An open-source attack proxy harness and distributed scan-data node network—built so practitioners don't feel compelled to pay for Burp Suite or Caido.
+        </p>
+        <p class="hero-sub">
+          First and foremost, a fast, raw-byte-accurate proxy, repeater, fuzzer, and scanner for comfortable low-level bug hunting on your laptop. Next, a hybrid <code>libp2p</code> mesh of nodes sharing scan intelligence across open crawls and private peering tiers.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#downloads">Get Spidertron</a>
+          <a class="btn btn-secondary" href="#contribute">Call for Contributors</a>
+          <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron">View Source</a>
+        </div>
+        <div class="status-banner">
+          <strong>Active Phase 1 Build:</strong> We are building the single-machine working release first (local Rust node <code>spidertrond</code> + Tauri/Vue desktop client + CLI). Pre-built installers will publish to GitHub Releases with <code>v0.1</code>.
+        </div>
+      </div>
+
+      <figure class="wire-panel">
+        <figcaption id="wire-preview-caption">
+          <span>spidertrond · 127.0.0.1:8080</span>
+          <span class="wire-tag">RAW WIRE FIDELITY</span>
+        </figcaption>
+        <pre role="region" aria-labelledby="wire-preview-caption" tabindex="0"><code><span class="tok-method">POST</span> /api/v2/export HTTP/1.1
+<span class="tok-key">Host</span>: target.local
+<span class="tok-key">x-CuStOm-CaSe</span>: preserved-verbatim
+<span class="tok-key">Content-Length</span>: 42
+<span class="tok-key">Transfer-Encoding</span>: chunked
+
+<span class="tok-dim"># Exact wire bytes captured, indexed in SQLite,
+# editable in Intercept &amp; Replay without silent
+# client normalization.</span>
+
+<span class="tok-mint">→</span> local node id: ed25519:spidertron-local
+<span class="tok-mint">→</span> workspace:     laptop-default.db
+<span class="tok-mint">→</span> peer mesh:     local-only (Phase 2 opt-in)</code></pre>
+        <div class="wire-footer">
+          <span>MITM · Intercept · Replay · Automate · Scanner</span>
+          <span>Apache-2.0</span>
+        </div>
+      </figure>
+    </section>
+
+    <section class="band" id="why">
+      <p class="section-eyebrow">Design Principles</p>
+      <h2>Built for real bug hunting, not subscription fatigue</h2>
+      <p class="section-intro">
+        Experienced web and protocol testers shouldn't have to choose between closed-source paywalls and sluggish tools that mangle raw traffic. Spidertron keeps low-level control front and center.
+      </p>
+      <div class="card-grid">
+        <article class="card">
+          <span class="card-kicker">01 · Wire Accuracy</span>
+          <h3>Raw bytes on the hot path</h3>
+          <p>
+            Custom Rust proxy and Replay engines preserve exact headers, casing, duplicate headers, non-UTF8 bodies, and manual <code>Content-Length</code> control so smuggling and parser-differential work stays faithful.
+          </p>
+        </article>
+        <article class="card">
+          <span class="card-kicker mint">02 · Local Node Split</span>
+          <h3>Rust daemon + Tauri/Vue client</h3>
+          <p>
+            Inspired by Caido's split architecture: a fast local Rust node daemon (<code>spidertrond</code>) does the heavy lifting behind a keyboard-first Vue 3 + TypeScript Tauri desktop app and headless CLI.
+          </p>
+        </article>
+        <article class="card">
+          <span class="card-kicker sky">03 · Supply-Chain Discipline</span>
+          <h3>Lean, auditable stack</h3>
+          <p>
+            Core networking and storage written in Rust; frontend dependencies strictly locked with mandatory <code>pnpm</code> (never <code>npm</code>) and a minimal dependency tree. Zero telemetry, zero cloud lock-in.
+          </p>
+        </article>
+        <article class="card">
+          <span class="card-kicker">04 · Cooperative Scale</span>
+          <h3>From one laptop to a node economy</h3>
+          <p>
+            Even a local install runs a real Spidertron node with cryptographic identity and structured scan artifacts—ready to connect into hybrid <code>libp2p</code> crawls, private squads, <code>nweb</code> datasets, and <code>scantoken</code> incentives.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <section class="band" id="architecture">
+      <p class="section-eyebrow">Roadmap &amp; Architecture</p>
+      <h2>Phase 1 on your laptop. Phase 2+ across the mesh.</h2>
+      <p class="section-intro">
+        We keep strict phase boundaries so distributed networking and token mechanics never stall core single-machine proxy quality. Full testable specs live in <a href="https://github.com/pierce403/spidertron/blob/main/FEATURES.md">FEATURES.md</a>.
+      </p>
+
+      <div class="two-col stack-gap">
+        <article class="card">
+          <span class="card-kicker mint">Phase 1 · Active Build Focus</span>
+          <h3>Single-Machine Attack Proxy Harness</h3>
+          <p>Everything needed to find the same bugs Burp Suite and Caido find on one machine:</p>
+          <ul class="feature-list">
+            <li>Local Rust node daemon (<code>spidertrond</code>) + localhost HTTP/WS Control API</li>
+            <li>Custom MITM HTTP/HTTPS proxy with local Root CA &amp; per-host leaf certs</li>
+            <li>SQLite raw-byte History with fast query filters and exportable artifacts</li>
+            <li>Live Intercept, raw-socket Replay (Repeater), Scope &amp; Match/Replace</li>
+            <li>Decoder/JWT workbench, Automate/Fuzzer (Intruder-class), WebSocket MITM</li>
+            <li>Passive &amp; Active Scanner + extensible check harness, Tauri/Vue GUI, and CLI</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <span class="card-kicker sky">Phase 2+ · Next Horizon</span>
+          <h3>Distributed Node Network &amp; Scan Data Economy</h3>
+          <p>Plugs directly into <code>spidertron-node</code> once the local attack proxy is rock-solid:</p>
+          <ul class="feature-list">
+            <li>Hybrid <code>libp2p</code> network for open crawlable peer &amp; catalog discovery</li>
+            <li>Manually configured peering arrangements with private, tiered access levels</li>
+            <li>Sanitized, signed sharing across HTTP traces, endpoint graphs, findings, and <a href="https://github.com/pierce403/nweb">nweb</a> datasets</li>
+            <li>Ethereum-based peer reputation and <code>scantoken</code> (GST) exchange accounting</li>
+            <li>Strict opt-in publication and token/PII redaction before anything leaves your node</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="arch-table-wrap">
+        <table>
+          <caption>Planned workspace components in pierce403/spidertron</caption>
+          <thead>
+            <tr>
+              <th scope="col">Component</th>
+              <th scope="col">Stack</th>
+              <th scope="col">Role</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>crates/spidertron-core</code></td>
+              <td>Rust</td>
+              <td>Raw-byte HTTP/WS types, scope &amp; rewrite rules, codecs, content-addressed scan artifact schema.</td>
+            </tr>
+            <tr>
+              <td><code>crates/spidertron-proxy</code></td>
+              <td>Rust</td>
+              <td>Custom MITM HTTP/HTTPS/WS proxy, Root CA &amp; leaf cert cache, Intercept, Replay, Fuzzer, Scanner.</td>
+            </tr>
+            <tr>
+              <td><code>crates/spidertron-store</code></td>
+              <td>Rust + SQLite</td>
+              <td>Per-project SQLite WAL storage, fast history indexing, structured &amp; raw-body query engine.</td>
+            </tr>
+            <tr>
+              <td><code>crates/spidertron-node</code></td>
+              <td>Rust</td>
+              <td><code>spidertrond</code> local node daemon, Ed25519 identity, control HTTP/WS API, and Phase 2 <code>libp2p</code>/economy seam.</td>
+            </tr>
+            <tr>
+              <td><code>crates/spidertron-cli</code></td>
+              <td>Rust</td>
+              <td>Headless <code>spidertron</code> CLI for daemon control, CA export, history queries, and scripted replay.</td>
+            </tr>
+            <tr>
+              <td><code>ui/</code> &amp; <code>src-tauri/</code></td>
+              <td>TypeScript · Vue 3 · Tauri v2</td>
+              <td>High-density, keyboard-first desktop client controlling the local node (managed strictly with <code>pnpm</code>).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="band" id="downloads">
+      <p class="section-eyebrow">Downloads</p>
+      <h2>Desktop app, local node daemon, and CLI</h2>
+      <p class="section-intro">
+        Spidertron is in early Phase 1 development. Official signed/checksummed binaries will ship on <a href="https://github.com/pierce403/spidertron/releases">GitHub Releases</a> starting with <code>v0.1.0</code>. Follow or clone the repo today to track builds from commit one.
+      </p>
+
+      <div class="download-grid">
+        <article class="download-card">
+          <div>
+            <div class="dl-meta">
+              <h3>Linux</h3>
+              <span class="badge">Planned · v0.1</span>
+            </div>
+            <p class="dl-formats">.AppImage · .deb · tar.gz (x86_64)</p>
+            <p class="dl-desc">
+              Tauri v2 desktop bundle plus standalone <code>spidertrond</code> daemon and <code>spidertron</code> CLI.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/releases">View GitHub Releases</a>
+        </article>
+
+        <article class="download-card">
+          <div>
+            <div class="dl-meta">
+              <h3>macOS</h3>
+              <span class="badge">Planned · v0.1</span>
+            </div>
+            <p class="dl-formats">.dmg (Apple Silicon &amp; Intel) · CLI</p>
+            <p class="dl-desc">
+              Native WebKit desktop client wired to the local Rust node daemon by default.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/releases">View GitHub Releases</a>
+        </article>
+
+        <article class="download-card">
+          <div>
+            <div class="dl-meta">
+              <h3>Windows</h3>
+              <span class="badge">Planned · v0.1</span>
+            </div>
+            <p class="dl-formats">.msi · .exe · portable zip</p>
+            <p class="dl-desc">
+              Lightweight WebView2 desktop client controlling the local Rust proxy node.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/releases">View GitHub Releases</a>
+        </article>
+
+        <article class="download-card">
+          <div>
+            <div class="dl-meta">
+              <h3>Source</h3>
+              <span class="badge live">Available Now</span>
+            </div>
+            <p class="dl-formats">Git · Rust 1.91+ · pnpm 10+</p>
+            <p class="dl-desc">
+              Clone <code>main</code> directly to read the charter, inspect <code>FEATURES.md</code>, or build alongside development.
+            </p>
+          </div>
+          <a class="btn btn-primary" href="https://github.com/pierce403/spidertron">Browse Repository</a>
+        </article>
+      </div>
+
+      <div class="clone-box">
+        <p class="clone-label" id="clone-heading">Clone the repository (Apache 2.0)</p>
+        <div class="clone-row">
+          <pre role="region" aria-labelledby="clone-heading" tabindex="0"><code id="clone-command">git clone https://github.com/pierce403/spidertron.git</code></pre>
+          <button type="button" class="btn btn-secondary" id="copy-clone-btn">Copy command</button>
+        </div>
+        <p class="copy-feedback" id="copy-status" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <section class="band" id="contribute">
+      <p class="section-eyebrow">Call for Contributors</p>
+      <h2>Help build the open-source proxy we all want to use</h2>
+      <p class="section-intro">
+        Spidertron is Apache 2.0 and open to security researchers, Rust/Vue engineers, protocol designers, and well-behaved coding agents alike. Every feature has clear behavioral properties and test criteria in <a href="https://github.com/pierce403/spidertron/blob/main/FEATURES.md">FEATURES.md</a>.
+      </p>
+
+      <div class="card-grid stack-gap">
+        <article class="card">
+          <span class="card-kicker">Rust Core</span>
+          <h3>Wire-level HTTP, TLS &amp; WebSockets</h3>
+          <p>
+            Build raw HTTP/1.1 &amp; HTTP/2 framing, CA/leaf cert caching, high-concurrency fuzzers, and loopback regression suites for gnarly edge cases (chunking, smuggling, binary bodies).
+          </p>
+        </article>
+        <article class="card">
+          <span class="card-kicker mint">Frontend &amp; Desktop</span>
+          <h3>Keyboard-first Vue 3 + Tauri UX</h3>
+          <p>
+            Craft ultra-responsive virtualized HTTP history tables, raw/hex/diff inspectors, Repeater tabs, and fast query ergonomics—keeping dependencies lean with <code>pnpm</code>.
+          </p>
+        </article>
+        <article class="card">
+          <span class="card-kicker sky">Security Craft</span>
+          <h3>Bug-hunting parity &amp; scanner checks</h3>
+          <p>
+            Contribute passive/active check modules, real-world vulnerable test fixtures, Match/Replace templates, and ergonomics feedback from daily Burp/Caido workflows.
+          </p>
+        </article>
+        <article class="card">
+          <span class="card-kicker">Phase 2+ Protocol</span>
+          <h3>libp2p, nweb &amp; scan-data economy</h3>
+          <p>
+            Help shape crawlable peer discovery, manual peering ACL tiers, artifact sanitization pipelines, <code>nweb</code> schema integration, and Ethereum / <code>scantoken</code> reputation mechanics.
+          </p>
+        </article>
+      </div>
+
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/pierce403/spidertron/issues">Open an Issue</a>
+        <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/blob/main/FEATURES.md">Read FEATURES.md</a>
+        <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/blob/main/AGENTS.md">Read AGENTS.md</a>
+        <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/blob/main/LICENSE">Apache 2.0 License</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <strong>Spidertron</strong> · <a href="https://spidertron.org/">spidertron.org</a>
+        <p class="footer-note">
+          Open-source attack proxy harness and distributed scan-data node network. Licensed under the Apache License 2.0. Built for authorized security testing and collaborative research.
+        </p>
+      </div>
+      <nav aria-label="Footer">
+        <ul class="footer-links">
+          <li><a href="https://github.com/pierce403/spidertron">GitHub</a></li>
+          <li><a href="https://github.com/pierce403/spidertron/releases">Releases</a></li>
+          <li><a href="https://github.com/pierce403/spidertron/blob/main/FEATURES.md">FEATURES.md</a></li>
+          <li><a href="https://github.com/pierce403/spidertron/blob/main/AGENTS.md">AGENTS.md</a></li>
+          <li><a href="https://recurse.bot">recurse.bot</a></li>
+        </ul>
+      </nav>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      const copyBtn = document.getElementById("copy-clone-btn");
+      const cmdEl = document.getElementById("clone-command");
+      const statusEl = document.getElementById("copy-status");
+      if (!copyBtn || !cmdEl || !statusEl) return;
+
+      copyBtn.addEventListener("click", async () => {
+        const text = cmdEl.textContent.trim();
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            const range = document.createRange();
+            range.selectNodeContents(cmdEl);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.execCommand("copy");
+            sel.removeAllRanges();
+          }
+          statusEl.textContent = "Copied git clone command to clipboard.";
+          copyBtn.textContent = "Copied";
+          window.setTimeout(() => {
+            copyBtn.textContent = "Copy command";
+          }, 2000);
+        } catch {
+          statusEl.textContent = "Select and copy the command above manually.";
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

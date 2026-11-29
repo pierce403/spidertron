@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-label="Spidertron: Open-source attack proxy harness and distributed scan-data node network">
+  <title>Spidertron — Open-Source Attack Proxy &amp; Distributed Scan-Data Network</title>
+  <defs>
+    <linearGradient id="ogBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090d14"/>
+      <stop offset="60%" stop-color="#0f1726"/>
+      <stop offset="100%" stop-color="#0a121c"/>
+    </linearGradient>
+    <linearGradient id="ogAmber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="ogMint" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#1d2a3d" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="630" fill="url(#ogBg)"/>
+  <rect width="1200" height="630" fill="url(#grid)" opacity="0.45"/>
+  <rect x="0" y="0" width="1200" height="8" fill="url(#ogAmber)"/>
+
+  <!-- Emblem panel -->
+  <g transform="translate(88, 165) scale(2.25)">
+    <rect x="4" y="4" width="120" height="120" rx="26" fill="#0d1420" stroke="#293b54" stroke-width="2.2"/>
+    <polygon points="64,16 106,40 106,88 64,112 22,88 22,40" fill="none" stroke="#1e2d42" stroke-width="1.75"/>
+    <g fill="none" stroke="url(#ogMint)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="54,56 36,38 22,40"/>
+      <polyline points="52,63 32,57 20,64"/>
+      <polyline points="52,71 33,77 22,88"/>
+      <polyline points="56,79 42,95 36,104"/>
+      <polyline points="74,56 92,38 106,40"/>
+      <polyline points="76,63 96,57 108,64"/>
+      <polyline points="76,71 95,77 106,88"/>
+      <polyline points="72,79 86,95 92,104"/>
+    </g>
+    <g fill="#34d399">
+      <circle cx="22" cy="40" r="3.4"/>
+      <circle cx="20" cy="64" r="3.4"/>
+      <circle cx="22" cy="88" r="3.4"/>
+      <circle cx="36" cy="104" r="3.2"/>
+      <circle cx="106" cy="40" r="3.4"/>
+      <circle cx="108" cy="64" r="3.4"/>
+      <circle cx="106" cy="88" r="3.4"/>
+      <circle cx="92" cy="104" r="3.2"/>
+    </g>
+    <polygon points="64,39 76,47 76,63 64,70 52,63 52,47" fill="url(#ogAmber)"/>
+    <polygon points="64,71 78,80 74,97 64,104 54,97 50,80" fill="#172334" stroke="url(#ogAmber)" stroke-width="2.5"/>
+    <circle cx="59" cy="51" r="3.2" fill="#090d14"/>
+    <circle cx="69" cy="51" r="3.2" fill="#090d14"/>
+    <circle cx="59" cy="51" r="1.2" fill="#34d399"/>
+    <circle cx="69" cy="51" r="1.2" fill="#34d399"/>
+    <polyline points="58,84 64,90 70,84" fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Text block -->
+  <text x="430" y="198" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="700" letter-spacing="2">APACHE 2.0 · RUST · VUE 3 · TAURI</text>
+  <text x="430" y="292" fill="#f2f5f9" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="88" font-weight="800" letter-spacing="-2">Spidertron</text>
+  <text x="430" y="360" fill="#c7d2e0" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="32" font-weight="500">Open-source attack proxy harness &amp;</text>
+  <text x="430" y="404" fill="#c7d2e0" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="32" font-weight="500">distributed scan-data node network.</text>
+
+  <rect x="430" y="454" width="700" height="62" rx="10" fill="#121c2b" stroke="#2c3e57" stroke-width="1.5"/>
+  <text x="456" y="493" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="600">spidertron.org</text>
+  <text x="668" y="493" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20">github.com/pierce403/spidertron</text>
+</svg>

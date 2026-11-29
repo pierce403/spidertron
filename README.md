@@ -2,7 +2,10 @@
 
 An open-source attack proxy harness and distributed scan-data node network—built so practitioners don't feel like they need to pay for Burp Suite or Caido.
 
-> **Status:** Charter & architecture ratified. Starting **Phase 1** (single-machine local node + Tauri/Vue desktop client).
+- **Website:** https://spidertron.org (`site/`)
+- **Repository:** https://github.com/pierce403/spidertron
+
+> **Status:** Charter & architecture ratified; `spidertron.org` site ready. Starting **Phase 1** (single-machine local node + Tauri/Vue desktop client).
 
 ## Vision
 

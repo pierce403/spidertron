@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>404 — Page Not Found | Spidertron</title>
+  <meta name="theme-color" content="#090d14">
+  <link rel="icon" type="image/svg+xml" href="/assets/spidertron.svg">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090d14;
+      --surface: #0f1623;
+      --ink: #f2f5f9;
+      --muted: #a6b4c6;
+      --line: #233146;
+      --amber: #fbbf24;
+      --amber-ink: #120d02;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 1.5rem;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    main {
+      width: min(100%, 540px);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 2rem;
+    }
+    .code {
+      margin: 0 0 0.5rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.85rem;
+      color: var(--amber);
+      letter-spacing: 0.08em;
+    }
+    h1 {
+      margin: 0 0 0.75rem;
+      font-size: clamp(1.6rem, 1.2rem + 1.5vw, 2.2rem);
+    }
+    p {
+      margin: 0 0 1.4rem;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+    a {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 44px;
+      padding: 0.65rem 1.15rem;
+      border-radius: 8px;
+      font-weight: 700;
+      text-decoration: none;
+    }
+    .primary {
+      background: var(--amber);
+      color: var(--amber-ink);
+    }
+    .secondary {
+      border: 1.5px solid var(--line);
+      color: var(--ink);
+    }
+    a:focus-visible {
+      outline: 3px solid var(--amber);
+      outline-offset: 3px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="code">HTTP/1.1 404 NOT FOUND</p>
+    <h1>Route not found</h1>
+    <p>That path doesn't exist on <strong>spidertron.org</strong>. Head back to the home page or check the repository on GitHub.</p>
+    <div class="actions">
+      <a class="primary" href="/">Back to spidertron.org</a>
+      <a class="secondary" href="https://github.com/pierce403/spidertron">GitHub Repository</a>
+    </div>
+  </main>
+</body>
+</html>
