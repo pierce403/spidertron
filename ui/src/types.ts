@@ -273,3 +273,27 @@ export interface NodeEvent {
   type: string;
   data: unknown;
 }
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "verifying"
+  | "up_to_date"
+  | "update_available"
+  | "installed_restart_required"
+  | "error";
+
+export interface UpdateStatusSnapshot {
+  running_version: string;
+  running_revision: string;
+  running_compiled_utc: string;
+  auto_update_enabled: boolean;
+  phase: UpdatePhase;
+  latest_version: string | null;
+  installed_version: string | null;
+  received_bytes: number;
+  total_bytes: number | null;
+  message: string;
+  last_checked_ms: number | null;
+}

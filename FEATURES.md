@@ -33,6 +33,21 @@
   - [x] `tools/release-smoke.py` verifies default install, space-containing custom install prefix, `SPIDERTRON_NO_AUTO_UPDATE=1`, live running `spidertrond` hot-upgrade without `ETXTBSY`, zero-warning `desktop-file-validate`, desktop/icon/license files, tampered SHA-256 rejection, and path metacharacter rejection
   - [x] `python3 tools/check-site.py`, `python3 tools/test-gzip-release.py`, and headless Chrome verify `site/install.sh` == `install.sh`, bash syntax, and strict CSP compliance
 
+### Hardened Built-In Self-Updater
+- **Stability**: stable
+- **Description**: Zero-shell, zero-`sudo`, certificate-verifying Linux self-updater (`crates/spidertron-core/src/updater.rs`) integrated across `spidertron update [--check]`, `spidertrond` Control API (`/api/update*`), automatic marker-gated background checks (startup + every 24h), and the desktop About & Updates modal.
+- **Dependencies**: Release Packaging & Hardened Website Installer, Local Node Daemon & Control API, Tauri + Vue.js Desktop Client
+- **Properties**:
+  - Queries only `pierce403/spidertron` latest stable release over certificate-verifying `rustls` + `webpki-roots` HTTPS (HTTPS required on every redirect; never reuses the proxy's insecure target TLS verifier)
+  - Accepts only strict numeric `vMAJOR.MINOR.PATCH` stable tags (rejecting drafts, prereleases, equal versions, and downgrades) and builds download URLs strictly from the validated tag
+  - Verifies 64-hex SHA-256 before decompressing a bounded (`<= 32 MiB` compressed / `<= 128 MiB` unpacked) POSIX ustar archive extracting only `spidertron`, `spidertrond`, and `spidertron-desktop` (rejecting symlinks, devices, extensions, and duplicates)
+  - Acquires Unix `flock` on `.spidertron-update.lock` (`O_NOFOLLOW`), enforces user-owned regular files, stages sibling temp files, validates `--version` on all three candidates, rechecks `(dev, ino)` before atomic `rename`, and never force-restarts running sessions
+  - Automatic background updates activate strictly when `.spidertron-auto-update` exists beside the executable and opt out cleanly via `--no-auto-update` or `SPIDERTRON_NO_AUTO_UPDATE=1`
+- **Test Criteria**:
+  - [x] Unit tests verify semver/tag rules, HTTPS redirect enforcement, SHA-256 mismatch rejection, ustar symlink/duplicate rejection, marker opt-out, and fail-closed atomic trio swap (`spidertron-core::updater`)
+  - [x] `packaged_update_smoke` extracts, validates, and atomically installs all three real release binaries from `tmp/release/spidertron-linux-x86_64.tar.gz` over older executables
+  - [x] Control API `/api/update` integration test, CLI `spidertron update --help`, Vue UI `pnpm build`, and native `spidertron-desktop` compile & pass cleanly (`cargo test --locked --workspace`)
+
 ### Project Website (spidertron.org)
 - **Stability**: in-progress
 - **Description**: Zero-dependency static project homepage hosted via Cloudflare (`wrangler.jsonc` Static Assets / Pages-compatible `site/`) for `spidertron.org`, presenting Spidertron's mission, Phase 1/2+ roadmap, downloads/releases, and calls for contributors.

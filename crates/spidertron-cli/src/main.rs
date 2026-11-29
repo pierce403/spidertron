@@ -134,6 +134,12 @@ enum Commands {
         #[arg(required = true)]
         ops: Vec<String>,
     },
+    /// Check for or apply a checksum-verified self-update from GitHub Releases
+    Update {
+        /// Check for a newer stable release without downloading or modifying binaries
+        #[arg(long, default_value_t = false)]
+        check: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -329,6 +335,92 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&steps)?);
         } else if let Some(last) = steps.last() {
             println!("{}", last.output_text);
+        }
+        return Ok(());
+    }
+
+    if let Commands::Update { check } = command {
+        let exe = std::env::current_exe()?;
+        let json_mode = cli.json;
+        if check {
+            let outcome = tokio::task::spawn_blocking(move || {
+                spidertron_core::updater::check_for_updates(&exe)
+            })
+            .await?
+            .map_err(|e| anyhow!("{e}"))?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                match outcome {
+                    spidertron_core::updater::CheckOutcome::UpToDate { current_version } => {
+                        println!("spidertron {current_version}: up to date");
+                    }
+                    spidertron_core::updater::CheckOutcome::UpdateAvailable {
+                        current_version,
+                        latest_version,
+                        ..
+                    } => {
+                        println!(
+                            "spidertron {current_version}: update available -> v{latest_version} (run `spidertron update` to install)"
+                        );
+                    }
+                    spidertron_core::updater::CheckOutcome::AlreadyInstalledPendingRestart {
+                        running_version,
+                        installed_version,
+                    } => {
+                        println!(
+                            "Installed v{installed_version} on disk (this binary is v{running_version}). Restart any running daemon/desktop processes."
+                        );
+                    }
+                }
+            }
+        } else {
+            let outcome = tokio::task::spawn_blocking(move || {
+                spidertron_core::updater::apply_update_with_progress(&exe, &mut |ev| {
+                    if !json_mode {
+                        match ev {
+                            spidertron_core::updater::UpdateEvent::Status(msg) => {
+                                eprintln!("spidertron update: {msg}");
+                            }
+                            spidertron_core::updater::UpdateEvent::Download { received, total } => {
+                                if let Some(tot) = total {
+                                    let pct = (received as f64 / tot.max(1) as f64) * 100.0;
+                                    eprintln!("spidertron update: downloaded {received}/{tot} bytes ({pct:.0}%)");
+                                } else {
+                                    eprintln!("spidertron update: downloaded {received} bytes");
+                                }
+                            }
+                        }
+                    }
+                })
+            })
+            .await?
+            .map_err(|e| anyhow!("{e}"))?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                match outcome {
+                    spidertron_core::updater::ApplyOutcome::UpToDate { current_version } => {
+                        println!("spidertron {current_version}: no newer stable release");
+                    }
+                    spidertron_core::updater::ApplyOutcome::Installed {
+                        previous_version,
+                        installed_version,
+                    } => {
+                        println!(
+                            "Installed spidertron v{installed_version} (was v{previous_version}). Restart any running spidertrond or spidertron-desktop instances."
+                        );
+                    }
+                    spidertron_core::updater::ApplyOutcome::AlreadyInstalledPendingRestart {
+                        running_version,
+                        installed_version,
+                    } => {
+                        println!(
+                            "Installed v{installed_version} on disk (running v{running_version}). Restart any running spidertrond or spidertron-desktop instances."
+                        );
+                    }
+                }
+            }
         }
         return Ok(());
     }
@@ -647,7 +739,7 @@ async fn main() -> Result<()> {
                 .await?;
             print_output(cli.json, &val);
         }
-        Commands::Decode { .. } => unreachable!(),
+        Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
     }
 
     Ok(())

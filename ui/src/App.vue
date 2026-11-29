@@ -25,6 +25,7 @@ import type {
   Project,
   ReplaySession,
   TaskRecord,
+  UpdateStatusSnapshot,
 } from "./types";
 
 type NavView =
@@ -64,6 +65,10 @@ const newProjectDialog = ref<HTMLDialogElement | null>(null);
 const newProjectName = ref("");
 const newProjectDesc = ref("");
 const connDialog = ref<HTMLDialogElement | null>(null);
+const aboutDialog = ref<HTMLDialogElement | null>(null);
+const updateInfo = ref<UpdateStatusSnapshot | null>(null);
+const updateBusy = ref(false);
+let updatePollTimer: number | undefined;
 
 function notify(msg: string) {
   toastMsg.value = msg;
@@ -88,18 +93,71 @@ async function bootstrap() {
 
 async function refreshAll() {
   try {
-    const [st, projResp] = await Promise.all([
+    const [st, projResp, upd] = await Promise.all([
       client.get<NodeStatus>("/api/status"),
       client.get<{ active_project_id: string; projects: Project[] }>("/api/projects"),
+      client.get<UpdateStatusSnapshot>("/api/update").catch(() => null),
     ]);
     status.value = st;
     projects.value = projResp.projects;
     activeProjectId.value = projResp.active_project_id;
     settings.taskId = st.active_task_id ?? "";
+    if (upd) updateInfo.value = upd;
     await refreshProjectData();
   } catch (err) {
     notify(`Node connection error (${settings.apiUrl}): ${String(err)}`);
   }
+}
+
+async function refreshUpdateStatus() {
+  try {
+    updateInfo.value = await client.get<UpdateStatusSnapshot>("/api/update");
+  } catch {
+    // Non-fatal while polling or disconnected
+  }
+}
+
+function openAboutDialog() {
+  refreshUpdateStatus();
+  aboutDialog.value?.showModal();
+}
+
+async function runUpdateCheck() {
+  updateBusy.value = true;
+  try {
+    updateInfo.value = await client.post<UpdateStatusSnapshot>("/api/update/check", {});
+    notify(updateInfo.value.message);
+  } catch (err) {
+    notify(`Update check failed: ${String(err)}`);
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+async function runUpdateApply() {
+  updateBusy.value = true;
+  if (updatePollTimer) window.clearInterval(updatePollTimer);
+  updatePollTimer = window.setInterval(() => {
+    refreshUpdateStatus();
+  }, 350);
+  try {
+    updateInfo.value = await client.post<UpdateStatusSnapshot>("/api/update/apply", {});
+    notify(updateInfo.value.message);
+  } catch (err) {
+    notify(`Update install failed: ${String(err)}`);
+  } finally {
+    if (updatePollTimer) {
+      window.clearInterval(updatePollTimer);
+      updatePollTimer = undefined;
+    }
+    updateBusy.value = false;
+  }
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
 async function refreshProjectData() {
@@ -322,6 +380,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKeydown);
   if (disconnectWs) disconnectWs();
+  if (updatePollTimer) window.clearInterval(updatePollTimer);
 });
 </script>
 
@@ -432,9 +491,30 @@ onBeforeUnmount(() => {
         </button>
 
         <div class="spacer"></div>
-        <div v-if="status" class="pill mono" style="justify-content: center" :title="`Commit ${status.build_revision} · Compiled ${status.build_compiled_utc}`">
-          v{{ status.version }} · {{ status.build_revision.slice(0, 7) }}
-        </div>
+        <button
+          v-if="status"
+          type="button"
+          class="btn mono"
+          style="justify-content: center; font-size: 11px"
+          :class="
+            updateInfo?.phase === 'installed_restart_required' ||
+            updateInfo?.phase === 'update_available'
+              ? 'btn-primary'
+              : ''
+          "
+          :title="`About & Updates · Commit ${status.build_revision} · Compiled ${status.build_compiled_utc}`"
+          @click="openAboutDialog"
+        >
+          <span v-if="updateInfo?.phase === 'installed_restart_required'">
+            RESTART · v{{ updateInfo.installed_version }}
+          </span>
+          <span v-else-if="updateInfo?.phase === 'update_available'">
+            UPDATE · v{{ updateInfo.latest_version }}
+          </span>
+          <span v-else>
+            v{{ status.version }} · {{ status.build_revision.slice(0, 7) }}
+          </span>
+        </button>
         <div v-if="status" class="pill mono" style="justify-content: center">
           DB: {{ status.storage_backend }} · {{ status.peer_layer.mode }}
         </div>
@@ -563,6 +643,51 @@ onBeforeUnmount(() => {
           <button type="submit" class="btn btn-primary">Reconnect</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog ref="aboutDialog" class="modal">
+      <div class="form-grid" style="min-width: 360px">
+        <h2 style="margin: 0 0 6px; font-size: 16px">About Spidertron &amp; Updates</h2>
+        <div v-if="status" class="mono" style="font-size: 12px; line-height: 1.6">
+          <div>Version: <strong>v{{ status.version }}</strong></div>
+          <div>Commit:  {{ status.build_revision }}</div>
+          <div>Built:   {{ status.build_compiled_utc }}</div>
+          <div>Node ID: {{ status.node_id }}</div>
+          <div v-if="updateInfo">
+            Auto-update: <strong>{{ updateInfo.auto_update_enabled ? "enabled" : "disabled" }}</strong>
+          </div>
+        </div>
+        <div
+          v-if="updateInfo"
+          class="pill mono"
+          :class="
+            updateInfo.phase === 'installed_restart_required' || updateInfo.phase === 'up_to_date'
+              ? 'ok'
+              : updateInfo.phase === 'error'
+                ? 'err'
+                : ''
+          "
+          style="white-space: normal; line-height: 1.4; padding: 8px 10px"
+        >
+          <div>{{ updateInfo.message }}</div>
+          <div v-if="updateInfo.phase === 'downloading'" style="margin-top: 4px">
+            Downloaded {{ formatBytes(updateInfo.received_bytes) }}
+            <span v-if="updateInfo.total_bytes">
+              / {{ formatBytes(updateInfo.total_bytes) }}
+              ({{ Math.round((updateInfo.received_bytes / Math.max(1, updateInfo.total_bytes)) * 100) }}%)
+            </span>
+          </div>
+        </div>
+        <div class="form-row" style="justify-content: flex-end; gap: 8px">
+          <button type="button" class="btn" :disabled="updateBusy" @click="runUpdateCheck">
+            {{ updateBusy ? "Working..." : "Check for Updates" }}
+          </button>
+          <button type="button" class="btn btn-primary" :disabled="updateBusy" @click="runUpdateApply">
+            Install Update
+          </button>
+          <button type="button" class="btn" @click="aboutDialog?.close()">Close</button>
+        </div>
+      </div>
     </dialog>
   </div>
 </template>

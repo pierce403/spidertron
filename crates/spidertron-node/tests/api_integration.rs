@@ -52,6 +52,7 @@ async fn control_api_enforces_auth_isolates_projects_and_audits_attributed_actio
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "default".into(),
+        no_auto_update: true,
     })
     .await
     .unwrap();
@@ -68,6 +69,14 @@ async fn control_api_enforces_auth_isolates_projects_and_audits_attributed_actio
     let status: serde_json::Value = serde_json::from_str(&s_body).unwrap();
     assert!(status["node_id"].as_str().unwrap().starts_with("ed25519:"));
     assert_eq!(status["storage_backend"], "sqlite");
+
+    // Authenticated /api/update reports running build metadata and auto_update_enabled=false
+    let (up_code, up_body) = http_call(node.api_addr, "GET", "/api/update", Some(token), None, None, None).await;
+    assert_eq!(up_code, 200);
+    let up_status: serde_json::Value = serde_json::from_str(&up_body).unwrap();
+    assert_eq!(up_status["running_version"], spidertron_core::build_info::VERSION);
+    assert_eq!(up_status["auto_update_enabled"], false);
+    assert_eq!(up_status["phase"], "idle");
 
     // Create isolated project + task attributed to Fabian
     let (p_code, p_body) = http_call(

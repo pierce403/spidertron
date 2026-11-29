@@ -50,6 +50,10 @@ struct Args {
     /// Default project name to initialize/activate
     #[arg(long, default_value = "default")]
     project: String,
+
+    /// Disable automatic background update checks even if .spidertron-auto-update exists
+    #[arg(long, default_value_t = false)]
+    no_auto_update: bool,
 }
 
 fn default_db_path() -> PathBuf {
@@ -102,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
         auth_token,
         upstream_proxy: args.upstream_proxy,
         default_project_name: args.project,
+        no_auto_update: args.no_auto_update,
     })
     .await?;
 

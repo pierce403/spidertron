@@ -29,7 +29,7 @@ fn default_db_path() -> PathBuf {
     home.join(".spidertron").join("spidertron.db")
 }
 
-fn start_embedded_node() -> EmbeddedNodeState {
+fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
     // Allow attaching to an external spidertrond daemon via SPIDERTRON_API_URL
     if let Ok(external_url) = std::env::var("SPIDERTRON_API_URL") {
         let token = std::env::var("SPIDERTRON_TOKEN").unwrap_or_default();
@@ -66,6 +66,7 @@ fn start_embedded_node() -> EmbeddedNodeState {
             auth_token: Some(token.clone()),
             upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
             default_project_name: "default".into(),
+            no_auto_update,
         };
         match RunningNode::start(primary).await {
             Ok(n) => n,
@@ -79,6 +80,7 @@ fn start_embedded_node() -> EmbeddedNodeState {
                     auth_token: Some(token.clone()),
                     upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
                     default_project_name: "default".into(),
+                    no_auto_update,
                 };
                 RunningNode::start(fallback)
                     .await
@@ -100,7 +102,7 @@ fn start_embedded_node() -> EmbeddedNodeState {
     }
 }
 
-pub fn run() {
+pub fn run(no_auto_update: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -108,7 +110,7 @@ pub fn run() {
         )
         .try_init();
 
-    let node_state = start_embedded_node();
+    let node_state = start_embedded_node(no_auto_update);
 
     tauri::Builder::default()
         .manage(node_state)

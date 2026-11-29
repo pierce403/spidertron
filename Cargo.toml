@@ -27,6 +27,7 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 flate2 = "1.1"
 futures-util = "0.3"
 hex = "0.4"
+libc = "0.2"
 md-5 = "0.10"
 postgres = "0.19"
 rand = "0.8"

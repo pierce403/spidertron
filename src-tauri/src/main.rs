@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    if let Some(first) = args.next() {
-        match first.as_str() {
+    let mut no_auto_update = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
             "--version" | "-V" => {
                 println!(
                     "{}",
@@ -18,8 +18,11 @@ fn main() {
                 );
                 return;
             }
+            "--no-auto-update" => {
+                no_auto_update = true;
+            }
             _ => {}
         }
     }
-    spidertron_desktop_lib::run();
+    spidertron_desktop_lib::run(no_auto_update);
 }

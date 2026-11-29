@@ -1,6 +1,9 @@
 use crate::api::build_router;
 use crate::identity::{NodeIdentity, PeerLayerStatus};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution};
+use spidertron_core::updater::{
+    self, ApplyOutcome, CheckOutcome, UpdateEvent, UpdatePhase, UpdateStatusSnapshot,
+};
 use spidertron_proxy::{
     AutomateRunner, CertificateAuthority, InterceptController, NodeEvent, ProxyContext,
     ProxyServer, WsActiveRegistry,
@@ -9,9 +12,11 @@ use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, Stor
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use tracing::info;
+use tokio::task::AbortHandle;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -23,6 +28,8 @@ pub struct NodeConfig {
     pub auth_token: Option<String>,
     pub upstream_proxy: Option<String>,
     pub default_project_name: String,
+    /// Explicitly disable background automatic update checks even if `.spidertron-auto-update` exists.
+    pub no_auto_update: bool,
 }
 
 impl Default for NodeConfig {
@@ -35,6 +42,7 @@ impl Default for NodeConfig {
             auth_token: None,
             upstream_proxy: None,
             default_project_name: "default".into(),
+            no_auto_update: true,
         }
     }
 }
@@ -47,9 +55,166 @@ pub struct NodeRuntime {
     pub peer_status: PeerLayerStatus,
     pub auth_token: Option<String>,
     pub proxy_listen_addr: RwLock<String>,
+    pub update_status: RwLock<UpdateStatusSnapshot>,
+    pub update_target_exe: Option<PathBuf>,
+    update_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl NodeRuntime {
+    pub fn update_snapshot(&self) -> UpdateStatusSnapshot {
+        self.update_status.read().unwrap().clone()
+    }
+
+    pub async fn run_update_check(self: &Arc<Self>) -> UpdateStatusSnapshot {
+        let _guard = self.update_mutex.lock().await;
+        let Some(target) = self.update_target_exe.clone() else {
+            let mut st = self.update_status.write().unwrap();
+            st.phase = UpdatePhase::Error;
+            st.message = "Unable to locate current executable path for update check.".into();
+            st.last_checked_ms = Some(now_ms());
+            return st.clone();
+        };
+
+        {
+            let mut st = self.update_status.write().unwrap();
+            st.phase = UpdatePhase::Checking;
+            st.received_bytes = 0;
+            st.total_bytes = None;
+            st.message = "Checking GitHub releases...".into();
+        }
+
+        let res = tokio::task::spawn_blocking(move || updater::check_for_updates(&target)).await;
+        let mut st = self.update_status.write().unwrap();
+        st.last_checked_ms = Some(now_ms());
+        st.received_bytes = 0;
+        st.total_bytes = None;
+        match res {
+            Ok(Ok(CheckOutcome::UpToDate { current_version })) => {
+                st.phase = UpdatePhase::UpToDate;
+                st.latest_version = Some(current_version.clone());
+                st.message = format!("Spidertron {current_version} is up to date.");
+            }
+            Ok(Ok(CheckOutcome::UpdateAvailable {
+                current_version,
+                latest_version,
+                ..
+            })) => {
+                st.phase = UpdatePhase::UpdateAvailable;
+                st.latest_version = Some(latest_version.clone());
+                st.message = format!(
+                    "Update available: v{latest_version} (running v{current_version})."
+                );
+            }
+            Ok(Ok(CheckOutcome::AlreadyInstalledPendingRestart {
+                running_version,
+                installed_version,
+            })) => {
+                st.phase = UpdatePhase::InstalledRestartRequired;
+                st.latest_version = Some(installed_version.clone());
+                st.installed_version = Some(installed_version.clone());
+                st.message = format!(
+                    "Installed v{installed_version} on disk (running v{running_version}). Restart Spidertron to use the new build."
+                );
+            }
+            Ok(Err(err)) => {
+                st.phase = UpdatePhase::Error;
+                st.message = err;
+            }
+            Err(join_err) => {
+                st.phase = UpdatePhase::Error;
+                st.message = format!("Update check worker failed: {join_err}");
+            }
+        }
+        st.clone()
+    }
+
+    pub async fn run_update_apply(self: &Arc<Self>) -> UpdateStatusSnapshot {
+        let _guard = self.update_mutex.lock().await;
+        let Some(target) = self.update_target_exe.clone() else {
+            let mut st = self.update_status.write().unwrap();
+            st.phase = UpdatePhase::Error;
+            st.message = "Unable to locate current executable path for self-update.".into();
+            st.last_checked_ms = Some(now_ms());
+            return st.clone();
+        };
+
+        {
+            let mut st = self.update_status.write().unwrap();
+            st.phase = UpdatePhase::Checking;
+            st.received_bytes = 0;
+            st.total_bytes = None;
+            st.message = "Checking GitHub releases...".into();
+        }
+
+        let rt_progress = Arc::clone(self);
+        let res = tokio::task::spawn_blocking(move || {
+            updater::apply_update_with_progress(&target, &mut |ev| {
+                let mut st = rt_progress.update_status.write().unwrap();
+                match ev {
+                    UpdateEvent::Status(msg) => {
+                        if msg.starts_with("Verifying") {
+                            st.phase = UpdatePhase::Verifying;
+                        } else if msg.starts_with("Downloading") {
+                            st.phase = UpdatePhase::Downloading;
+                        } else {
+                            st.phase = UpdatePhase::Checking;
+                        }
+                        st.message = msg.to_string();
+                    }
+                    UpdateEvent::Download { received, total } => {
+                        st.phase = UpdatePhase::Downloading;
+                        st.received_bytes = received;
+                        st.total_bytes = total;
+                    }
+                }
+            })
+        })
+        .await;
+
+        let mut st = self.update_status.write().unwrap();
+        st.last_checked_ms = Some(now_ms());
+        st.received_bytes = 0;
+        st.total_bytes = None;
+        match res {
+            Ok(Ok(ApplyOutcome::UpToDate { current_version })) => {
+                st.phase = UpdatePhase::UpToDate;
+                st.latest_version = Some(current_version.clone());
+                st.message = format!("Spidertron {current_version} is up to date.");
+            }
+            Ok(Ok(ApplyOutcome::Installed {
+                previous_version,
+                installed_version,
+            })) => {
+                st.phase = UpdatePhase::InstalledRestartRequired;
+                st.latest_version = Some(installed_version.clone());
+                st.installed_version = Some(installed_version.clone());
+                st.message = format!(
+                    "Installed v{installed_version} (was v{previous_version}). Restart Spidertron to use the new build."
+                );
+            }
+            Ok(Ok(ApplyOutcome::AlreadyInstalledPendingRestart {
+                running_version,
+                installed_version,
+            })) => {
+                st.phase = UpdatePhase::InstalledRestartRequired;
+                st.latest_version = Some(installed_version.clone());
+                st.installed_version = Some(installed_version.clone());
+                st.message = format!(
+                    "Installed v{installed_version} on disk (running v{running_version}). Restart Spidertron to use the new build."
+                );
+            }
+            Ok(Err(err)) => {
+                st.phase = UpdatePhase::Error;
+                st.message = err;
+            }
+            Err(join_err) => {
+                st.phase = UpdatePhase::Error;
+                st.message = format!("Update installer worker failed: {join_err}");
+            }
+        }
+        st.clone()
+    }
+
     pub fn record_action(
         &self,
         project_id: &str,
@@ -85,6 +250,7 @@ pub struct RunningNode {
     pub proxy_addr: SocketAddr,
     proxy_server: Option<ProxyServer>,
     api_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    updater_task: Option<AbortHandle>,
 }
 
 impl RunningNode {
@@ -133,6 +299,12 @@ impl RunningNode {
         let proxy_server = ProxyServer::start(&config.proxy_addr, Arc::clone(&proxy_ctx)).await?;
         let proxy_addr = proxy_server.local_addr();
 
+        let current_exe = std::env::current_exe().ok();
+        let auto_update_enabled = current_exe
+            .as_deref()
+            .map(|p| updater::automatic_enabled(p, config.no_auto_update))
+            .unwrap_or(false);
+
         let runtime = Arc::new(NodeRuntime {
             store,
             proxy_ctx,
@@ -141,7 +313,30 @@ impl RunningNode {
             peer_status: PeerLayerStatus::default(),
             auth_token: config.auth_token.clone(),
             proxy_listen_addr: RwLock::new(proxy_addr.to_string()),
+            update_status: RwLock::new(UpdateStatusSnapshot::initial(auto_update_enabled)),
+            update_target_exe: current_exe,
+            update_mutex: Arc::new(tokio::sync::Mutex::new(())),
         });
+
+        let updater_task = if auto_update_enabled {
+            let rt_bg = Arc::clone(&runtime);
+            let handle = tokio::spawn(async move {
+                // Check shortly after launch, then once every 24 hours while running.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                loop {
+                    let snap = rt_bg.run_update_apply().await;
+                    if snap.phase == UpdatePhase::Error {
+                        warn!("automatic update check failed: {}", snap.message);
+                    } else if snap.phase == UpdatePhase::InstalledRestartRequired {
+                        info!("automatic update ready: {}", snap.message);
+                    }
+                    tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+                }
+            });
+            Some(handle.abort_handle())
+        } else {
+            None
+        };
 
         let app = build_router(Arc::clone(&runtime));
         let api_listener = TcpListener::bind(&config.api_addr).await?;
@@ -149,8 +344,8 @@ impl RunningNode {
         let (api_shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         info!(
-            "spidertrond ready | node_id={} | api=http://{} | proxy=http://{} | project={}",
-            runtime.identity.node_id, api_addr, proxy_addr, default_project.name
+            "spidertrond ready | node_id={} | api=http://{} | proxy=http://{} | project={} | auto_update={}",
+            runtime.identity.node_id, api_addr, proxy_addr, default_project.name, auto_update_enabled
         );
 
         tokio::spawn(async move {
@@ -168,10 +363,14 @@ impl RunningNode {
             proxy_addr,
             proxy_server: Some(proxy_server),
             api_shutdown: Some(api_shutdown),
+            updater_task,
         })
     }
 
     pub fn shutdown(mut self) {
+        if let Some(h) = self.updater_task.take() {
+            h.abort();
+        }
         if let Some(p) = self.proxy_server.take() {
             p.shutdown();
         }

@@ -20,6 +20,8 @@ src-tauri/gen/
 
 # Local release staging / test scratch
 /tmp/
+__pycache__/
+*.pyc
 
 # Editor / OS
 .DS_Store

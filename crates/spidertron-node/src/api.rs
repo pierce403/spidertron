@@ -41,6 +41,9 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
 
     let authed_routes = Router::new()
         .route("/api/status", get(get_status))
+        .route("/api/update", get(get_update_status))
+        .route("/api/update/check", post(trigger_update_check))
+        .route("/api/update/apply", post(trigger_update_apply))
         .route("/api/ca.pem", get(get_ca_pem))
         .route("/api/ca.der", get(get_ca_der))
         .route("/api/ws", get(ws_events))
@@ -263,6 +266,58 @@ async fn get_status(State(rt): State<Arc<NodeRuntime>>) -> Json<StatusResponse> 
         auth_enabled: rt.auth_token.is_some(),
         peer_layer: rt.peer_status.clone(),
     })
+}
+
+async fn get_update_status(
+    State(rt): State<Arc<NodeRuntime>>,
+) -> Json<spidertron_core::updater::UpdateStatusSnapshot> {
+    Json(rt.update_snapshot())
+}
+
+async fn trigger_update_check(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+) -> Json<spidertron_core::updater::UpdateStatusSnapshot> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let snap = rt.run_update_check().await;
+    let pid = rt.proxy_ctx.current_project_id();
+    rt.record_action(
+        &pid,
+        &attr,
+        "update_check",
+        "node",
+        &rt.identity.node_id,
+        snap.message.clone(),
+        serde_json::json!({
+            "phase": snap.phase,
+            "latest_version": snap.latest_version,
+            "installed_version": snap.installed_version,
+        }),
+    );
+    Json(snap)
+}
+
+async fn trigger_update_apply(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+) -> Json<spidertron_core::updater::UpdateStatusSnapshot> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let snap = rt.run_update_apply().await;
+    let pid = rt.proxy_ctx.current_project_id();
+    rt.record_action(
+        &pid,
+        &attr,
+        "update_apply",
+        "node",
+        &rt.identity.node_id,
+        snap.message.clone(),
+        serde_json::json!({
+            "phase": snap.phase,
+            "latest_version": snap.latest_version,
+            "installed_version": snap.installed_version,
+        }),
+    );
+    Json(snap)
 }
 
 async fn get_ca_pem(State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
