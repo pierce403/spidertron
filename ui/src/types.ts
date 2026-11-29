@@ -582,6 +582,45 @@ export interface SessionWorkspace {
   rules: Record<string, unknown>[];
 }
 
+export interface ResourcePoolConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  host_pattern: string;
+  max_concurrency: number;
+  max_requests_per_second: number | null;
+  max_total_requests: number | null;
+  delay_strategy:
+    | { kind: "fixed"; ms: number }
+    | { kind: "random"; min_ms: number; max_ms: number }
+    | { kind: "increasing"; base_ms: number; step_ms: number; max_ms: number }
+    | { kind: "adaptive"; base_ms: number; backoff_multiplier: number; max_ms: number };
+  pause_on_status_codes: number[];
+  enforce_live_scope: boolean;
+}
+
+export interface PoolStats {
+  pool_id: string;
+  max_concurrency: number;
+  requests_dispatched: number;
+  current_in_flight: number;
+  peak_in_flight: number;
+  adaptive_delay_ms: number;
+  max_total_requests: number | null;
+}
+
+export interface FuzzCheckpoint {
+  job_id: string;
+  project_id: string;
+  next_iteration: number;
+  completed_requests: number;
+  pool_id: string | null;
+  session_id: string | null;
+  require_in_scope: boolean;
+  pause_reason: string | null;
+  updated_at_ms: number;
+}
+
 export interface NodeEvent {
   type: string;
   data: unknown;

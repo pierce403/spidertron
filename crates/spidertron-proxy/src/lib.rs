@@ -3,6 +3,7 @@ pub mod ca;
 pub mod events;
 pub mod h2_transport;
 pub mod intercept;
+pub mod pools;
 pub mod proxy;
 pub mod quickscan;
 pub mod replay;
@@ -11,10 +12,14 @@ pub mod sessions;
 pub mod transport;
 pub mod wire;
 
-pub use automate::{AutomateRunner, StartFuzzRequest};
+pub use automate::{AutomateRunner, FuzzCheckpoint, StartFuzzRequest};
 pub use ca::{CaInfo, CertificateAuthority};
 pub use events::NodeEvent;
 pub use intercept::{InterceptController, InterceptDecision, InterceptKind, PendingInterceptView};
+pub use pools::{
+    global_pool_manager, load_project_pools, save_project_pools, DelayStrategy, PoolBlockReason,
+    PoolOutcomeAction, PoolStats, ResourcePoolConfig, ResourcePoolManager,
+};
 pub use proxy::{ProxyConfig, ProxyContext, ProxyServer, WsActiveRegistry};
 pub use quickscan::{QuickScanJobRecord, QuickScanRunner, StartQuickScanRequest};
 pub use replay::{

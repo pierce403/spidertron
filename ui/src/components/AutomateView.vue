@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { SpidertronClient } from "../api";
-import type { AttackMode, FuzzJobRecord, FuzzResultRecord } from "../types";
+import type { AttackMode, FuzzJobRecord, FuzzResultRecord, ResourcePoolConfig } from "../types";
 
 const props = defineProps<{
   client: SpidertronClient;
@@ -26,6 +26,9 @@ const grepPattern = ref("");
 const concurrency = ref(4);
 const delayMs = ref(0);
 const autoCl = ref(true);
+const selectedPoolId = ref("");
+const requireInScope = ref(false);
+const pools = ref<ResourcePoolConfig[]>([]);
 
 const jobs = ref<FuzzJobRecord[]>([]);
 const activeJobId = ref<string | null>(null);
@@ -44,7 +47,12 @@ watch(
 
 async function loadJobs() {
   if (!props.projectId) return;
-  jobs.value = await props.client.get<FuzzJobRecord[]>(`/api/projects/${props.projectId}/fuzz`);
+  const [j, p] = await Promise.all([
+    props.client.get<FuzzJobRecord[]>(`/api/projects/${props.projectId}/fuzz`),
+    props.client.get<ResourcePoolConfig[]>(`/api/projects/${props.projectId}/pools`).catch(() => []),
+  ]);
+  jobs.value = j;
+  pools.value = p;
   if (!activeJobId.value && jobs.value.length) {
     activeJobId.value = jobs.value[0].id;
   }
@@ -90,6 +98,8 @@ async function launchJob() {
       concurrency: Number(concurrency.value),
       delay_ms: Number(delayMs.value),
       auto_content_length: autoCl.value,
+      pool_id: selectedPoolId.value || null,
+      require_in_scope: requireInScope.value,
     });
     activeJobId.value = job.id;
     emit("notify", `Started ${job.attack_mode} fuzz job (${job.total_requests} requests)`);
@@ -110,6 +120,20 @@ async function controlJob(action: "pause" | "resume" | "cancel") {
   }
 }
 
+async function resumeFromCheckpoint(allowNonIdempotent = false) {
+  if (!activeJobId.value) return;
+  try {
+    await props.client.post(
+      `/api/projects/${props.projectId}/fuzz/${activeJobId.value}/resume-interrupted`,
+      { allow_non_idempotent: allowNonIdempotent }
+    );
+    emit("notify", "Resumed job from durable checkpoint");
+    await loadJobs();
+  } catch (err) {
+    emit("notify", String(err));
+  }
+}
+
 defineExpose({ reload: loadJobs });
 </script>
 
@@ -122,6 +146,7 @@ defineExpose({ reload: loadJobs });
           <button type="button" class="btn btn-primary" @click="launchJob">Launch Fuzz</button>
           <button type="button" class="btn" @click="controlJob('pause')">Pause</button>
           <button type="button" class="btn" @click="controlJob('resume')">Resume</button>
+          <button type="button" class="btn" @click="resumeFromCheckpoint(false)">Resume Checkpoint</button>
           <button type="button" class="btn btn-danger" @click="controlJob('cancel')">Cancel</button>
         </div>
       </div>
@@ -143,6 +168,11 @@ defineExpose({ reload: loadJobs });
             <input v-model="grepPattern" class="input mono" placeholder="Grep regex..." style="flex: 1" />
             <label class="check-label">Conc <input v-model.number="concurrency" type="number" class="input mono" style="width: 52px" /></label>
             <label class="check-label">Delay ms <input v-model.number="delayMs" type="number" class="input mono" style="width: 64px" /></label>
+            <select v-model="selectedPoolId" class="select mono" title="Shared resource pool">
+              <option value="">Pool: auto</option>
+              <option v-for="p in pools" :key="p.id" :value="p.id">Pool: {{ p.name || p.id }}</option>
+            </select>
+            <label class="check-label"><input v-model="requireInScope" type="checkbox" /> Scope-only</label>
           </div>
           <textarea v-model="templateText" class="textarea mono" rows="6"></textarea>
         </div>

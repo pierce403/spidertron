@@ -378,11 +378,25 @@ impl RunningNode {
             .map(|p| updater::automatic_enabled(p, config.no_auto_update))
             .unwrap_or(false);
 
+        let automate = Arc::new(AutomateRunner::new());
+        let quickscan = Arc::new(QuickScanRunner::new());
+
+        // PAR-10 restart recovery: never label interrupted jobs as completed and never silently
+        // re-dispatch state-changing work on startup.
+        let recovered_fuzz = AutomateRunner::recover_interrupted_jobs(store.as_ref());
+        let recovered_qs = quickscan.load_and_recover(store.as_ref());
+        if recovered_fuzz > 0 || recovered_qs > 0 {
+            warn!(
+                "recovered interrupted jobs after restart | fuzz={} | quickscan={}",
+                recovered_fuzz, recovered_qs
+            );
+        }
+
         let runtime = Arc::new(NodeRuntime {
             store,
             proxy_ctx,
-            automate: Arc::new(AutomateRunner::new()),
-            quickscan: Arc::new(QuickScanRunner::new()),
+            automate,
+            quickscan,
             identity,
             peer_status: PeerLayerStatus::default(),
             auth_token: config.auth_token.clone(),

@@ -29,12 +29,14 @@ use spidertron_core::sitemap::{
     build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
 };
 use spidertron_core::ws::WsDirection;
+use spidertron_proxy::automate::load_fuzz_checkpoint;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
-    load_project_routing_config, load_session_workspace, run_active_scan,
-    save_project_routing_config, save_session_workspace_preserving_secrets, send_raw_request,
-    ActiveScanRequest, CaInfo, QuickScanJobRecord, ReplayRequestParams, StartFuzzRequest,
-    StartQuickScanRequest,
+    global_pool_manager, load_project_pools, load_project_routing_config, load_session_workspace,
+    run_active_scan, save_project_pools, save_project_routing_config,
+    save_session_workspace_preserving_secrets, send_raw_request, ActiveScanRequest, CaInfo,
+    FuzzCheckpoint, PoolStats, QuickScanJobRecord, ReplayRequestParams, ResourcePoolConfig,
+    StartFuzzRequest, StartQuickScanRequest,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
@@ -151,6 +153,12 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             "/api/projects/{pid}/sessions/workspace",
             get(get_session_workspace).put(put_session_workspace),
         )
+        // Shared Resource Pools & Budgets (PAR-10)
+        .route(
+            "/api/projects/{pid}/pools",
+            get(get_resource_pools).put(put_resource_pools),
+        )
+        .route("/api/projects/{pid}/pools/stats", get(get_resource_pool_stats))
         // Decoder, Inspector & Comparer Workbench (PAR-05)
         .route("/api/decoder/apply", post(apply_decoder))
         .route("/api/decoder/smart-decode", post(smart_decode_handler))
@@ -161,8 +169,17 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         // Automate / Fuzzer
         .route("/api/projects/{pid}/fuzz", get(list_fuzz_jobs).post(start_fuzz_job))
         .route("/api/projects/{pid}/fuzz/{jid}/results", get(list_fuzz_results))
+        .route(
+            "/api/projects/{pid}/fuzz/{jid}/checkpoint",
+            get(get_fuzz_checkpoint_handler),
+        )
         .route("/api/projects/{pid}/fuzz/{jid}/pause", post(pause_fuzz_job))
         .route("/api/projects/{pid}/fuzz/{jid}/resume", post(resume_fuzz_job))
+        .route(
+            "/api/projects/{pid}/fuzz/{jid}/resume-interrupted",
+            post(resume_interrupted_fuzz_job),
+        )
+        .route("/api/projects/{pid}/fuzz/{jid}/pool", post(reassign_fuzz_job_pool))
         .route("/api/projects/{pid}/fuzz/{jid}/cancel", post(cancel_fuzz_job))
         // Scanner & Findings
         .route("/api/projects/{pid}/findings", get(list_findings))
@@ -2088,6 +2105,10 @@ struct StartFuzzApiReq {
     auto_content_length: bool,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    pool_id: Option<String>,
+    #[serde(default)]
+    require_in_scope: bool,
 }
 
 fn default_concurrency() -> u32 {
@@ -2122,6 +2143,8 @@ async fn start_fuzz_job(
                 auto_content_length: body.auto_content_length,
                 attribution: attr.clone(),
                 session_id: body.session_id,
+                pool_id: body.pool_id,
+                require_in_scope: body.require_in_scope,
             },
         )
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
@@ -2139,6 +2162,116 @@ async fn start_fuzz_job(
         serde_json::json!({ "total_requests": job.total_requests }),
     );
     Ok(Json(job))
+}
+
+async fn get_resource_pools(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<ResourcePoolConfig>> {
+    Json(load_project_pools(rt.store.as_ref(), &pid))
+}
+
+async fn put_resource_pools(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(pools): Json<Vec<ResourcePoolConfig>>,
+) -> Result<Json<Vec<ResourcePoolConfig>>, ApiErr> {
+    save_project_pools(rt.store.as_ref(), &pid, &pools)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "pools.update",
+        "project",
+        &pid,
+        format!("Updated {} resource pool(s)", pools.len()),
+        serde_json::json!({ "count": pools.len() }),
+    );
+    Ok(Json(load_project_pools(rt.store.as_ref(), &pid)))
+}
+
+async fn get_resource_pool_stats(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<PoolStats>> {
+    Json(global_pool_manager().stats_for_project(rt.store.as_ref(), &pid))
+}
+
+async fn get_fuzz_checkpoint_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((_pid, jid)): Path<(String, String)>,
+) -> Result<Json<FuzzCheckpoint>, ApiErr> {
+    load_fuzz_checkpoint(rt.store.as_ref(), &jid)
+        .map(Json)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("checkpoint for {jid} not found")))
+}
+
+#[derive(Deserialize)]
+struct ResumeInterruptedReq {
+    #[serde(default)]
+    allow_non_idempotent: bool,
+}
+
+async fn resume_interrupted_fuzz_job(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ResumeInterruptedReq>,
+) -> Result<Json<spidertron_store::FuzzJobRecord>, ApiErr> {
+    let job = rt
+        .automate
+        .resume_interrupted_job(
+            Arc::clone(&rt.store),
+            rt.proxy_ctx.events.clone(),
+            &pid,
+            &jid,
+            body.allow_non_idempotent,
+        )
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "automate.resume_interrupted",
+        "fuzz_job",
+        &jid,
+        format!(
+            "Resumed interrupted fuzz job {jid} (allow_non_idempotent={})",
+            body.allow_non_idempotent
+        ),
+        serde_json::json!({ "allow_non_idempotent": body.allow_non_idempotent }),
+    );
+    Ok(Json(job))
+}
+
+#[derive(Deserialize)]
+struct ReassignPoolReq {
+    pool_id: Option<String>,
+}
+
+async fn reassign_fuzz_job_pool(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ReassignPoolReq>,
+) -> Result<Json<FuzzCheckpoint>, ApiErr> {
+    let cp = rt
+        .automate
+        .reassign_pool(rt.store.as_ref(), &pid, &jid, body.pool_id.clone())
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "automate.reassign_pool",
+        "fuzz_job",
+        &jid,
+        format!("Reassigned fuzz job {jid} to pool {:?}", cp.pool_id),
+        serde_json::json!({ "pool_id": cp.pool_id }),
+    );
+    Ok(Json(cp))
 }
 
 async fn list_fuzz_results(
@@ -2306,6 +2439,8 @@ struct StartQuickScanApiReq {
     delay_ms: u64,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    pool_id: Option<String>,
 }
 
 fn default_qs_max_pages() -> u32 {
@@ -2342,6 +2477,7 @@ async fn start_quickscan(
                 delay_ms: body.delay_ms,
                 attribution: attr.clone(),
                 session_id: body.session_id,
+                pool_id: body.pool_id,
             },
         )
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;

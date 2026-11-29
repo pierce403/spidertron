@@ -488,8 +488,26 @@ pub async fn run_active_scan(
         ),
     ];
 
-    for param in param_names.iter().take(6) {
+    'outer: for param in param_names.iter().take(6) {
         for &(rule_id, title, severity, category, payload, indicator) in probes {
+            // Re-verify live project scope and acquire shared resource pool lease before EVERY probe!
+            let lease = match crate::pools::global_pool_manager()
+                .acquire_lease(
+                    store.as_ref(),
+                    &req.project_id,
+                    None,
+                    &base.summary.scheme,
+                    &base.summary.host,
+                    base.summary.port,
+                    &base.summary.path,
+                    true,
+                )
+                .await
+            {
+                Ok(l) => l,
+                Err(_) => break 'outer,
+            };
+
             let mutated_raw = mutate_query_param(&base.req_raw, param, payload);
             let outcome = send_raw_request(
                 Arc::clone(&store),
@@ -514,6 +532,24 @@ pub async fn run_active_scan(
                 },
             )
             .await;
+
+            if let Some(ref l) = lease {
+                let timed_out = outcome.exchange.failure_stage.contains("timeout")
+                    || outcome.error_text.to_ascii_lowercase().contains("timeout");
+                if matches!(
+                    crate::pools::global_pool_manager().record_outcome(
+                        store.as_ref(),
+                        &req.project_id,
+                        &l.pool_id,
+                        outcome.exchange.status_code,
+                        timed_out,
+                    ),
+                    crate::pools::PoolOutcomeAction::PauseJob(_)
+                ) {
+                    probes_sent += 1;
+                    break 'outer;
+                }
+            }
             probes_sent += 1;
 
             if outcome.raw_response.is_empty() {

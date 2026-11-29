@@ -408,6 +408,8 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
                 auto_content_length: true,
                 attribution: ActorAttribution::new("fuzz-agent", ActorKind::Agent, Some(task_id.clone())),
                 session_id: None,
+                pool_id: None,
+                require_in_scope: false,
             },
         )
         .unwrap();
@@ -1379,6 +1381,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
                 auto_content_length: false,
                 attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
                 session_id: None,
+                pool_id: None,
+                require_in_scope: false,
             },
         )
         .unwrap();
@@ -2570,4 +2574,672 @@ async fn par08_sessions_expired_cookie_csrf_oauth_single_flight_isolation_and_po
     assert!(!ws_json.contains("alice-fresh-session"));
 
     app_srv.abort();
+}
+
+#[tokio::test]
+async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_restart_recovery() {
+    use spidertron_core::attribution::{new_id, now_ms};
+    use spidertron_core::scope::{ScopeRule, ScopeRuleType};
+    use spidertron_proxy::automate::{load_fuzz_checkpoint, save_fuzz_checkpoint};
+    use spidertron_proxy::{
+        global_pool_manager, save_project_pools, DelayStrategy, FuzzCheckpoint, QuickScanJobRecord,
+        QuickScanRunner, ResourcePoolConfig, StartQuickScanRequest,
+    };
+    use spidertron_store::{FuzzJobRecord, FuzzResultRecord};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Target server tracking peak concurrency, all seen paths, and optional 429 on /rl?i=2
+    let current_in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let total_hits = Arc::new(AtomicUsize::new(0));
+    let seen_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = listener.local_addr().unwrap().port();
+    {
+        let cur = Arc::clone(&current_in_flight);
+        let peak = Arc::clone(&peak_in_flight);
+        let hits = Arc::clone(&total_hits);
+        let paths = Arc::clone(&seen_paths);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur = Arc::clone(&cur);
+                let peak = Arc::clone(&peak);
+                let hits = Arc::clone(&hits);
+                let paths = Arc::clone(&paths);
+                tokio::spawn(async move {
+                    let now_in = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut p = peak.load(Ordering::SeqCst);
+                    while now_in > p {
+                        match peak.compare_exchange_weak(p, now_in, Ordering::SeqCst, Ordering::Relaxed) {
+                            Ok(_) => break,
+                            Err(actual) => p = actual,
+                        }
+                    }
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    paths.lock().unwrap().push(path.clone());
+
+                    // Small delay so concurrent tools overlap visibly
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+                    let (status, body) = if path == "/rl?i=2" {
+                        ("429 Too Many Requests", "rate limited".to_string())
+                    } else if path == "/crawl-root" {
+                        (
+                            "200 OK",
+                            "<html><body>\
+                             <a href=\"/p1\">1</a><a href=\"/p2\">2</a><a href=\"/p3\">3</a>\
+                             <a href=\"/p4\">4</a><a href=\"/p5\">5</a><a href=\"/p6\">6</a>\
+                             </body></html>"
+                                .to_string(),
+                        )
+                    } else {
+                        ("200 OK", format!("ok:{path}"))
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+    }
+
+    // Stalling server for immediate in-flight cancellation verification
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_port = stall_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = stall_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _hold_open = s;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            });
+        }
+    });
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let proj = store.create_project("par10-test", "PAR-10", "fabian").unwrap();
+    let pid = proj.id.clone();
+    let (events, _) = broadcast::channel::<NodeEvent>(512);
+    let runner = Arc::new(AutomateRunner::new());
+    let qs = Arc::new(QuickScanRunner::new());
+
+    // Ensure explicit include scope for 127.0.0.1
+    store
+        .upsert_scope_rule(
+            &ScopeRule {
+                id: new_id(),
+                project_id: pid.clone(),
+                rule_type: ScopeRuleType::Include,
+                scheme: None,
+                host_pattern: "127.0.0.1".into(),
+                port: None,
+                path_pattern: None,
+                is_regex: false,
+                enabled: true,
+                priority: 0,
+            },
+            "fabian",
+        )
+        .unwrap();
+
+    // --- 1. Shared resource pool across Automate + Quickscan (max_concurrency=2, budget=7) ---
+    save_project_pools(
+        store.as_ref(),
+        &pid,
+        &[ResourcePoolConfig {
+            id: "shared-local".into(),
+            name: "Shared Local Pool".into(),
+            enabled: true,
+            host_pattern: "127.0.0.1".into(),
+            max_concurrency: 2,
+            max_requests_per_second: None,
+            max_total_requests: Some(7),
+            delay_strategy: DelayStrategy::Fixed { ms: 0 },
+            pause_on_status_codes: Vec::new(),
+            enforce_live_scope: true,
+        }],
+    )
+    .unwrap();
+
+    let fuzz_shared = runner
+        .start_job(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "shared-pool-fuzz".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                attack_mode: AttackMode::Sniper,
+                template_raw: format!(
+                    "GET /shared?i=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                payload_sets: vec![(0..6).map(|i| i.to_string()).collect()],
+                grep_pattern: String::new(),
+                concurrency: 6,
+                delay_ms: 0,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: Some("shared-local".into()),
+                require_in_scope: true,
+            },
+        )
+        .unwrap();
+
+    let qs_shared = qs
+        .start_job(
+            Arc::clone(&store),
+            events.clone(),
+            StartQuickScanRequest {
+                project_id: pid.clone(),
+                target: format!("http://127.0.0.1:{app_port}/crawl-root"),
+                include_subdomains: false,
+                max_pages: 6,
+                max_depth: 2,
+                concurrency: 4,
+                delay_ms: 0,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: Some("shared-local".into()),
+            },
+        )
+        .unwrap();
+
+    for _ in 0..120 {
+        let fj = store.get_fuzz_job(&pid, &fuzz_shared.id).unwrap().unwrap();
+        let qj = qs.get_job(&pid, &qs_shared.id).unwrap();
+        if fj.status != "running" && qj.status != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let fj_end = store.get_fuzz_job(&pid, &fuzz_shared.id).unwrap().unwrap();
+    let qj_end = qs.get_job(&pid, &qs_shared.id).unwrap();
+    assert_ne!(fj_end.status, "running");
+    assert_ne!(qj_end.status, "running");
+    assert!(
+        peak_in_flight.load(Ordering::SeqCst) <= 2,
+        "shared pool max_concurrency=2 was exceeded: peak={}",
+        peak_in_flight.load(Ordering::SeqCst)
+    );
+    assert!(
+        total_hits.load(Ordering::SeqCst) <= 7,
+        "shared pool max_total_requests=7 was exceeded: hits={}",
+        total_hits.load(Ordering::SeqCst)
+    );
+    assert!(
+        fj_end.status == "paused" || qj_end.status == "paused",
+        "budget exhaustion must pause at least one job cleanly (fuzz={}, qs={})",
+        fj_end.status,
+        qj_end.status
+    );
+    let pool_stats = global_pool_manager().stats_for_project(store.as_ref(), &pid);
+    assert_eq!(pool_stats.len(), 1);
+    assert!(pool_stats[0].peak_in_flight <= 2);
+    assert_eq!(pool_stats[0].requests_dispatched, 7);
+
+    // --- 2. 429 adaptive backoff + pause trigger + live pool reassignment + resume ---
+    save_project_pools(
+        store.as_ref(),
+        &pid,
+        &[
+            ResourcePoolConfig {
+                id: "throttle-pool".into(),
+                name: "Adaptive Throttle".into(),
+                enabled: true,
+                host_pattern: "127.0.0.1".into(),
+                max_concurrency: 1,
+                max_requests_per_second: None,
+                max_total_requests: None,
+                delay_strategy: DelayStrategy::Adaptive {
+                    base_ms: 5,
+                    backoff_multiplier: 3.0,
+                    max_ms: 500,
+                },
+                pause_on_status_codes: vec![429],
+                enforce_live_scope: true,
+            },
+            ResourcePoolConfig {
+                id: "fast-pool".into(),
+                name: "Fast Unlimited".into(),
+                enabled: true,
+                host_pattern: "127.0.0.1".into(),
+                max_concurrency: 2,
+                max_requests_per_second: None,
+                max_total_requests: None,
+                delay_strategy: DelayStrategy::Fixed { ms: 0 },
+                pause_on_status_codes: Vec::new(),
+                enforce_live_scope: true,
+            },
+        ],
+    )
+    .unwrap();
+
+    seen_paths.lock().unwrap().clear();
+    let rl_job = runner
+        .start_job(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "rl-adaptive".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                attack_mode: AttackMode::Sniper,
+                template_raw: format!(
+                    "GET /rl?i=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                payload_sets: vec![(0..5).map(|i| i.to_string()).collect()],
+                grep_pattern: String::new(),
+                concurrency: 1,
+                delay_ms: 0,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: Some("throttle-pool".into()),
+                require_in_scope: true,
+            },
+        )
+        .unwrap();
+
+    for _ in 0..100 {
+        let j = store.get_fuzz_job(&pid, &rl_job.id).unwrap().unwrap();
+        if j.status != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let rl_paused = store.get_fuzz_job(&pid, &rl_job.id).unwrap().unwrap();
+    assert_eq!(rl_paused.status, "paused", "429 trigger must pause job");
+    let cp = load_fuzz_checkpoint(store.as_ref(), &rl_job.id).unwrap();
+    assert!(
+        cp.pause_reason.as_deref().unwrap_or("").contains("HTTP 429"),
+        "checkpoint must record HTTP 429 pause trigger: {:?}",
+        cp.pause_reason
+    );
+    let st_after_429 = global_pool_manager().stats_for_project(store.as_ref(), &pid);
+    let throttle_st = st_after_429.iter().find(|s| s.pool_id == "throttle-pool").unwrap();
+    assert!(
+        throttle_st.adaptive_delay_ms >= 15,
+        "adaptive backoff must increase delay after 429, got {}",
+        throttle_st.adaptive_delay_ms
+    );
+
+    // Reassign job to `fast-pool` and resume from checkpoint without re-sending iterations 0..=2
+    let reassigned = runner
+        .reassign_pool(store.as_ref(), &pid, &rl_job.id, Some("fast-pool".into()))
+        .unwrap();
+    assert_eq!(reassigned.pool_id.as_deref(), Some("fast-pool"));
+    runner
+        .resume_interrupted_job(Arc::clone(&store), events.clone(), &pid, &rl_job.id, false)
+        .unwrap();
+    for _ in 0..100 {
+        let j = store.get_fuzz_job(&pid, &rl_job.id).unwrap().unwrap();
+        if j.status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let rl_done = store.get_fuzz_job(&pid, &rl_job.id).unwrap().unwrap();
+    assert_eq!(rl_done.status, "completed");
+    let rl_results = store.list_fuzz_results(&pid, &rl_job.id).unwrap();
+    assert_eq!(rl_results.len(), 5, "all 5 iterations completed with zero duplicates");
+    let hit_rl2 = seen_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| *p == "/rl?i=2")
+        .count();
+    assert_eq!(hit_rl2, 1, "already-completed 429 iteration must not be duplicated on resume");
+
+    // --- 3. Live scope revocation mid-job stops Automate AND Quickscan immediately ---
+    seen_paths.lock().unwrap().clear();
+    let scope_fuzz = runner
+        .start_job(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "scope-revoke-fuzz".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                attack_mode: AttackMode::Sniper,
+                template_raw: format!(
+                    "GET /rev?i=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                payload_sets: vec![(0..10).map(|i| i.to_string()).collect()],
+                grep_pattern: String::new(),
+                concurrency: 1,
+                delay_ms: 20,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: Some("fast-pool".into()),
+                require_in_scope: true,
+            },
+        )
+        .unwrap();
+
+    let scope_qs = qs
+        .start_job(
+            Arc::clone(&store),
+            events.clone(),
+            StartQuickScanRequest {
+                project_id: pid.clone(),
+                target: format!("http://127.0.0.1:{app_port}/crawl-root"),
+                include_subdomains: false,
+                max_pages: 10,
+                max_depth: 2,
+                concurrency: 1,
+                delay_ms: 20,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: Some("fast-pool".into()),
+            },
+        )
+        .unwrap();
+
+    // Wait for first request to land, then REVOKE scope live via an Exclude rule!
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let excl_rule = store
+        .upsert_scope_rule(
+            &ScopeRule {
+                id: new_id(),
+                project_id: pid.clone(),
+                rule_type: ScopeRuleType::Exclude,
+                scheme: None,
+                host_pattern: "127.0.0.1".into(),
+                port: None,
+                path_pattern: None,
+                is_regex: false,
+                enabled: true,
+                priority: 100,
+            },
+            "fabian",
+        )
+        .unwrap();
+
+    for _ in 0..100 {
+        let fj = store.get_fuzz_job(&pid, &scope_fuzz.id).unwrap().unwrap();
+        let qj = qs.get_job(&pid, &scope_qs.id).unwrap();
+        if fj.status != "running" && qj.status != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let sf_end = store.get_fuzz_job(&pid, &scope_fuzz.id).unwrap().unwrap();
+    let sq_end = qs.get_job(&pid, &scope_qs.id).unwrap();
+    assert_eq!(sf_end.status, "paused", "live scope revocation must pause Automate");
+    assert!(sf_end.completed_requests < 10);
+    assert_eq!(sq_end.status, "paused", "live scope revocation must pause Quickscan");
+    assert!(sq_end.error_text.contains("live scope revoked"));
+
+    // Clean up exclude rule for subsequent tests
+    store.delete_scope_rule(&pid, &excl_rule.id).unwrap();
+
+    // --- 4. Immediate in-flight cancellation on stalling target ---
+    let cancel_t0 = std::time::Instant::now();
+    let stall_job = runner
+        .start_job(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "stall-cancel".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: stall_port,
+                use_tls: false,
+                attack_mode: AttackMode::Sniper,
+                template_raw: format!(
+                    "GET /stall?i=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{stall_port}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                payload_sets: vec![vec!["a".into(), "b".into(), "c".into()]],
+                grep_pattern: String::new(),
+                concurrency: 2,
+                delay_ms: 0,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: Some("fast-pool".into()),
+                require_in_scope: false,
+            },
+        )
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    runner.cancel(&stall_job.id).unwrap();
+    for _ in 0..40 {
+        let j = store.get_fuzz_job(&pid, &stall_job.id).unwrap().unwrap();
+        if j.status == "cancelled" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let stall_end = store.get_fuzz_job(&pid, &stall_job.id).unwrap().unwrap();
+    assert_eq!(stall_end.status, "cancelled");
+    assert!(
+        cancel_t0.elapsed() < std::time::Duration::from_millis(1200),
+        "in-flight cancellation must abort stalling requests immediately (elapsed {:?})",
+        cancel_t0.elapsed()
+    );
+
+    // --- 5. Simulated daemon restart recovery & idempotent vs non-idempotent resume policy ---
+    let get_job_id = new_id();
+    let get_tpl = format!(
+        "GET /recover?i=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    store
+        .insert_fuzz_job(&FuzzJobRecord {
+            id: get_job_id.clone(),
+            project_id: pid.clone(),
+            name: "crashed-get".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: app_port,
+            use_tls: false,
+            attack_mode: AttackMode::Sniper,
+            template_raw: get_tpl.clone(),
+            template_text: String::from_utf8_lossy(&get_tpl).to_string(),
+            payload_sets: vec![(0..5).map(|i| i.to_string()).collect()],
+            grep_pattern: String::new(),
+            concurrency: 1,
+            delay_ms: 0,
+            auto_content_length: false,
+            status: "running".into(),
+            total_requests: 5,
+            completed_requests: 2,
+            actor_name: "fabian".into(),
+            actor_kind: ActorKind::Agent,
+            task_id: None,
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+        })
+        .unwrap();
+    for i in 0..2 {
+        store
+            .insert_fuzz_result(&FuzzResultRecord {
+                id: new_id(),
+                project_id: pid.clone(),
+                job_id: get_job_id.clone(),
+                exchange_id: None,
+                iteration: i,
+                payloads: vec![i.to_string()],
+                status_code: Some(200),
+                resp_len: 10,
+                word_count: 1,
+                line_count: 1,
+                duration_ms: 1,
+                grep_matched: false,
+                error_text: String::new(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+    }
+    save_fuzz_checkpoint(
+        store.as_ref(),
+        &FuzzCheckpoint {
+            job_id: get_job_id.clone(),
+            project_id: pid.clone(),
+            next_iteration: 2,
+            completed_requests: 2,
+            pool_id: Some("fast-pool".into()),
+            session_id: None,
+            require_in_scope: true,
+            pause_reason: None,
+            updated_at_ms: now_ms(),
+        },
+    );
+
+    let post_job_id = new_id();
+    let post_tpl = format!(
+        "POST /mutate?i=§0§ HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+    )
+    .into_bytes();
+    store
+        .insert_fuzz_job(&FuzzJobRecord {
+            id: post_job_id.clone(),
+            project_id: pid.clone(),
+            name: "crashed-post".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: app_port,
+            use_tls: false,
+            attack_mode: AttackMode::Sniper,
+            template_raw: post_tpl.clone(),
+            template_text: String::from_utf8_lossy(&post_tpl).to_string(),
+            payload_sets: vec![vec!["0".into(), "1".into(), "2".into()]],
+            grep_pattern: String::new(),
+            concurrency: 1,
+            delay_ms: 0,
+            auto_content_length: true,
+            status: "running".into(),
+            total_requests: 3,
+            completed_requests: 1,
+            actor_name: "fabian".into(),
+            actor_kind: ActorKind::Agent,
+            task_id: None,
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+        })
+        .unwrap();
+    save_fuzz_checkpoint(
+        store.as_ref(),
+        &FuzzCheckpoint {
+            job_id: post_job_id.clone(),
+            project_id: pid.clone(),
+            next_iteration: 1,
+            completed_requests: 1,
+            pool_id: Some("fast-pool".into()),
+            session_id: None,
+            require_in_scope: true,
+            pause_reason: None,
+            updated_at_ms: now_ms(),
+        },
+    );
+
+    // Seed a crashed "running" Quickscan in node_meta to verify restart recovery
+    let crashed_qs = QuickScanJobRecord {
+        id: new_id(),
+        project_id: pid.clone(),
+        target_input: "http://127.0.0.1".into(),
+        seed_url: "http://127.0.0.1/".into(),
+        host: "127.0.0.1".into(),
+        scope_rule_ids: Vec::new(),
+        scope_added: false,
+        status: "running".into(),
+        phase: "crawling".into(),
+        max_pages: 10,
+        max_depth: 2,
+        pages_crawled: 3,
+        urls_discovered: 7,
+        findings_count: 1,
+        current_url: "http://127.0.0.1/p3".into(),
+        error_text: String::new(),
+        actor_name: "fabian".into(),
+        actor_kind: ActorKind::Agent,
+        task_id: None,
+        created_at_ms: now_ms(),
+        finished_at_ms: None,
+    };
+    store
+        .set_meta(
+            &format!("quickscan_jobs:{pid}"),
+            &serde_json::to_string(&vec![crashed_qs.clone()]).unwrap(),
+        )
+        .unwrap();
+
+    // Simulate fresh daemon startup recovery!
+    let recovered_fuzz = AutomateRunner::recover_interrupted_jobs(store.as_ref());
+    assert_eq!(recovered_fuzz, 2);
+    let fresh_qs = Arc::new(QuickScanRunner::new());
+    let recovered_qs = fresh_qs.load_and_recover(store.as_ref());
+    assert_eq!(recovered_qs, 1);
+
+    // Interrupted jobs are NEVER marked completed!
+    assert_eq!(store.get_fuzz_job(&pid, &get_job_id).unwrap().unwrap().status, "interrupted");
+    assert_eq!(store.get_fuzz_job(&pid, &post_job_id).unwrap().unwrap().status, "interrupted");
+    assert_eq!(fresh_qs.get_job(&pid, &crashed_qs.id).unwrap().status, "interrupted");
+
+    // Non-idempotent POST job refuses resume without explicit override!
+    let refuse_err = runner
+        .resume_interrupted_job(Arc::clone(&store), events.clone(), &pid, &post_job_id, false)
+        .unwrap_err();
+    assert!(refuse_err.contains("non-idempotent POST"), "got: {refuse_err}");
+
+    // Idempotent GET job resumes cleanly from iteration 2 without duplicating 0..2!
+    seen_paths.lock().unwrap().clear();
+    runner
+        .resume_interrupted_job(Arc::clone(&store), events.clone(), &pid, &get_job_id, false)
+        .unwrap();
+    for _ in 0..100 {
+        if store.get_fuzz_job(&pid, &get_job_id).unwrap().unwrap().status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let get_done = store.get_fuzz_job(&pid, &get_job_id).unwrap().unwrap();
+    assert_eq!(get_done.status, "completed");
+    assert_eq!(store.list_fuzz_results(&pid, &get_job_id).unwrap().len(), 5);
+    let resumed_paths: Vec<String> = seen_paths.lock().unwrap().clone();
+    assert_eq!(resumed_paths, vec!["/recover?i=2", "/recover?i=3", "/recover?i=4"]);
+
+    // Explicit `allow_non_idempotent = true` allows resuming the POST job from iteration 1!
+    seen_paths.lock().unwrap().clear();
+    runner
+        .resume_interrupted_job(Arc::clone(&store), events.clone(), &pid, &post_job_id, true)
+        .unwrap();
+    for _ in 0..100 {
+        if store.get_fuzz_job(&pid, &post_job_id).unwrap().unwrap().status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(store.get_fuzz_job(&pid, &post_job_id).unwrap().unwrap().status, "completed");
+    let post_paths: Vec<String> = seen_paths.lock().unwrap().clone();
+    assert_eq!(post_paths, vec!["/mutate?i=1", "/mutate?i=2"]);
 }

@@ -243,7 +243,7 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 - **Dependencies**: Site Map & Target Endpoint Tree, Scope & Match/Replace Engine, Passive & Active Scanner + Extensible Harness
 - **Properties**:
   - Normalizes bare domains (`example.com`, with automatic HTTPS -> HTTP fallback when no explicit scheme/port is given) and explicit URLs/ports (`http://127.0.0.1:8080`)
-  - Persists an explicit `Include` scope rule for the target host (and optional `*.domain` when `include_subdomains` is enabled) and rejects out-of-scope/excluded links against the scope snapshot taken at job start; live revocation is PAR-10
+  - Persists an explicit `Include` scope rule for the target host (and optional `*.domain` when `include_subdomains` is enabled), enforces live project scope rules before every crawl dispatch and link enqueue, honors shared project resource pools, persists job records across restarts (`interrupted` on crash/restart), and aborts in-flight requests immediately on cancellation
   - Performs bounded concurrent BFS crawling (`max_pages`, `max_depth`, `concurrency`, `delay_ms`, cancellable) across seed URLs, `3xx` redirects, `/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`, HTML links/forms/scripts, and same-origin JS endpoint paths, storing captured exchanges under `source = "crawler"` with actor/task attribution
   - Streams live progress over `/api/ws` (`quick_scan_updated`), exposed via `/api/projects/{pid}/quickscan*`, CLI `spidertron quickscan`, and the Quickscan bar inside `SiteMapView.vue`
 - **Test Criteria**:
@@ -454,19 +454,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-10"></a>
 ### PAR-10 — Durable Jobs and Shared Resource Budgets
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P0
 - **Dependencies**: PAR-01, existing task/store model
 - **Properties**:
-  - Use durable job definitions, lazy work generation, checkpoints, bounded result streams, and explicit queued/running/paused/cancelled/interrupted/completed states for fuzzing, crawling, scans, workflows, and agent tasks.
-  - Enforce shared project/host/session pools, request/concurrency/time/memory/storage limits, fixed/random/increasing/adaptive delay, retry/backoff, and response-condition pause rules. Allow running jobs to move between pools without losing state.
-  - Support explicit bounded background request schedules, including a manual-traffic simulation profile, through the same logged and scoped job engine.
-  - Check current scope and credential permissions before dispatch, including redirects and workflow/plugin-generated traffic. Distinguish allowed browser dependencies from audit targets.
-  - Specify cancellation of queued versus in-flight operations, restart policy, idempotency, and progress/coverage accounting; do not silently resend state-changing work after restart.
+  - Lazy O(1)-memory workload generation (`FuzzCaseIter` + `estimate_total_cases` in `crates/spidertron-core/src/fuzzer.rs`) with bounded `JoinSet` concurrency, durable per-job checkpoints (`FuzzCheckpoint`), persisted Quickscan state, explicit `running`/`paused`/`cancelled`/`interrupted`/`completed` lifecycle transitions, and startup recovery (`AutomateRunner::recover_interrupted_jobs`, `QuickScanRunner::load_and_recover`) that transitions stale running jobs to `interrupted` without ever labeling incomplete work completed or silently re-sending non-idempotent requests (`resume_interrupted_job` refuses non-GET/HEAD/OPTIONS/TRACE templates unless `allow_non_idempotent=true`).
+  - Shared project/host resource pools (`crates/spidertron-proxy/src/pools.rs`, `/api/projects/{pid}/pools*`, CLI `spidertron pools`, Automate UI selector) enforcing shared concurrency semaphores, RPS limits, `max_total_requests` budgets, Fixed/Random/Increasing/Adaptive delay strategies (including a `manual_traffic_simulation` profile), 429/503 adaptive backoff and status-code pause triggers, live pool reassignment without state loss (`/api/projects/{pid}/fuzz/{jid}/pool`), and immediate in-flight cancellation (`watch` + `JoinSet::abort_all`).
+  - Live project scope re-evaluation before every request dispatch across Automate, Quickscan, and Active Scanner so mid-job `Exclude` rules stop dispatch immediately.
+  - Remaining beyond P0 core: dedicated recurring schedule runner, disk/storage-pressure quota throttling, and browser-dependency vs audit-target classification (PAR-11/PAR-30/PAR-31).
 - **Test Criteria**:
-  - [ ] A huge Cartesian workload stays within a measured memory bound; multiple tools share the configured target rate and concurrency budget.
-  - [ ] Process termination/restart preserves completed evidence and resumes only under the declared policy; interrupted work is never labeled completed.
-  - [ ] Scope revocation, budget exhaustion, adaptive throttling, cancellation, and storage pressure stop or pause dispatch consistently across tools.
+  - [x] A huge Cartesian workload (`10^9` Cluster Bomb) iterates and seeks in O(1) memory (`spidertron-core::fuzzer::tests::huge_cartesian_space_iterates_lazily_in_o1_memory`), and Automate + Quickscan share configured target concurrency and `max_total_requests` budgets (`spidertron-proxy::integration::par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_restart_recovery`).
+  - [x] Simulated process restart preserves completed evidence, transitions running Fuzz & Quickscan jobs to `interrupted` (never `completed`), refuses non-idempotent POST resume without explicit opt-in, and resumes idempotent GET jobs from checkpoint with zero duplicated iterations (`par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_restart_recovery`).
+  - [x] Live scope revocation, budget exhaustion, 429 adaptive throttling + pause trigger, live pool reassignment, and immediate in-flight cancellation against a stalling target stop or pause dispatch consistently across tools (`par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_restart_recovery`).
 
 <a id="par-11"></a>
 ### PAR-11 — Browser Crawler and Stateful Application Model

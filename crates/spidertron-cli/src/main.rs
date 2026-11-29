@@ -142,6 +142,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: SessionCmd,
     },
+    /// Manage shared resource pools, concurrency/RPS limits, and request budgets (PAR-10)
+    Pools {
+        #[command(subcommand)]
+        cmd: PoolCmd,
+    },
     /// Manage shared project routing, DNS overrides, TLS pass-through, and trust policy
     Route {
         #[command(subcommand)]
@@ -188,6 +193,12 @@ enum Commands {
         /// Optional delay in ms between requests per worker
         #[arg(long, default_value_t = 0)]
         delay_ms: u64,
+        /// Optional named session/identity ID
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional resource pool ID
+        #[arg(long)]
+        pool: Option<String>,
         /// Return immediately after starting the job without waiting for completion
         #[arg(long, default_value_t = false)]
         no_wait: bool,
@@ -348,6 +359,14 @@ enum CaCmd {
 #[derive(Subcommand, Debug, Clone)]
 enum SessionCmd {
     Show,
+    SetJson { file: PathBuf },
+    Clear,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum PoolCmd {
+    Show,
+    Stats,
     SetJson { file: PathBuf },
     Clear,
 }
@@ -978,6 +997,37 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Pools { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                PoolCmd::Show => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/pools"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                PoolCmd::Stats => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/pools/stats"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                PoolCmd::SetJson { file } => {
+                    let txt = std::fs::read_to_string(file)?;
+                    let body: Value = serde_json::from_str(&txt)?;
+                    let val = client
+                        .request_json("PUT", &format!("/api/projects/{pid}/pools"), Some(body))
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                PoolCmd::Clear => {
+                    let val = client
+                        .request_json("PUT", &format!("/api/projects/{pid}/pools"), Some(json!([])))
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
         Commands::Route { cmd } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             match cmd {
@@ -1167,6 +1217,8 @@ async fn main() -> Result<()> {
             max_depth,
             concurrency,
             delay_ms,
+            session,
+            pool,
             no_wait,
         } => {
             let pid = client.resolve_project_id(&cli.project).await?;
@@ -1180,7 +1232,9 @@ async fn main() -> Result<()> {
                         "max_pages": max_pages,
                         "max_depth": max_depth,
                         "concurrency": concurrency,
-                        "delay_ms": delay_ms
+                        "delay_ms": delay_ms,
+                        "session_id": session,
+                        "pool_id": pool
                     })),
                 )
                 .await?;
