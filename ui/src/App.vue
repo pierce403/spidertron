@@ -403,7 +403,10 @@ onBeforeUnmount(() => {
 <template>
   <div class="app-shell">
     <header class="topbar">
-      <span class="brand-mark">SPIDERTRON</span>
+      <span class="brand-mark">
+        <img class="brand-icon" src="/spidertron.svg" alt="" width="24" height="24" aria-hidden="true" />
+        SPIDERTRON
+      </span>
       <span class="pill" :class="wsConnected ? 'ok' : 'err'">
         {{ wsConnected ? "NODE LIVE" : "DISCONNECTED" }}
       </span>

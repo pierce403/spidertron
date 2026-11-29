@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify spidertron.org static site assets, wrangler.jsonc, XML/SVGs, and strict CSP compliance."""
+import base64
 import json
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -22,6 +24,7 @@ class AuditParser(HTMLParser):
         self.inline_scripts = 0
         self.inline_attrs = 0
         self.landmarks: list[str] = []
+        self.metadata: dict[str, str] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         d = dict(attrs)
@@ -34,11 +37,16 @@ class AuditParser(HTMLParser):
         if tag == "script" and "src" not in d:
             self.inline_scripts += 1
         if "id" in d and d["id"]:
+            assert d["id"] not in self.ids, f"duplicate id: {d['id']}"
             self.ids.add(d["id"])
         if "href" in d and d["href"]:
             self.hrefs.append(d["href"])
         if "src" in d and d["src"]:
             self.srcs.append(d["src"])
+        if d.get("srcset"):
+            self.srcs.extend(candidate.strip().split()[0] for candidate in d["srcset"].split(","))
+        if tag == "meta" and (d.get("property") or d.get("name")):
+            self.metadata[d.get("property") or d["name"]] = d.get("content", "")
         if "style" in d or any(k.lower().startswith("on") for k in d):
             self.inline_attrs += 1
 
@@ -62,6 +70,18 @@ def main() -> int:
     )
     subprocess.run(["bash", "-n", str(site_install)], check=True)
 
+    # Social crawlers need the raster card, including the same robot as the site.
+    card = (SITE / "assets/og-card.png").read_bytes()
+    assert card[:8] == b"\x89PNG\r\n\x1a\n", "Open Graph image must be a PNG"
+    assert struct.unpack(">II", card[16:24]) == (1200, 630), "Open Graph PNG must be 1200x630"
+    robot = base64.b64encode((SITE / "assets/spidertron-robot.png").read_bytes()).decode()
+    assert f"data:image/png;base64,{robot}" in (SITE / "assets/og-card.svg").read_text(), (
+        "Open Graph source must embed the current robotic mascot"
+    )
+    assert (SITE / "assets/spidertron.svg").read_bytes() == (ROOT / "ui/public/spidertron.svg").read_bytes(), (
+        "Website and desktop UI must use the same primary icon; run tools/build-brand-icons.py"
+    )
+
     for page_name in ("index.html", "404.html"):
         page = SITE / page_name
         p = AuditParser()
@@ -73,6 +93,14 @@ def main() -> int:
         assert p.inline_styles == 0, f"{page_name}: inline <style> breaks strict CSP"
         assert p.inline_scripts == 0, f"{page_name}: inline <script> breaks strict CSP"
         assert p.inline_attrs == 0, f"{page_name}: inline style/on* attribute breaks strict CSP"
+        if page_name == "index.html":
+            card_url = "https://spidertron.org/assets/og-card.png"
+            assert p.metadata.get("og:image") == card_url
+            assert p.metadata.get("twitter:image") == card_url
+            assert p.metadata.get("og:image:type") == "image/png"
+            assert p.metadata.get("og:image:width") == "1200"
+            assert p.metadata.get("og:image:height") == "630"
+            assert p.metadata.get("og:image:alt") and p.metadata.get("twitter:image:alt")
         for href in p.hrefs:
             if href.startswith("#"):
                 assert href[1:] in p.ids, f"{page_name}: broken anchor {href}"
@@ -82,7 +110,7 @@ def main() -> int:
             if src.startswith("/"):
                 assert (SITE / src.lstrip("/")).is_file(), f"{page_name}: missing src {src}"
 
-    print("check-site: OK (wrangler.jsonc, install.sh sync/syntax, XML/SVGs, semantics, strict CSP verified)")
+    print("check-site: OK (deployment config, installer, SVG/icon sync, robot social card, metadata, semantics, strict CSP)")
     return 0
 
 

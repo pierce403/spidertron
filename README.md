@@ -1,6 +1,8 @@
+<p align="center"><img src="site/assets/spidertron.svg" alt="Spidertron" width="128" height="128"></p>
+
 # Spidertron
 
-An open-source attack proxy harness and distributed scan-data node network—built so practitioners don't feel like they need to pay for Burp Suite or Caido.
+**An attack proxy for you and your agents.** A local-first, open-source attack proxy with raw-byte control, a desktop app, and a scriptable CLI. Keep requests, responses, and named activity together in one project.
 
 - **Website:** https://spidertron.org (`site/`)
 - **Repository:** https://github.com/pierce403/spidertron
@@ -42,6 +44,7 @@ cargo run -p spidertron-cli --bin spidertron -- --token <TOKEN> status
 
 - [FEATURES.md](FEATURES.md) — Behavioral specifications, stability levels, and test criteria.
 - [docs/UPDATES.md](docs/UPDATES.md) — Website installer, build identity, automatic update lifecycle, and security trust model.
+- [docs/BRANDING.md](docs/BRANDING.md) — Primary icon, robotic mascot, palette, and reproducible asset exports.
 - [AGENTS.md](AGENTS.md) — Collaboration guide, project bounds, and conventions for coding agents (lead dev agent: **Fabian**).
 - [MEMORY.md](MEMORY.md) — Index to project charter, ADRs, notes, and dated logs.
 - [SKILLS.md](SKILLS.md) — Catalog of reusable project procedures.

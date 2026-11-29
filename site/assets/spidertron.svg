@@ -1,64 +1,83 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Spidertron geometric spider-node emblem">
-  <title>Spidertron</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 1024 1024" role="img" aria-labelledby="spidertron-title spidertron-description">
+  <title id="spidertron-title">Spidertron</title>
+  <desc id="spidertron-description">An orange robot spider with a rounded upper abdomen, a lower friendly face, and eight curved legs.</desc>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#111927"/>
-      <stop offset="100%" stop-color="#070a10"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#f59e0b"/>
-    </linearGradient>
-    <linearGradient id="mesh" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#0ea5e9"/>
-    </linearGradient>
+    <!-- One side of the approved silhouette; the opposite side is reflected. -->
+    <path id="spidertron-legs" d="
+      M 410,603
+      C 389,581 374,547 368,511
+      C 340,483 325,475 310,477
+      C 291,476 275,487 254,503
+      C 224,525 194,553 180,575
+      C 161,600 167,621 183,629
+      C 195,637 208,628 217,616
+      C 243,588 267,566 294,551
+      C 305,545 313,548 325,555
+      L 383,596
+      C 395,604 403,605 410,603 Z
+
+      M 411,625
+      L 345,602
+      C 318,592 301,593 280,606
+      C 230,638 200,669 181,710
+      C 165,743 169,765 183,779
+      C 197,792 212,786 221,772
+      C 244,729 271,682 310,664
+      C 321,657 333,661 346,663
+      L 403,674
+      C 403,656 406,638 411,625 Z
+
+      M 406,686
+      L 348,698
+      C 325,706 314,715 300,741
+      C 278,780 262,819 260,850
+      C 257,878 267,898 284,902
+      C 300,907 312,891 317,874
+      C 324,837 335,801 352,772
+      C 365,754 393,741 426,733
+      C 416,718 409,702 406,686 Z
+
+      M 440,750
+      L 420,763
+      C 403,778 391,810 384,846
+      C 378,876 379,900 393,916
+      C 406,935 424,927 434,914
+      C 441,901 439,879 444,853
+      C 450,822 460,801 480,783
+      C 465,775 452,762 440,750 Z
+    "/>
   </defs>
+  <!-- The canvas and the spaces between the body, legs, and eyes stay transparent. -->
+  <g fill="#F47735" transform="translate(-114 -106)">
+    <use href="#spidertron-legs"/>
+    <use href="#spidertron-legs" transform="translate(1252 0) scale(-1 1)"/>
+    <!-- Upper rear abdomen, with the lower face visibly in front of it. -->
+    <path d="
+      M 626,310
+      C 490,310 382,397 382,501
+      C 382,536 398,573 423,598
+      C 464,533 541,494 626,494
+      C 711,494 789,533 829,598
+      C 855,570 870,535 870,501
+      C 870,397 762,310 626,310 Z
+    "/>
+    <!-- The eye apertures are true cutouts, not a painted background color. -->
+    <path fill-rule="evenodd" d="
+      M 626,508
+      C 510,508 417,580 417,668
+      C 417,747 511,809 626,809
+      C 742,809 835,747 835,668
+      C 835,580 742,508 626,508 Z
 
-  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#bg)" stroke="#243247" stroke-width="2.5"/>
+      M 609,682
+      A 69,69 0 1 1 471,682
+      A 69,69 0 1 1 609,682 Z
 
-  <!-- Subtle outer orbital web ring -->
-  <polygon points="64,16 106,40 106,88 64,112 22,88 22,40" fill="none" stroke="#1e2d42" stroke-width="1.75"/>
-  <polygon points="64,29 94,46 94,82 64,99 34,82 34,46" fill="none" stroke="#22354f" stroke-width="1.25" stroke-dasharray="3 3"/>
-
-  <!-- Eight articulated cyber-Portiid legs reaching peer nodes -->
-  <g fill="none" stroke="url(#mesh)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
-    <!-- Left four legs -->
-    <polyline points="54,56 36,38 22,40"/>
-    <polyline points="52,63 32,57 20,64"/>
-    <polyline points="52,71 33,77 22,88"/>
-    <polyline points="56,79 42,95 36,104"/>
-    <!-- Right four legs -->
-    <polyline points="74,56 92,38 106,40"/>
-    <polyline points="76,63 96,57 108,64"/>
-    <polyline points="76,71 95,77 106,88"/>
-    <polyline points="72,79 86,95 92,104"/>
+      M 781,682
+      A 69,69 0 1 1 643,682
+      A 69,69 0 1 1 781,682 Z
+    "/>
+    <circle cx="565" cy="651" r="19"/>
+    <circle cx="739" cy="651" r="19"/>
   </g>
-
-  <!-- Peer endpoint nodes -->
-  <g fill="#34d399">
-    <circle cx="22" cy="40" r="3.4"/>
-    <circle cx="20" cy="64" r="3.4"/>
-    <circle cx="22" cy="88" r="3.4"/>
-    <circle cx="36" cy="104" r="3.2"/>
-    <circle cx="106" cy="40" r="3.4"/>
-    <circle cx="108" cy="64" r="3.4"/>
-    <circle cx="106" cy="88" r="3.4"/>
-    <circle cx="92" cy="104" r="3.2"/>
-  </g>
-
-  <!-- Spider cephalothorax + abdomen (hex core) -->
-  <polygon points="64,39 76,47 76,63 64,70 52,63 52,47" fill="url(#accent)"/>
-  <polygon points="64,71 78,80 74,97 64,104 54,97 50,80" fill="#172334" stroke="url(#accent)" stroke-width="2.5"/>
-
-  <!-- Portiid primary + secondary eyes -->
-  <circle cx="59" cy="51" r="3.2" fill="#090d14"/>
-  <circle cx="69" cy="51" r="3.2" fill="#090d14"/>
-  <circle cx="59" cy="51" r="1.2" fill="#34d399"/>
-  <circle cx="69" cy="51" r="1.2" fill="#34d399"/>
-  <circle cx="54.5" cy="55" r="1.5" fill="#090d14"/>
-  <circle cx="73.5" cy="55" r="1.5" fill="#090d14"/>
-
-  <!-- Core packet chevron on abdomen -->
-  <polyline points="58,84 64,90 70,84" fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

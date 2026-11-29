@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 1024 1024" role="img" aria-labelledby="spidertron-title spidertron-description">
+  <title id="spidertron-title">Spidertron</title>
+  <desc id="spidertron-description">An orange robot spider with a rounded upper abdomen, a lower friendly face, and eight curved legs.</desc>
+  <defs>
+    <!-- One side of the approved silhouette; the opposite side is reflected. -->
+    <path id="spidertron-legs" d="
+      M 410,603
+      C 389,581 374,547 368,511
+      C 340,483 325,475 310,477
+      C 291,476 275,487 254,503
+      C 224,525 194,553 180,575
+      C 161,600 167,621 183,629
+      C 195,637 208,628 217,616
+      C 243,588 267,566 294,551
+      C 305,545 313,548 325,555
+      L 383,596
+      C 395,604 403,605 410,603 Z
+
+      M 411,625
+      L 345,602
+      C 318,592 301,593 280,606
+      C 230,638 200,669 181,710
+      C 165,743 169,765 183,779
+      C 197,792 212,786 221,772
+      C 244,729 271,682 310,664
+      C 321,657 333,661 346,663
+      L 403,674
+      C 403,656 406,638 411,625 Z
+
+      M 406,686
+      L 348,698
+      C 325,706 314,715 300,741
+      C 278,780 262,819 260,850
+      C 257,878 267,898 284,902
+      C 300,907 312,891 317,874
+      C 324,837 335,801 352,772
+      C 365,754 393,741 426,733
+      C 416,718 409,702 406,686 Z
+
+      M 440,750
+      L 420,763
+      C 403,778 391,810 384,846
+      C 378,876 379,900 393,916
+      C 406,935 424,927 434,914
+      C 441,901 439,879 444,853
+      C 450,822 460,801 480,783
+      C 465,775 452,762 440,750 Z
+    "/>
+  </defs>
+  <!-- The canvas and the spaces between the body, legs, and eyes stay transparent. -->
+  <g fill="#F47735" transform="translate(-114 -106)">
+    <use href="#spidertron-legs"/>
+    <use href="#spidertron-legs" transform="translate(1252 0) scale(-1 1)"/>
+    <!-- Upper rear abdomen, with the lower face visibly in front of it. -->
+    <path d="
+      M 626,310
+      C 490,310 382,397 382,501
+      C 382,536 398,573 423,598
+      C 464,533 541,494 626,494
+      C 711,494 789,533 829,598
+      C 855,570 870,535 870,501
+      C 870,397 762,310 626,310 Z
+    "/>
+    <!-- The eye apertures are true cutouts, not a painted background color. -->
+    <path fill-rule="evenodd" d="
+      M 626,508
+      C 510,508 417,580 417,668
+      C 417,747 511,809 626,809
+      C 742,809 835,747 835,668
+      C 835,580 742,508 626,508 Z
+
+      M 609,682
+      A 69,69 0 1 1 471,682
+      A 69,69 0 1 1 609,682 Z
+
+      M 781,682
+      A 69,69 0 1 1 643,682
+      A 69,69 0 1 1 781,682 Z
+    "/>
+    <circle cx="565" cy="651" r="19"/>
+    <circle cx="739" cy="651" r="19"/>
+  </g>
+</svg>
