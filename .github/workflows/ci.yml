@@ -47,8 +47,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate spidertron.org static site & strict CSP
-        run: python3 tools/check-site.py
+      - name: Validate spidertron.org static site, installer & strict CSP
+        run: |
+          python3 tools/check-site.py
+          python3 tools/test-gzip-release.py
 
       - uses: actions/setup-node@v4
         with:

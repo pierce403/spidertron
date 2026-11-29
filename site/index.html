@@ -65,7 +65,7 @@
           <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron">View Source</a>
         </div>
         <div class="status-banner">
-          <strong>Active Phase 1 Build:</strong> We are building the single-machine working release first (local Rust node <code>spidertrond</code> + Tauri/Vue desktop client + CLI). Pre-built installers will publish to GitHub Releases with <code>v0.1</code>.
+          <strong>Phase 1 Single-Machine Release (v0.1.0):</strong> Local Rust node (<code>spidertrond</code>), Tauri v2 + Vue 3 desktop client (<code>spidertron-desktop</code>), and headless CLI (<code>spidertron</code>) with raw-byte MITM proxy, Intercept, Replay, Automate, Scanner, SQLite/PostgreSQL storage, and checksum-verified updates.
         </div>
       </div>
 
@@ -218,33 +218,55 @@
       <p class="section-eyebrow">Downloads</p>
       <h2>Desktop app, local node daemon, and CLI</h2>
       <p class="section-intro">
-        Spidertron is in early Phase 1 development. Official signed/checksummed binaries will ship on <a href="https://github.com/pierce403/spidertron/releases">GitHub Releases</a> starting with <code>v0.1.0</code>. Follow or clone the repo today to track builds from commit one.
+        Install the latest Linux x86_64 release without <code>sudo</code> using our checksum-verifying script, download tarballs directly from <a href="https://github.com/pierce403/spidertron/releases">GitHub Releases</a>, or build from source.
       </p>
+
+      <div class="clone-box install-box">
+        <p class="clone-label" id="install-heading">Linux x86_64 user-level installer (no sudo · verifies SHA-256 · enables automatic updates)</p>
+        <div class="clone-row">
+          <pre role="region" aria-labelledby="install-heading" tabindex="0"><code id="install-command">curl -fsSL https://spidertron.org/install.sh | bash</code></pre>
+          <button
+            type="button"
+            class="btn btn-primary"
+            id="copy-install-btn"
+            data-copy-target="install-command"
+            data-copy-status="install-copy-status"
+            data-copy-label="installer command"
+          >Copy command</button>
+        </div>
+        <p class="copy-feedback" id="install-copy-status" aria-live="polite"></p>
+        <div class="install-meta">
+          <span>Installs <code>spidertron</code>, <code>spidertrond</code>, and <code>spidertron-desktop</code> into <code>~/.local/bin</code>.</span>
+          <a href="/install.sh">Inspect install.sh</a>
+          <a href="https://github.com/pierce403/spidertron/releases/latest/download/spidertron-linux-x86_64.tar.gz">Download .tar.gz</a>
+          <a href="https://github.com/pierce403/spidertron/releases/latest/download/spidertron-linux-x86_64.tar.gz.sha256">SHA-256</a>
+        </div>
+      </div>
 
       <div class="download-grid">
         <article class="download-card">
           <div>
             <div class="dl-meta">
-              <h3>Linux</h3>
-              <span class="badge">Planned · v0.1</span>
+              <h3>Linux x86_64</h3>
+              <span class="badge live">v0.1.0 · Ready</span>
             </div>
-            <p class="dl-formats">.AppImage · .deb · tar.gz (x86_64)</p>
+            <p class="dl-formats">install.sh · tar.gz + .sha256</p>
             <p class="dl-desc">
-              Tauri v2 desktop bundle plus standalone <code>spidertrond</code> daemon and <code>spidertron</code> CLI.
+              Tauri v2 desktop binary (<code>spidertron-desktop</code>), local node daemon (<code>spidertrond</code>), and headless CLI (<code>spidertron</code>). Opt out of auto-updates with <code>SPIDERTRON_NO_AUTO_UPDATE=1</code>.
             </p>
           </div>
-          <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/releases">View GitHub Releases</a>
+          <a class="btn btn-primary" href="https://github.com/pierce403/spidertron/releases/latest">Latest GitHub Release</a>
         </article>
 
         <article class="download-card">
           <div>
             <div class="dl-meta">
               <h3>macOS</h3>
-              <span class="badge">Planned · v0.1</span>
+              <span class="badge">Planned</span>
             </div>
             <p class="dl-formats">.dmg (Apple Silicon &amp; Intel) · CLI</p>
             <p class="dl-desc">
-              Native WebKit desktop client wired to the local Rust node daemon by default.
+              Native WebKit desktop client wired to the local Rust node daemon by default. Build from source today.
             </p>
           </div>
           <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/releases">View GitHub Releases</a>
@@ -254,11 +276,11 @@
           <div>
             <div class="dl-meta">
               <h3>Windows</h3>
-              <span class="badge">Planned · v0.1</span>
+              <span class="badge">Planned</span>
             </div>
             <p class="dl-formats">.msi · .exe · portable zip</p>
             <p class="dl-desc">
-              Lightweight WebView2 desktop client controlling the local Rust proxy node.
+              Lightweight WebView2 desktop client controlling the local Rust proxy node. Build from source today.
             </p>
           </div>
           <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron/releases">View GitHub Releases</a>
@@ -272,10 +294,10 @@
             </div>
             <p class="dl-formats">Git · Rust 1.91+ · pnpm 10+</p>
             <p class="dl-desc">
-              Clone <code>main</code> directly to read the charter, inspect <code>FEATURES.md</code>, or build alongside development.
+              Clone <code>main</code> directly to inspect <code>FEATURES.md</code>, run loopback integration tests, or build locally.
             </p>
           </div>
-          <a class="btn btn-primary" href="https://github.com/pierce403/spidertron">Browse Repository</a>
+          <a class="btn btn-secondary" href="https://github.com/pierce403/spidertron">Browse Repository</a>
         </article>
       </div>
 
@@ -283,7 +305,14 @@
         <p class="clone-label" id="clone-heading">Clone the repository (Apache 2.0)</p>
         <div class="clone-row">
           <pre role="region" aria-labelledby="clone-heading" tabindex="0"><code id="clone-command">git clone https://github.com/pierce403/spidertron.git</code></pre>
-          <button type="button" class="btn btn-secondary" id="copy-clone-btn">Copy command</button>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            id="copy-clone-btn"
+            data-copy-target="clone-command"
+            data-copy-status="copy-status"
+            data-copy-label="git clone command"
+          >Copy command</button>
         </div>
         <p class="copy-feedback" id="copy-status" aria-live="polite"></p>
       </div>

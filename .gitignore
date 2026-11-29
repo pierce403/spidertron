@@ -18,6 +18,9 @@ src-tauri/gen/
 *.db-wal
 .spidertron/
 
+# Local release staging / test scratch
+/tmp/
+
 # Editor / OS
 .DS_Store
 *.swp

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Installer test transport: only the two exact public release asset URLs exist.
+set -euo pipefail
+url= output= proto= tlsv12=false
+while (($#)); do
+    case "$1" in
+        -o) output=$2; shift 2;;
+        --proto) proto=$2; shift 2;;
+        --tlsv1.2) tlsv12=true; shift;;
+        -fsSL) shift;;
+        https://github.com/pierce403/spidertron/releases/latest/download/spidertron-linux-x86_64.tar.gz*) url=$1; shift;;
+        *) exit 91;;
+    esac
+done
+[[ $proto == "=https" && $tlsv12 == true ]] || exit 92
+name=${url##*/}
+[[ $name == spidertron-linux-x86_64.tar.gz || $name == spidertron-linux-x86_64.tar.gz.sha256 ]] || exit 93
+cp "$SPIDERTRON_TEST_ASSETS/$name" "$output"

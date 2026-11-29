@@ -516,6 +516,20 @@ h3 {
   padding: 1.1rem 1.25rem;
 }
 
+.install-box {
+  margin-bottom: 1.5rem;
+  border-left: 4px solid var(--mint);
+}
+
+.install-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  margin-top: 0.65rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
 .clone-label {
   font-family: var(--font-mono);
   font-size: 0.8rem;

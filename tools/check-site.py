@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify spidertron.org static site assets, wrangler.jsonc, XML/SVGs, and strict CSP compliance."""
 import json
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
@@ -50,8 +51,16 @@ def main() -> int:
     for xml_rel in ("sitemap.xml", "assets/spidertron.svg", "assets/og-card.svg"):
         ET.parse(SITE / xml_rel)
 
-    for req in ("_headers", "robots.txt", "assets/site.css", "assets/site.js"):
+    for req in ("_headers", "robots.txt", "install.sh", "assets/site.css", "assets/site.js"):
         assert (SITE / req).is_file(), f"missing required site file: {req}"
+
+    root_install = ROOT / "install.sh"
+    site_install = SITE / "install.sh"
+    assert root_install.is_file(), "missing root install.sh"
+    assert root_install.read_bytes() == site_install.read_bytes(), (
+        "root install.sh and site/install.sh must remain byte-identical"
+    )
+    subprocess.run(["bash", "-n", str(site_install)], check=True)
 
     for page_name in ("index.html", "404.html"):
         page = SITE / page_name
@@ -67,13 +76,13 @@ def main() -> int:
         for href in p.hrefs:
             if href.startswith("#"):
                 assert href[1:] in p.ids, f"{page_name}: broken anchor {href}"
-            elif href.startswith("/assets/"):
-                assert (SITE / href.lstrip("/")).is_file(), f"{page_name}: missing asset {href}"
+            elif href.startswith("/") and href != "/":
+                assert (SITE / href.lstrip("/")).is_file(), f"{page_name}: missing local target {href}"
         for src in p.srcs:
             if src.startswith("/"):
                 assert (SITE / src.lstrip("/")).is_file(), f"{page_name}: missing src {src}"
 
-    print("check-site: OK (wrangler.jsonc, XML/SVGs, semantics, strict CSP verified)")
+    print("check-site: OK (wrangler.jsonc, install.sh sync/syntax, XML/SVGs, semantics, strict CSP verified)")
     return 0
 
 
