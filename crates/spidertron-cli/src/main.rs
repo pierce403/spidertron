@@ -2,7 +2,10 @@ use anyhow::{anyhow, Result};
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
-use spidertron_core::codec::{apply_pipeline, CodecOp};
+use spidertron_core::codec::{
+    apply_pipeline, smart_decode, CodecOp, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES,
+};
+use spidertron_core::comparer::{compare_messages, DiffMode, MaskConfig};
 use spidertron_core::http::{decoded_body_view, find_header_end, parse_raw_response};
 use spidertron_proxy::wire::read_raw_http_response;
 use std::io::Read;
@@ -157,11 +160,50 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_wait: bool,
     },
+    /// Inspect structured fields, byte spans, and decoded body of an exchange or raw file
+    Inspect {
+        /// Exchange ID (fetches from spidertrond)
+        exchange_id: Option<String>,
+        /// Offline raw HTTP file path instead of an exchange ID
+        #[arg(long)]
+        raw_file: Option<PathBuf>,
+        /// Which part of the exchange to inspect: request, response, request_original, response_original
+        #[arg(long, default_value = "request")]
+        part: String,
+    },
+    /// Compare two exchanges or raw files using insertion/deletion-aware line, word, byte, or structured diffs
+    Compare {
+        #[arg(long)]
+        left_exchange: Option<String>,
+        #[arg(long)]
+        right_exchange: Option<String>,
+        #[arg(long)]
+        left_file: Option<PathBuf>,
+        #[arg(long)]
+        right_file: Option<PathBuf>,
+        /// Part to compare when using exchange IDs: request or response
+        #[arg(long, default_value = "response")]
+        part: String,
+        /// Diff mode: line, word, byte, structured
+        #[arg(long, default_value = "line")]
+        mode: String,
+        /// Mask common volatile headers (Date, ETag, Set-Cookie, X-Request-Id, etc.) without mutating originals
+        #[arg(long, default_value_t = false)]
+        mask_volatile: bool,
+        /// Additional header name(s) to mask during comparison
+        #[arg(long = "mask-header")]
+        mask_headers: Vec<String>,
+        /// Custom regex pattern(s) to mask during comparison
+        #[arg(long = "mask-regex")]
+        mask_regexes: Vec<String>,
+    },
     /// Run Decoder/Codec transformations locally (offline-capable)
     Decode {
         #[arg(long)]
         input: String,
-        #[arg(required = true)]
+        /// Auto-detect and recursively peel nested encodings instead of specifying explicit ops
+        #[arg(long, default_value_t = false)]
+        smart: bool,
         ops: Vec<String>,
     },
     /// Check for or apply a checksum-verified self-update from GitHub Releases
@@ -397,7 +439,37 @@ async fn main() -> Result<()> {
         return Err(anyhow!("a subcommand is required (run `spidertron --help`)"));
     };
 
-    if let Commands::Decode { ref input, ref ops } = command {
+    if let Commands::Decode {
+        ref input,
+        smart,
+        ref ops,
+    } = command
+    {
+        if smart {
+            let res = smart_decode(input.as_bytes(), 8, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                for l in &res.layers {
+                    println!(
+                        "Layer {} [{}] ({} bytes): {}",
+                        l.depth, l.detected_encoding, l.byte_len, l.output_text
+                    );
+                }
+                if res.layers.is_empty() {
+                    println!("(no nested encodings detected)");
+                }
+                if let Some(ref reason) = res.stopped_reason {
+                    eprintln!("Stopped: {reason}");
+                }
+            }
+            return Ok(());
+        }
+        if ops.is_empty() {
+            return Err(anyhow!(
+                "provide one or more codec ops or pass --smart for automatic detection"
+            ));
+        }
         let parsed_ops: Vec<CodecOp> = ops
             .iter()
             .map(|s| serde_json::from_value(Value::String(s.clone())))
@@ -409,6 +481,51 @@ async fn main() -> Result<()> {
         } else if let Some(last) = steps.last() {
             println!("{}", last.output_text);
         }
+        return Ok(());
+    }
+
+    if let Commands::Compare {
+        left_exchange: None,
+        right_exchange: None,
+        left_file: Some(ref lf),
+        right_file: Some(ref rf),
+        ref mode,
+        mask_volatile,
+        ref mask_headers,
+        ref mask_regexes,
+        ..
+    } = command
+    {
+        let left = std::fs::read(lf)?;
+        let right = std::fs::read(rf)?;
+        let diff_mode = match mode.to_ascii_lowercase().as_str() {
+            "word" => DiffMode::Word,
+            "byte" => DiffMode::Byte,
+            "structured" => DiffMode::Structured,
+            _ => DiffMode::Line,
+        };
+        let mask = MaskConfig {
+            mask_volatile_headers: mask_volatile,
+            mask_headers: mask_headers.clone(),
+            mask_regexes: mask_regexes.clone(),
+        };
+        let res = compare_messages(&left, &right, diff_mode, &mask);
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+
+    if let Commands::Inspect {
+        exchange_id: None,
+        raw_file: Some(ref path),
+        ..
+    } = command
+    {
+        let raw = std::fs::read(path)?;
+        let res = spidertron_core::inspector::inspect_http_message(
+            &raw,
+            spidertron_core::http::DEFAULT_MAX_DECODED_BYTES,
+        );
+        println!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
 
@@ -926,6 +1043,71 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::Inspect {
+            exchange_id,
+            raw_file: _,
+            part,
+        } => {
+            let eid = exchange_id
+                .ok_or_else(|| anyhow!("provide an <exchange_id> or --raw-file <PATH>"))?;
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let val = client
+                .request_json(
+                    "POST",
+                    "/api/inspector/parse",
+                    Some(json!({
+                        "project_id": pid,
+                        "exchange_id": eid,
+                        "part": part
+                    })),
+                )
+                .await?;
+            print_output(cli.json, &val);
+        }
+        Commands::Compare {
+            left_exchange,
+            right_exchange,
+            left_file,
+            right_file,
+            part,
+            mode,
+            mask_volatile,
+            mask_headers,
+            mask_regexes,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let mut payload = json!({
+                "project_id": pid,
+                "part": part,
+                "mode": mode,
+                "mask": {
+                    "mask_volatile_headers": mask_volatile,
+                    "mask_headers": mask_headers,
+                    "mask_regexes": mask_regexes
+                }
+            });
+            if let Some(le) = left_exchange {
+                payload["left_exchange_id"] = json!(le);
+            } else if let Some(lf) = left_file {
+                let b = std::fs::read(lf)?;
+                payload["left_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(b));
+            } else {
+                return Err(anyhow!("provide --left-exchange or --left-file"));
+            }
+            if let Some(re) = right_exchange {
+                payload["right_exchange_id"] = json!(re);
+            } else if let Some(rf) = right_file {
+                let b = std::fs::read(rf)?;
+                payload["right_base64"] =
+                    json!(base64::engine::general_purpose::STANDARD.encode(b));
+            } else {
+                return Err(anyhow!("provide --right-exchange or --right-file"));
+            }
+            let val = client
+                .request_json("POST", "/api/compare", Some(payload))
+                .await?;
+            print_output(cli.json, &val);
         }
         Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
     }

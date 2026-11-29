@@ -340,6 +340,133 @@ export interface CodecStepResult {
   byte_len: number;
 }
 
+export interface SmartDecodeLayer {
+  depth: number;
+  detected_encoding: string;
+  decode_op: string;
+  encode_op: string | null;
+  output_text: string;
+  output_base64: string;
+  byte_len: number;
+  is_valid_utf8: boolean;
+}
+
+export interface SmartDecodeResult {
+  original_base64: string;
+  layers: SmartDecodeLayer[];
+  final_text: string;
+  final_base64: string;
+  reverse_ops: string[];
+  stopped_reason: string | null;
+}
+
+export interface ByteSpan {
+  start: number;
+  end: number;
+}
+
+export interface InspectedField {
+  id: string;
+  section: string;
+  name: string;
+  raw_value: string;
+  raw_value_base64: string;
+  decoded_value: string;
+  encoding: string | null;
+  span: ByteSpan | null;
+  editable: boolean;
+  edit_note: string | null;
+  is_binary: boolean;
+}
+
+export interface InspectedMessage {
+  kind: string;
+  byte_len: number;
+  has_binary_bytes: boolean;
+  line_ending: string;
+  header_end: number | null;
+  body_offset: number | null;
+  content_type: string;
+  content_encoding: string;
+  transfer_encoding: string;
+  charset: string | null;
+  is_graphql: boolean;
+  renderable_html: boolean;
+  headers: InspectedField[];
+  query_params: InspectedField[];
+  cookies: InspectedField[];
+  form_params: InspectedField[];
+  json_fields: InspectedField[];
+  xml_fields: InspectedField[];
+  multipart_parts: InspectedField[];
+  decoded_body_text: string;
+  decoded_body_base64: string;
+  decoded_body_byte_len: number;
+  decoded_body_truncated: boolean;
+  decoded_body_error: string | null;
+  decoded_body_pretty: string | null;
+  warnings: string[];
+}
+
+export interface SpanEditResponse {
+  raw_base64: string;
+  raw_text: string;
+  byte_len: number;
+  edited_span: ByteSpan;
+  transforms: string[];
+}
+
+export type DiffMode = "line" | "word" | "byte" | "structured";
+export type DiffKind = "equal" | "delete" | "insert" | "replace";
+
+export interface DiffHunk {
+  index: number;
+  kind: DiffKind;
+  left_text: string;
+  right_text: string;
+  left_hex: string | null;
+  right_hex: string | null;
+  left_start: number;
+  left_count: number;
+  right_start: number;
+  right_count: number;
+}
+
+export interface StructuredDiffRow {
+  section: string;
+  name: string;
+  kind: DiffKind;
+  left_value: string | null;
+  right_value: string | null;
+}
+
+export interface CompareResult {
+  mode: DiffMode;
+  left_byte_len: number;
+  right_byte_len: number;
+  left_sha256: string;
+  right_sha256: string;
+  identical: boolean;
+  identical_after_masking: boolean;
+  masks_applied: string[];
+  mask_warnings: string[];
+  truncated: boolean;
+  stats: {
+    equal_units: number;
+    deleted_units: number;
+    inserted_units: number;
+    changed_hunks: number;
+  };
+  hunks: DiffHunk[];
+  structured: StructuredDiffRow[];
+}
+
+export interface ComparerSeed {
+  label: string;
+  rawBase64: string;
+  rawText: string;
+}
+
 export interface NodeEvent {
   type: string;
   data: unknown;

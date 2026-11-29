@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
-import type { ExchangeDetail, ExchangeSummary, TaskRecord } from "../types";
+import type { ComparerSeed, ExchangeDetail, ExchangeSummary, TaskRecord } from "../types";
+import MessageInspectorPanel from "./MessageInspectorPanel.vue";
 
 const props = defineProps<{
   client: SpidertronClient;
@@ -16,6 +17,7 @@ const emit = defineEmits<{
   (e: "refresh", query: Record<string, string>): void;
   (e: "send-to-replay", detail: ExchangeDetail): void;
   (e: "send-to-automate", detail: ExchangeDetail): void;
+  (e: "send-to-comparer", slot: "left" | "right", seed: ComparerSeed): void;
   (e: "run-active-scan", exchangeId: string): void;
   (e: "notify", msg: string): void;
 }>();
@@ -31,8 +33,8 @@ const filterInScope = ref(false);
 const filterWsOnly = ref(false);
 
 const detail = ref<ExchangeDetail | null>(null);
-const reqTab = ref<"raw" | "original" | "headers" | "hex">("raw");
-const respTab = ref<"raw" | "original" | "interim" | "headers" | "hex">("raw");
+const reqTab = ref<"raw" | "original" | "inspector" | "headers" | "hex">("raw");
+const respTab = ref<"raw" | "original" | "interim" | "inspector" | "headers" | "hex">("raw");
 const notesDraft = ref("");
 const tagsDraft = ref("");
 const artifactPreview = ref("");
@@ -237,10 +239,39 @@ async function exportArtifact() {
             >
               Original
             </button>
+            <button type="button" class="tab-chip" :class="{ active: reqTab === 'inspector' }" @click="reqTab = 'inspector'">Inspector</button>
             <button type="button" class="tab-chip" :class="{ active: reqTab === 'headers' }" @click="reqTab = 'headers'">Headers</button>
             <button type="button" class="tab-chip" :class="{ active: reqTab === 'hex' }" @click="reqTab = 'hex'">Hex</button>
             <button type="button" class="btn btn-primary" @click="emit('send-to-replay', detail)">→ Replay</button>
             <button type="button" class="btn" @click="emit('send-to-automate', detail)">→ Automate</button>
+            <button
+              type="button"
+              class="btn"
+              title="Send request to Comparer Left (A)"
+              @click="
+                emit('send-to-comparer', 'left', {
+                  label: `Req #${detail.summary.sequence_num} ${detail.summary.method} ${detail.summary.path}`,
+                  rawBase64: detail.req_raw_base64,
+                  rawText: detail.req_text,
+                })
+              "
+            >
+              → Cmp A
+            </button>
+            <button
+              type="button"
+              class="btn"
+              title="Send request to Comparer Right (B)"
+              @click="
+                emit('send-to-comparer', 'right', {
+                  label: `Req #${detail.summary.sequence_num} ${detail.summary.method} ${detail.summary.path}`,
+                  rawBase64: detail.req_raw_base64,
+                  rawText: detail.req_text,
+                })
+              "
+            >
+              → Cmp B
+            </button>
             <button type="button" class="btn btn-mint" @click="emit('run-active-scan', detail.summary.id)">Active Scan</button>
           </div>
         </div>
@@ -261,6 +292,13 @@ async function exportArtifact() {
         </div>
         <pre v-if="reqTab === 'raw'" class="code-view">{{ detail.req_text }}</pre>
         <pre v-else-if="reqTab === 'original'" class="code-view">{{ detail.req_original_text }}</pre>
+        <MessageInspectorPanel
+          v-else-if="reqTab === 'inspector'"
+          :client="client"
+          :raw-base64="detail.req_raw_base64"
+          :editable="false"
+          @notify="(m) => emit('notify', m)"
+        />
         <div v-else-if="reqTab === 'headers'" class="panel-body">
           <table class="grid">
             <thead>
@@ -302,8 +340,37 @@ async function exportArtifact() {
             >
               1xx ({{ detail.interim_responses_text.length }})
             </button>
+            <button type="button" class="tab-chip" :class="{ active: respTab === 'inspector' }" @click="respTab = 'inspector'">Inspector</button>
             <button type="button" class="tab-chip" :class="{ active: respTab === 'headers' }" @click="respTab = 'headers'">Headers</button>
             <button type="button" class="tab-chip" :class="{ active: respTab === 'hex' }" @click="respTab = 'hex'">Hex</button>
+            <button
+              type="button"
+              class="btn"
+              title="Send response to Comparer Left (A)"
+              @click="
+                emit('send-to-comparer', 'left', {
+                  label: `Resp #${detail.summary.sequence_num} (${detail.summary.status_code ?? detail.summary.attempt_state})`,
+                  rawBase64: detail.resp_raw_base64,
+                  rawText: detail.resp_text,
+                })
+              "
+            >
+              → Cmp A
+            </button>
+            <button
+              type="button"
+              class="btn"
+              title="Send response to Comparer Right (B)"
+              @click="
+                emit('send-to-comparer', 'right', {
+                  label: `Resp #${detail.summary.sequence_num} (${detail.summary.status_code ?? detail.summary.attempt_state})`,
+                  rawBase64: detail.resp_raw_base64,
+                  rawText: detail.resp_text,
+                })
+              "
+            >
+              → Cmp B
+            </button>
             <button type="button" class="btn" @click="exportArtifact">Artifact JSON</button>
           </div>
         </div>
@@ -311,6 +378,13 @@ async function exportArtifact() {
         <pre v-else-if="respTab === 'raw'" class="code-view">{{ detail.resp_text || detail.summary.error_text || "(empty response)" }}</pre>
         <pre v-else-if="respTab === 'original'" class="code-view">{{ detail.resp_original_text }}</pre>
         <pre v-else-if="respTab === 'interim'" class="code-view">{{ detail.interim_responses_text.join("\n---\n") }}</pre>
+        <MessageInspectorPanel
+          v-else-if="respTab === 'inspector'"
+          :client="client"
+          :raw-base64="detail.resp_raw_base64"
+          :editable="false"
+          @notify="(m) => emit('notify', m)"
+        />
         <div v-else-if="respTab === 'headers'" class="panel-body">
           <table class="grid">
             <thead>

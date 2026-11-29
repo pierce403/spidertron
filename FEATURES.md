@@ -377,18 +377,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-05"></a>
 ### PAR-05 — Byte-Safe Editors, Inspector, Comparer, and Codecs
 
-- **Stability**: planned
+- **Stability**: stable
 - **Priority**: P0 for lossless editing; richer inspection follows
 - **Dependencies**: PAR-01
 - **Properties**:
-  - Use one byte-preserving message model for Raw/Hex/Pretty/Render and structured headers, cookies, parameters, JSON/XML/GraphQL, multipart, and decoded-body views.
-  - Preserve untouched spans when editing; expose decoding/re-encoding chains and Content-Length/newline controls. Treat malformed encodings, character sets, signatures, and binary payloads explicitly.
-  - Add arbitrary request/response comparison with byte, word, line, and structured diffs, synchronized navigation, and configurable volatile-field masking that preserves originals.
-  - Share reusable transforms with Decoder, payload processors, Inspector, and workflows; add smart encoding recognition/recursive decoding with editable intermediate layers, bound decompression, and isolate rendered untrusted content.
+  - Uses one byte-preserving message model (`crates/spidertron-core/src/inspector.rs`) for Raw/Hex/Pretty/Sandboxed-Render and structured headers, cookies, query/form parameters, JSON/GraphQL, XML, multipart, and bounded decoded-body views.
+  - Preserves untouched spans on field edits (`apply_span_edit`, `POST /api/inspector/edit`) with explicit re-encoding chains and `Content-Length`/newline controls; treats malformed encodings, charsets, binary payloads, and compressed/chunked derived fields explicitly without mangling originals.
+  - Provides arbitrary and exchange-pair comparison (`crates/spidertron-core/src/comparer.rs`, `POST /api/compare`, `spidertron compare`, `ComparerView.vue`, and Replay inline diff) using insertion/deletion-aware Myers diffs in line, word, byte, and structured HTTP modes, hunk navigation, and volatile-field masking that preserves originals.
+  - Shares bounded codecs (`DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES`) and recursive smart encoding recognition/re-encoding (`smart_decode`, `reencode_layers`, `POST /api/decoder/smart-decode`, `spidertron decode --smart`) across Decoder and Inspector, and isolates HTML preview inside `<iframe sandbox="">` with scripts/forms/same-origin blocked.
 - **Test Criteria**:
-  - [ ] Opening and forwarding/sending an unedited binary message from every editor preserves its original bytes.
-  - [ ] Editing one field changes only documented spans; nested encoding roundtrips and insertion/deletion-aware diffs pass independent fixtures.
-  - [ ] Invalid encodings, oversized decoded content, rendered scripts, and unsupported structured edits produce explicit safe outcomes without damaging originals.
+  - [x] Opening and forwarding/sending an unedited binary message from every editor preserves its original bytes (`InterceptView.vue`, `ReplayView.vue`, `spidertron-proxy::integration::par01_*`).
+  - [x] Editing one field changes only documented spans; nested encoding roundtrips and insertion/deletion-aware diffs pass independent fixtures (`spidertron-core::inspector`, `spidertron-core::comparer`, `spidertron-core::codec`, `spidertron-node::api_integration::par05_*`).
+  - [x] Invalid encodings, oversized decoded content, rendered scripts, and unsupported structured edits produce explicit safe outcomes without damaging originals (`spidertron-core::codec`, `spidertron-core::inspector`, `MessageInspectorPanel.vue`, `spidertron-node::api_integration::par05_*`).
 
 <a id="par-06"></a>
 ### PAR-06 — Browser and Device Capture Setup

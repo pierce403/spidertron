@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { SpidertronClient } from "../api";
-import type { CodecStepResult } from "../types";
+import type { CodecStepResult, SmartDecodeResult } from "../types";
 
 const props = defineProps<{
   client: SpidertronClient;
@@ -24,6 +24,8 @@ const ALL_OPS = [
   "html_decode",
   "gzip_compress",
   "gzip_decompress",
+  "deflate_compress",
+  "deflate_decompress",
   "unicode_escape",
   "unicode_unescape",
   "md5",
@@ -37,6 +39,9 @@ const inputText = ref("eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiIsI
 const chain = ref<string[]>(["jwt_decode"]);
 const nextOp = ref("base64_decode");
 const steps = ref<CodecStepResult[]>([]);
+const smartResult = ref<SmartDecodeResult | null>(null);
+const smartEditDraft = ref("");
+const reencodedOutput = ref("");
 
 function addOp() {
   chain.value.push(nextOp.value);
@@ -49,6 +54,8 @@ function removeOp(idx: number) {
 }
 
 async function runPipeline() {
+  smartResult.value = null;
+  reencodedOutput.value = "";
   if (!chain.value.length) {
     steps.value = [];
     return;
@@ -63,10 +70,43 @@ async function runPipeline() {
     emit("notify", `Codec error: ${String(err)}`);
   }
 }
+
+async function runSmartDecode() {
+  steps.value = [];
+  reencodedOutput.value = "";
+  try {
+    const res = await props.client.post<SmartDecodeResult>("/api/decoder/smart-decode", {
+      input_text: inputText.value,
+      max_depth: 8,
+    });
+    smartResult.value = res;
+    smartEditDraft.value = res.final_text;
+    emit("notify", `Smart decode found ${res.layers.length} layer(s)`);
+  } catch (err) {
+    emit("notify", `Smart decode failed: ${String(err)}`);
+  }
+}
+
+async function runReencode() {
+  if (!smartResult.value?.reverse_ops.length) return;
+  try {
+    const res = await props.client.post<{ output_text: string; byte_len: number }>(
+      "/api/decoder/reencode",
+      {
+        input_text: smartEditDraft.value,
+        encode_ops: smartResult.value.reverse_ops,
+      }
+    );
+    reencodedOutput.value = res.output_text;
+    emit("notify", `Re-encoded ${res.byte_len} bytes`);
+  } catch (err) {
+    emit("notify", `Re-encode failed: ${String(err)}`);
+  }
+}
 </script>
 
 <template>
-  <div class="toolbar">
+  <div class="toolbar" style="flex-wrap: wrap">
     <select v-model="nextOp" class="select mono">
       <option v-for="op in ALL_OPS" :key="op" :value="op">{{ op }}</option>
     </select>
@@ -82,6 +122,7 @@ async function runPipeline() {
         {{ idx + 1 }}. {{ op }} ×
       </button>
     </div>
+    <button type="button" class="btn" @click="runSmartDecode">Smart Decode</button>
     <button type="button" class="btn btn-primary" @click="runPipeline">Run Pipeline</button>
   </div>
 
@@ -94,16 +135,50 @@ async function runPipeline() {
     </section>
 
     <section class="panel">
-      <div class="panel-head"><span>Chained Output ({{ steps.length }} steps)</span></div>
+      <div class="panel-head">
+        <span v-if="smartResult">Smart Decode ({{ smartResult.layers.length }} layers)</span>
+        <span v-else>Chained Output ({{ steps.length }} steps)</span>
+      </div>
       <div class="panel-body form-grid">
-        <div v-for="(s, idx) in steps" :key="idx" class="panel">
-          <div class="panel-head">
-            <span>Step {{ idx + 1 }}: {{ s.op }}</span>
-            <span class="muted">{{ s.byte_len }} bytes</span>
+        <template v-if="smartResult">
+          <div v-if="smartResult.stopped_reason" class="pill err" style="white-space: normal">
+            {{ smartResult.stopped_reason }}
           </div>
-          <pre class="code-view">{{ s.output_text }}</pre>
-        </div>
-        <div v-if="!steps.length" class="empty-state">Click Run Pipeline to inspect transformations.</div>
+          <div v-for="l in smartResult.layers" :key="l.depth" class="panel">
+            <div class="panel-head">
+              <span>Layer {{ l.depth }}: {{ l.detected_encoding }}</span>
+              <span class="muted">{{ l.byte_len }} bytes</span>
+            </div>
+            <pre class="code-view">{{ l.output_text }}</pre>
+          </div>
+          <div v-if="!smartResult.layers.length" class="empty-state">
+            No nested encodings automatically detected.
+          </div>
+          <div v-if="smartResult.reverse_ops.length" class="panel" style="padding: 8px">
+            <div class="form-grid">
+              <span class="mono muted" style="font-size: 11px">
+                Edit Decoded Layer &amp; Re-encode ({{ smartResult.reverse_ops.join(" → ") }}):
+              </span>
+              <textarea v-model="smartEditDraft" class="textarea mono" rows="3"></textarea>
+              <div class="form-row" style="justify-content: flex-end">
+                <button type="button" class="btn btn-primary" @click="runReencode">Re-encode</button>
+              </div>
+              <pre v-if="reencodedOutput" class="code-view">{{ reencodedOutput }}</pre>
+            </div>
+          </div>
+        </template>
+        <template v-else>
+          <div v-for="(s, idx) in steps" :key="idx" class="panel">
+            <div class="panel-head">
+              <span>Step {{ idx + 1 }}: {{ s.op }}</span>
+              <span class="muted">{{ s.byte_len }} bytes</span>
+            </div>
+            <pre class="code-view">{{ s.output_text }}</pre>
+          </div>
+          <div v-if="!steps.length" class="empty-state">
+            Click Run Pipeline or Smart Decode to inspect transformations.
+          </div>
+        </template>
       </div>
     </section>
   </div>

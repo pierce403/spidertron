@@ -7,7 +7,8 @@ import {
   hexPairsToBase64,
   SpidertronClient,
 } from "../api";
-import type { PendingInterceptView } from "../types";
+import type { PendingInterceptView, SpanEditResponse } from "../types";
+import MessageInspectorPanel from "./MessageInspectorPanel.vue";
 
 const props = defineProps<{
   client: SpidertronClient;
@@ -25,9 +26,10 @@ const emit = defineEmits<{
 }>();
 
 const activeId = ref<string | null>(null);
-const editorMode = ref<"text" | "hex">("text");
+const editorMode = ref<"text" | "hex" | "inspector">("text");
 const editorText = ref("");
 const editorHex = ref("");
+const currentBase64 = ref("");
 const originalText = ref("");
 const originalHex = ref("");
 const originalBase64 = ref("");
@@ -38,17 +40,19 @@ const activeItem = computed(
   () => props.queue.find((i) => i.id === activeId.value) ?? null
 );
 
-const isDirty = computed(() =>
-  editorMode.value === "hex"
-    ? editorHex.value !== originalHex.value
-    : editorText.value !== originalText.value
-);
+const isDirty = computed(() => {
+  if (currentBase64.value !== originalBase64.value) return true;
+  if (editorMode.value === "hex") return editorHex.value !== originalHex.value;
+  if (editorMode.value === "text") return editorText.value !== originalText.value;
+  return false;
+});
 
 function loadItem(item: PendingInterceptView | null) {
   if (!item) {
     activeId.value = null;
     editorText.value = "";
     editorHex.value = "";
+    currentBase64.value = "";
     originalText.value = "";
     originalHex.value = "";
     originalBase64.value = "";
@@ -58,6 +62,7 @@ function loadItem(item: PendingInterceptView | null) {
   }
   activeId.value = item.id;
   originalBase64.value = item.raw_base64;
+  currentBase64.value = item.raw_base64;
   originalText.value = item.raw_text;
   originalHex.value = base64ToHexPairs(item.raw_base64);
   editorText.value = originalText.value;
@@ -65,6 +70,13 @@ function loadItem(item: PendingInterceptView | null) {
   isBinary.value = hasNonUtf8OrNulBytes(item.raw_base64);
   // Default binary/non-UTF-8 payloads to lossless Hex editing so untouched or hex-edited bytes survive verbatim.
   editorMode.value = isBinary.value ? "hex" : "text";
+}
+
+function onSpanEdited(res: SpanEditResponse) {
+  currentBase64.value = res.raw_base64;
+  editorText.value = res.raw_text;
+  editorHex.value = base64ToHexPairs(res.raw_base64);
+  isBinary.value = hasNonUtf8OrNulBytes(res.raw_base64);
 }
 
 watch(
@@ -97,6 +109,11 @@ async function forwardCurrent() {
     if (!isDirty.value) {
       // Untouched: omit raw body so InterceptController forwards original_raw byte-for-byte with zero mutation.
       payload = { auto_content_length: false };
+    } else if (editorMode.value === "inspector") {
+      payload = {
+        raw_base64: currentBase64.value,
+        auto_content_length: autoCl.value,
+      };
     } else if (editorMode.value === "hex") {
       const b64 = hexPairsToBase64(editorHex.value);
       payload = {
@@ -242,11 +259,19 @@ async function dropCurrent() {
           >
             Hex (Lossless)
           </button>
+          <button
+            type="button"
+            class="tab-chip"
+            :class="{ active: editorMode === 'inspector' }"
+            @click="editorMode = 'inspector'"
+          >
+            Inspector
+          </button>
         </div>
       </div>
       <div class="panel-body" style="display: flex; flex-direction: column; gap: 6px">
         <div v-if="isBinary && editorMode === 'text'" class="pill warn" style="white-space: normal">
-          Binary or non-UTF-8 bytes detected. Forwarding without editing preserves exact wire bytes; switch to Hex (Lossless) before modifying bytes.
+          Binary or non-UTF-8 bytes detected. Forwarding without editing preserves exact wire bytes; switch to Hex (Lossless) or Inspector before modifying bytes.
         </div>
         <textarea
           v-if="editorMode === 'text'"
@@ -256,12 +281,21 @@ async function dropCurrent() {
           placeholder="Select a held request/response to edit raw bytes before forwarding..."
         ></textarea>
         <textarea
-          v-else
+          v-else-if="editorMode === 'hex'"
           v-model="editorHex"
           class="textarea mono"
           style="flex: 1; min-height: 300px"
           placeholder="Space-separated hex byte pairs (e.g. 47 45 54 20 2f ...)"
         ></textarea>
+        <MessageInspectorPanel
+          v-else
+          :client="client"
+          :raw-base64="currentBase64"
+          :editable="true"
+          :auto-content-length="autoCl"
+          @edited="onSpanEdited"
+          @notify="(m) => emit('notify', m)"
+        />
       </div>
     </section>
   </div>

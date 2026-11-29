@@ -10,12 +10,16 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use thiserror::Error;
 
+pub const DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum CodecError {
     #[error("decode failed: {0}")]
     Decode(String),
     #[error("invalid UTF-8: {0}")]
     Utf8(String),
+    #[error("decoded output exceeded configured limit ({limit} bytes)")]
+    OutputLimitExceeded { limit: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,10 +57,18 @@ pub struct CodecStepResult {
 }
 
 pub fn apply_pipeline(input: &[u8], ops: &[CodecOp]) -> Result<Vec<CodecStepResult>, CodecError> {
+    apply_pipeline_bounded(input, ops, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES)
+}
+
+pub fn apply_pipeline_bounded(
+    input: &[u8],
+    ops: &[CodecOp],
+    max_output_bytes: usize,
+) -> Result<Vec<CodecStepResult>, CodecError> {
     let mut current = input.to_vec();
     let mut steps = Vec::with_capacity(ops.len());
     for op in ops {
-        current = apply_single(&current, op)?;
+        current = apply_single_bounded(&current, op, max_output_bytes)?;
         steps.push(CodecStepResult {
             op: op.clone(),
             output_text: String::from_utf8_lossy(&current).to_string(),
@@ -67,7 +79,33 @@ pub fn apply_pipeline(input: &[u8], ops: &[CodecOp]) -> Result<Vec<CodecStepResu
     Ok(steps)
 }
 
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>, CodecError> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| CodecError::Decode(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(CodecError::OutputLimitExceeded { limit: max_bytes });
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
 pub fn apply_single(input: &[u8], op: &CodecOp) -> Result<Vec<u8>, CodecError> {
+    apply_single_bounded(input, op, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES)
+}
+
+pub fn apply_single_bounded(
+    input: &[u8],
+    op: &CodecOp,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
     match op {
         CodecOp::UrlEncode => {
             let mut out = String::with_capacity(input.len() * 3);
@@ -163,11 +201,8 @@ pub fn apply_single(input: &[u8], op: &CodecOp) -> Result<Vec<u8>, CodecError> {
             enc.finish().map_err(|e| CodecError::Decode(e.to_string()))
         }
         CodecOp::GzipDecompress => {
-            let mut dec = GzDecoder::new(input);
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)
-                .map_err(|e| CodecError::Decode(e.to_string()))?;
-            Ok(out)
+            let dec = GzDecoder::new(input);
+            read_bounded(dec, max_output_bytes)
         }
         CodecOp::DeflateCompress => {
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -176,11 +211,8 @@ pub fn apply_single(input: &[u8], op: &CodecOp) -> Result<Vec<u8>, CodecError> {
             enc.finish().map_err(|e| CodecError::Decode(e.to_string()))
         }
         CodecOp::DeflateDecompress => {
-            let mut dec = DeflateDecoder::new(input);
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)
-                .map_err(|e| CodecError::Decode(e.to_string()))?;
-            Ok(out)
+            let dec = DeflateDecoder::new(input);
+            read_bounded(dec, max_output_bytes)
         }
         CodecOp::UnicodeEscape => {
             let s = String::from_utf8_lossy(input);
@@ -286,6 +318,274 @@ pub fn format_hexdump(data: &[u8]) -> String {
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartDecodeLayer {
+    pub depth: usize,
+    pub detected_encoding: String,
+    pub decode_op: CodecOp,
+    pub encode_op: Option<CodecOp>,
+    pub output_text: String,
+    pub output_base64: String,
+    pub byte_len: usize,
+    pub is_valid_utf8: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartDecodeResult {
+    pub original_base64: String,
+    pub layers: Vec<SmartDecodeLayer>,
+    pub final_text: String,
+    pub final_base64: String,
+    pub reverse_ops: Vec<CodecOp>,
+    pub stopped_reason: Option<String>,
+}
+
+fn looks_like_printable_utf8_or_magic(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.len() >= 3 && bytes[0] == 0x1f && bytes[1] == 0x8b && bytes[2] == 0x08 {
+        return true;
+    }
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let total = s.chars().count();
+    if total == 0 {
+        return false;
+    }
+    let printable = s
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    printable * 100 >= total * 85
+}
+
+fn has_valid_percent_escape(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(|w| {
+        w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()
+    })
+}
+
+fn looks_like_jwt(bytes: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = s.trim();
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() != 3 || parts[0].len() < 4 || parts[1].len() < 4 {
+        return false;
+    }
+    let Ok(h) = URL_SAFE_NO_PAD.decode(parts[0].trim_end_matches('=')) else {
+        return false;
+    };
+    let Ok(p) = URL_SAFE_NO_PAD.decode(parts[1].trim_end_matches('=')) else {
+        return false;
+    };
+    matches!(serde_json::from_slice::<serde_json::Value>(&h), Ok(serde_json::Value::Object(_)))
+        && matches!(serde_json::from_slice::<serde_json::Value>(&p), Ok(serde_json::Value::Object(_)))
+}
+
+fn detect_next_layer(
+    input: &[u8],
+    max_bytes: usize,
+) -> Option<(&'static str, CodecOp, Option<CodecOp>, Result<Vec<u8>, CodecError>)> {
+    if input.is_empty() {
+        return None;
+    }
+    // 1. Gzip magic header
+    if input.len() >= 3 && input[0] == 0x1f && input[1] == 0x8b && input[2] == 0x08 {
+        return Some((
+            "gzip",
+            CodecOp::GzipDecompress,
+            Some(CodecOp::GzipCompress),
+            apply_single_bounded(input, &CodecOp::GzipDecompress, max_bytes),
+        ));
+    }
+    // 2. JWT token (read-only inspection layer; signature isn't auto-re-signed)
+    if looks_like_jwt(input) {
+        return Some((
+            "jwt",
+            CodecOp::JwtDecode,
+            None,
+            apply_single_bounded(input, &CodecOp::JwtDecode, max_bytes),
+        ));
+    }
+    // 3. Percent URL-encoding
+    if has_valid_percent_escape(input) {
+        if let Ok(decoded) = apply_single_bounded(input, &CodecOp::UrlDecode, max_bytes) {
+            if decoded != input {
+                return Some((
+                    "url",
+                    CodecOp::UrlDecode,
+                    Some(CodecOp::UrlEncode),
+                    Ok(decoded),
+                ));
+            }
+        }
+    }
+    // 4. HTML entities
+    if let Ok(s) = std::str::from_utf8(input) {
+        if s.contains("&lt;")
+            || s.contains("&gt;")
+            || s.contains("&quot;")
+            || s.contains("&#x27;")
+            || s.contains("&#39;")
+            || s.contains("&amp;")
+        {
+            if let Ok(decoded) = apply_single_bounded(input, &CodecOp::HtmlDecode, max_bytes) {
+                if decoded != input {
+                    return Some((
+                        "html",
+                        CodecOp::HtmlDecode,
+                        Some(CodecOp::HtmlEncode),
+                        Ok(decoded),
+                    ));
+                }
+            }
+        }
+        // 5. Unicode escapes (\uXXXX)
+        if s.contains("\\u") {
+            if let Ok(decoded) = apply_single_bounded(input, &CodecOp::UnicodeUnescape, max_bytes) {
+                if decoded != input {
+                    return Some((
+                        "unicode_escape",
+                        CodecOp::UnicodeUnescape,
+                        Some(CodecOp::UnicodeEscape),
+                        Ok(decoded),
+                    ));
+                }
+            }
+        }
+        let trimmed = s.trim();
+        // 6. Hex encoding (even length >= 8, all hex digits, decodes to printable UTF-8 or gzip)
+        if trimmed.len() >= 8
+            && trimmed.len() % 2 == 0
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if let Ok(decoded) = hex::decode(trimmed) {
+                if looks_like_printable_utf8_or_magic(&decoded) {
+                    return Some((
+                        "hex",
+                        CodecOp::HexDecode,
+                        Some(CodecOp::HexEncode),
+                        Ok(decoded),
+                    ));
+                }
+            }
+        }
+        // 7. Standard Base64
+        if trimmed.len() >= 8
+            && trimmed.len() % 4 == 0
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            if let Ok(decoded) = STANDARD.decode(trimmed) {
+                if looks_like_printable_utf8_or_magic(&decoded) {
+                    return Some((
+                        "base64",
+                        CodecOp::Base64Decode,
+                        Some(CodecOp::Base64Encode),
+                        Ok(decoded),
+                    ));
+                }
+            }
+        }
+        // 8. URL-safe Base64 (no pad)
+        if trimmed.len() >= 8
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+            && (trimmed.contains('-') || trimmed.contains('_') || trimmed.len() % 4 != 0)
+        {
+            if let Ok(decoded) = URL_SAFE_NO_PAD.decode(trimmed.trim_end_matches('=')) {
+                if looks_like_printable_utf8_or_magic(&decoded) {
+                    return Some((
+                        "base64url",
+                        CodecOp::Base64UrlDecode,
+                        Some(CodecOp::Base64UrlEncode),
+                        Ok(decoded),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Automatically detect and recursively peel nested encoding/compression layers
+/// (e.g., URL -> Base64 -> Gzip -> JSON) with strict depth and output byte limits.
+/// Returns intermediate layers and reversible encode ops so callers can edit an
+/// intermediate layer and re-encode back to wire format.
+pub fn smart_decode(input: &[u8], max_depth: usize, max_bytes: usize) -> SmartDecodeResult {
+    let max_depth = max_depth.clamp(1, 12);
+    let mut current = input.to_vec();
+    let mut layers = Vec::new();
+    let mut reverse_ops = Vec::new();
+    let mut stopped_reason = None;
+
+    for depth in 1..=max_depth {
+        let Some((name, decode_op, encode_op, result)) = detect_next_layer(&current, max_bytes) else {
+            break;
+        };
+        match result {
+            Ok(next) => {
+                if next == current {
+                    break;
+                }
+                let is_valid_utf8 = std::str::from_utf8(&next).is_ok();
+                if let Some(ref rev) = encode_op {
+                    reverse_ops.push(rev.clone());
+                }
+                layers.push(SmartDecodeLayer {
+                    depth,
+                    detected_encoding: name.to_string(),
+                    decode_op,
+                    encode_op,
+                    output_text: String::from_utf8_lossy(&next).to_string(),
+                    output_base64: STANDARD.encode(&next),
+                    byte_len: next.len(),
+                    is_valid_utf8,
+                });
+                current = next;
+                if name == "jwt" {
+                    // JWT decode emits formatted JSON view; stop peeling further.
+                    break;
+                }
+            }
+            Err(err) => {
+                stopped_reason = Some(format!("layer {depth} ({name}) failed: {err}"));
+                break;
+            }
+        }
+    }
+    reverse_ops.reverse();
+
+    SmartDecodeResult {
+        original_base64: STANDARD.encode(input),
+        layers,
+        final_text: String::from_utf8_lossy(&current).to_string(),
+        final_base64: STANDARD.encode(&current),
+        reverse_ops,
+        stopped_reason,
+    }
+}
+
+/// Re-encode edited bytes through an ordered sequence of encode operations
+/// (for example `SmartDecodeResult::reverse_ops`).
+pub fn reencode_layers(
+    edited: &[u8],
+    encode_ops: &[CodecOp],
+    max_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    let mut current = edited.to_vec();
+    for op in encode_ops {
+        current = apply_single_bounded(&current, op, max_bytes)?;
+    }
+    Ok(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +625,64 @@ mod tests {
         let dump = format_hexdump(b"GET / HTTP/1.1\r\n");
         assert!(dump.contains("00000000"));
         assert!(dump.contains("|GET / HTTP/1.1..|"));
+    }
+
+    #[test]
+    fn bounded_gzip_rejects_oversized_expansion() {
+        let large = vec![b'A'; 64 * 1024];
+        let gz = apply_single(&large, &CodecOp::GzipCompress).unwrap();
+        assert!(gz.len() < 1024);
+        let err = apply_single_bounded(&gz, &CodecOp::GzipDecompress, 2048).unwrap_err();
+        assert!(matches!(err, CodecError::OutputLimitExceeded { limit: 2048 }));
+    }
+
+    #[test]
+    fn smart_decode_peels_nested_layers_and_reencodes_edits() {
+        // Inner JSON -> Gzip -> Base64 -> URL-encoded
+        let original = br#"{"role":"user","id":42}"#;
+        let gz = apply_single(original, &CodecOp::GzipCompress).unwrap();
+        let b64 = apply_single(&gz, &CodecOp::Base64Encode).unwrap();
+        let url = apply_single(&b64, &CodecOp::UrlEncode).unwrap();
+
+        let res = smart_decode(&url, 8, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES);
+        assert_eq!(res.layers.len(), 3);
+        assert_eq!(res.layers[0].detected_encoding, "url");
+        assert_eq!(res.layers[1].detected_encoding, "base64");
+        assert_eq!(res.layers[2].detected_encoding, "gzip");
+        assert_eq!(res.final_text, r#"{"role":"user","id":42}"#);
+        assert_eq!(
+            res.reverse_ops,
+            vec![
+                CodecOp::GzipCompress,
+                CodecOp::Base64Encode,
+                CodecOp::UrlEncode
+            ]
+        );
+
+        // Edit the decoded JSON and re-encode through the exact inverse chain
+        let edited = br#"{"role":"admin","id":42}"#;
+        let reencoded =
+            reencode_layers(edited, &res.reverse_ops, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES)
+                .unwrap();
+        let roundtrip = smart_decode(&reencoded, 8, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES);
+        assert_eq!(roundtrip.final_text, r#"{"role":"admin","id":42}"#);
+    }
+
+    #[test]
+    fn smart_decode_bounds_malicious_nested_gzip_safely() {
+        let bomb = vec![b'Z'; 100_000];
+        let gz = apply_single(&bomb, &CodecOp::GzipCompress).unwrap();
+        let b64 = apply_single(&gz, &CodecOp::Base64Encode).unwrap();
+        let res = smart_decode(&b64, 6, 4096);
+        assert_eq!(res.layers.len(), 1);
+        assert_eq!(res.layers[0].detected_encoding, "base64");
+        assert!(
+            res.stopped_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("exceeded configured limit"),
+            "expected explicit size limit error, got {:?}",
+            res.stopped_reason
+        );
     }
 }

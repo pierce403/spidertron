@@ -12,8 +12,15 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{
     new_id, now_ms, ActorAttribution, ActorKind, ScanArtifactEnvelope, TrafficSource,
 };
-use spidertron_core::codec::{apply_pipeline, CodecOp};
+use spidertron_core::codec::{
+    apply_pipeline, reencode_layers, smart_decode, CodecOp, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES,
+};
+use spidertron_core::comparer::{compare_messages, CompareResult, DiffMode, MaskConfig};
 use spidertron_core::fuzzer::AttackMode;
+use spidertron_core::http::DEFAULT_MAX_DECODED_BYTES;
+use spidertron_core::inspector::{
+    apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
+};
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
 use spidertron_core::sitemap::{
@@ -125,8 +132,13 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             "/api/projects/{pid}/rewrites/{rid}",
             delete(delete_rewrite_rule),
         )
-        // Decoder Workbench
+        // Decoder, Inspector & Comparer Workbench (PAR-05)
         .route("/api/decoder/apply", post(apply_decoder))
+        .route("/api/decoder/smart-decode", post(smart_decode_handler))
+        .route("/api/decoder/reencode", post(reencode_handler))
+        .route("/api/inspector/parse", post(inspector_parse_handler))
+        .route("/api/inspector/edit", post(inspector_edit_handler))
+        .route("/api/compare", post(compare_handler))
         // Automate / Fuzzer
         .route("/api/projects/{pid}/fuzz", get(list_fuzz_jobs).post(start_fuzz_job))
         .route("/api/projects/{pid}/fuzz/{jid}/results", get(list_fuzz_results))
@@ -1566,7 +1578,7 @@ async fn delete_rewrite_rule(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-// --- Decoder ---
+// --- Decoder, Inspector & Comparer (PAR-05) ---
 
 #[derive(Deserialize)]
 struct DecoderReq {
@@ -1582,6 +1594,184 @@ async fn apply_decoder(
     let steps = apply_pipeline(&input, &body.ops)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(serde_json::json!({ "steps": steps })))
+}
+
+#[derive(Deserialize)]
+struct SmartDecodeReq {
+    input_text: Option<String>,
+    input_base64: Option<String>,
+    #[serde(default = "default_smart_depth")]
+    max_depth: usize,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+fn default_smart_depth() -> usize {
+    8
+}
+
+async fn smart_decode_handler(
+    Json(body): Json<SmartDecodeReq>,
+) -> Result<Json<spidertron_core::codec::SmartDecodeResult>, ApiErr> {
+    let input = decode_raw_input(body.input_base64, body.input_text)?;
+    let limit = body
+        .max_bytes
+        .unwrap_or(DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES)
+        .min(DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES);
+    Ok(Json(smart_decode(&input, body.max_depth, limit)))
+}
+
+#[derive(Deserialize)]
+struct ReencodeReq {
+    input_text: Option<String>,
+    input_base64: Option<String>,
+    encode_ops: Vec<CodecOp>,
+}
+
+async fn reencode_handler(
+    Json(body): Json<ReencodeReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let input = decode_raw_input(body.input_base64, body.input_text)?;
+    let out = reencode_layers(&input, &body.encode_ops, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "output_base64": STANDARD.encode(&out),
+        "output_text": String::from_utf8_lossy(&out),
+        "byte_len": out.len(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct InspectorParseReq {
+    raw_base64: Option<String>,
+    raw_text: Option<String>,
+    project_id: Option<String>,
+    exchange_id: Option<String>,
+    #[serde(default = "default_part_request")]
+    part: String,
+    #[serde(default)]
+    max_decoded_bytes: Option<usize>,
+}
+
+fn default_part_request() -> String {
+    "request".to_string()
+}
+
+fn load_exchange_part(
+    rt: &NodeRuntime,
+    project_id: &str,
+    exchange_id: &str,
+    part: &str,
+) -> Result<Vec<u8>, ApiErr> {
+    let ex = rt
+        .store
+        .get_exchange(project_id, exchange_id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("exchange '{exchange_id}' not found")))?;
+    let bytes = match part.to_ascii_lowercase().as_str() {
+        "response" | "resp" => ex.resp_raw,
+        "request_original" | "req_original" => {
+            if ex.req_original_raw.is_empty() {
+                ex.req_raw
+            } else {
+                ex.req_original_raw
+            }
+        }
+        "response_original" | "resp_original" => {
+            if ex.resp_original_raw.is_empty() {
+                ex.resp_raw
+            } else {
+                ex.resp_original_raw
+            }
+        }
+        _ => ex.req_raw,
+    };
+    Ok(bytes)
+}
+
+async fn inspector_parse_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Json(body): Json<InspectorParseReq>,
+) -> Result<Json<InspectedMessage>, ApiErr> {
+    let raw = if let Some(ref eid) = body.exchange_id {
+        let pid = body
+            .project_id
+            .clone()
+            .unwrap_or_else(|| rt.proxy_ctx.current_project_id());
+        load_exchange_part(&rt, &pid, eid, &body.part)?
+    } else {
+        decode_raw_input(body.raw_base64, body.raw_text)?
+    };
+    let limit = body
+        .max_decoded_bytes
+        .unwrap_or(DEFAULT_MAX_DECODED_BYTES)
+        .min(DEFAULT_MAX_DECODED_BYTES);
+    Ok(Json(inspect_http_message(&raw, limit)))
+}
+
+#[derive(Deserialize)]
+struct InspectorEditReq {
+    raw_base64: Option<String>,
+    raw_text: Option<String>,
+    #[serde(flatten)]
+    edit: SpanEditRequest,
+}
+
+async fn inspector_edit_handler(
+    Json(body): Json<InspectorEditReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let raw = decode_raw_input(body.raw_base64, body.raw_text)?;
+    let res = apply_span_edit(&raw, &body.edit)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "raw_base64": res.raw_base64,
+        "raw_text": res.raw_text,
+        "byte_len": res.raw_bytes.len(),
+        "edited_span": res.edited_span,
+        "transforms": res.transforms,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CompareApiReq {
+    project_id: Option<String>,
+    left_exchange_id: Option<String>,
+    right_exchange_id: Option<String>,
+    #[serde(default = "default_part_response")]
+    part: String,
+    left_base64: Option<String>,
+    left_text: Option<String>,
+    right_base64: Option<String>,
+    right_text: Option<String>,
+    #[serde(default)]
+    mode: DiffMode,
+    #[serde(default)]
+    mask: MaskConfig,
+}
+
+fn default_part_response() -> String {
+    "response".to_string()
+}
+
+async fn compare_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Json(body): Json<CompareApiReq>,
+) -> Result<Json<CompareResult>, ApiErr> {
+    let pid = body
+        .project_id
+        .clone()
+        .unwrap_or_else(|| rt.proxy_ctx.current_project_id());
+    let left = if let Some(ref lid) = body.left_exchange_id {
+        load_exchange_part(&rt, &pid, lid, &body.part)?
+    } else {
+        decode_raw_input(body.left_base64, body.left_text)?
+    };
+    let right = if let Some(ref rid) = body.right_exchange_id {
+        load_exchange_part(&rt, &pid, rid, &body.part)?
+    } else {
+        decode_raw_input(body.right_base64, body.right_text)?
+    };
+    Ok(Json(compare_messages(&left, &right, body.mode, &body.mask)))
 }
 
 // --- Automate / Fuzzer ---

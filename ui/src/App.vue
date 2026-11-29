@@ -7,6 +7,7 @@ import {
   SpidertronClient,
 } from "./api";
 import AutomateView from "./components/AutomateView.vue";
+import ComparerView from "./components/ComparerView.vue";
 import DecoderView from "./components/DecoderView.vue";
 import HistoryView from "./components/HistoryView.vue";
 import InterceptView from "./components/InterceptView.vue";
@@ -17,6 +18,7 @@ import SiteMapView from "./components/SiteMapView.vue";
 import TasksAuditView from "./components/TasksAuditView.vue";
 import WebSocketsView from "./components/WebSocketsView.vue";
 import type {
+  ComparerSeed,
   ExchangeDetail,
   ExchangeSummary,
   FindingRecord,
@@ -40,6 +42,7 @@ type NavView =
   | "scanner"
   | "scope"
   | "decoder"
+  | "comparer"
   | "tasks";
 
 const settings = reactive(loadConnectionSettings());
@@ -60,6 +63,8 @@ const findings = ref<FindingRecord[]>([]);
 const quickscanJobs = ref<QuickScanJobRecord[]>([]);
 const sitemapRefreshTick = ref(0);
 const automateDraft = ref<{ host: string; port: number; useTls: boolean; raw: string } | null>(null);
+const comparerLeftSeed = ref<ComparerSeed | null>(null);
+const comparerRightSeed = ref<ComparerSeed | null>(null);
 
 const toastMsg = ref("");
 let toastTimer: number | undefined;
@@ -362,6 +367,19 @@ function sendExchangeToAutomate(detail: ExchangeDetail) {
   notify("Loaded exchange into Automate — wrap payload targets in §markers§");
 }
 
+function sendToComparer(slot: "left" | "right", seed: ComparerSeed) {
+  if (slot === "left") {
+    comparerLeftSeed.value = seed;
+    notify(`Loaded '${seed.label}' into Comparer Left (A)`);
+  } else {
+    comparerRightSeed.value = seed;
+    notify(`Loaded '${seed.label}' into Comparer Right (B)`);
+  }
+  if (comparerLeftSeed.value && comparerRightSeed.value) {
+    activeView.value = "comparer";
+  }
+}
+
 async function runActiveScan(exchangeId: string) {
   try {
     const res = await client.post<{ probes_sent: number; findings: FindingRecord[] }>(
@@ -400,6 +418,8 @@ function onGlobalKeydown(e: KeyboardEvent) {
     "6": "scanner",
     "7": "scope",
     "8": "decoder",
+    "c": "comparer",
+    "C": "comparer",
     "9": "tasks",
   };
   if (map[e.key]) {
@@ -534,6 +554,9 @@ onBeforeUnmount(() => {
         <button type="button" class="nav-btn" :class="{ active: activeView === 'decoder' }" @click="activeView = 'decoder'">
           <span>8. Decoder</span>
         </button>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'comparer' }" @click="activeView = 'comparer'">
+          <span>C. Comparer</span>
+        </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'tasks' }" @click="activeView = 'tasks'">
           <span>9. Tasks &amp; Audit</span>
           <span class="badge-count">{{ tasks.length }}</span>
@@ -597,6 +620,7 @@ onBeforeUnmount(() => {
           @refresh="refreshHistory"
           @send-to-replay="sendExchangeToReplay"
           @send-to-automate="sendExchangeToAutomate"
+          @send-to-comparer="sendToComparer"
           @run-active-scan="runActiveScan"
           @notify="notify"
         />
@@ -622,6 +646,7 @@ onBeforeUnmount(() => {
           :active-session-id="activeReplaySessionId"
           @select-session="(id) => (activeReplaySessionId = id)"
           @refresh-sessions="refreshProjectData"
+          @send-to-comparer="sendToComparer"
           @notify="notify"
         />
 
@@ -662,6 +687,16 @@ onBeforeUnmount(() => {
         <DecoderView
           v-else-if="activeView === 'decoder'"
           :client="client"
+          @notify="notify"
+        />
+
+        <ComparerView
+          v-else-if="activeView === 'comparer'"
+          :client="client"
+          :project-id="activeProjectId"
+          :exchanges="exchanges"
+          :left-seed="comparerLeftSeed"
+          :right-seed="comparerRightSeed"
           @notify="notify"
         />
 

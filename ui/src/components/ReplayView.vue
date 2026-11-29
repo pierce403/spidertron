@@ -8,7 +8,15 @@ import {
   hexPairsToBase64,
   SpidertronClient,
 } from "../api";
-import type { ReplayEntry, ReplaySession } from "../types";
+import type {
+  CompareResult,
+  ComparerSeed,
+  DiffMode,
+  ReplayEntry,
+  ReplaySession,
+  SpanEditResponse,
+} from "../types";
+import MessageInspectorPanel from "./MessageInspectorPanel.vue";
 
 const props = defineProps<{
   client: SpidertronClient;
@@ -20,6 +28,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "select-session", id: string): void;
   (e: "refresh-sessions"): void;
+  (e: "send-to-comparer", slot: "left" | "right", seed: ComparerSeed): void;
   (e: "notify", msg: string): void;
 }>();
 
@@ -28,9 +37,10 @@ const hostDraft = ref("127.0.0.1");
 const portDraft = ref(80);
 const tlsDraft = ref(false);
 const autoClDraft = ref(true);
-const reqEditMode = ref<"text" | "hex">("text");
+const reqEditMode = ref<"text" | "hex" | "inspector">("text");
 const rawDraft = ref("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
 const hexDraft = ref("");
+const currentBase64 = ref("");
 const baselineText = ref("");
 const baselineHex = ref("");
 const baselineBase64 = ref("");
@@ -38,7 +48,10 @@ const isBinaryReq = ref(false);
 
 const entries = ref<ReplayEntry[]>([]);
 const selectedEntryId = ref<string | null>(null);
-const respMode = ref<"raw" | "hex" | "diff">("raw");
+const respMode = ref<"raw" | "inspector" | "hex" | "diff">("raw");
+const diffMode = ref<DiffMode>("word");
+const diffMaskVolatile = ref(true);
+const diffResult = ref<CompareResult | null>(null);
 const sending = ref(false);
 
 const activeSession = computed(
@@ -52,11 +65,12 @@ const previousEntry = computed(() => {
   const idx = entries.value.findIndex((e) => e.id === activeEntry.value?.id);
   return idx >= 0 && idx + 1 < entries.value.length ? entries.value[idx + 1] : null;
 });
-const reqDirty = computed(() =>
-  reqEditMode.value === "hex"
-    ? hexDraft.value !== baselineHex.value
-    : rawDraft.value !== baselineText.value
-);
+const reqDirty = computed(() => {
+  if (currentBase64.value !== baselineBase64.value) return true;
+  if (reqEditMode.value === "hex") return hexDraft.value !== baselineHex.value;
+  if (reqEditMode.value === "text") return rawDraft.value !== baselineText.value;
+  return false;
+});
 
 watch(
   () => activeSession.value,
@@ -71,6 +85,7 @@ watch(
     tlsDraft.value = sess.use_tls;
     autoClDraft.value = sess.auto_content_length;
     baselineBase64.value = sess.raw_request_base64 || "";
+    currentBase64.value = sess.raw_request_base64 || "";
     baselineText.value = sess.raw_request_text;
     baselineHex.value = sess.raw_request_base64 ? base64ToHexPairs(sess.raw_request_base64) : "";
     rawDraft.value = baselineText.value;
@@ -81,6 +96,32 @@ watch(
   },
   { immediate: true }
 );
+
+async function refreshInlineDiff() {
+  if (respMode.value !== "diff" || !activeEntry.value || !previousEntry.value) {
+    diffResult.value = null;
+    return;
+  }
+  try {
+    diffResult.value = await props.client.post<CompareResult>("/api/compare", {
+      left_base64: previousEntry.value.raw_response_base64,
+      right_base64: activeEntry.value.raw_response_base64,
+      mode: diffMode.value,
+      mask: { mask_volatile_headers: diffMaskVolatile.value },
+    });
+  } catch (err) {
+    emit("notify", `Diff failed: ${String(err)}`);
+  }
+}
+
+watch([respMode, activeEntry, previousEntry, diffMode, diffMaskVolatile], refreshInlineDiff);
+
+function onSpanEdited(res: SpanEditResponse) {
+  currentBase64.value = res.raw_base64;
+  rawDraft.value = res.raw_text;
+  hexDraft.value = base64ToHexPairs(res.raw_base64);
+  isBinaryReq.value = hasNonUtf8OrNulBytes(res.raw_base64);
+}
 
 async function loadEntries(sid: string) {
   try {
@@ -127,6 +168,8 @@ async function sendNow() {
     if (!reqDirty.value && baselineBase64.value) {
       // Untouched: send exact original base64 bytes so binary/non-UTF-8 payloads are never mangled.
       body.raw_request_base64 = baselineBase64.value;
+    } else if (reqEditMode.value === "inspector" && currentBase64.value) {
+      body.raw_request_base64 = currentBase64.value;
     } else if (reqEditMode.value === "hex") {
       body.raw_request_base64 = hexPairsToBase64(hexDraft.value);
     } else {
@@ -137,6 +180,7 @@ async function sendNow() {
       body
     );
     baselineBase64.value = entry.raw_request_base64;
+    currentBase64.value = entry.raw_request_base64;
     baselineText.value = entry.raw_request_text;
     baselineHex.value = base64ToHexPairs(entry.raw_request_base64);
     rawDraft.value = baselineText.value;
@@ -158,24 +202,6 @@ function onEditorKeydown(e: KeyboardEvent) {
     sendNow();
   }
 }
-
-const simpleDiff = computed(() => {
-  if (!activeEntry.value) return "(no response)";
-  if (!previousEntry.value) return "(send at least twice to compare against previous response)";
-  const a = previousEntry.value.raw_response_text.split("\n");
-  const b = activeEntry.value.raw_response_text.split("\n");
-  const max = Math.max(a.length, b.length);
-  const out: string[] = [];
-  for (let i = 0; i < max; i++) {
-    if (a[i] === b[i]) {
-      out.push(`  ${b[i] ?? ""}`);
-    } else {
-      if (a[i] !== undefined) out.push(`- ${a[i]}`);
-      if (b[i] !== undefined) out.push(`+ ${b[i]}`);
-    }
-  }
-  return out.join("\n");
-});
 </script>
 
 <template>
@@ -235,11 +261,19 @@ const simpleDiff = computed(() => {
           >
             Hex (Lossless)
           </button>
+          <button
+            type="button"
+            class="tab-chip"
+            :class="{ active: reqEditMode === 'inspector' }"
+            @click="reqEditMode = 'inspector'"
+          >
+            Inspector
+          </button>
         </div>
       </div>
       <div class="panel-body" style="display: flex; flex-direction: column; gap: 6px">
         <div v-if="isBinaryReq && reqEditMode === 'text'" class="pill warn" style="white-space: normal">
-          Request contains raw binary/non-UTF-8 bytes. Unedited sends preserve exact bytes; use Hex (Lossless) to edit safely.
+          Request contains raw binary/non-UTF-8 bytes. Unedited sends preserve exact bytes; use Hex (Lossless) or Inspector to edit safely.
         </div>
         <textarea
           v-if="reqEditMode === 'text'"
@@ -249,12 +283,21 @@ const simpleDiff = computed(() => {
           @keydown="onEditorKeydown"
         ></textarea>
         <textarea
-          v-else
+          v-else-if="reqEditMode === 'hex'"
           v-model="hexDraft"
           class="textarea mono"
           style="flex: 1; min-height: 300px"
           @keydown="onEditorKeydown"
         ></textarea>
+        <MessageInspectorPanel
+          v-else
+          :client="client"
+          :raw-base64="currentBase64"
+          :editable="true"
+          :auto-content-length="autoClDraft"
+          @edited="onSpanEdited"
+          @notify="(m) => emit('notify', m)"
+        />
       </div>
     </section>
 
@@ -275,14 +318,97 @@ const simpleDiff = computed(() => {
             </option>
           </select>
           <button type="button" class="tab-chip" :class="{ active: respMode === 'raw' }" @click="respMode = 'raw'">Raw</button>
+          <button type="button" class="tab-chip" :class="{ active: respMode === 'inspector' }" @click="respMode = 'inspector'">Inspector</button>
           <button type="button" class="tab-chip" :class="{ active: respMode === 'hex' }" @click="respMode = 'hex'">Hex</button>
           <button type="button" class="tab-chip" :class="{ active: respMode === 'diff' }" @click="respMode = 'diff'">Diff</button>
+          <button
+            v-if="activeEntry"
+            type="button"
+            class="btn"
+            title="Send response to Comparer A"
+            @click="
+              emit('send-to-comparer', 'left', {
+                label: `Replay ${activeSession.name} (${activeEntry.status_code ?? 'ERR'})`,
+                rawBase64: activeEntry.raw_response_base64,
+                rawText: activeEntry.raw_response_text,
+              })
+            "
+          >
+            → Cmp A
+          </button>
+          <button
+            v-if="activeEntry"
+            type="button"
+            class="btn"
+            title="Send response to Comparer B"
+            @click="
+              emit('send-to-comparer', 'right', {
+                label: `Replay ${activeSession.name} (${activeEntry.status_code ?? 'ERR'})`,
+                rawBase64: activeEntry.raw_response_base64,
+                rawText: activeEntry.raw_response_text,
+              })
+            "
+          >
+            → Cmp B
+          </button>
         </div>
       </div>
       <pre v-if="!activeEntry" class="code-view">(Hit Send or Ctrl+Enter to transmit raw bytes)</pre>
       <pre v-else-if="respMode === 'raw'" class="code-view">{{ activeEntry.raw_response_text || "(empty)" }}</pre>
+      <MessageInspectorPanel
+        v-else-if="respMode === 'inspector'"
+        :client="client"
+        :raw-base64="activeEntry.raw_response_base64"
+        :editable="false"
+        @notify="(m) => emit('notify', m)"
+      />
       <pre v-else-if="respMode === 'hex'" class="code-view">{{ base64ToHexdump(activeEntry.raw_response_base64) }}</pre>
-      <pre v-else class="code-view">{{ simpleDiff }}</pre>
+      <div v-else class="panel-body" style="display: flex; flex-direction: column; gap: 6px; overflow: auto">
+        <div class="tabs-row">
+          <select v-model="diffMode" class="select">
+            <option value="word">Word Diff</option>
+            <option value="line">Line Diff</option>
+            <option value="byte">Byte Diff</option>
+          </select>
+          <label class="check-label">
+            <input v-model="diffMaskVolatile" type="checkbox" /> Mask volatile headers
+          </label>
+          <span v-if="diffResult" class="pill mono">
+            {{
+              diffResult.identical
+                ? "IDENTICAL"
+                : diffResult.identical_after_masking
+                  ? "IDENTICAL AFTER MASKING"
+                  : `${diffResult.stats.changed_hunks} hunk(s) · -${diffResult.stats.deleted_units} / +${diffResult.stats.inserted_units}`
+            }}
+          </span>
+        </div>
+        <div v-if="!previousEntry" class="empty-state">
+          Send at least twice in this Replay tab to run an insertion-aware diff against the previous response.
+        </div>
+        <div v-else-if="diffResult" class="mono" style="font-size: 12px; line-height: 1.45">
+          <div
+            v-for="h in diffResult.hunks"
+            :key="h.index"
+            style="margin-bottom: 4px; padding: 4px 6px; border-radius: 3px; white-space: pre-wrap; word-break: break-all"
+            :style="
+              h.kind === 'equal'
+                ? 'color: var(--muted)'
+                : h.kind === 'delete'
+                  ? 'background: rgba(239,68,68,0.16); color: #fca5a5'
+                  : h.kind === 'insert'
+                    ? 'background: rgba(34,197,94,0.16); color: #86efac'
+                    : 'background: rgba(249,115,22,0.18); color: #fdba74'
+            "
+          >
+            <template v-if="h.kind === 'equal'">{{ h.left_text }}</template>
+            <template v-else-if="h.kind === 'delete'">[-] {{ h.left_text }}</template>
+            <template v-else-if="h.kind === 'insert'">[+] {{ h.right_text }}</template>
+            <template v-else>[-] {{ h.left_text }}
+[+] {{ h.right_text }}</template>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 

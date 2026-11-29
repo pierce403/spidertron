@@ -648,3 +648,161 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     server_handle.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par05_inspector_span_edit_smart_decode_and_comparer_api() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let token = "par05-token";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.to_string()),
+        upstream_proxy: None,
+        default_project_name: "par05-proj".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+
+    // 1. Smart decode & re-encode nested payload (URL -> Base64 -> Gzip -> JSON)
+    let inner = br#"{"user":"alice","admin":false}"#;
+    let gz = spidertron_core::codec::apply_single(inner, &spidertron_core::codec::CodecOp::GzipCompress).unwrap();
+    let b64 = spidertron_core::codec::apply_single(&gz, &spidertron_core::codec::CodecOp::Base64Encode).unwrap();
+    let url = spidertron_core::codec::apply_single(&b64, &spidertron_core::codec::CodecOp::UrlEncode).unwrap();
+
+    let (sd_code, sd_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/decoder/smart-decode",
+        Some(token),
+        None,
+        None,
+        Some(&serde_json::json!({ "input_text": String::from_utf8(url).unwrap() }).to_string()),
+    )
+    .await;
+    assert_eq!(sd_code, 200, "sd_body={sd_body}");
+    let sd: serde_json::Value = serde_json::from_str(&sd_body).unwrap();
+    assert_eq!(sd["layers"].as_array().unwrap().len(), 3);
+    assert_eq!(sd["final_text"], r#"{"user":"alice","admin":false}"#);
+
+    let (re_code, re_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/decoder/reencode",
+        Some(token),
+        None,
+        None,
+        Some(
+            &serde_json::json!({
+                "input_text": r#"{"user":"alice","admin":true}"#,
+                "encode_ops": sd["reverse_ops"]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(re_code, 200, "re_body={re_body}");
+    let re: serde_json::Value = serde_json::from_str(&re_body).unwrap();
+    assert!(!re["output_text"].as_str().unwrap().is_empty());
+
+    // 2. Inspector parse + byte-exact span edit preserving raw binary header bytes untouched
+    let mut raw_req = Vec::new();
+    raw_req.extend_from_slice(b"POST /profile?tab=info HTTP/1.1\r\n");
+    raw_req.extend_from_slice(b"Host: app.local\r\n");
+    raw_req.extend_from_slice(b"X-Bin: ");
+    raw_req.extend_from_slice(&[0xff, 0x00, 0xfe]);
+    raw_req.extend_from_slice(b"\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"role\":\"member\"}");
+
+    let (ip_code, ip_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/inspector/parse",
+        Some(token),
+        None,
+        None,
+        Some(&serde_json::json!({ "raw_base64": STANDARD.encode(&raw_req) }).to_string()),
+    )
+    .await;
+    assert_eq!(ip_code, 200, "ip_body={ip_body}");
+    let inspected: serde_json::Value = serde_json::from_str(&ip_body).unwrap();
+    assert_eq!(inspected["has_binary_bytes"], true);
+    let role_span = inspected["json_fields"][0]["span"].clone();
+
+    let (ie_code, ie_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/inspector/edit",
+        Some(token),
+        None,
+        None,
+        Some(
+            &serde_json::json!({
+                "raw_base64": STANDARD.encode(&raw_req),
+                "span": role_span,
+                "replacement_text": "owner",
+                "json_escape_string": true,
+                "auto_content_length": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(ie_code, 200, "ie_body={ie_body}");
+    let edited: serde_json::Value = serde_json::from_str(&ie_body).unwrap();
+    let edited_bytes = STANDARD.decode(edited["raw_base64"].as_str().unwrap()).unwrap();
+    assert!(edited_bytes.windows(3).any(|w| w == [0xff, 0x00, 0xfe]));
+    assert!(String::from_utf8_lossy(&edited_bytes).contains(r#"{"role":"owner"}"#));
+
+    // Invalid out-of-bounds span returns 400 cleanly
+    let (bad_code, _) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/inspector/edit",
+        Some(token),
+        None,
+        None,
+        Some(
+            &serde_json::json!({
+                "raw_base64": STANDARD.encode(&raw_req),
+                "span": { "start": 0, "end": 99999 },
+                "replacement_text": "bad"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_code, 400);
+
+    // 3. Comparer API with volatile-header masking (preserving original SHA-256)
+    let left_resp = "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2026 00:00:00 GMT\r\nX-Request-Id: abc\r\n\r\n{\"ok\":true}";
+    let right_resp = "HTTP/1.1 200 OK\r\nDate: Tue, 02 Jan 2026 00:00:00 GMT\r\nX-Request-Id: def\r\n\r\n{\"ok\":true}";
+    let (cmp_code, cmp_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/compare",
+        Some(token),
+        None,
+        None,
+        Some(
+            &serde_json::json!({
+                "left_text": left_resp,
+                "right_text": right_resp,
+                "mode": "word",
+                "mask": { "mask_volatile_headers": true }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(cmp_code, 200, "cmp_body={cmp_body}");
+    let cmp: serde_json::Value = serde_json::from_str(&cmp_body).unwrap();
+    assert_eq!(cmp["identical"], false);
+    assert_eq!(cmp["identical_after_masking"], true);
+    assert_ne!(cmp["left_sha256"], cmp["right_sha256"]);
+
+    node.shutdown();
+}
