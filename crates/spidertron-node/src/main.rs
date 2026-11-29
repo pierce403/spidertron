@@ -5,8 +5,16 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "spidertrond", about = "Spidertron local attack proxy node daemon")]
+#[command(
+    name = "spidertrond",
+    version = spidertron_core::build_info::VERSION,
+    about = "Spidertron local attack proxy node daemon"
+)]
 struct Args {
+    /// Print build version, compile timestamp (UTC), and source commit then exit
+    #[arg(long, default_value_t = false)]
+    about: bool,
+
     /// Control HTTP/WS API bind address (localhost by default)
     #[arg(long, env = "SPIDERTRON_API_ADDR", default_value = "127.0.0.1:8443")]
     api_addr: String,
@@ -58,6 +66,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.about {
+        println!("{}", spidertron_core::build_info::format_about_block("spidertrond"));
+        return Ok(());
+    }
     let db_path = args.db.unwrap_or_else(default_db_path);
 
     if let Some(ref pg_url) = args.migrate_to_postgres {

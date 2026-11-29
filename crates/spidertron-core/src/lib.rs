@@ -1,4 +1,5 @@
 pub mod attribution;
+pub mod build_info;
 pub mod codec;
 pub mod fuzzer;
 pub mod http;

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Verify spidertron.org static site assets, wrangler.jsonc, XML/SVGs, and strict CSP compliance."""
+import json
+import sys
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SITE = ROOT / "site"
+
+
+class AuditParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.headings: list[int] = []
+        self.ids: set[str] = set()
+        self.hrefs: list[str] = []
+        self.srcs: list[str] = []
+        self.inline_styles = 0
+        self.inline_scripts = 0
+        self.inline_attrs = 0
+        self.landmarks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        d = dict(attrs)
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self.headings.append(int(tag[1]))
+        if tag in ("header", "nav", "main", "footer"):
+            self.landmarks.append(tag)
+        if tag == "style":
+            self.inline_styles += 1
+        if tag == "script" and "src" not in d:
+            self.inline_scripts += 1
+        if "id" in d and d["id"]:
+            self.ids.add(d["id"])
+        if "href" in d and d["href"]:
+            self.hrefs.append(d["href"])
+        if "src" in d and d["src"]:
+            self.srcs.append(d["src"])
+        if "style" in d or any(k.lower().startswith("on") for k in d):
+            self.inline_attrs += 1
+
+
+def main() -> int:
+    cfg = json.loads((ROOT / "wrangler.jsonc").read_text())
+    assert cfg["name"] == "spidertron-org", f"unexpected worker name: {cfg}"
+    assert cfg["assets"]["directory"] == "./site"
+
+    for xml_rel in ("sitemap.xml", "assets/spidertron.svg", "assets/og-card.svg"):
+        ET.parse(SITE / xml_rel)
+
+    for req in ("_headers", "robots.txt", "assets/site.css", "assets/site.js"):
+        assert (SITE / req).is_file(), f"missing required site file: {req}"
+
+    for page_name in ("index.html", "404.html"):
+        page = SITE / page_name
+        p = AuditParser()
+        p.feed(page.read_text())
+        assert p.headings.count(1) == 1, f"{page_name}: expected 1 h1, got {p.headings}"
+        for prev, curr in zip(p.headings, p.headings[1:]):
+            assert curr <= prev + 1, f"{page_name}: skipped heading level {prev} -> {curr}"
+        assert p.landmarks.count("main") == 1, f"{page_name}: expected 1 main landmark"
+        assert p.inline_styles == 0, f"{page_name}: inline <style> breaks strict CSP"
+        assert p.inline_scripts == 0, f"{page_name}: inline <script> breaks strict CSP"
+        assert p.inline_attrs == 0, f"{page_name}: inline style/on* attribute breaks strict CSP"
+        for href in p.hrefs:
+            if href.startswith("#"):
+                assert href[1:] in p.ids, f"{page_name}: broken anchor {href}"
+            elif href.startswith("/assets/"):
+                assert (SITE / href.lstrip("/")).is_file(), f"{page_name}: missing asset {href}"
+        for src in p.srcs:
+            if src.startswith("/"):
+                assert (SITE / src.lstrip("/")).is_file(), f"{page_name}: missing src {src}"
+
+    print("check-site: OK (wrangler.jsonc, XML/SVGs, semantics, strict CSP verified)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

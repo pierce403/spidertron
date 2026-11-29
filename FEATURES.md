@@ -8,6 +8,18 @@
 
 ## Features — Project Infrastructure
 
+### Build Identity & Per-Push CI Pipeline
+- **Stability**: in-progress
+- **Description**: Reproducible build metadata (`--version`, `--about`, `SOURCE_DATE_EPOCH`, git commit hash) embedded across `spidertron`, `spidertrond`, and `spidertron-desktop`, plus GitHub Actions CI running on every push to `main` and pull request.
+- **Properties**:
+  - `spidertron`, `spidertrond`, and `spidertron-desktop` expose consistent `--version` (`<bin> <major.minor.patch>`) and `--about` (version, commit hash, UTC compile timestamp honoring `SOURCE_DATE_EPOCH`)
+  - Control API `/api/status` and the desktop UI surface live running build version, revision, and compile time
+  - `.github/workflows/ci.yml` verifies Rust workspace tests/binaries, `site/` strict-CSP checks, `pnpm --frozen-lockfile` Vue build, and native Linux Tauri v2 compilation on every push
+- **Test Criteria**:
+  - [x] `spidertron`, `spidertrond`, and `spidertron-desktop` print valid `--version` and `--about` locally (with `SOURCE_DATE_EPOCH` override)
+  - [x] `python3 tools/check-site.py`, `cargo test --workspace`, `pnpm --dir ui build`, and `cargo build --manifest-path src-tauri/Cargo.toml` pass locally
+  - [ ] GitHub Actions `CI — Build & Verify` workflow completes green on `main`
+
 ### Project Website (spidertron.org)
 - **Stability**: in-progress
 - **Description**: Zero-dependency static project homepage hosted via Cloudflare (`wrangler.jsonc` Static Assets / Pages-compatible `site/`) for `spidertron.org`, presenting Spidertron's mission, Phase 1/2+ roadmap, downloads/releases, and calls for contributors.

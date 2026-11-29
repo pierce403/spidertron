@@ -225,6 +225,9 @@ fn attribution_from_headers(
 
 #[derive(Serialize)]
 struct StatusResponse {
+    version: String,
+    build_revision: String,
+    build_compiled_utc: String,
     node_id: String,
     public_key_hex: String,
     storage_backend: &'static str,
@@ -241,7 +244,11 @@ struct StatusResponse {
 }
 
 async fn get_status(State(rt): State<Arc<NodeRuntime>>) -> Json<StatusResponse> {
+    let info = spidertron_core::build_info::build_info();
     Json(StatusResponse {
+        version: info.version,
+        build_revision: info.revision,
+        build_compiled_utc: info.compiled_utc,
         node_id: rt.identity.node_id.clone(),
         public_key_hex: rt.identity.public_key_hex.clone(),
         storage_backend: rt.store.backend_name(),

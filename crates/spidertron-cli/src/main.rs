@@ -11,8 +11,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 #[derive(Parser, Debug)]
-#[command(name = "spidertron", about = "Headless CLI controller for spidertrond")]
+#[command(
+    name = "spidertron",
+    version = spidertron_core::build_info::VERSION,
+    about = "Headless CLI controller for spidertrond"
+)]
 struct Cli {
+    /// Print build version, compile timestamp (UTC), and source commit then exit
+    #[arg(long, default_value_t = false)]
+    about: bool,
+
     /// Control API base URL
     #[arg(long, env = "SPIDERTRON_API_URL", default_value = "http://127.0.0.1:8443")]
     api_url: String,
@@ -42,10 +50,10 @@ struct Cli {
     json: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum Commands {
     /// Inspect local node daemon status
     Status,
@@ -128,7 +136,7 @@ enum Commands {
     },
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum ProjectCmd {
     List,
     Create {
@@ -141,7 +149,7 @@ enum ProjectCmd {
     Use { project_id: String },
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum TaskCmd {
     List,
     Create {
@@ -158,7 +166,7 @@ enum TaskCmd {
     Use { task_id: String },
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum InterceptCmd {
     Status,
     On {
@@ -173,7 +181,7 @@ enum InterceptCmd {
     Drop { id: String },
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum ScopeCmd {
     List,
     Add {
@@ -294,7 +302,23 @@ fn print_output(json_mode: bool, val: &Value) {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if let Commands::Decode { ref input, ref ops } = cli.command {
+    if cli.about {
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&spidertron_core::build_info::build_info())?
+            );
+        } else {
+            println!("{}", spidertron_core::build_info::format_about_block("spidertron"));
+        }
+        return Ok(());
+    }
+
+    let Some(command) = cli.command.clone() else {
+        return Err(anyhow!("a subcommand is required (run `spidertron --help`)"));
+    };
+
+    if let Commands::Decode { ref input, ref ops } = command {
         let parsed_ops: Vec<CodecOp> = ops
             .iter()
             .map(|s| serde_json::from_value(Value::String(s.clone())))
@@ -311,7 +335,7 @@ async fn main() -> Result<()> {
 
     let client = ApiClient::new(&cli)?;
 
-    match cli.command {
+    match command {
         Commands::Status => {
             let val = client.request_json("GET", "/api/status", None).await?;
             print_output(cli.json, &val);

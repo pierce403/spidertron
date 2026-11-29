@@ -1,0 +1,108 @@
+name: CI — Build & Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-workspace:
+    name: Rust Core, Proxy, Store, Node & CLI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.91.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain (1.91.1)
+        run: rustup toolchain install 1.91.1 --profile minimal
+
+      - name: Run full workspace unit & loopback integration tests
+        run: cargo +1.91.1 test --locked --workspace
+
+      - name: Build daemon & CLI binaries and verify build identity
+        run: |
+          cargo +1.91.1 build --locked --bins
+          ./target/debug/spidertron --version
+          ./target/debug/spidertron --about
+          ./target/debug/spidertrond --version
+          ./target/debug/spidertrond --about
+
+  frontend-and-site:
+    name: Vue UI (pnpm) & spidertron.org Site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate spidertron.org static site & strict CSP
+        run: python3 tools/check-site.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Enable Corepack for mandatory pnpm
+        run: corepack enable
+
+      - name: Install and build Vue 3 + TypeScript UI (strict pnpm)
+        run: |
+          cd ui
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Upload built UI dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spidertron-ui-dist
+          path: ui/dist
+          retention-days: 3
+
+  desktop-linux:
+    name: Native Tauri v2 Desktop (Linux x86_64)
+    needs: [frontend-and-site]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.91.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built UI dist
+        uses: actions/download-artifact@v4
+        with:
+          name: spidertron-ui-dist
+          path: ui/dist
+
+      - name: Install pinned Rust toolchain (1.91.1)
+        run: rustup toolchain install 1.91.1 --profile minimal
+
+      - name: Install Linux GTK3 / WebKitGTK 4.1 dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config
+
+      - name: Build native Tauri v2 binary and verify --version / --about
+        run: |
+          cargo +1.91.1 build --locked --manifest-path src-tauri/Cargo.toml
+          ./src-tauri/target/debug/spidertron-desktop --version
+          ./src-tauri/target/debug/spidertron-desktop --about

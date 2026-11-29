@@ -1,6 +1,9 @@
 export type ActorKind = "human" | "agent" | "browser" | "engine";
 
 export interface NodeStatus {
+  version: string;
+  build_revision: string;
+  build_compiled_utc: string;
   node_id: string;
   public_key_hex: string;
   storage_backend: string;

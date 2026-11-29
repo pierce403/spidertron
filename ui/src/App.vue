@@ -432,6 +432,9 @@ onBeforeUnmount(() => {
         </button>
 
         <div class="spacer"></div>
+        <div v-if="status" class="pill mono" style="justify-content: center" :title="`Commit ${status.build_revision} · Compiled ${status.build_compiled_utc}`">
+          v{{ status.version }} · {{ status.build_revision.slice(0, 7) }}
+        </div>
         <div v-if="status" class="pill mono" style="justify-content: center">
           DB: {{ status.storage_backend }} · {{ status.peer_layer.mode }}
         </div>
