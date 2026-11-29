@@ -1745,6 +1745,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidertron-core",
+ "spidertron-node",
  "spidertron-proxy",
  "tokio",
 ]

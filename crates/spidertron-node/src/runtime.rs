@@ -1,6 +1,11 @@
 use crate::api::build_router;
 use crate::identity::{NodeIdentity, PeerLayerStatus};
+use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution};
+use spidertron_core::auth::{
+    generate_scoped_token, hash_token_sha256, ApiTokenPublicView, ApiTokenRecord, ApiTokenRole,
+    AuthContext,
+};
 use spidertron_core::routing::ListenerSpec;
 use spidertron_core::updater::{
     self, ApplyOutcome, CheckOutcome, UpdateEvent, UpdatePhase, UpdateStatusSnapshot,
@@ -10,15 +15,241 @@ use spidertron_proxy::{
     ProxyServer, QuickScanRunner, WireReadLimits, WsActiveRegistry,
 };
 use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, StorageConfig};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 use tracing::{info, warn};
+
+const META_API_TOKENS_KEY: &str = "api_tokens_v1";
+
+tokio::task_local! {
+    pub static ACTIVE_AUTH_CONTEXT: AuthContext;
+}
+
+pub fn current_auth_context() -> Option<AuthContext> {
+    ACTIVE_AUTH_CONTEXT.try_with(|c| c.clone()).ok()
+}
+
+/// Wire-compatible sequenced wrapper around `NodeEvent` (`seq`, `timestamp_ms`, `type`, `data`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequencedNodeEvent {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    #[serde(flatten)]
+    pub event: NodeEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventBatchResponse {
+    pub latest_seq: u64,
+    pub oldest_available_seq: Option<u64>,
+    pub resync_required: bool,
+    pub events: Vec<SequencedNodeEvent>,
+}
+
+pub fn event_project_id(ev: &NodeEvent) -> Option<&str> {
+    match ev {
+        NodeEvent::ExchangeRecorded(e) => Some(&e.project_id),
+        NodeEvent::WsFrameRecorded(f) => Some(&f.project_id),
+        NodeEvent::InterceptQueued(p) => Some(&p.project_id),
+        NodeEvent::InterceptResolved { .. } => None,
+        NodeEvent::InterceptStateChanged { .. } => None,
+        NodeEvent::FuzzJobUpdated(j) => Some(&j.project_id),
+        NodeEvent::FuzzResultRecorded(r) => Some(&r.project_id),
+        NodeEvent::QuickScanUpdated(q) => Some(&q.project_id),
+        NodeEvent::FindingRecorded(f) => Some(&f.project_id),
+        NodeEvent::ActionRecorded(a) => Some(&a.project_id),
+        NodeEvent::StreamChunk { project_id, .. } => Some(project_id),
+    }
+}
+
+pub fn event_allowed_for_auth(ev: &NodeEvent, auth: &AuthContext) -> bool {
+    if auth.allowed_projects.is_empty() {
+        return true;
+    }
+    match event_project_id(ev) {
+        Some(pid) => auth.allows_project(pid),
+        None => true,
+    }
+}
+
+/// Monotonically sequenced bounded event ring buffer supporting deterministic cursor replay
+/// and explicit `resync_required` signaling when a reconnecting client falls behind retention.
+pub struct SequencedEventLog {
+    ingest_rx: Mutex<broadcast::Receiver<NodeEvent>>,
+    capacity: AtomicUsize,
+    next_seq: AtomicU64,
+    buffer: Mutex<VecDeque<SequencedNodeEvent>>,
+    tx: broadcast::Sender<SequencedNodeEvent>,
+}
+
+impl SequencedEventLog {
+    pub fn new(raw_events: &broadcast::Sender<NodeEvent>, capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel::<SequencedNodeEvent>(1024);
+        Self {
+            ingest_rx: Mutex::new(raw_events.subscribe()),
+            capacity: AtomicUsize::new(capacity.max(1)),
+            next_seq: AtomicU64::new(1),
+            buffer: Mutex::new(VecDeque::with_capacity(capacity.clamp(16, 4096))),
+            tx,
+        }
+    }
+
+    pub fn set_capacity(&self, cap: usize) {
+        let cap = cap.max(1);
+        self.capacity.store(cap, Ordering::SeqCst);
+        let mut buf = self.buffer.lock().unwrap();
+        while buf.len() > cap {
+            buf.pop_front();
+        }
+    }
+
+    /// Synchronously drain any newly emitted raw `NodeEvent`s into the sequenced ring buffer.
+    /// Called both by the live background forwarder and synchronously before `/api/events` or
+    /// `/api/ws` queries so cursors never race with just-completed API requests.
+    pub fn sync_from_raw(&self) {
+        let mut rx = self.ingest_rx.lock().unwrap();
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => self.push_event(ev),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    pub fn push_event(&self, event: NodeEvent) {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let wrapped = SequencedNodeEvent {
+            seq,
+            timestamp_ms: now_ms(),
+            event,
+        };
+        let cap = self.capacity.load(Ordering::Relaxed).max(1);
+        {
+            let mut buf = self.buffer.lock().unwrap();
+            buf.push_back(wrapped.clone());
+            while buf.len() > cap {
+                buf.pop_front();
+            }
+        }
+        let _ = self.tx.send(wrapped);
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.sync_from_raw();
+        self.next_seq.load(Ordering::SeqCst).saturating_sub(1)
+    }
+
+    pub fn query_since(&self, since: u64, limit: usize, auth: &AuthContext) -> EventBatchResponse {
+        self.sync_from_raw();
+        let buf = self.buffer.lock().unwrap();
+        let latest = self.next_seq.load(Ordering::SeqCst).saturating_sub(1);
+        let oldest = buf.front().map(|e| e.seq);
+        let resync_required = since > 0
+            && match oldest {
+                Some(old) => since.saturating_add(1) < old,
+                None => since < latest,
+            };
+        let cap = limit.clamp(1, 2000);
+        let events: Vec<SequencedNodeEvent> = buf
+            .iter()
+            .filter(|e| e.seq > since && event_allowed_for_auth(&e.event, auth))
+            .take(cap)
+            .cloned()
+            .collect();
+        EventBatchResponse {
+            latest_seq: latest,
+            oldest_available_seq: oldest,
+            resync_required,
+            events,
+        }
+    }
+
+    /// Subscribe to live sequenced events while atomically capturing any missed backlog since `since`.
+    pub fn subscribe_from(
+        &self,
+        since: Option<u64>,
+        auth: &AuthContext,
+    ) -> (
+        Vec<SequencedNodeEvent>,
+        Option<(u64, Option<u64>, u64)>,
+        broadcast::Receiver<SequencedNodeEvent>,
+    ) {
+        self.sync_from_raw();
+        let rx = self.tx.subscribe();
+        let Some(cursor) = since else {
+            return (Vec::new(), None, rx);
+        };
+        let buf = self.buffer.lock().unwrap();
+        let latest = self.next_seq.load(Ordering::SeqCst).saturating_sub(1);
+        let oldest = buf.front().map(|e| e.seq);
+        let resync = if cursor > 0
+            && match oldest {
+                Some(old) => cursor.saturating_add(1) < old,
+                None => cursor < latest,
+            } {
+            Some((cursor, oldest, latest))
+        } else {
+            None
+        };
+        let backlog: Vec<SequencedNodeEvent> = buf
+            .iter()
+            .filter(|e| e.seq > cursor && event_allowed_for_auth(&e.event, auth))
+            .cloned()
+            .collect();
+        (backlog, resync, rx)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedIdempotentResponse {
+    pub request_hash: String,
+    pub body: serde_json::Value,
+}
+
+#[derive(Default)]
+pub struct IdempotencyCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, CachedIdempotentResponse>,
+}
+
+impl IdempotencyCache {
+    const MAX_ENTRIES: usize = 512;
+
+    pub fn lookup(&self, key: &str, request_hash: &str) -> Result<Option<serde_json::Value>, String> {
+        let Some(entry) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        if entry.request_hash != request_hash {
+            return Err(
+                "Idempotency-Key was already used with different request parameters".to_string(),
+            );
+        }
+        Ok(Some(entry.body.clone()))
+    }
+
+    pub fn insert(&mut self, key: String, request_hash: String, body: serde_json::Value) {
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.entries
+            .insert(key, CachedIdempotentResponse { request_hash, body });
+        while self.entries.len() > Self::MAX_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -52,6 +283,8 @@ impl Default for NodeConfig {
 pub struct NodeRuntime {
     pub store: Arc<dyn ProjectStore>,
     pub proxy_ctx: Arc<ProxyContext>,
+    pub event_log: Arc<SequencedEventLog>,
+    pub idempotency: Mutex<IdempotencyCache>,
     pub automate: Arc<AutomateRunner>,
     pub quickscan: Arc<QuickScanRunner>,
     pub identity: NodeIdentity,
@@ -65,6 +298,151 @@ pub struct NodeRuntime {
 }
 
 impl NodeRuntime {
+    fn load_api_tokens_raw(&self) -> Vec<ApiTokenRecord> {
+        self.store
+            .get_meta(META_API_TOKENS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str::<Vec<ApiTokenRecord>>(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_api_tokens_raw(&self, tokens: &[ApiTokenRecord]) -> Result<(), String> {
+        let json = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
+        self.store
+            .set_meta(META_API_TOKENS_KEY, &json)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_api_tokens(&self) -> Vec<ApiTokenPublicView> {
+        self.load_api_tokens_raw()
+            .iter()
+            .map(ApiTokenPublicView::from)
+            .collect()
+    }
+
+    pub fn create_api_token(
+        &self,
+        name: String,
+        principal: String,
+        role: ApiTokenRole,
+        project_ids: Vec<String>,
+        expires_at_ms: Option<i64>,
+    ) -> Result<(ApiTokenPublicView, String), String> {
+        let principal = principal.trim().to_string();
+        if principal.is_empty() {
+            return Err("principal must not be empty".to_string());
+        }
+        let clean_name = if name.trim().is_empty() {
+            format!("{principal}-{}", role.as_str())
+        } else {
+            name.trim().to_string()
+        };
+        let plaintext = generate_scoped_token();
+        let prefix = plaintext.chars().take(12).collect::<String>();
+        let rec = ApiTokenRecord {
+            id: new_id(),
+            name: clean_name,
+            principal,
+            role,
+            project_ids: project_ids
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect(),
+            token_prefix: prefix,
+            token_sha256: hash_token_sha256(&plaintext),
+            revoked: false,
+            created_at_ms: now_ms(),
+            expires_at_ms,
+            revoked_at_ms: None,
+        };
+        let mut all = self.load_api_tokens_raw();
+        let view = ApiTokenPublicView::from(&rec);
+        all.push(rec);
+        self.save_api_tokens_raw(&all)?;
+        Ok((view, plaintext))
+    }
+
+    pub fn revoke_api_token(&self, token_id: &str) -> Result<ApiTokenPublicView, String> {
+        let mut all = self.load_api_tokens_raw();
+        let Some(found) = all.iter_mut().find(|t| t.id == token_id) else {
+            return Err(format!("token '{token_id}' not found"));
+        };
+        found.revoked = true;
+        found.revoked_at_ms = Some(now_ms());
+        let view = ApiTokenPublicView::from(&*found);
+        self.save_api_tokens_raw(&all)?;
+        Ok(view)
+    }
+
+    pub fn resolve_auth_token(
+        &self,
+        provided: Option<&str>,
+    ) -> Result<AuthContext, (u16, &'static str, String)> {
+        if let Some(raw) = provided.filter(|s| !s.is_empty()) {
+            if let Some(ref root) = self.auth_token {
+                if raw == root {
+                    return Ok(AuthContext {
+                        principal: "root-admin".into(),
+                        role: ApiTokenRole::Admin,
+                        allowed_projects: Vec::new(),
+                        token_id: None,
+                    });
+                }
+            }
+            let digest = hash_token_sha256(raw);
+            let tokens = self.load_api_tokens_raw();
+            if let Some(rec) = tokens.into_iter().find(|t| t.token_sha256 == digest) {
+                if rec.revoked {
+                    return Err((
+                        401,
+                        "token_revoked",
+                        format!("credential '{}' has been revoked", rec.id),
+                    ));
+                }
+                if let Some(exp) = rec.expires_at_ms {
+                    if now_ms() >= exp {
+                        return Err((
+                            401,
+                            "token_expired",
+                            format!("credential '{}' has expired", rec.id),
+                        ));
+                    }
+                }
+                return Ok(AuthContext {
+                    principal: rec.principal,
+                    role: rec.role,
+                    allowed_projects: rec.project_ids,
+                    token_id: Some(rec.id),
+                });
+            }
+            return Err((
+                401,
+                "unauthorized",
+                "missing or invalid bearer token".into(),
+            ));
+        }
+
+        // No credential supplied: allow local dev mode only if neither a root token nor any
+        // scoped tokens have been configured on this node.
+        let has_scoped = !self.load_api_tokens_raw().is_empty();
+        if self.auth_token.is_some() || has_scoped {
+            Err((
+                401,
+                "unauthorized",
+                "missing or invalid bearer token".into(),
+            ))
+        } else {
+            Ok(AuthContext {
+                principal: "local-dev".into(),
+                role: ApiTokenRole::Admin,
+                allowed_projects: Vec::new(),
+                token_id: None,
+            })
+        }
+    }
+
     pub fn list_listeners(&self) -> Vec<ListenerSpec> {
         let mut out = vec![ListenerSpec {
             id: "primary".to_string(),
@@ -288,8 +666,23 @@ impl NodeRuntime {
         target_type: &str,
         target_id: &str,
         summary: impl Into<String>,
-        details: serde_json::Value,
+        mut details: serde_json::Value,
     ) {
+        if let Some(auth) = current_auth_context() {
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert(
+                    "authenticated_principal".into(),
+                    serde_json::json!(auth.principal),
+                );
+                obj.insert(
+                    "authenticated_role".into(),
+                    serde_json::json!(auth.role.as_str()),
+                );
+                if let Some(tid) = auth.token_id {
+                    obj.insert("authenticated_token_id".into(), serde_json::json!(tid));
+                }
+            }
+        }
         let action = ActionRecord {
             id: new_id(),
             project_id: project_id.to_string(),
@@ -305,6 +698,7 @@ impl NodeRuntime {
         };
         if let Ok(saved) = self.store.record_action(&action) {
             let _ = self.proxy_ctx.events.send(NodeEvent::ActionRecorded(saved));
+            self.event_log.sync_from_raw();
         }
     }
 }
@@ -316,6 +710,7 @@ pub struct RunningNode {
     proxy_server: Option<ProxyServer>,
     api_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     updater_task: Option<AbortHandle>,
+    event_sync_task: Option<AbortHandle>,
 }
 
 impl RunningNode {
@@ -348,6 +743,21 @@ impl RunningNode {
         };
 
         let (events, _) = broadcast::channel::<NodeEvent>(1024);
+        let event_log = Arc::new(SequencedEventLog::new(&events, 2048));
+        let mut notify_rx = events.subscribe();
+        let event_log_bg = Arc::clone(&event_log);
+        let event_sync_task = Some(
+            tokio::spawn(async move {
+                loop {
+                    match notify_rx.recv().await {
+                        Ok(_) => event_log_bg.sync_from_raw(),
+                        Err(broadcast::error::RecvError::Lagged(_)) => event_log_bg.sync_from_raw(),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .abort_handle(),
+        );
         let intercept = Arc::new(InterceptController::new(events.clone()));
         let proxy_ctx = Arc::new(ProxyContext {
             store: Arc::clone(&store),
@@ -395,6 +805,8 @@ impl RunningNode {
         let runtime = Arc::new(NodeRuntime {
             store,
             proxy_ctx,
+            event_log,
+            idempotency: Mutex::new(IdempotencyCache::default()),
             automate,
             quickscan,
             identity,
@@ -453,11 +865,15 @@ impl RunningNode {
             proxy_server: Some(proxy_server),
             api_shutdown: Some(api_shutdown),
             updater_task,
+            event_sync_task,
         })
     }
 
     pub fn shutdown(mut self) {
         self.runtime.shutdown_extra_listeners();
+        if let Some(h) = self.event_sync_task.take() {
+            h.abort();
+        }
         if let Some(h) = self.updater_task.take() {
             h.abort();
         }

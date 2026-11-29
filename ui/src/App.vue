@@ -254,6 +254,9 @@ function onNodeEvent(ev: NodeEvent) {
       quickscanJobs.value = [job, ...quickscanJobs.value.filter((j) => j.id !== job.id)].slice(0, 30);
       sitemapRefreshTick.value += 1;
     }
+  } else if (ev.type === "resync_required") {
+    notify("Event stream cursor lagged — refreshing workbench state");
+    void refreshAll();
   }
 }
 

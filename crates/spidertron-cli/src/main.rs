@@ -48,6 +48,14 @@ struct Cli {
     #[arg(long, env = "SPIDERTRON_TASK")]
     task: Option<String>,
 
+    /// Optional Control API version header (`X-Spidertron-API-Version`)
+    #[arg(long, default_value = spidertron_core::auth::CONTROL_API_VERSION)]
+    api_version: String,
+
+    /// Optional Idempotency-Key header for deduplicating retried job starts
+    #[arg(long)]
+    idempotency_key: Option<String>,
+
     /// Emit raw JSON output for shell pipelines
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -136,6 +144,43 @@ enum Commands {
         /// Optional named session/identity ID to attach cookies, env vars, and auth macros
         #[arg(long)]
         session: Option<String>,
+    },
+    /// Manage scoped revocable Control API credentials (PAR-28)
+    Tokens {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
+    /// Fetch sequenced node events using a monotonic cursor (PAR-28)
+    Events {
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Manage persistent Replay sessions and send/inspect session entries
+    ReplaySessions {
+        #[command(subcommand)]
+        cmd: ReplaySessionCmd,
+    },
+    /// Start, monitor, pause, resume, reassign, or cancel Automate fuzz jobs
+    Fuzz {
+        #[command(subcommand)]
+        cmd: FuzzCmd,
+    },
+    /// List and triage passive/active scanner findings
+    Findings {
+        #[command(subcommand)]
+        cmd: FindingCmd,
+    },
+    /// Inspect captured WebSocket frames and inject live frames onto active tunnels
+    Ws {
+        #[command(subcommand)]
+        cmd: WsCmd,
+    },
+    /// Manage project Match/Replace rewrite rules
+    Rewrites {
+        #[command(subcommand)]
+        cmd: RewriteCmd,
     },
     /// Manage isolated project sessions, cookie jars, environments, and auth macros
     Sessions {
@@ -371,6 +416,149 @@ enum PoolCmd {
     Clear,
 }
 
+#[derive(Subcommand, Debug, Clone)]
+enum TokenCmd {
+    List,
+    Create {
+        #[arg(long)]
+        principal: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        /// Role: read_only, request_gen, admin
+        #[arg(long, default_value = "read_only")]
+        role: String,
+        /// Optional project ID allowlist (repeatable; empty = all projects)
+        #[arg(long = "project-id")]
+        project_ids: Vec<String>,
+        /// Optional credential TTL in seconds
+        #[arg(long)]
+        expires_in_secs: Option<i64>,
+    },
+    Revoke { token_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ReplaySessionCmd {
+    List,
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 80)]
+        port: u16,
+        #[arg(long, default_value_t = false)]
+        tls: bool,
+        #[arg(long)]
+        raw_file: PathBuf,
+    },
+    Send {
+        session_id: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = "auto")]
+        protocol: String,
+    },
+    Entries { session_id: String },
+    Delete { session_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum FuzzCmd {
+    List,
+    Start {
+        #[arg(long, default_value = "CLI Fuzz")]
+        name: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 80)]
+        port: u16,
+        #[arg(long, default_value_t = false)]
+        tls: bool,
+        /// Attack mode: sniper, battering_ram, pitchfork, cluster_bomb
+        #[arg(long, default_value = "sniper")]
+        mode: String,
+        #[arg(long)]
+        template_file: PathBuf,
+        /// Comma-separated payload list (repeat --payload-set for multiple sets)
+        #[arg(long = "payload-set")]
+        payload_sets: Vec<String>,
+        #[arg(long, default_value = "")]
+        grep: String,
+        #[arg(long, default_value_t = 4)]
+        concurrency: u32,
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+        #[arg(long)]
+        pool: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = false)]
+        require_in_scope: bool,
+    },
+    Results { job_id: String },
+    Checkpoint { job_id: String },
+    Pause { job_id: String },
+    Resume { job_id: String },
+    ResumeInterrupted {
+        job_id: String,
+        #[arg(long, default_value_t = false)]
+        allow_non_idempotent: bool,
+    },
+    ReassignPool {
+        job_id: String,
+        #[arg(long)]
+        pool_id: Option<String>,
+    },
+    Cancel { job_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum FindingCmd {
+    List,
+    SetStatus {
+        finding_id: String,
+        /// open, confirmed, false_positive, fixed
+        status: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum WsCmd {
+    Frames { exchange_id: String },
+    Inject {
+        exchange_id: String,
+        #[arg(long, default_value = "client_to_server")]
+        direction: String,
+        #[arg(long, default_value_t = 1)]
+        opcode: u8,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        base64: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum RewriteCmd {
+    List,
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "request")]
+        direction: String,
+        #[arg(long, default_value = "header")]
+        target: String,
+        #[arg(long)]
+        pattern: String,
+        #[arg(long)]
+        replacement: String,
+        #[arg(long, default_value_t = false)]
+        regex: bool,
+    },
+    Delete { rule_id: String },
+}
+
 struct ApiClient {
     host: String,
     port: u16,
@@ -378,6 +566,8 @@ struct ApiClient {
     actor: String,
     actor_kind: String,
     task: Option<String>,
+    api_version: String,
+    idempotency_key: Option<String>,
 }
 
 impl ApiClient {
@@ -396,20 +586,25 @@ impl ApiClient {
             actor: cli.actor.clone(),
             actor_kind: cli.actor_kind.clone(),
             task: cli.task.clone(),
+            api_version: cli.api_version.clone(),
+            idempotency_key: cli.idempotency_key.clone(),
         })
     }
 
     async fn request_bytes(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
         let mut stream = TcpStream::connect(format!("{}:{}", self.host, self.port)).await?;
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nX-Spidertron-Actor: {}\r\nX-Spidertron-Actor-Kind: {}\r\n",
-            self.host, self.port, self.actor, self.actor_kind
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nX-Spidertron-API-Version: {}\r\nX-Spidertron-Actor: {}\r\nX-Spidertron-Actor-Kind: {}\r\n",
+            self.host, self.port, self.api_version, self.actor, self.actor_kind
         );
         if let Some(ref tok) = self.token {
             req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
         }
         if let Some(ref tid) = self.task {
             req.push_str(&format!("X-Spidertron-Task: {tid}\r\n"));
+        }
+        if let Some(ref idem) = self.idempotency_key {
+            req.push_str(&format!("Idempotency-Key: {idem}\r\n"));
         }
         if let Some(b) = body {
             req.push_str(&format!(
@@ -956,6 +1151,354 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             print_output(cli.json, &val);
+        }
+        Commands::Tokens { cmd } => match cmd {
+            TokenCmd::List => {
+                let val = client.request_json("GET", "/api/tokens", None).await?;
+                print_output(cli.json, &val);
+            }
+            TokenCmd::Create {
+                principal,
+                name,
+                role,
+                project_ids,
+                expires_in_secs,
+            } => {
+                let val = client
+                    .request_json(
+                        "POST",
+                        "/api/tokens",
+                        Some(json!({
+                            "name": name,
+                            "principal": principal,
+                            "role": role,
+                            "project_ids": project_ids,
+                            "expires_in_secs": expires_in_secs,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            TokenCmd::Revoke { token_id } => {
+                let val = client
+                    .request_json("POST", &format!("/api/tokens/{token_id}/revoke"), Some(json!({})))
+                    .await?;
+                print_output(cli.json, &val);
+            }
+        },
+        Commands::Events { since, limit } => {
+            let val = client
+                .request_json("GET", &format!("/api/events?since={since}&limit={limit}"), None)
+                .await?;
+            print_output(cli.json, &val);
+        }
+        Commands::ReplaySessions { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                ReplaySessionCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/replay"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ReplaySessionCmd::Create {
+                    name,
+                    host,
+                    port,
+                    tls,
+                    raw_file,
+                } => {
+                    let bytes = std::fs::read(raw_file)?;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/replay"),
+                            Some(json!({
+                                "name": name,
+                                "target_host": host,
+                                "target_port": port,
+                                "use_tls": tls,
+                                "raw_request_base64": b64,
+                            })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ReplaySessionCmd::Send {
+                    session_id,
+                    session,
+                    protocol,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/replay/{session_id}/send"),
+                            Some(json!({
+                                "session_id": session,
+                                "protocol": protocol,
+                            })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ReplaySessionCmd::Entries { session_id } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/replay/{session_id}/entries"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ReplaySessionCmd::Delete { session_id } => {
+                    let val = client
+                        .request_json(
+                            "DELETE",
+                            &format!("/api/projects/{pid}/replay/{session_id}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Fuzz { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                FuzzCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/fuzz"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::Start {
+                    name,
+                    host,
+                    port,
+                    tls,
+                    mode,
+                    template_file,
+                    payload_sets,
+                    grep,
+                    concurrency,
+                    delay_ms,
+                    pool,
+                    session,
+                    require_in_scope,
+                } => {
+                    let tpl_bytes = std::fs::read(template_file)?;
+                    let tpl_b64 = base64::engine::general_purpose::STANDARD.encode(&tpl_bytes);
+                    let sets: Vec<Vec<String>> = payload_sets
+                        .into_iter()
+                        .map(|s| {
+                            s.split(',')
+                                .map(|item| item.trim().to_string())
+                                .filter(|item| !item.is_empty())
+                                .collect()
+                        })
+                        .collect();
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/fuzz"),
+                            Some(json!({
+                                "name": name,
+                                "target_host": host,
+                                "target_port": port,
+                                "use_tls": tls,
+                                "attack_mode": mode,
+                                "template_base64": tpl_b64,
+                                "payload_sets": sets,
+                                "grep_pattern": grep,
+                                "concurrency": concurrency,
+                                "delay_ms": delay_ms,
+                                "pool_id": pool,
+                                "session_id": session,
+                                "require_in_scope": require_in_scope,
+                            })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::Results { job_id } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/fuzz/{job_id}/results"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::Checkpoint { job_id } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/fuzz/{job_id}/checkpoint"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::Pause { job_id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/fuzz/{job_id}/pause"),
+                            Some(json!({})),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::Resume { job_id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/fuzz/{job_id}/resume"),
+                            Some(json!({})),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::ResumeInterrupted {
+                    job_id,
+                    allow_non_idempotent,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/fuzz/{job_id}/resume-interrupted"),
+                            Some(json!({ "allow_non_idempotent": allow_non_idempotent })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::ReassignPool { job_id, pool_id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/fuzz/{job_id}/pool"),
+                            Some(json!({ "pool_id": pool_id })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FuzzCmd::Cancel { job_id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/fuzz/{job_id}/cancel"),
+                            Some(json!({})),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Findings { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                FindingCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/findings"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FindingCmd::SetStatus { finding_id, status } => {
+                    let val = client
+                        .request_json(
+                            "PATCH",
+                            &format!("/api/projects/{pid}/findings/{finding_id}"),
+                            Some(json!({ "status": status })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Ws { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                WsCmd::Frames { exchange_id } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/exchanges/{exchange_id}/ws-frames"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                WsCmd::Inject {
+                    exchange_id,
+                    direction,
+                    opcode,
+                    text,
+                    base64,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/exchanges/{exchange_id}/ws-inject"),
+                            Some(json!({
+                                "direction": direction,
+                                "opcode": opcode,
+                                "payload_text": text,
+                                "payload_base64": base64,
+                            })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Rewrites { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                RewriteCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/rewrites"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                RewriteCmd::Add {
+                    name,
+                    direction,
+                    target,
+                    pattern,
+                    replacement,
+                    regex,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/rewrites"),
+                            Some(json!({
+                                "name": name,
+                                "direction": direction,
+                                "target": target,
+                                "pattern": pattern,
+                                "replacement": replacement,
+                                "is_regex": regex,
+                                "enabled": true,
+                            })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                RewriteCmd::Delete { rule_id } => {
+                    let val = client
+                        .request_json(
+                            "DELETE",
+                            &format!("/api/projects/{pid}/rewrites/{rule_id}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
         }
         Commands::Sessions { cmd } => {
             let pid = client.resolve_project_id(&cli.project).await?;

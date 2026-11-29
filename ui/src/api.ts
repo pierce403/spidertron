@@ -77,6 +77,7 @@ export class SpidertronClient {
 
   private headers(extra?: Record<string, string>): Record<string, string> {
     const h: Record<string, string> = {
+      "X-Spidertron-API-Version": "1",
       "X-Spidertron-Actor": this.settings.actorName || "operator",
       "X-Spidertron-Actor-Kind": this.settings.actorKind || "human",
       ...extra,
@@ -139,12 +140,16 @@ export class SpidertronClient {
     let closed = false;
     let ws: WebSocket | null = null;
     let timer: number | undefined;
+    let lastSeq = 0;
 
     const open = () => {
       if (closed) return;
       const base = this.settings.apiUrl.replace(/\/+$/, "").replace(/^http/, "ws");
-      const tok = this.settings.token ? `?token=${encodeURIComponent(this.settings.token)}` : "";
-      ws = new WebSocket(`${base}/api/ws${tok}`);
+      const params = new URLSearchParams();
+      if (this.settings.token) params.set("token", this.settings.token);
+      if (lastSeq > 0) params.set("since", String(lastSeq));
+      const qs = params.toString();
+      ws = new WebSocket(`${base}/api/ws${qs ? `?${qs}` : ""}`);
       ws.onopen = () => onState(true);
       ws.onclose = () => {
         onState(false);
@@ -157,7 +162,11 @@ export class SpidertronClient {
       };
       ws.onmessage = (msg) => {
         try {
-          onEvent(JSON.parse(String(msg.data)) as NodeEvent);
+          const parsed = JSON.parse(String(msg.data)) as NodeEvent;
+          if (typeof parsed.seq === "number" && parsed.seq > lastSeq) {
+            lastSeq = parsed.seq;
+          }
+          onEvent(parsed);
         } catch {
           // ignore malformed event
         }

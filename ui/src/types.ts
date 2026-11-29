@@ -622,6 +622,8 @@ export interface FuzzCheckpoint {
 }
 
 export interface NodeEvent {
+  seq?: number;
+  timestamp_ms?: number;
   type: string;
   data: unknown;
 }

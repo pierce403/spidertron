@@ -17,3 +17,6 @@ serde_json.workspace = true
 spidertron-core.workspace = true
 spidertron-proxy.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+spidertron-node = { path = "../spidertron-node" }

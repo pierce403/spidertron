@@ -1,7 +1,9 @@
-use crate::runtime::NodeRuntime;
+use crate::runtime::{
+    event_allowed_for_auth, EventBatchResponse, NodeRuntime, ACTIVE_AUTH_CONTEXT,
+};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -11,6 +13,10 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{
     new_id, now_ms, ActorAttribution, ActorKind, ScanArtifactEnvelope, TrafficSource,
+};
+use spidertron_core::auth::{
+    authorize_request, check_api_version, hash_token_sha256, ApiTokenPublicView, ApiTokenRole,
+    AuthContext, CONTROL_API_VERSION,
 };
 use spidertron_core::codec::{
     apply_pipeline, reencode_layers, smart_decode, CodecOp, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES,
@@ -47,7 +53,37 @@ use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> ApiErr {
-    (status, Json(serde_json::json!({ "error": msg.into() })))
+    let code = match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::UPGRADE_REQUIRED => "api_version_mismatch",
+        _ => "internal_error",
+    };
+    typed_err(status, code, msg)
+}
+
+fn typed_err(status: StatusCode, code: &'static str, msg: impl Into<String>) -> ApiErr {
+    (
+        status,
+        Json(serde_json::json!({ "code": code, "error": msg.into() })),
+    )
+}
+
+fn idempotency_cache_key(
+    headers: &HeaderMap,
+    auth: &AuthContext,
+    project_id: &str,
+    action: &str,
+) -> Option<String> {
+    let raw = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(format!("{}:{}:{}:{}", auth.principal, project_id, action, raw))
 }
 
 pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
@@ -68,6 +104,11 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/ca/rotate", post(rotate_ca))
         .route("/api/listeners", get(list_listeners).post(add_listener))
         .route("/api/listeners/{lid}", delete(delete_listener))
+        // Scoped Revocable Credentials (PAR-28)
+        .route("/api/tokens", get(list_api_tokens).post(create_api_token))
+        .route("/api/tokens/{tid}/revoke", post(revoke_api_token))
+        // Sequenced Event Cursors & Live WebSocket Stream (PAR-28)
+        .route("/api/events", get(list_events_since))
         .route("/api/ws", get(ws_events))
         // Projects
         .route("/api/projects", get(list_projects).post(create_project))
@@ -213,45 +254,89 @@ async fn health() -> impl IntoResponse {
 
 async fn auth_middleware(
     State(rt): State<Arc<NodeRuntime>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     if req.method() == axum::http::Method::OPTIONS {
         return next.run(req).await;
     }
-    let Some(ref expected) = rt.auth_token else {
-        return next.run(req).await;
-    };
 
-    let bearer_ok = req
+    // 1. Control API version negotiation (`X-Spidertron-API-Version`)
+    let requested_ver = req
+        .headers()
+        .get("x-spidertron-api-version")
+        .and_then(|v| v.to_str().ok());
+    if let Err(msg) = check_api_version(requested_ver) {
+        let mut resp = (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(serde_json::json!({
+                "code": "api_version_mismatch",
+                "error": msg,
+                "supported_versions": [CONTROL_API_VERSION],
+            })),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-spidertron-api-version"),
+            HeaderValue::from_static(CONTROL_API_VERSION),
+        );
+        return resp;
+    }
+
+    // 2. Credential resolution (root admin token OR scoped/revocable token)
+    let bearer_tok = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|tok| tok == expected)
-        .unwrap_or(false);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    let query_ok = req
-        .uri()
-        .query()
-        .map(|q| {
-            q.split('&').any(|pair| {
-                pair.split_once('=')
-                    .map(|(k, v)| k == "token" && v == expected)
-                    .unwrap_or(false)
-            })
+    let query_tok = req.uri().query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            pair.split_once('=')
+                .filter(|(k, v)| *k == "token" && !v.is_empty())
+                .map(|(_, v)| v.to_string())
         })
-        .unwrap_or(false);
+    });
 
-    if bearer_ok || query_ok {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "missing or invalid bearer token" })),
-        )
-            .into_response()
+    let provided = bearer_tok.or(query_tok);
+    let auth_ctx = match rt.resolve_auth_token(provided.as_deref()) {
+        Ok(ctx) => ctx,
+        Err((status, code, msg)) => {
+            let st = StatusCode::from_u16(status).unwrap_or(StatusCode::UNAUTHORIZED);
+            let mut resp = typed_err(st, code, msg).into_response();
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-spidertron-api-version"),
+                HeaderValue::from_static(CONTROL_API_VERSION),
+            );
+            return resp;
+        }
+    };
+
+    // 3. Role capability & project scoping check
+    if let Err((status, code, msg)) =
+        authorize_request(&auth_ctx, req.method().as_str(), req.uri().path())
+    {
+        let st = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+        let mut resp = typed_err(st, code, msg).into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-spidertron-api-version"),
+            HeaderValue::from_static(CONTROL_API_VERSION),
+        );
+        return resp;
     }
+
+    req.extensions_mut().insert(auth_ctx.clone());
+    let mut resp = ACTIVE_AUTH_CONTEXT
+        .scope(auth_ctx, next.run(req))
+        .await;
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-spidertron-api-version"),
+        HeaderValue::from_static(CONTROL_API_VERSION),
+    );
+    resp
 }
 
 fn attribution_from_headers(
@@ -299,6 +384,7 @@ fn attribution_from_headers(
 #[derive(Serialize)]
 struct StatusResponse {
     version: String,
+    api_version: &'static str,
     build_revision: String,
     build_compiled_utc: String,
     node_id: String,
@@ -313,14 +399,21 @@ struct StatusResponse {
     intercept_responses: bool,
     intercept_scope_only: bool,
     auth_enabled: bool,
+    authenticated_principal: String,
+    authenticated_role: &'static str,
+    latest_event_seq: u64,
     peer_layer: crate::identity::PeerLayerStatus,
 }
 
-async fn get_status(State(rt): State<Arc<NodeRuntime>>) -> Json<StatusResponse> {
+async fn get_status(
+    State(rt): State<Arc<NodeRuntime>>,
+    Extension(auth): Extension<AuthContext>,
+) -> Json<StatusResponse> {
     let info = spidertron_core::build_info::build_info();
     tracing::debug!("GET /api/status authenticated (v{})", info.version);
     Json(StatusResponse {
         version: info.version,
+        api_version: CONTROL_API_VERSION,
         build_revision: info.revision,
         build_compiled_utc: info.compiled_utc,
         node_id: rt.identity.node_id.clone(),
@@ -334,7 +427,10 @@ async fn get_status(State(rt): State<Arc<NodeRuntime>>) -> Json<StatusResponse> 
         intercept_enabled: rt.proxy_ctx.intercept.is_enabled(),
         intercept_responses: rt.proxy_ctx.intercept.intercept_responses(),
         intercept_scope_only: rt.proxy_ctx.intercept.scope_only(),
-        auth_enabled: rt.auth_token.is_some(),
+        auth_enabled: rt.auth_token.is_some() || !rt.list_api_tokens().is_empty(),
+        authenticated_principal: auth.principal,
+        authenticated_role: auth.role.as_str(),
+        latest_event_seq: rt.event_log.latest_seq(),
         peer_layer: rt.peer_status.clone(),
     })
 }
@@ -647,32 +743,238 @@ async fn put_session_workspace(
     Ok(Json(saved))
 }
 
-async fn ws_events(ws: WebSocketUpgrade, State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_events(socket, rt))
+// --- Scoped Revocable Credentials (PAR-28) ---
+
+async fn list_api_tokens(State(rt): State<Arc<NodeRuntime>>) -> Json<Vec<ApiTokenPublicView>> {
+    Json(rt.list_api_tokens())
 }
 
-async fn handle_ws_events(mut socket: WebSocket, rt: Arc<NodeRuntime>) {
-    tracing::info!("control API WebSocket client connected");
-    let mut rx = rt.proxy_ctx.events.subscribe();
-    while let Ok(ev) = rx.recv().await {
+#[derive(Deserialize)]
+struct CreateApiTokenReq {
+    #[serde(default)]
+    name: String,
+    principal: String,
+    #[serde(default = "default_read_only_role")]
+    role: String,
+    #[serde(default)]
+    project_ids: Vec<String>,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
+    #[serde(default)]
+    expires_in_secs: Option<i64>,
+}
+
+fn default_read_only_role() -> String {
+    "read_only".to_string()
+}
+
+async fn create_api_token(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateApiTokenReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let role = ApiTokenRole::parse(&body.role).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let expires_at_ms = body.expires_at_ms.or_else(|| {
+        body.expires_in_secs
+            .filter(|s| *s > 0)
+            .map(|s| now_ms().saturating_add(s.saturating_mul(1000)))
+    });
+    let (view, plaintext) = rt
+        .create_api_token(
+            body.name,
+            body.principal,
+            role,
+            body.project_ids,
+            expires_at_ms,
+        )
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let pid = rt.proxy_ctx.current_project_id();
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "token.create",
+        "token",
+        &view.id,
+        format!(
+            "Created {} credential '{}' for principal '{}'",
+            view.role.as_str(),
+            view.name,
+            view.principal
+        ),
+        serde_json::json!({
+            "token_id": view.id,
+            "principal": view.principal,
+            "role": view.role,
+            "project_ids": view.project_ids,
+            "expires_at_ms": view.expires_at_ms,
+        }),
+    );
+    Ok(Json(serde_json::json!({
+        "token": plaintext,
+        "credential": view,
+    })))
+}
+
+async fn revoke_api_token(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(tid): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<ApiTokenPublicView>, ApiErr> {
+    let view = rt
+        .revoke_api_token(&tid)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let pid = rt.proxy_ctx.current_project_id();
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "token.revoke",
+        "token",
+        &view.id,
+        format!(
+            "Revoked credential '{}' (principal '{}')",
+            view.name, view.principal
+        ),
+        serde_json::json!({ "token_id": view.id, "principal": view.principal }),
+    );
+    Ok(Json(view))
+}
+
+// --- Sequenced Event Cursors & Live WebSocket Stream (PAR-28) ---
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    since: u64,
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+}
+
+fn default_events_limit() -> usize {
+    200
+}
+
+async fn list_events_since(
+    State(rt): State<Arc<NodeRuntime>>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<EventsQuery>,
+) -> Json<EventBatchResponse> {
+    Json(rt.event_log.query_since(q.since, q.limit, &auth))
+}
+
+#[derive(Deserialize)]
+struct WsEventsQuery {
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+async fn ws_events(
+    ws: WebSocketUpgrade,
+    State(rt): State<Arc<NodeRuntime>>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<WsEventsQuery>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_events(socket, rt, auth, q.since))
+}
+
+async fn handle_ws_events(
+    mut socket: WebSocket,
+    rt: Arc<NodeRuntime>,
+    auth: AuthContext,
+    since: Option<u64>,
+) {
+    tracing::info!(
+        "control API WebSocket client connected (principal={}, since={:?})",
+        auth.principal,
+        since
+    );
+    let (backlog, resync, mut rx) = rt.event_log.subscribe_from(since, &auth);
+    let mut last_sent_seq = since.unwrap_or(0);
+
+    if let Some((requested_since, oldest, latest)) = resync {
+        let notice = serde_json::json!({
+            "seq": latest,
+            "timestamp_ms": now_ms(),
+            "type": "resync_required",
+            "data": {
+                "requested_since": requested_since,
+                "oldest_available_seq": oldest,
+                "latest_seq": latest,
+            }
+        });
+        if socket.send(Message::Text(notice.to_string().into())).await.is_err() {
+            return;
+        }
+    }
+
+    for ev in backlog {
+        if ev.seq <= last_sent_seq {
+            continue;
+        }
+        last_sent_seq = ev.seq;
         if let Ok(json) = serde_json::to_string(&ev) {
             if socket.send(Message::Text(json.into())).await.is_err() {
-                break;
+                return;
             }
+        }
+    }
+
+    loop {
+        match rx.recv().await {
+            Ok(ev) => {
+                if ev.seq <= last_sent_seq || !event_allowed_for_auth(&ev.event, &auth) {
+                    continue;
+                }
+                last_sent_seq = ev.seq;
+                if let Ok(json) = serde_json::to_string(&ev) {
+                    if socket.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                let latest = rt.event_log.latest_seq();
+                let notice = serde_json::json!({
+                    "seq": latest,
+                    "timestamp_ms": now_ms(),
+                    "type": "resync_required",
+                    "data": {
+                        "requested_since": last_sent_seq,
+                        "skipped_events": skipped,
+                        "latest_seq": latest,
+                    }
+                });
+                if socket.send(Message::Text(notice.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
 }
 
 // --- Projects ---
 
-async fn list_projects(State(rt): State<Arc<NodeRuntime>>) -> Result<Json<serde_json::Value>, ApiErr> {
-    let projects = rt
+async fn list_projects(
+    State(rt): State<Arc<NodeRuntime>>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let projects: Vec<_> = rt
         .store
         .list_projects()
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .filter(|p| auth.allows_project(&p.id))
+        .collect();
     let active_project_id = rt.proxy_ctx.current_project_id();
+    let visible_active = if auth.allows_project(&active_project_id) {
+        active_project_id
+    } else {
+        projects.first().map(|p| p.id.clone()).unwrap_or_default()
+    };
     Ok(Json(serde_json::json!({
-        "active_project_id": active_project_id,
+        "active_project_id": visible_active,
         "projects": projects
     })))
 }
@@ -2117,11 +2419,35 @@ fn default_concurrency() -> u32 {
 
 async fn start_fuzz_job(
     State(rt): State<Arc<NodeRuntime>>,
+    Extension(auth): Extension<AuthContext>,
     Path(pid): Path<String>,
     headers: HeaderMap,
     Json(body): Json<StartFuzzApiReq>,
-) -> Result<Json<spidertron_store::FuzzJobRecord>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiErr> {
     let tpl = decode_raw_input(body.template_base64, body.template_text)?;
+    let idem_key = idempotency_cache_key(&headers, &auth, &pid, "fuzz.start");
+    let req_hash = hash_token_sha256(&format!(
+        "{}:{}:{}:{:?}:{}:{:?}:{}:{}:{}:{}",
+        body.target_host,
+        body.target_port,
+        body.use_tls,
+        body.attack_mode,
+        STANDARD.encode(&tpl),
+        body.payload_sets,
+        body.grep_pattern,
+        body.concurrency,
+        body.delay_ms,
+        body.require_in_scope
+    ));
+    if let Some(ref k) = idem_key {
+        let guard = rt.idempotency.lock().unwrap();
+        match guard.lookup(k, &req_hash) {
+            Ok(Some(cached)) => return Ok(Json(cached)),
+            Err(conflict) => return Err(typed_err(StatusCode::CONFLICT, "idempotency_conflict", conflict)),
+            Ok(None) => {}
+        }
+    }
+
     let attr = attribution_from_headers(&headers, &rt, None, None, None);
     let job = rt
         .automate
@@ -2161,7 +2487,12 @@ async fn start_fuzz_job(
         ),
         serde_json::json!({ "total_requests": job.total_requests }),
     );
-    Ok(Json(job))
+    let val = serde_json::to_value(&job)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(k) = idem_key {
+        rt.idempotency.lock().unwrap().insert(k, req_hash, val.clone());
+    }
+    Ok(Json(val))
 }
 
 async fn get_resource_pools(
@@ -2457,10 +2788,32 @@ fn default_qs_concurrency() -> u32 {
 
 async fn start_quickscan(
     State(rt): State<Arc<NodeRuntime>>,
+    Extension(auth): Extension<AuthContext>,
     Path(pid): Path<String>,
     headers: HeaderMap,
     Json(body): Json<StartQuickScanApiReq>,
-) -> Result<Json<QuickScanJobRecord>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let idem_key = idempotency_cache_key(&headers, &auth, &pid, "quickscan.start");
+    let req_hash = hash_token_sha256(&format!(
+        "{}:{}:{}:{}:{}:{}:{:?}:{:?}",
+        body.target,
+        body.include_subdomains,
+        body.max_pages,
+        body.max_depth,
+        body.concurrency,
+        body.delay_ms,
+        body.session_id,
+        body.pool_id
+    ));
+    if let Some(ref k) = idem_key {
+        let guard = rt.idempotency.lock().unwrap();
+        match guard.lookup(k, &req_hash) {
+            Ok(Some(cached)) => return Ok(Json(cached)),
+            Err(conflict) => return Err(typed_err(StatusCode::CONFLICT, "idempotency_conflict", conflict)),
+            Ok(None) => {}
+        }
+    }
+
     let attr = attribution_from_headers(&headers, &rt, None, None, None);
     let job = rt
         .quickscan
@@ -2503,7 +2856,12 @@ async fn start_quickscan(
         }),
     );
 
-    Ok(Json(job))
+    let val = serde_json::to_value(&job)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(k) = idem_key {
+        rt.idempotency.lock().unwrap().insert(k, req_hash, val.clone());
+    }
+    Ok(Json(val))
 }
 
 async fn cancel_quickscan(

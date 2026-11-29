@@ -909,3 +909,495 @@ async fn par02_routing_listeners_and_ca_api() {
 
     node.shutdown();
 }
+
+async fn http_call_with_headers(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, Vec<(String, String)>, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        ));
+    } else {
+        req.push_str("\r\n");
+    }
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut leftover = Vec::new();
+    let raw = read_raw_http_response(&mut s, &mut leftover, method).await.unwrap();
+    let parsed = parse_raw_response(&raw).unwrap();
+    let off = find_header_end(&raw).map(|(_, o, _)| o).unwrap_or(raw.len());
+    let decoded = decoded_body_view(&raw, &parsed.headers, off);
+    (
+        parsed.status_code,
+        parsed
+            .headers
+            .into_iter()
+            .map(|h| (h.name, h.value))
+            .collect(),
+        String::from_utf8_lossy(&decoded).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn par28_scoped_tokens_event_cursor_reconnect_idempotency_and_version_negotiation() {
+    use spidertron_core::ws::WsFrame;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Simple loopback echo target for replay/fuzz
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = target.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body = format!("echo:{line}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let root_token = "par28-root-admin";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(root_token.into()),
+        upstream_proxy: None,
+        default_project_name: "proj-a".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+
+    // 1. API version negotiation (`X-Spidertron-API-Version`)
+    let (v_ok, v_hdrs, v_body) = http_call_with_headers(
+        node.api_addr,
+        "GET",
+        "/api/status",
+        &[
+            ("Authorization", &format!("Bearer {root_token}")),
+            ("X-Spidertron-API-Version", "1"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(v_ok, 200);
+    assert!(v_hdrs
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("x-spidertron-api-version") && v == "1"));
+    let st_json: serde_json::Value = serde_json::from_str(&v_body).unwrap();
+    assert_eq!(st_json["api_version"], "1");
+    assert_eq!(st_json["authenticated_principal"], "root-admin");
+    let pid_a = st_json["active_project_id"].as_str().unwrap().to_string();
+
+    let (v_bad, _, v_bad_body) = http_call_with_headers(
+        node.api_addr,
+        "GET",
+        "/api/status",
+        &[
+            ("Authorization", &format!("Bearer {root_token}")),
+            ("X-Spidertron-API-Version", "99"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(v_bad, 426);
+    let v_bad_json: serde_json::Value = serde_json::from_str(&v_bad_body).unwrap();
+    assert_eq!(v_bad_json["code"], "api_version_mismatch");
+
+    // Create second project `proj-b` for cross-project isolation tests
+    let (pb_code, pb_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/projects",
+        Some(root_token),
+        Some("admin-op"),
+        None,
+        Some(r#"{"name":"proj-b","description":"Isolated project","activate":false}"#),
+    )
+    .await;
+    assert_eq!(pb_code, 200);
+    let pid_b = serde_json::from_str::<serde_json::Value>(&pb_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Create scoped credentials: `read_only` (proj_a only) and `request_gen` (proj_a only)
+    let (ro_code, ro_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/tokens",
+        Some(root_token),
+        Some("admin-op"),
+        None,
+        Some(&format!(
+            r#"{{"name":"Auditor A","principal":"auditor-alice","role":"read_only","project_ids":["{pid_a}"]}}"#
+        )),
+    )
+    .await;
+    assert_eq!(ro_code, 200, "ro_body={ro_body}");
+    let ro_json: serde_json::Value = serde_json::from_str(&ro_body).unwrap();
+    let ro_tok = ro_json["token"].as_str().unwrap().to_string();
+
+    let (rg_code, rg_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/tokens",
+        Some(root_token),
+        Some("admin-op"),
+        None,
+        Some(&format!(
+            r#"{{"name":"Bot A","principal":"bot-bob","role":"request_gen","project_ids":["{pid_a}"]}}"#
+        )),
+    )
+    .await;
+    assert_eq!(rg_code, 200, "rg_body={rg_body}");
+    let rg_json: serde_json::Value = serde_json::from_str(&rg_body).unwrap();
+    let rg_tok = rg_json["token"].as_str().unwrap().to_string();
+    let rg_id = rg_json["credential"]["id"].as_str().unwrap().to_string();
+
+    // `read_only` can read proj_a and sees ONLY proj_a in `/api/projects`
+    let (lp_code, lp_body) = http_call(
+        node.api_addr,
+        "GET",
+        "/api/projects",
+        Some(&ro_tok),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(lp_code, 200);
+    let lp_json: serde_json::Value = serde_json::from_str(&lp_body).unwrap();
+    let vis_projs = lp_json["projects"].as_array().unwrap();
+    assert_eq!(vis_projs.len(), 1);
+    assert_eq!(vis_projs[0]["id"], pid_a);
+
+    // `read_only` denied cross-project read (403 project_forbidden) and proj_a mutation (403 insufficient_role)
+    let (cp_code, cp_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid_b}/exchanges"),
+        Some(&ro_tok),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(cp_code, 403);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&cp_body).unwrap()["code"], "project_forbidden");
+
+    let (rm_code, rm_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_a}/replay/oneshot"),
+        Some(&ro_tok),
+        None,
+        None,
+        Some(&format!(
+            r#"{{"target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"raw_request_text":"GET /no HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(rm_code, 403);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&rm_body).unwrap()["code"], "insufficient_role");
+
+    // Record cursor BEFORE `request_gen` sends traffic in proj_a and root sends traffic in proj_b
+    let (ev0_code, ev0_body) = http_call(
+        node.api_addr,
+        "GET",
+        "/api/events?since=0&limit=100",
+        Some(&ro_tok),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ev0_code, 200);
+    let cursor0 = serde_json::from_str::<serde_json::Value>(&ev0_body).unwrap()["latest_seq"]
+        .as_u64()
+        .unwrap();
+
+    // `request_gen` CAN replay in proj_a, and unforgeable `authenticated_principal` ("bot-bob")
+    // is recorded alongside caller-supplied `X-Spidertron-Actor` ("decoy-label")!
+    let (rep_code, rep_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_a}/replay/oneshot"),
+        Some(&rg_tok),
+        Some("decoy-label"),
+        None,
+        Some(&format!(
+            r#"{{"target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"raw_request_text":"GET /from-bot-a HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(rep_code, 200, "rep_body={rep_body}");
+
+    // `request_gen` denied admin mutations (`PUT /routing`, `POST /api/tokens`) and cross-project replay
+    let (adm_deny, adm_body) = http_call(
+        node.api_addr,
+        "PUT",
+        &format!("/api/projects/{pid_a}/routing"),
+        Some(&rg_tok),
+        None,
+        None,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(adm_deny, 403);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&adm_body).unwrap()["code"], "insufficient_role");
+
+    let (tok_deny, _) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/tokens",
+        Some(&rg_tok),
+        None,
+        None,
+        Some(r#"{"principal":"evil","role":"admin"}"#),
+    )
+    .await;
+    assert_eq!(tok_deny, 403);
+
+    // Check actions audit ledger for unforgeable `authenticated_principal` lineage
+    let (act_code, act_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid_a}/actions"),
+        Some(&ro_tok),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(act_code, 200);
+    let actions: Vec<serde_json::Value> = serde_json::from_str(&act_body).unwrap();
+    let replay_act = actions
+        .iter()
+        .find(|a| a["action_type"] == "replay.oneshot")
+        .expect("replay.oneshot action recorded");
+    assert_eq!(replay_act["actor_name"], "decoy-label");
+    assert_eq!(replay_act["details"]["authenticated_principal"], "bot-bob");
+    assert_eq!(replay_act["details"]["authenticated_role"], "request_gen");
+
+    // Root admin emits traffic in `proj-b` so we can prove project-scoped events never leak to `ro_tok`
+    let (rep_b_code, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_b}/replay/oneshot"),
+        Some(root_token),
+        Some("admin-op"),
+        None,
+        Some(&format!(
+            r#"{{"target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"raw_request_text":"GET /secret-proj-b HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(rep_b_code, 200);
+
+    // 3. Event cursor replay recovers missed proj_a events without leaking proj_b!
+    let (ev1_code, ev1_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/events?since={cursor0}&limit=100"),
+        Some(&ro_tok),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ev1_code, 200);
+    let ev1: serde_json::Value = serde_json::from_str(&ev1_body).unwrap();
+    assert_eq!(ev1["resync_required"], false);
+    let ev_list = ev1["events"].as_array().unwrap();
+    assert!(ev_list.len() >= 2, "expected missed replay + action events: {ev1}");
+    assert!(
+        !ev1_body.contains("/secret-proj-b"),
+        "project-scoped event stream leaked proj_b traffic!"
+    );
+    assert!(ev1_body.contains("/from-bot-a"));
+
+    // Verify WebSocket `/api/ws?token=...&since=<cursor0>` replays missed events over live WS!
+    {
+        let mut ws_stream = TcpStream::connect(node.api_addr).await.unwrap();
+        let ws_req = format!(
+            "GET /api/ws?token={ro_tok}&since={cursor0} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            node.api_addr
+        );
+        ws_stream.write_all(ws_req.as_bytes()).await.unwrap();
+        let mut hdr_buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr_buf.ends_with(b"\r\n\r\n") {
+            ws_stream.read_exact(&mut b).await.unwrap();
+            hdr_buf.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr_buf).starts_with("HTTP/1.1 101"));
+        let mut ws_buf = Vec::new();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Ok((f, _)) = WsFrame::decode(&ws_buf) {
+                    return f;
+                }
+                let n = ws_stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF waiting for WS event frame");
+                ws_buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .unwrap();
+        let msg: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+        assert!(msg["seq"].as_u64().unwrap() > cursor0);
+    }
+
+    // Shrink ring buffer capacity to 2, emit 4 events, and prove `resync_required == true`!
+    node.runtime.event_log.set_capacity(2);
+    for i in 0..4 {
+        let _ = http_call(
+            node.api_addr,
+            "POST",
+            &format!("/api/projects/{pid_a}/replay/oneshot"),
+            Some(&rg_tok),
+            Some("bot"),
+            None,
+            Some(&format!(
+                r#"{{"target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"raw_request_text":"GET /ev-{i} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"}}"#
+            )),
+        )
+        .await;
+    }
+    let (ev_lag_code, ev_lag_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/events?since={cursor0}&limit=100"),
+        Some(&ro_tok),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ev_lag_code, 200);
+    let ev_lag: serde_json::Value = serde_json::from_str(&ev_lag_body).unwrap();
+    assert_eq!(ev_lag["resync_required"], true, "ev_lag={ev_lag}");
+
+    // 4. Idempotency-Key deduplicates identical fuzz starts & rejects parameter conflicts (409)
+    let fuzz_body_1 = format!(
+        r#"{{"name":"idem-job","target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"attack_mode":"sniper","template_text":"GET /idem?x=§1§ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n","payload_sets":[["a","b"]],"concurrency":1}}"#
+    );
+    let (f1_code, _, f1_body) = http_call_with_headers(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_a}/fuzz"),
+        &[
+            ("Authorization", &format!("Bearer {rg_tok}")),
+            ("Idempotency-Key", "unique-fuzz-key-42"),
+        ],
+        Some(&fuzz_body_1),
+    )
+    .await;
+    assert_eq!(f1_code, 200, "f1_body={f1_body}");
+    let f1_id = serde_json::from_str::<serde_json::Value>(&f1_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (f2_code, _, f2_body) = http_call_with_headers(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_a}/fuzz"),
+        &[
+            ("Authorization", &format!("Bearer {rg_tok}")),
+            ("Idempotency-Key", "unique-fuzz-key-42"),
+        ],
+        Some(&fuzz_body_1),
+    )
+    .await;
+    assert_eq!(f2_code, 200);
+    let f2_id = serde_json::from_str::<serde_json::Value>(&f2_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(f1_id, f2_id, "duplicate Idempotency-Key must return original job without duplicating");
+
+    let fuzz_body_diff = format!(
+        r#"{{"name":"idem-job","target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"attack_mode":"sniper","template_text":"GET /different?x=§1§ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n","payload_sets":[["a","b"]],"concurrency":1}}"#
+    );
+    let (f3_code, _, f3_body) = http_call_with_headers(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_a}/fuzz"),
+        &[
+            ("Authorization", &format!("Bearer {rg_tok}")),
+            ("Idempotency-Key", "unique-fuzz-key-42"),
+        ],
+        Some(&fuzz_body_diff),
+    )
+    .await;
+    assert_eq!(f3_code, 409);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&f3_body).unwrap()["code"],
+        "idempotency_conflict"
+    );
+
+    // 5. Credential revocation takes effect immediately (401 token_revoked)
+    let (rev_code, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/tokens/{rg_id}/revoke"),
+        Some(root_token),
+        Some("admin-op"),
+        None,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(rev_code, 200);
+
+    let (after_rev_code, after_rev_body) = http_call(
+        node.api_addr,
+        "GET",
+        "/api/status",
+        Some(&rg_tok),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(after_rev_code, 401);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&after_rev_body).unwrap()["code"],
+        "token_revoked"
+    );
+
+    target_task.abort();
+    node.shutdown();
+}

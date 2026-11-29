@@ -294,14 +294,15 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 
 ### Headless CLI Controller
 - **Stability**: stable
-- **Description**: Inspectable CLI (`spidertron`) for daemon status, CA cert export, project & task management, attribution audits, history queries, hierarchical Site Map (`sitemap`), one-step Quickscan (`quickscan`), raw request replay, intercept control, scope rules, active scans, and offline decoding.
-- **Coverage boundary**: The listed commands are implemented. Automate, complete Replay-session management, WebSocket sessions, findings triage, and other actions do not yet have equivalent CLI surfaces. Native remote TLS, scoped identities, and complete API/CLI/MCP coverage remain PAR-28/PAR-32.
+- **Description**: Inspectable CLI (`spidertron`) covering full local-core Control API v1 parity: daemon status, CA cert export/info/rotate, scoped API tokens (`tokens`), sequenced event cursor polling (`events`), project & task management, attribution audits, history queries, hierarchical Site Map (`sitemap`), one-step Quickscan (`quickscan`), raw one-shot replay & persistent Replay sessions (`replay`, `replay-sessions`), Automate fuzz lifecycle (`fuzz`), findings triage (`findings`), WebSocket frames & live injection (`ws`), intercept control, scope & Match/Replace rules (`scope`, `rewrites`), routing/listeners (`route`, `listeners`), sessions & pools (`sessions`, `pools`), active scans, and offline/online Inspector, Comparer & Decoder (`inspect`, `compare`, `decode`).
+- **Coverage boundary**: Complete local-core CLI parity is documented in [API/CLI Inventory](docs/API-CLI-INVENTORY.md). Native remote TLS/enrollment (PAR-32) and standalone MCP/SDK adapters remain planned.
 - **Dependencies**: Local Node Daemon & Control API
 - **Properties**:
-  - Supports `--api-url`, `--token`, `--project`, `--actor`, `--actor-kind`, `--task`, and `--json` for shell pipelines and autonomous agents
-  - Replays raw HTTP request files or stdin through `spidertrond`, storing captured attempts with attribution; PAR-01 covers complete failure/partial-I/O evidence
+  - Supports `--api-url`, `--token`, `--project`, `--actor`, `--actor-kind`, `--task`, `--api-version`, `--idempotency-key`, and `--json` for shell pipelines and autonomous agents
+  - Replays raw HTTP request files or stdin through `spidertrond`, storing captured attempts with attribution and unforgeable authenticated principal lineage
 - **Test Criteria**:
   - [x] CLI verified end-to-end against live `spidertrond` for `status`, `ca-export`, `projects create`, `tasks create`, `scope add`, `quickscan`, `sitemap`, `replay`, `history`, `scan`, and `actions` with valid JSON output
+  - [x] Automated loopback CLI parity suite (`spidertron-cli::cli_parity::par28_authenticated_cli_workflow_parity_end_to_end`) verifies scoped token creation/revocation, `status`, `replay-sessions`, `fuzz` with `--idempotency-key` deduplication, `findings` triage, `events --since`, and least-privilege 403/401 enforcement against live `spidertrond`
 
 ---
 
@@ -744,18 +745,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-28"></a>
 ### PAR-28 — Consistent API, CLI, MCP, and Client SDK
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P0 for the action contract and scoped access; adapters follow
 - **Dependencies**: Existing Control API/CLI; durability in PAR-10
 - **Properties**:
-  - Maintain an action inventory covering projects, capture/intercept, queries, Replay groups, fuzz/jobs, sessions, WS, scans, findings, workflows, archives, and node controls with documented API, CLI, SDK, and MCP availability.
-  - Specify binary transport, typed errors, pagination, async handles, cancellation, idempotency, version negotiation, event sequence/cursors/reconnect, and recovery from missed events.
-  - Introduce scoped/revocable credentials and authenticated principal → actor/task lineage beyond the current shared-token model; retain caller-supplied labels as attribution, with read-only, request-generating, and administrative capabilities.
-  - Offer an MCP control adapter and a typed client SDK for external agents while keeping the local CLI independently usable. Existing generic API access does not automatically satisfy a missing first-class workflow.
+  - Published action inventory ([docs/API-CLI-INVENTORY.md](docs/API-CLI-INVENTORY.md)) mapping every local-core surface across Control API (`v1`), first-class CLI (`spidertron`), Desktop/Web GUI, and explicitly marking standalone Typed Client SDK and MCP Control Server adapters as planned.
+  - Typed error envelopes (`code`, `error`), lossless Base64 binary transport, API version negotiation (`X-Spidertron-API-Version: 1`, failing closed with `426 Upgrade Required` / `api_version_mismatch`), `Idempotency-Key` deduplication and `409 idempotency_conflict` detection on job creation, and monotonically sequenced events (`SequencedEventLog` ring buffer) with cursor polling (`GET /api/events?since=`), WebSocket cursor replay (`GET /api/ws?since=`), project-scoped event filtering, and explicit `resync_required` recovery (wired in `ui/src/api.ts` + `ui/src/App.vue`).
+  - Scoped revocable credentials (`crates/spidertron-core/src/auth.rs`, `/api/tokens*`, `spidertron tokens`) with SHA-256 at-rest hashing, `read_only`/`request_gen`/`admin` capability roles, optional `project_ids` isolation, TTL expiry, immediate revocation (`401 token_revoked`), and unforgeable `authenticated_principal`/`authenticated_role`/`authenticated_token_id` stamped automatically into `ActionRecord::details` alongside caller-supplied actor/task labels.
+  - Remaining post-P0 adapters: standalone Typed Client SDK package and MCP control server adapter.
 - **Test Criteria**:
-  - [ ] A representative authenticated project workflow completes through GUI and headless clients with equivalent actions, bytes, results, and attribution.
-  - [ ] Event disconnect/reconnect, duplicated requests, version mismatch, revoked credentials, and cross-project access have deterministic documented outcomes.
-  - [ ] The published action inventory has no undocumented surface gaps; unsupported adapters return explicit errors instead of silently doing less.
+  - [x] Representative authenticated workflow completes end-to-end through the real compiled `spidertron` CLI binary against live `spidertrond` with scoped tokens, Replay sessions, Fuzz + `--idempotency-key`, Findings triage, and sequenced event cursors (`spidertron-cli::cli_parity::par28_authenticated_cli_workflow_parity_end_to_end`).
+  - [x] Event disconnect/reconnect cursor replay, ring-buffer `resync_required`, `Idempotency-Key` deduplication & 409 conflict, `X-Spidertron-API-Version` 426 mismatch, revoked credentials (`401 token_revoked`), least-privilege roles (`403 insufficient_role`), cross-project isolation (`403 project_forbidden` + filtered projects/events), and unforgeable `authenticated_principal` lineage are verified (`spidertron-core::auth::tests`, `spidertron-node::api_integration::par28_scoped_tokens_event_cursor_reconnect_idempotency_and_version_negotiation`).
+  - [x] Published action inventory ([docs/API-CLI-INVENTORY.md](docs/API-CLI-INVENTORY.md)) documents all local-core API, CLI, GUI, and planned SDK/MCP surfaces with zero undocumented gaps.
 
 <a id="par-29"></a>
 ### PAR-29 — Agent Tasks and Inspectable Automation

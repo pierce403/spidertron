@@ -1,4 +1,5 @@
 pub mod attribution;
+pub mod auth;
 pub mod build_info;
 pub mod codec;
 pub mod comparer;
