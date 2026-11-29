@@ -3,6 +3,7 @@
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -174,6 +175,54 @@ def main() -> int:
                         proc.kill()
                         proc.wait(timeout=5)
 
+                # Verify installed spidertron-desktop actually boots its embedded node,
+                # loads embedded ui/dist assets (custom-protocol, NOT devUrl :5173),
+                # queries get_node_connection via Tauri IPC, authenticates GET /api/status,
+                # and opens the live /api/ws event socket.
+                if shutil.which("xvfb-run"):
+                    desk_log = home / "desktop-smoke.log"
+                    desk_env = dict(
+                        env,
+                        RUST_LOG="info,spidertron_node::api=debug",
+                        SPIDERTRON_DB=str(home / "desktop-smoke.db"),
+                        SPIDERTRON_NO_AUTO_UPDATE="1",
+                    )
+                    with open(desk_log, "wb") as lf:
+                        dproc = subprocess.Popen(
+                            ["xvfb-run", "-a", str(desktop)],
+                            env=desk_env,
+                            stdout=lf,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                        try:
+                            deadline = time.monotonic() + 15.0
+                            ok = False
+                            while time.monotonic() < deadline:
+                                text = desk_log.read_text(errors="replace")
+                                if (
+                                    "spidertrond ready" in text
+                                    and "desktop webview connected via IPC" in text
+                                    and "GET /api/status authenticated" in text
+                                    and "control API WebSocket client connected" in text
+                                ):
+                                    ok = True
+                                    break
+                                if dproc.poll() is not None:
+                                    break
+                                time.sleep(0.25)
+                            if not ok:
+                                raise AssertionError(
+                                    "spidertron-desktop Xvfb smoke failed (embedded UI/IPC/API/WS did not all connect):\n"
+                                    + desk_log.read_text(errors="replace")
+                                )
+                        finally:
+                            try:
+                                os.killpg(dproc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            dproc.wait(timeout=5)
+
         # Tampered checksum must fail closed without creating the install dir.
         bad_assets = root / "bad-assets"
         bad_assets.mkdir()
@@ -218,7 +267,8 @@ def main() -> int:
 
     print(
         "RELEASE_INSTALL_SMOKE_OK: default/space/no-auto-update installs, 3-binary version/about, "
-        "live daemon hot-upgrade, desktop/icons/license, bad-checksum & path-metachar rejection"
+        "live daemon hot-upgrade, live desktop Xvfb UI+IPC+CORS+WS E2E, desktop/icons/license, "
+        "bad-checksum & path-metachar rejection"
     )
     return 0
 

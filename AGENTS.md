@@ -135,6 +135,10 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 ## Known Issues & Solutions
 
 - **Tauri v2 MSRV with `rustc 1.91.1` (discovered 2026-11-29):** Latest `tauri@2.13+` / `gtk@0.19+` / `webkit2gtk@3.0` crates require `rustc 1.92`. Setting `[workspace]\nresolver = "3"` and `rust-version = "1.91.1"` in `src-tauri/Cargo.toml` engages Cargo's MSRV-aware resolver so it automatically selects the newest Tauri v2 crate graph compatible with `rustc 1.91.1`.
+- **Tauri v2 `custom-protocol` & WebKitGTK CORS (discovered 2026-11-29):**
+  - `tauri`'s `default` features do **not** include `custom-protocol`, so plain `cargo build --release --manifest-path src-tauri/Cargo.toml` compiles in `cfg!(dev)` mode pointing WebKitGTK at `devUrl` (`http://127.0.0.1:5173`) instead of embedding `ui/dist`. Always keep `default = ["custom-protocol"]` (`custom-protocol = ["tauri/custom-protocol"]`) in `src-tauri/Cargo.toml` (use `--no-default-features` only when running against Vite HMR).
+  - Under `tauri://localhost`, WebKitGTK enforces Fetch-spec CORS where `Access-Control-Allow-Headers: *` does **not** permit `Authorization`. Always use `AllowOrigin::mirror_request()` / `AllowMethods::mirror_request()` / `AllowHeaders::mirror_request()` on the Control API `CorsLayer`.
+  - Both CI (`.github/workflows/ci.yml`) and `tools/release-smoke.py` now launch `spidertron-desktop` live under `xvfb-run` and assert embedded node startup, IPC `get_node_connection`, authenticated `GET /api/status`, and `/api/ws` connection.
 - **SQLite / PostgreSQL Portability & Logging Rules (ratified 2026-11-29):**
   - Every outbound request and inbound response across Proxy, Intercept, Replay, Automate, Scanner, and CLI MUST be logged into `exchanges`.
   - All domain tables are strictly partitioned by `project_id` and keep standard SQL-92 / PostgreSQL-compatible types (`TEXT` UUID PKs, `BIGINT`, `BLOB`/`BYTEA`, explicit FKs, no SQLite-only `AUTOINCREMENT`/`ROWID` reliance) behind `ProjectStore` so PostgreSQL can plug in cleanly when datasets scale.

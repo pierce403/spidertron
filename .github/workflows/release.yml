@@ -48,7 +48,9 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libssl-dev \
-            desktop-file-utils
+            desktop-file-utils \
+            xvfb \
+            xauth
 
       - name: Run locked Rust workspace tests
         run: cargo +1.91.1 test --locked --workspace

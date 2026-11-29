@@ -101,10 +101,39 @@ jobs:
             libgtk-3-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            pkg-config
+            pkg-config \
+            xvfb \
+            xauth
 
-      - name: Build native Tauri v2 binary and verify --version / --about
+      - name: Build native Tauri v2 binary and verify embedded UI & embedded node
         run: |
           cargo +1.91.1 build --locked --manifest-path src-tauri/Cargo.toml
           ./src-tauri/target/debug/spidertron-desktop --version
           ./src-tauri/target/debug/spidertron-desktop --about
+          python3 - <<'PY'
+          import os, signal, subprocess, tempfile, time
+          with tempfile.TemporaryDirectory() as d:
+              log = os.path.join(d, "desk.log")
+              env = dict(os.environ, RUST_LOG="info,spidertron_node::api=debug",
+                         SPIDERTRON_DB=os.path.join(d, "ci.db"), SPIDERTRON_NO_AUTO_UPDATE="1")
+              with open(log, "wb") as lf:
+                  p = subprocess.Popen(["xvfb-run", "-a", "./src-tauri/target/debug/spidertron-desktop"],
+                                       env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                  try:
+                      deadline = time.monotonic() + 20.0
+                      while time.monotonic() < deadline:
+                          txt = open(log, errors="replace").read()
+                          if ("spidertrond ready" in txt
+                              and "desktop webview connected via IPC" in txt
+                              and "GET /api/status authenticated" in txt
+                              and "control API WebSocket client connected" in txt):
+                              print("CI desktop Xvfb E2E OK")
+                              break
+                          time.sleep(0.25)
+                      else:
+                          raise SystemExit("Desktop Xvfb E2E failed:\n" + open(log, errors="replace").read())
+                  finally:
+                      try: os.killpg(p.pid, signal.SIGKILL)
+                      except ProcessLookupError: pass
+                      p.wait(timeout=5)
+          PY

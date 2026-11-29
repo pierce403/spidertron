@@ -25,7 +25,7 @@ use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
 };
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
@@ -35,9 +35,9 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> ApiErr {
 
 pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_methods(AllowMethods::mirror_request())
+        .allow_headers(AllowHeaders::mirror_request());
 
     let authed_routes = Router::new()
         .route("/api/status", get(get_status))
@@ -149,6 +149,9 @@ async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    if req.method() == axum::http::Method::OPTIONS {
+        return next.run(req).await;
+    }
     let Some(ref expected) = rt.auth_token else {
         return next.run(req).await;
     };
@@ -248,6 +251,7 @@ struct StatusResponse {
 
 async fn get_status(State(rt): State<Arc<NodeRuntime>>) -> Json<StatusResponse> {
     let info = spidertron_core::build_info::build_info();
+    tracing::debug!("GET /api/status authenticated (v{})", info.version);
     Json(StatusResponse {
         version: info.version,
         build_revision: info.revision,
@@ -351,6 +355,7 @@ async fn ws_events(ws: WebSocketUpgrade, State(rt): State<Arc<NodeRuntime>>) -> 
 }
 
 async fn handle_ws_events(mut socket: WebSocket, rt: Arc<NodeRuntime>) {
+    tracing::info!("control API WebSocket client connected");
     let mut rx = rt.proxy_ctx.events.subscribe();
     while let Ok(ev) = rx.recv().await {
         if let Ok(json) = serde_json::to_string(&ev) {

@@ -218,9 +218,9 @@
   - Provides high-density views for HTTP History, Intercept, Replay (`Ctrl+Enter` + diff), WebSockets, Automate, Findings, Scope & Match/Replace, Decoder, and Tasks & Attribution Audit with `Alt+1..9` shortcuts
   - Built strictly with `pnpm` (minimal 49-package tree, strict TypeScript `vue-tsc`)
 - **Test Criteria**:
-  - [x] Frontend builds cleanly with strict TypeScript typechecking (`cd ui && pnpm build` -> 0 errors, 43.65 kB gzipped)
+  - [x] Frontend builds cleanly with strict TypeScript typechecking (`cd ui && pnpm build` -> 0 errors, 44.56 kB gzipped)
   - [x] Live connected Vue workbench verified in headless Chrome against running `spidertrond`, displaying captured exchanges, attributions, tasks, and findings
-  - [x] Native Tauri v2 desktop binary compiles cleanly on Ubuntu 26.10 (`cargo build --manifest-path src-tauri/Cargo.toml`)
+  - [x] Native Tauri v2 desktop binary compiles with `custom-protocol` embedded UI assets and passes live `xvfb-run` E2E verification (`spidertrond ready`, Tauri IPC `get_node_connection`, CORS-preflighted authenticated `GET /api/status`, and `/api/ws` live event stream)
   - [ ] Interactive desktop GUI session smoke-tested on local display by operator
 
 ### Headless CLI Controller

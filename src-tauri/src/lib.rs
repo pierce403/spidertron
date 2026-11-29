@@ -19,6 +19,11 @@ struct EmbeddedNodeState {
 
 #[tauri::command]
 fn get_node_connection(state: State<'_, EmbeddedNodeState>) -> NodeConnectionInfo {
+    tracing::info!(
+        "desktop webview connected via IPC -> api={} proxy={}",
+        state.connection.api_url,
+        state.connection.proxy_addr
+    );
     state.connection.clone()
 }
 
@@ -70,8 +75,11 @@ fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
         };
         match RunningNode::start(primary).await {
             Ok(n) => n,
-            Err(_) => {
+            Err(err) => {
                 // Fall back to ephemeral localhost ports if 8443/8080 are already in use
+                tracing::warn!(
+                    "primary bind (127.0.0.1:8443 / 127.0.0.1:8080) unavailable ({err}); falling back to ephemeral localhost ports"
+                );
                 let fallback = NodeConfig {
                     api_addr: "127.0.0.1:0".into(),
                     proxy_addr: "127.0.0.1:0".into(),

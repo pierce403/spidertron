@@ -78,6 +78,36 @@ async fn control_api_enforces_auth_isolates_projects_and_audits_attributed_actio
     assert_eq!(up_status["auto_update_enabled"], false);
     assert_eq!(up_status["phase"], "idle");
 
+    // CORS preflight from Tauri custom-protocol origin must explicitly echo Authorization header
+    {
+        let mut s = TcpStream::connect(node.api_addr).await.unwrap();
+        let preflight = format!(
+            "OPTIONS /api/status HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Origin: tauri://localhost\r\n\
+             Access-Control-Request-Method: GET\r\n\
+             Access-Control-Request-Headers: authorization, x-spidertron-actor, x-spidertron-actor-kind\r\n\
+             Connection: close\r\n\r\n",
+            node.api_addr
+        );
+        s.write_all(preflight.as_bytes()).await.unwrap();
+        let mut leftover = Vec::new();
+        let raw = read_raw_http_response(&mut s, &mut leftover, "OPTIONS")
+            .await
+            .unwrap();
+        let parsed = parse_raw_response(&raw).unwrap();
+        assert_eq!(parsed.status_code, 200);
+        let raw_lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(
+            raw_lower.contains("access-control-allow-origin: tauri://localhost"),
+            "missing mirrored ACAO header: {raw_lower}"
+        );
+        assert!(
+            raw_lower.contains("access-control-allow-headers:") && raw_lower.contains("authorization"),
+            "CORS preflight must explicitly permit Authorization header: {raw_lower}"
+        );
+    }
+
     // Create isolated project + task attributed to Fabian
     let (p_code, p_body) = http_call(
         node.api_addr,
