@@ -62,19 +62,19 @@
 
 ### Project Website (spidertron.org)
 - **Stability**: in-progress
-- **Description**: Zero-dependency static project homepage hosted via Cloudflare (`wrangler.jsonc` Static Assets / Pages-compatible `site/`) for `spidertron.org`, presenting Spidertron's mission, Phase 1/2+ roadmap, downloads/releases, and calls for contributors.
+- **Description**: Zero-dependency static project homepage hosted via Cloudflare (`wrangler.jsonc` Static Assets / Pages-compatible `site/`) for `spidertron.org`, with a short factual product description, current capabilities, Linux installation, and source/documentation links.
 - **Properties**:
-  - Serves semantic, accessible, responsive static HTML/CSS/SVG from `site/` with zero third-party runtime dependencies or trackers, portable across Cloudflare Workers Static Assets, Cloudflare Pages, and any standard static host
+  - Serves semantic, accessible, responsive static HTML/CSS/SVG from `site/`; the source has no third-party runtime dependencies or trackers and is portable across Cloudflare Workers Static Assets, Cloudflare Pages, and any standard static host
   - Uses the approved orange spider icon and graphite/orange palette across the website, favicons, and desktop UI/native icon exports; `site/assets/spidertron.svg` is the editable master
   - Features the detailed robotic mascot on the homepage with responsive WebP images and in the 1200x630 PNG referenced by Open Graph and Twitter metadata
-  - Offers a keyboard-accessible interactive workflow preview with illustrative requests and actors; preview controls send no target traffic
+  - Keeps the homepage to product, features, and installation sections; no marketing quips, interactive demo, roadmap narrative, or repeated pitches
   - Enforces a strict zero-`'unsafe-inline'` Content-Security-Policy and security headers via `site/_headers` with externalized `/assets/site.css` and `/assets/site.js`
-  - Provides honest download status linked to GitHub Releases plus copyable source clone instructions
+  - Provides Linux package availability, a copyable installer command, direct tarball/checksum links, and automatic-update opt-out documentation
   - Configures Cloudflare deployment via root `wrangler.jsonc` pointing directly at `./site` for `spidertron.org/*`
 - **Test Criteria**:
   - [x] `wrangler.jsonc`, `site/index.html`, `site/404.html`, `site/_headers`, `site/robots.txt`, `site/sitemap.xml`, and `site/assets/*` pass JSON/XML/HTML/strict-CSP checks
   - [x] Native icon exports and the website/UI master SVG are synchronized; the social card is a 1200x630 PNG whose SVG source embeds the current robot (`tools/check-site.py`)
-  - [x] Desktop and mobile viewport renders inspected under the active strict CSP with zero violations, broken links, skipped heading levels, or layout overflow
+  - [x] Desktop and narrow-screen renders inspected; static checks verify local links, heading structure, and compliance with the site's strict CSP
   - [ ] Cloudflare deployment is live and `https://spidertron.org` serves over HTTPS with security headers verified
 
 ## Features — Phase 1: Single-Machine Attack Proxy Harness

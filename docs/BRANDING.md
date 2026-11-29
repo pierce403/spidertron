@@ -79,8 +79,11 @@ consistent across all export sizes.
 
 ## Website content boundaries
 
-The hero is **“An attack proxy for you and your agents.”** Agents use the CLI or
-local API; Spidertron does not currently ship an autonomous agent or fleet
-orchestrator. The interactive homepage preview uses illustrative local example
-traffic and sends no requests. Keep future peering and shared artifacts clearly
-labelled as planned, and preserve the real installer and release links.
+The hero is **“Open-source attack proxy.”** Keep homepage copy short and factual:
+one product description, current capabilities, Linux installation, and links to
+source and documentation. Avoid slogans, quips, repeated pitches, and roadmap
+narratives. The robot and palette carry the visual identity.
+
+Agents use the CLI or local API; Spidertron does not currently ship an autonomous
+agent or fleet orchestrator. Preserve the real installer, release, checksum,
+and automatic-update documentation links. The homepage has no interactive demo.
