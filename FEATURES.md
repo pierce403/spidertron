@@ -10,15 +10,16 @@
 
 ### Project Website (spidertron.org)
 - **Stability**: in-progress
-- **Description**: Zero-dependency static project homepage hosted via GitHub Pages for `spidertron.org`, presenting Spidertron's mission, Phase 1/2+ roadmap, downloads/releases, and calls for contributors.
+- **Description**: Zero-dependency static project homepage hosted via Cloudflare (`wrangler.jsonc` Static Assets / Pages-compatible `site/`) for `spidertron.org`, presenting Spidertron's mission, Phase 1/2+ roadmap, downloads/releases, and calls for contributors.
 - **Properties**:
-  - Serves semantic, accessible, responsive static HTML/CSS/SVG from `site/` with zero third-party runtime dependencies or trackers
+  - Serves semantic, accessible, responsive static HTML/CSS/SVG from `site/` with zero third-party runtime dependencies or trackers, portable across Cloudflare Workers Static Assets, Cloudflare Pages, and any standard static host
+  - Enforces a strict zero-`'unsafe-inline'` Content-Security-Policy and security headers via `site/_headers` with externalized `/assets/site.css` and `/assets/site.js`
   - Provides honest download status linked to GitHub Releases plus copyable source clone instructions
-  - Deploys automatically to GitHub Pages via `.github/workflows/pages.yml` with `site/CNAME` pinned to `spidertron.org`
+  - Configures Cloudflare deployment via root `wrangler.jsonc` pointing directly at `./site` for `spidertron.org/*`
 - **Test Criteria**:
-  - [x] `site/index.html`, `site/404.html`, `site/CNAME`, `site/assets/spidertron.svg`, and `site/assets/og-card.svg` pass semantic HTML, XML, and local HTTP serving checks
-  - [x] Desktop and mobile viewport renders inspected with zero broken links, skipped heading levels, or layout overflow
-  - [ ] GitHub Pages workflow deploys cleanly and `https://spidertron.org` resolves over HTTPS once DNS records are pointed
+  - [x] `wrangler.jsonc`, `site/index.html`, `site/404.html`, `site/_headers`, `site/robots.txt`, `site/sitemap.xml`, and `site/assets/*` pass JSON/XML/HTML/strict-CSP checks
+  - [x] Desktop and mobile viewport renders inspected under the active strict CSP with zero violations, broken links, skipped heading levels, or layout overflow
+  - [ ] Cloudflare deployment is live and `https://spidertron.org` serves over HTTPS with security headers verified
 
 ## Features — Phase 1: Single-Machine Attack Proxy Harness
 
