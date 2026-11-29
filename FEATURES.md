@@ -26,7 +26,7 @@
 - **Dependencies**: Build Identity & Per-Push CI Pipeline, Project Website (spidertron.org)
 - **Properties**:
   - Packages version-matched release binaries (`spidertron`, `spidertrond`, `spidertron-desktop`), icons, `LICENSE`, and release `README.md` into a deterministic POSIX ustar `.tar.gz` plus `.sha256` enforcing the built-in updater's archive size ceiling
-  - `install.sh` downloads strictly over HTTPS TLS 1.2+ (`curl --proto '=https' --tlsv1.2`), validates 64-hex SHA-256 checksums before extraction (`--no-same-owner --no-same-permissions`), selftests `--version` on all three binaries, atomically replaces binaries via `mktemp` + `mv -fT` (safe while `spidertrond` is running), writes desktop entry/icons, and manages `.spidertron-auto-update` (opt-out via `SPIDERTRON_NO_AUTO_UPDATE=1`)
+  - `install.sh` downloads strictly over HTTPS TLS 1.2+ (`curl --proto '=https' --tlsv1.2`), validates 64-hex SHA-256 checksums before extraction (`--no-same-owner --no-same-permissions`), selftests `--version` on all three binaries, atomically replaces binaries via `mktemp` + `mv -fT` (safe while `spidertrond` is running), installs `org.spidertron.Spidertron.desktop` + matching hicolor icons (removing legacy `spidertron.desktop`), and manages `.spidertron-auto-update` (opt-out via `SPIDERTRON_NO_AUTO_UPDATE=1`)
   - `spidertron.org` Downloads section surfaces `curl -fsSL https://spidertron.org/install.sh | bash` under strict zero-`'unsafe-inline'` CSP alongside `/install.sh` inspection and direct GitHub Release tarball links
 - **Test Criteria**:
   - [x] `tools/package-release.sh` produces a deterministic ustar `.tar.gz` (14.3 MiB, <= 32 MiB cap) and `.sha256` verified byte-identical across repeated runs with `SOURCE_DATE_EPOCH`

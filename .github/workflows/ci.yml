@@ -115,7 +115,10 @@ jobs:
           with tempfile.TemporaryDirectory() as d:
               log = os.path.join(d, "desk.log")
               env = dict(os.environ, RUST_LOG="info,spidertron_node::api=debug",
-                         SPIDERTRON_DB=os.path.join(d, "ci.db"), SPIDERTRON_NO_AUTO_UPDATE="1")
+                         SPIDERTRON_DB=os.path.join(d, "ci.db"), SPIDERTRON_NO_AUTO_UPDATE="1",
+                         GDK_BACKEND="x11")
+              env.pop("WAYLAND_DISPLAY", None)
+              env.pop("DBUS_SESSION_BUS_ADDRESS", None)
               with open(log, "wb") as lf:
                   p = subprocess.Popen(["xvfb-run", "-a", "./src-tauri/target/debug/spidertron-desktop"],
                                        env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)

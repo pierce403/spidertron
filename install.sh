@@ -82,9 +82,14 @@ else
     rm -f -- "$install_dir/.spidertron-auto-update"
 fi
 
+install -m 644 "$payload/spidertron.svg" "$data_dir/icons/hicolor/scalable/apps/org.spidertron.Spidertron.svg"
 install -m 644 "$payload/spidertron.svg" "$data_dir/icons/hicolor/scalable/apps/spidertron.svg"
+install -m 644 "$payload/spidertron-128.png" "$data_dir/icons/hicolor/128x128/apps/org.spidertron.Spidertron.png"
 install -m 644 "$payload/spidertron-128.png" "$data_dir/icons/hicolor/128x128/apps/spidertron.png"
 install -m 644 "$payload/LICENSE" "$payload/README.md" "$data_dir/spidertron/"
+
+# Remove legacy v0.1.0/v0.1.1 desktop file name so GNOME/Wayland never shows duplicate entries.
+rm -f -- "$data_dir/applications/spidertron.desktop"
 
 printf '%s\n' \
     '[Desktop Entry]' \
@@ -92,11 +97,12 @@ printf '%s\n' \
     'Name=Spidertron' \
     'Comment=Open-source raw-byte attack proxy harness and local node' \
     "Exec=\"$install_dir/spidertron-desktop\"" \
-    'Icon=spidertron' \
+    'Icon=org.spidertron.Spidertron' \
     'Terminal=false' \
     'Categories=Network;Monitor;' \
-    'StartupWMClass=spidertron-desktop' \
-    > "$data_dir/applications/spidertron.desktop"
+    'StartupWMClass=org.spidertron.Spidertron' \
+    'StartupNotify=true' \
+    > "$data_dir/applications/org.spidertron.Spidertron.desktop"
 
 if command -v update-desktop-database >/dev/null; then
     update-desktop-database "$data_dir/applications" >/dev/null 2>&1 || true

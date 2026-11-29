@@ -82,6 +82,11 @@ def main() -> int:
             if no_auto:
                 env["SPIDERTRON_NO_AUTO_UPDATE"] = "1"
 
+            # Pre-seed a stale v0.1.0/v0.1.1 spidertron.desktop to verify install.sh removes it cleanly.
+            legacy_desktop = home / ".local/share/applications/spidertron.desktop"
+            legacy_desktop.parent.mkdir(parents=True, exist_ok=True)
+            legacy_desktop.write_text("[Desktop Entry]\nName=Old\n")
+
             subprocess.run(["bash", str(ROOT / "site/install.sh")], env=env, check=True)
 
             cli = bin_dir / "spidertron"
@@ -108,10 +113,17 @@ def main() -> int:
             data = home / ".local/share"
             assert (data / "spidertron/LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
             assert (data / "spidertron/README.md").stat().st_size > 0
-            assert (data / "icons/hicolor/scalable/apps/spidertron.svg").stat().st_size > 0
-            assert (data / "icons/hicolor/128x128/apps/spidertron.png").stat().st_size > 0
-            desktop_file = data / "applications/spidertron.desktop"
-            assert f'Exec="{desktop}"' in desktop_file.read_text()
+            assert (data / "icons/hicolor/scalable/apps/org.spidertron.Spidertron.svg").stat().st_size > 0
+            assert (data / "icons/hicolor/128x128/apps/org.spidertron.Spidertron.png").stat().st_size > 0
+            assert not (data / "applications/spidertron.desktop").exists(), (
+                "legacy spidertron.desktop should be cleaned up to prevent duplicate launchers"
+            )
+            desktop_file = data / "applications/org.spidertron.Spidertron.desktop"
+            desktop_text = desktop_file.read_text()
+            assert f'Exec="{desktop}"' in desktop_text
+            assert "StartupWMClass=org.spidertron.Spidertron" in desktop_text
+            assert "StartupNotify=true" in desktop_text
+            assert "Icon=org.spidertron.Spidertron" in desktop_text
             if shutil.which("desktop-file-validate"):
                 subprocess.run(["desktop-file-validate", str(desktop_file)], check=True)
 
@@ -186,7 +198,10 @@ def main() -> int:
                         RUST_LOG="info,spidertron_node::api=debug",
                         SPIDERTRON_DB=str(home / "desktop-smoke.db"),
                         SPIDERTRON_NO_AUTO_UPDATE="1",
+                        GDK_BACKEND="x11",
                     )
+                    desk_env.pop("WAYLAND_DISPLAY", None)
+                    desk_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
                     with open(desk_log, "wb") as lf:
                         dproc = subprocess.Popen(
                             ["xvfb-run", "-a", str(desktop)],

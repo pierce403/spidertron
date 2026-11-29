@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Spidertron",
-  "version": "0.1.1",
-  "identifier": "org.spidertron.desktop",
+  "version": "0.1.2",
+  "identifier": "org.spidertron.Spidertron",
   "build": {
     "beforeDevCommand": "pnpm --dir ../ui dev",
     "devUrl": "http://127.0.0.1:5173",
@@ -10,6 +10,7 @@
     "frontendDist": "../ui/dist"
   },
   "app": {
+    "enableGTKAppId": true,
     "windows": [
       {
         "title": "Spidertron — Attack Proxy Harness",

@@ -110,7 +110,26 @@ fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn set_linux_desktop_app_id() {
+    extern "C" {
+        fn g_set_prgname(prgname: *const std::ffi::c_char);
+    }
+    // Match `identifier` in tauri.conf.json and `org.spidertron.Spidertron.desktop`
+    // so Wayland `xdg_toplevel.set_app_id`, GNOME `gtk_surface1`, and X11 `WM_CLASS`
+    // all advertise the exact same reverse-DNS desktop ID.
+    const APP_ID: &std::ffi::CStr = c"org.spidertron.Spidertron";
+    // SAFETY: APP_ID is a valid static NUL-terminated UTF-8 string and this runs
+    // on the main thread before GTK initializes.
+    unsafe {
+        g_set_prgname(APP_ID.as_ptr());
+    }
+}
+
 pub fn run(no_auto_update: bool) {
+    #[cfg(target_os = "linux")]
+    set_linux_desktop_app_id();
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
