@@ -5,6 +5,7 @@ import type {
   ExchangeDetail,
   ExchangeSummary,
   FindingRecord,
+  QuickScanJobRecord,
   SiteMapNode,
   SiteMapTree,
 } from "../types";
@@ -20,17 +21,67 @@ const props = defineProps<{
   client: SpidertronClient;
   projectId: string;
   findings: FindingRecord[];
+  quickscanJobs: QuickScanJobRecord[];
   refreshTick: number;
 }>();
 
 const emit = defineEmits<{
   (e: "open-exchange", exchangeId: string): void;
+  (e: "open-findings"): void;
   (e: "send-to-replay", detail: ExchangeDetail): void;
   (e: "send-to-automate", detail: ExchangeDetail): void;
   (e: "run-active-scan", exchangeId: string): void;
   (e: "refresh-all"): void;
   (e: "notify", msg: string): void;
 }>();
+
+const quickTarget = ref("");
+const quickMaxPages = ref(40);
+const quickMaxDepth = ref(3);
+const quickSubdomains = ref(false);
+const quickBusy = ref(false);
+
+const latestQuickscan = computed<QuickScanJobRecord | null>(() => {
+  return props.quickscanJobs.length > 0 ? props.quickscanJobs[0] : null;
+});
+
+async function startQuickscan(targetOverride?: string) {
+  const target = (targetOverride ?? quickTarget.value).trim();
+  if (!target || !props.projectId) return;
+  quickBusy.value = true;
+  try {
+    const job = await props.client.post<QuickScanJobRecord>(
+      `/api/projects/${props.projectId}/quickscan`,
+      {
+        target,
+        include_subdomains: quickSubdomains.value,
+        max_pages: quickMaxPages.value,
+        max_depth: quickMaxDepth.value,
+      }
+    );
+    quickTarget.value = target;
+    emit(
+      "notify",
+      `Quickscan started on ${job.seed_url}${job.scope_added ? " (+ added to project scope)" : ""}`
+    );
+    emit("refresh-all");
+    await loadTree();
+  } catch (err) {
+    emit("notify", `Quickscan failed: ${String(err)}`);
+  } finally {
+    quickBusy.value = false;
+  }
+}
+
+async function cancelQuickscan(jobId: string) {
+  if (!props.projectId) return;
+  try {
+    await props.client.post(`/api/projects/${props.projectId}/quickscan/${jobId}/cancel`, {});
+    emit("notify", "Cancelling Quickscan...");
+  } catch (err) {
+    emit("notify", `Cancel failed: ${String(err)}`);
+  }
+}
 
 const hostFilter = ref("");
 const inScopeOnly = ref(false);
@@ -280,6 +331,98 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <form class="toolbar" @submit.prevent="startQuickscan()">
+    <span class="mono" style="font-weight: 700; color: var(--amber)">QUICKSCAN</span>
+    <input
+      v-model="quickTarget"
+      class="input mono"
+      placeholder="Domain or URL (e.g. example.com or http://127.0.0.1:8080)"
+      style="flex: 1; min-width: 240px"
+      required
+    />
+    <label class="check-label" title="Maximum pages to crawl">
+      Pages
+      <input
+        v-model.number="quickMaxPages"
+        class="input mono"
+        type="number"
+        min="1"
+        max="250"
+        style="width: 64px"
+      />
+    </label>
+    <label class="check-label" title="Maximum link crawl depth">
+      Depth
+      <input
+        v-model.number="quickMaxDepth"
+        class="input mono"
+        type="number"
+        min="0"
+        max="8"
+        style="width: 54px"
+      />
+    </label>
+    <label class="check-label" title="Also include *.domain in project scope">
+      <input v-model="quickSubdomains" type="checkbox" /> Subdomains
+    </label>
+    <button type="submit" class="btn btn-primary" :disabled="quickBusy || !quickTarget.trim()">
+      {{ quickBusy ? "Starting..." : "Quickscan" }}
+    </button>
+    <button
+      v-if="latestQuickscan && latestQuickscan.status === 'running'"
+      type="button"
+      class="btn btn-danger"
+      @click="cancelQuickscan(latestQuickscan.id)"
+    >
+      Cancel
+    </button>
+  </form>
+
+  <div
+    v-if="latestQuickscan"
+    class="toolbar mono"
+    style="padding: 6px 10px; font-size: 11.5px; gap: 8px"
+  >
+    <span
+      class="pill"
+      :class="
+        latestQuickscan.status === 'running'
+          ? 'warn'
+          : latestQuickscan.status === 'completed'
+            ? 'ok'
+            : 'err'
+      "
+    >
+      {{ latestQuickscan.status.toUpperCase() }}
+    </span>
+    <span style="font-weight: 700">{{ latestQuickscan.seed_url }}</span>
+    <span class="muted">
+      pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
+      urls {{ latestQuickscan.urls_discovered }} ·
+      findings {{ latestQuickscan.findings_count }}
+    </span>
+    <span v-if="latestQuickscan.scope_added" class="pill ok">+ Scope</span>
+    <span
+      v-if="latestQuickscan.status === 'running' && latestQuickscan.current_url"
+      class="muted"
+      style="overflow: hidden; text-overflow: ellipsis; max-width: 340px"
+    >
+      → {{ latestQuickscan.current_url }}
+    </span>
+    <span v-if="latestQuickscan.error_text" style="color: var(--rose)">
+      {{ latestQuickscan.error_text }}
+    </span>
+    <span class="spacer"></span>
+    <button
+      v-if="latestQuickscan.findings_count > 0"
+      type="button"
+      class="btn"
+      @click="emit('open-findings')"
+    >
+      View Findings ({{ latestQuickscan.findings_count }})
+    </button>
+  </div>
+
   <form class="toolbar" @submit.prevent="loadTree">
     <input
       v-model="hostFilter"
@@ -370,6 +513,16 @@ onBeforeUnmount(() => {
           >
             !{{ row.node.subtree_finding_count }}
           </span>
+          <button
+            v-if="row.node.kind === 'host'"
+            type="button"
+            class="btn"
+            style="padding: 1px 6px; font-size: 10.5px"
+            title="Run Quickscan against this host"
+            @click.stop="startQuickscan(row.node.label)"
+          >
+            Scan
+          </button>
           <button
             v-if="row.node.kind === 'host' && !row.node.in_scope"
             type="button"

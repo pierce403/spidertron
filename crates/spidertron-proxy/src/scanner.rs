@@ -6,6 +6,7 @@ use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, 
 use spidertron_core::http::{decoded_body_view, find_header_end, header_value, parse_raw_response};
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -28,10 +29,12 @@ pub trait PassiveCheck: Send + Sync {
 
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
-    fn inspect(&self, ex: &ExchangeDetail, _decoded_body: &str) -> Vec<CandidateFinding> {
+    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
         let ct = ex.summary.content_type.to_ascii_lowercase();
         let is_html = ct.contains("text/html");
+        let is_text_or_data = is_html || ct.contains("javascript") || ct.contains("application/json");
+        let status = ex.summary.status_code.unwrap_or(0);
 
         if is_html && header_value(&ex.resp_headers, "content-security-policy").is_none() {
             out.push(CandidateFinding {
@@ -44,6 +47,43 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 evidence: format!("{} {} returned text/html without CSP", ex.summary.method, ex.summary.path),
                 remediation: "Set a strict Content-Security-Policy header on HTML responses.",
             });
+        }
+
+        if is_html {
+            let has_xfo = header_value(&ex.resp_headers, "x-frame-options").is_some();
+            let has_frame_ancestors = header_value(&ex.resp_headers, "content-security-policy")
+                .map(|v| v.to_ascii_lowercase().contains("frame-ancestors"))
+                .unwrap_or(false);
+            if !has_xfo && !has_frame_ancestors {
+                out.push(CandidateFinding {
+                    rule_id: "passive.missing_clickjacking_protection",
+                    title: "Missing clickjacking protection (X-Frame-Options / frame-ancestors)",
+                    severity: "low",
+                    category: "headers",
+                    confidence: "high",
+                    description: "HTML response omits both X-Frame-Options and CSP frame-ancestors directives.".into(),
+                    evidence: format!("{} {} can potentially be framed cross-origin", ex.summary.method, ex.summary.path),
+                    remediation: "Set Content-Security-Policy: frame-ancestors 'none' (or 'self') and/or X-Frame-Options: DENY.",
+                });
+            }
+        }
+
+        if is_text_or_data {
+            let nosniff = header_value(&ex.resp_headers, "x-content-type-options")
+                .map(|v| v.to_ascii_lowercase().contains("nosniff"))
+                .unwrap_or(false);
+            if !nosniff {
+                out.push(CandidateFinding {
+                    rule_id: "passive.missing_x_content_type_options",
+                    title: "Missing X-Content-Type-Options: nosniff header",
+                    severity: "info",
+                    category: "headers",
+                    confidence: "high",
+                    description: "Response does not set X-Content-Type-Options: nosniff, allowing MIME sniffing in legacy contexts.".into(),
+                    evidence: format!("{} {} ({})", ex.summary.method, ex.summary.path, ex.summary.content_type),
+                    remediation: "Send X-Content-Type-Options: nosniff on HTTP responses.",
+                });
+            }
         }
 
         if ex.summary.scheme == "https"
@@ -59,6 +99,72 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 evidence: format!("https://{}:{}{}", ex.summary.host, ex.summary.port, ex.summary.path),
                 remediation: "Include Strict-Transport-Security with an appropriate max-age directive.",
             });
+        }
+
+        if ex.summary.scheme == "http" && is_html && (200..300).contains(&status) {
+            out.push(CandidateFinding {
+                rule_id: "passive.cleartext_http",
+                title: "HTML page served over unencrypted HTTP",
+                severity: "low",
+                category: "transport",
+                confidence: "high",
+                description: "Target served an HTML response over plaintext HTTP instead of redirecting to HTTPS.".into(),
+                evidence: format!("http://{}:{}{} returned HTTP {}", ex.summary.host, ex.summary.port, ex.summary.path, status),
+                remediation: "Redirect HTTP traffic to HTTPS and enable HSTS.",
+            });
+
+            if let Ok(pw_re) = Regex::new(r#"(?i)<input\b[^>]*\btype\s*=\s*["']?password["']?"#) {
+                if pw_re.is_match(decoded_body) {
+                    out.push(CandidateFinding {
+                        rule_id: "passive.cleartext_password_form",
+                        title: "Password input rendered over unencrypted HTTP",
+                        severity: "high",
+                        category: "transport",
+                        confidence: "high",
+                        description: "An HTML page served over plaintext HTTP includes a password input field.".into(),
+                        evidence: format!("http://{}:{}{} contains <input type=\"password\">", ex.summary.host, ex.summary.port, ex.summary.path),
+                        remediation: "Serve all authentication pages and form submissions exclusively over HTTPS.",
+                    });
+                }
+            }
+        }
+
+        if ex.summary.scheme == "https" && is_html {
+            if let Ok(mix_re) = Regex::new(r#"(?i)<(?:script|iframe|form)\b[^>]*\b(?:src|action)\s*=\s*["']http://([^"'>\s]+)"#) {
+                if let Some(m) = mix_re.find(decoded_body) {
+                    out.push(CandidateFinding {
+                        rule_id: "passive.mixed_content",
+                        title: "Active mixed content referenced on HTTPS page",
+                        severity: "medium",
+                        category: "transport",
+                        confidence: "high",
+                        description: "HTTPS HTML document references an unencrypted http:// script, iframe, or form action.".into(),
+                        evidence: m.as_str().chars().take(120).collect(),
+                        remediation: "Serve all subresources and form targets over HTTPS.",
+                    });
+                }
+            }
+        }
+
+        // Check software version banners in Server / X-Powered-By headers
+        for hdr_name in ["server", "x-powered-by"] {
+            if let Some(val) = header_value(&ex.resp_headers, hdr_name) {
+                let v = val.trim();
+                let has_version = v.contains('/') && v.chars().any(|c| c.is_ascii_digit());
+                if has_version || hdr_name == "x-powered-by" && !v.is_empty() {
+                    out.push(CandidateFinding {
+                        rule_id: "passive.server_version_disclosure",
+                        title: "Server or technology version disclosed in HTTP headers",
+                        severity: "info",
+                        category: "disclosure",
+                        confidence: "high",
+                        description: "Response header reveals web server or backend framework version information.".into(),
+                        evidence: format!("{hdr_name}: {v}"),
+                        remediation: "Suppress or minimize detailed version tokens in Server and X-Powered-By headers.",
+                    });
+                    break;
+                }
+            }
         }
 
         // Check overly permissive CORS
@@ -101,6 +207,23 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                     });
                     break;
                 }
+            }
+        }
+
+        // Check directory listing exposure
+        if is_html && (200..300).contains(&status) {
+            let lower_body = decoded_body.to_ascii_lowercase();
+            if lower_body.contains("<title>index of /") || lower_body.contains("<h1>index of /") {
+                out.push(CandidateFinding {
+                    rule_id: "passive.directory_listing",
+                    title: "Directory listing enabled",
+                    severity: "medium",
+                    category: "misconfiguration",
+                    confidence: "high",
+                    description: "Web server returned an auto-generated directory index listing files.".into(),
+                    evidence: format!("{} {} returned 'Index of /'", ex.summary.method, ex.summary.path),
+                    remediation: "Disable autoindex / directory browsing on web servers.",
+                });
             }
         }
 
@@ -180,6 +303,18 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     }
 }
 
+fn is_site_wide_passive_rule(rule_id: &str) -> bool {
+    matches!(
+        rule_id,
+        "passive.missing_csp"
+            | "passive.missing_hsts"
+            | "passive.missing_x_content_type_options"
+            | "passive.missing_clickjacking_protection"
+            | "passive.server_version_disclosure"
+            | "passive.cleartext_http"
+    )
+}
+
 /// Run all built-in passive analyzers asynchronously over a recorded exchange, deduplicating findings per `(project, exchange, rule_id)`.
 pub fn run_passive_checks(
     store: Arc<dyn ProjectStore>,
@@ -187,6 +322,19 @@ pub fn run_passive_checks(
     project_id: &str,
     exchange_id: &str,
     task_id: Option<String>,
+) -> Vec<FindingRecord> {
+    run_passive_checks_with_dedup(store, events, project_id, exchange_id, task_id, None)
+}
+
+/// Run built-in passive analyzers with optional origin-level deduplication for site-wide header/transport rules
+/// (used by Quickscan so crawling 40 pages on one host doesn't emit 40 duplicate header findings).
+pub fn run_passive_checks_with_dedup(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    project_id: &str,
+    exchange_id: &str,
+    task_id: Option<String>,
+    mut origin_rule_seen: Option<&mut HashSet<(String, String)>>,
 ) -> Vec<FindingRecord> {
     let Ok(Some(detail)) = store.get_exchange(project_id, exchange_id) else {
         return Vec::new();
@@ -206,9 +354,21 @@ pub fn run_passive_checks(
         Box::new(BuiltinSecretAndDisclosureCheck),
     ];
 
+    let origin_key = format!(
+        "{}://{}:{}",
+        detail.summary.scheme, detail.summary.host, detail.summary.port
+    );
+
     let mut created = Vec::new();
     for check in checks {
         for cand in check.inspect(&detail, &decoded_body) {
+            if let Some(ref mut seen) = origin_rule_seen {
+                if is_site_wide_passive_rule(cand.rule_id)
+                    && !seen.insert((origin_key.clone(), cand.rule_id.to_string()))
+                {
+                    continue;
+                }
+            }
             if store
                 .finding_exists(project_id, exchange_id, cand.rule_id)
                 .unwrap_or(false)

@@ -24,6 +24,7 @@ import type {
   NodeStatus,
   PendingInterceptView,
   Project,
+  QuickScanJobRecord,
   ReplaySession,
   TaskRecord,
   UpdateStatusSnapshot,
@@ -56,6 +57,7 @@ const interceptQueue = ref<PendingInterceptView[]>([]);
 const replaySessions = ref<ReplaySession[]>([]);
 const activeReplaySessionId = ref<string | null>(null);
 const findings = ref<FindingRecord[]>([]);
+const quickscanJobs = ref<QuickScanJobRecord[]>([]);
 const sitemapRefreshTick = ref(0);
 const automateDraft = ref<{ host: string; port: number; useTls: boolean; raw: string } | null>(null);
 
@@ -166,12 +168,13 @@ function formatBytes(n: number): string {
 async function refreshProjectData() {
   const pid = activeProjectId.value;
   if (!pid) return;
-  const [exList, taskList, qList, repList, findList] = await Promise.all([
+  const [exList, taskList, qList, repList, findList, qsList] = await Promise.all([
     fetchExchanges(lastHistoryQuery),
     client.get<TaskRecord[]>(`/api/projects/${pid}/tasks`),
     client.get<PendingInterceptView[]>(`/api/projects/${pid}/intercept`),
     client.get<ReplaySession[]>(`/api/projects/${pid}/replay`),
     client.get<FindingRecord[]>(`/api/projects/${pid}/findings`),
+    client.get<QuickScanJobRecord[]>(`/api/projects/${pid}/quickscan`),
   ]);
   exchanges.value = exList;
   tasks.value = taskList;
@@ -181,6 +184,7 @@ async function refreshProjectData() {
     activeReplaySessionId.value = repList[0].id;
   }
   findings.value = findList;
+  quickscanJobs.value = qsList;
 }
 
 async function fetchExchanges(query: Record<string, string>): Promise<ExchangeSummary[]> {
@@ -217,6 +221,12 @@ function onNodeEvent(ev: NodeEvent) {
     const f = ev.data as FindingRecord;
     if (f.project_id === activeProjectId.value) {
       findings.value = [f, ...findings.value];
+      sitemapRefreshTick.value += 1;
+    }
+  } else if (ev.type === "quick_scan_updated") {
+    const job = ev.data as QuickScanJobRecord;
+    if (job.project_id === activeProjectId.value) {
+      quickscanJobs.value = [job, ...quickscanJobs.value.filter((j) => j.id !== job.id)].slice(0, 30);
       sitemapRefreshTick.value += 1;
     }
   }
@@ -465,6 +475,12 @@ onBeforeUnmount(() => {
       <nav class="sidebar" aria-label="Workspace">
         <button type="button" class="nav-btn" :class="{ active: activeView === 'sitemap' }" @click="activeView = 'sitemap'">
           <span>0. Site Map</span>
+          <span
+            v-if="quickscanJobs.some((j) => j.status === 'running')"
+            class="badge-count hot"
+          >
+            SCAN
+          </span>
         </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'history' }" @click="activeView = 'history'">
           <span>1. HTTP History</span>
@@ -535,8 +551,10 @@ onBeforeUnmount(() => {
           :client="client"
           :project-id="activeProjectId"
           :findings="findings"
+          :quickscan-jobs="quickscanJobs"
           :refresh-tick="sitemapRefreshTick"
           @open-exchange="openExchangeFromChild"
+          @open-findings="activeView = 'scanner'"
           @send-to-replay="sendExchangeToReplay"
           @send-to-automate="sendExchangeToAutomate"
           @run-active-scan="runActiveScan"

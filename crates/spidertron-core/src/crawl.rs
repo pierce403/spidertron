@@ -1,0 +1,520 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CrawlUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+}
+
+impl CrawlUrl {
+    pub fn use_tls(&self) -> bool {
+        self.scheme.eq_ignore_ascii_case("https")
+    }
+
+    pub fn is_default_port(&self) -> bool {
+        (self.scheme == "http" && self.port == 80) || (self.scheme == "https" && self.port == 443)
+    }
+
+    pub fn host_header(&self) -> String {
+        let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.is_default_port() {
+            host_part
+        } else {
+            format!("{host_part}:{}", self.port)
+        }
+    }
+
+    pub fn request_target(&self) -> String {
+        if self.query.is_empty() {
+            self.path.clone()
+        } else {
+            format!("{}?{}", self.path, self.query)
+        }
+    }
+
+    pub fn display_url(&self) -> String {
+        format!("{}://{}{}", self.scheme, self.host_header(), self.request_target())
+    }
+
+    pub fn origin_key(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
+    }
+
+    pub fn path_key(&self) -> String {
+        format!("{}://{}:{}{}", self.scheme, self.host, self.port, self.path)
+    }
+
+    pub fn with_path(&self, path: &str) -> Self {
+        Self {
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            path: normalize_crawl_path(path),
+            query: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickScanTarget {
+    pub url: CrawlUrl,
+    pub explicit_scheme: bool,
+    pub explicit_port: bool,
+}
+
+/// Parse a user-provided domain or URL (e.g. `example.com`, `https://app.example.com/v1`,
+/// `127.0.0.1:8080`) into a normalized `QuickScanTarget`.
+pub fn parse_quickscan_target(raw: &str) -> Result<QuickScanTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("target domain or URL is required".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("target must not contain whitespace or control characters".into());
+    }
+
+    let (scheme, explicit_scheme, rest) = if let Some(idx) = trimmed.find("://") {
+        let sch = trimmed[..idx].to_ascii_lowercase();
+        if sch != "http" && sch != "https" {
+            return Err(format!("unsupported URL scheme `{sch}` (use http or https)"));
+        }
+        (sch, true, &trimmed[idx + 3..])
+    } else {
+        ("https".to_string(), false, trimmed)
+    };
+
+    // Strip any fragment
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    // Split authority from path/query
+    let (authority, path_and_query) = match without_frag.find(['/', '?']) {
+        Some(idx) => (&without_frag[..idx], &without_frag[idx..]),
+        None => (without_frag, "/"),
+    };
+
+    // Reject embedded userinfo (`user:pass@host`) to avoid accidental credential leaks
+    if authority.contains('@') {
+        return Err("target must not contain userinfo (`@`)".into());
+    }
+
+    let (host, parsed_port) = parse_authority(authority)?;
+    validate_host(&host)?;
+
+    let explicit_port = parsed_port.is_some();
+    let (final_scheme, final_port) = match (explicit_scheme, parsed_port) {
+        (true, Some(p)) => (scheme, p),
+        (true, None) => {
+            let p = if scheme == "https" { 443 } else { 80 };
+            (scheme, p)
+        }
+        (false, Some(p)) => {
+            let inferred = if p == 443 || p == 8443 { "https" } else { "http" };
+            (inferred.to_string(), p)
+        }
+        (false, None) => ("https".to_string(), 443),
+    };
+
+    let (raw_path, query) = if let Some(q_idx) = path_and_query.find('?') {
+        (&path_and_query[..q_idx], &path_and_query[q_idx + 1..])
+    } else {
+        (path_and_query, "")
+    };
+
+    let path = normalize_crawl_path(if raw_path.is_empty() { "/" } else { raw_path });
+
+    Ok(QuickScanTarget {
+        url: CrawlUrl {
+            scheme: final_scheme,
+            host,
+            port: final_port,
+            path,
+            query: query.to_string(),
+        },
+        explicit_scheme,
+        explicit_port,
+    })
+}
+
+fn parse_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+    if authority.is_empty() {
+        return Err("target host is empty".into());
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("unclosed IPv6 bracket in target host".into());
+        };
+        let host = rest[..end].to_ascii_lowercase();
+        let tail = &rest[end + 1..];
+        if tail.is_empty() {
+            return Ok((host, None));
+        }
+        if let Some(p_str) = tail.strip_prefix(':') {
+            let p: u16 = p_str
+                .parse()
+                .map_err(|_| format!("invalid port `{p_str}`"))?;
+            if p == 0 {
+                return Err("port must be between 1 and 65535".into());
+            }
+            return Ok((host, Some(p)));
+        }
+        return Err(format!("unexpected trailing host characters `{tail}`"));
+    }
+
+    if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if !h.contains(':') {
+            let p: u16 = p_str
+                .parse()
+                .map_err(|_| format!("invalid port `{p_str}`"))?;
+            if p == 0 {
+                return Err("port must be between 1 and 65535".into());
+            }
+            return Ok((h.to_ascii_lowercase(), Some(p)));
+        }
+    }
+
+    Ok((authority.to_ascii_lowercase(), None))
+}
+
+fn validate_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("invalid target hostname length".into());
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(format!("invalid hostname `{host}`"));
+    }
+    let valid = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    if !valid {
+        return Err(format!("invalid characters in hostname `{host}`"));
+    }
+    Ok(())
+}
+
+/// Normalize path dots (`.` / `..`) while preserving leading slash.
+pub fn normalize_crawl_path(raw: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let keep_trailing_slash = raw.len() > 1 && raw.ends_with('/');
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else if keep_trailing_slash {
+        format!("/{}/", stack.join("/"))
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+/// Resolve a relative, root-relative, protocol-relative, or absolute HTTP(S) reference against `base`.
+pub fn resolve_url(base: &CrawlUrl, raw_ref: &str) -> Option<CrawlUrl> {
+    let decoded = decode_basic_html_entities(raw_ref.trim());
+    let s = decoded.trim();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+
+    let lower = s.to_ascii_lowercase();
+    for skip_scheme in ["javascript:", "mailto:", "tel:", "data:", "blob:", "about:", "ftp:"] {
+        if lower.starts_with(skip_scheme) {
+            return None;
+        }
+    }
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return parse_quickscan_target(s).ok().map(|t| t.url);
+    }
+
+    if let Some(proto_rel) = s.strip_prefix("//") {
+        let combined = format!("{}:{}", base.scheme, format!("//{proto_rel}"));
+        return parse_quickscan_target(&combined).ok().map(|t| t.url);
+    }
+
+    let without_frag = s.split('#').next().unwrap_or(s);
+    if without_frag.is_empty() {
+        return None;
+    }
+
+    if let Some(q) = without_frag.strip_prefix('?') {
+        return Some(CrawlUrl {
+            scheme: base.scheme.clone(),
+            host: base.host.clone(),
+            port: base.port,
+            path: base.path.clone(),
+            query: q.to_string(),
+        });
+    }
+
+    let (path_part, query_part) = match without_frag.find('?') {
+        Some(idx) => (&without_frag[..idx], &without_frag[idx + 1..]),
+        None => (without_frag, ""),
+    };
+
+    let resolved_path = if path_part.starts_with('/') {
+        normalize_crawl_path(path_part)
+    } else {
+        let dir = match base.path.rfind('/') {
+            Some(idx) => &base.path[..=idx],
+            None => "/",
+        };
+        normalize_crawl_path(&format!("{dir}{path_part}"))
+    };
+
+    Some(CrawlUrl {
+        scheme: base.scheme.clone(),
+        host: base.host.clone(),
+        port: base.port,
+        path: resolved_path,
+        query: query_part.to_string(),
+    })
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+}
+
+/// Skip static binary/media/style extensions during Quickscan crawling so budget stays on
+/// pages, APIs, scripts, and config endpoints.
+pub fn is_crawlable_asset(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let skip_exts = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".bmp", ".avif", ".tif", ".tiff",
+        ".woff", ".woff2", ".ttf", ".eot", ".otf",
+        ".mp4", ".webm", ".mp3", ".wav", ".ogg", ".avi", ".mov", ".m4a",
+        ".pdf", ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+        ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".wasm", ".css", ".map",
+    ];
+    !skip_exts.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Extract HTTP(S) URLs from HTML `href`, `src`, and `action` attributes.
+pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:href|src|action)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))"#)
+            .expect("valid html link regex")
+    });
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in re.captures_iter(html) {
+        let raw = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if let Some(url) = resolve_url(base, raw) {
+            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+/// Extract paths and sitemap URLs from `robots.txt`.
+pub fn extract_robots_urls(base: &CrawlUrl, body: &str) -> Vec<CrawlUrl> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in body.lines() {
+        let cleaned = line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = cleaned.split_once(':') else {
+            continue;
+        };
+        let key_l = key.trim().to_ascii_lowercase();
+        let val_t = val.trim();
+        if val_t.is_empty() {
+            continue;
+        }
+        if key_l == "sitemap" {
+            if let Some(url) = resolve_url(base, val_t) {
+                if seen.insert(url.clone()) {
+                    out.push(url);
+                }
+            }
+        } else if key_l == "allow" || key_l == "disallow" {
+            // Strip robots wildcards (`*`, `$`) conservatively.
+            let candidate = val_t
+                .split('*')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('$')
+                .trim();
+            if candidate.starts_with('/') && candidate.len() > 1 {
+                if let Some(url) = resolve_url(base, candidate) {
+                    if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                        out.push(url);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract `<loc>...</loc>` URLs from XML sitemaps (capped at 200 entries).
+pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
+    static LOC_RE: OnceLock<Regex> = OnceLock::new();
+    let re = LOC_RE.get_or_init(|| {
+        Regex::new(r"(?is)<loc>\s*([^<\s]+)\s*</loc>").expect("valid sitemap loc regex")
+    });
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in re.captures_iter(xml).take(200) {
+        if let Some(m) = caps.get(1) {
+            if let Some(url) = resolve_url(base, m.as_str()) {
+                if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                    out.push(url);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Conservatively extract root-relative endpoint paths from JavaScript files (e.g. `"/api/v1/health"`).
+pub fn extract_js_paths(base: &CrawlUrl, js: &str) -> Vec<CrawlUrl> {
+    static JS_PATH_RE: OnceLock<Regex> = OnceLock::new();
+    let re = JS_PATH_RE.get_or_init(|| {
+        Regex::new(r#"["'](/[A-Za-z0-9._~/-]{1,100}(?:\?[A-Za-z0-9._~=&%-]{1,80})?)["']"#)
+            .expect("valid js path regex")
+    });
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in re.captures_iter(js) {
+        if out.len() >= 60 {
+            break;
+        }
+        let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if raw.starts_with("//") || raw.contains("..") {
+            continue;
+        }
+        // Skip obvious MIME types / regex-like fragments such as "/json" or "/g"
+        if raw.len() < 3 || matches!(raw, "/g" | "/i" | "/m" | "/gi" | "/ig") {
+            continue;
+        }
+        if let Some(url) = resolve_url(base, raw) {
+            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bare_domains_ports_and_explicit_urls() {
+        let t1 = parse_quickscan_target("Example.COM").unwrap();
+        assert_eq!(t1.url.scheme, "https");
+        assert_eq!(t1.url.host, "example.com");
+        assert_eq!(t1.url.port, 443);
+        assert_eq!(t1.url.path, "/");
+        assert!(!t1.explicit_scheme);
+
+        let t2 = parse_quickscan_target("127.0.0.1:8080/app?x=1").unwrap();
+        assert_eq!(t2.url.scheme, "http");
+        assert_eq!(t2.url.host, "127.0.0.1");
+        assert_eq!(t2.url.port, 8080);
+        assert_eq!(t2.url.path, "/app");
+        assert_eq!(t2.url.query, "x=1");
+
+        let t3 = parse_quickscan_target("http://test.local/start#frag").unwrap();
+        assert!(t3.explicit_scheme);
+        assert_eq!(t3.url.port, 80);
+        assert_eq!(t3.url.path, "/start");
+
+        assert!(parse_quickscan_target("javascript:alert(1)").is_err());
+        assert!(parse_quickscan_target("user:pass@example.com").is_err());
+        assert!(parse_quickscan_target("   ").is_err());
+    }
+
+    #[test]
+    fn resolves_relative_and_root_links() {
+        let base = parse_quickscan_target("https://app.local/docs/guide/index.html").unwrap().url;
+        assert_eq!(
+            resolve_url(&base, "../api/users?a=1&amp;b=2#top").unwrap().display_url(),
+            "https://app.local/docs/api/users?a=1&b=2"
+        );
+        assert_eq!(
+            resolve_url(&base, "/login").unwrap().display_url(),
+            "https://app.local/login"
+        );
+        assert_eq!(
+            resolve_url(&base, "//cdn.local/app.js").unwrap().display_url(),
+            "https://cdn.local/app.js"
+        );
+        assert!(resolve_url(&base, "mailto:sec@app.local").is_none());
+        assert!(resolve_url(&base, "javascript:void(0)").is_none());
+    }
+
+    #[test]
+    fn extracts_html_robots_sitemap_and_js_endpoints() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/").unwrap().url;
+        let html = r#"
+            <a href="/about">About</a>
+            <a href="contact?ref=home">Contact</a>
+            <form action="/login" method="POST"></form>
+            <script src="/static/app.js"></script>
+            <img src="/logo.png" />
+            <link rel="stylesheet" href="/site.css" />
+            <a href="https://external.example/escape">Out</a>
+        "#;
+        let links = extract_html_links(&base, html);
+        let urls: Vec<String> = links.iter().map(|u| u.display_url()).collect();
+        assert!(urls.contains(&"http://127.0.0.1:9000/about".to_string()));
+        assert!(urls.contains(&"http://127.0.0.1:9000/contact?ref=home".to_string()));
+        assert!(urls.contains(&"http://127.0.0.1:9000/login".to_string()));
+        assert!(urls.contains(&"http://127.0.0.1:9000/static/app.js".to_string()));
+        assert!(!urls.iter().any(|u| u.ends_with(".png") || u.ends_with(".css")));
+
+        let robots = "User-agent: *\nDisallow: /admin/\nAllow: /public/info\nSitemap: /sitemap.xml\n";
+        let r_urls: Vec<String> = extract_robots_urls(&base, robots)
+            .iter()
+            .map(|u| u.display_url())
+            .collect();
+        assert!(r_urls.contains(&"http://127.0.0.1:9000/admin/".to_string()));
+        assert!(r_urls.contains(&"http://127.0.0.1:9000/public/info".to_string()));
+        assert!(r_urls.contains(&"http://127.0.0.1:9000/sitemap.xml".to_string()));
+
+        let xml = "<urlset><url><loc>http://127.0.0.1:9000/hidden</loc></url></urlset>";
+        let x_urls: Vec<String> = extract_sitemap_xml_urls(&base, xml)
+            .iter()
+            .map(|u| u.display_url())
+            .collect();
+        assert_eq!(x_urls, vec!["http://127.0.0.1:9000/hidden".to_string()]);
+
+        let js = r#"fetch("/api/v1/status").then(() => "/api/v1/items?limit=10");"#;
+        let j_urls: Vec<String> = extract_js_paths(&base, js)
+            .iter()
+            .map(|u| u.display_url())
+            .collect();
+        assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/status".to_string()));
+        assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/items?limit=10".to_string()));
+    }
+}

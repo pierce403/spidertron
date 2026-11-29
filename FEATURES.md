@@ -190,12 +190,27 @@
 - **Description**: Modular vulnerability discovery harness running asynchronous passive analyzers over captured traffic and bounded scope-enforced active probes on demand via extensible Rust check traits.
 - **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store, Raw Request Replay (Repeater), Scope & Match/Replace Engine
 - **Properties**:
-  - Passive checks run asynchronously without blocking traffic (missing CSP/HSTS, wildcard CORS+credentials, insecure `Set-Cookie` flags, `alg: none` JWTs, leaked secrets/keys, verbose stack/SQL errors) and deduplicate findings per `(project, exchange, rule)`
+  - Passive checks run without blocking traffic (missing CSP/HSTS/X-Content-Type-Options/clickjacking headers, cleartext HTTP & password forms, active mixed content, server version banners, directory listings, wildcard CORS+credentials, insecure `Set-Cookie` flags, `alg: none` JWTs, leaked secrets/keys, verbose stack/SQL errors) with per-exchange deduplication and optional origin-level deduplication for site-wide header/transport checks during crawls
   - Active scanner strictly requires explicit `include` project scope, logs every probe exchange, and emits verifiable findings linked to source `exchange_id`
 - **Test Criteria**:
   - [x] Passive engine detects seeded insecure cookies, missing CSP, and exposed secret patterns on loopback test fixture (`spidertron-proxy::integration`)
+  - [x] Extended baseline checks detect cleartext password forms, server version banners, directory listings, and verbose errors with per-origin header dedup (`spidertron-node::api_integration`)
   - [x] Active scanner refuses out-of-scope target, then detects reflected HTML and SQL error anomalies once in-scope (`spidertron-proxy::integration` + live E2E)
   - [x] Every emitted finding references a stored `exchange_id` and attribution metadata
+
+### Quickscan (Domain Auto-Scope, Crawler & Baseline Checks)
+- **Stability**: stable
+- **Description**: One-step target reconnaissance workflow (`crates/spidertron-core/src/crawl.rs`, `crates/spidertron-proxy/src/quickscan.rs`) that accepts a domain or URL, automatically adds it to project scope (respecting existing `Exclude` rules), crawls in-scope links/resources over raw wire HTTP/HTTPS, populates the Site Map live, and runs baseline passive security checks.
+- **Dependencies**: Site Map & Target Endpoint Tree, Scope & Match/Replace Engine, Passive & Active Scanner + Extensible Harness
+- **Properties**:
+  - Normalizes bare domains (`example.com`, with automatic HTTPS -> HTTP fallback when no explicit scheme/port is given) and explicit URLs/ports (`http://127.0.0.1:8080`)
+  - Persists an explicit `Include` scope rule for the target host (and optional `*.domain` when `include_subdomains` is enabled) while strictly refusing excluded targets and never crawling out-of-scope links or excluded paths
+  - Performs bounded concurrent BFS crawling (`max_pages`, `max_depth`, `concurrency`, `delay_ms`, cancellable) across seed URLs, `3xx` redirects, `/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`, HTML links/forms/scripts, and same-origin JS endpoint paths, logging every raw request/response under `source = "crawler"` with actor/task attribution
+  - Streams live progress over `/api/ws` (`quick_scan_updated`), exposed via `/api/projects/{pid}/quickscan*`, CLI `spidertron quickscan`, and the Quickscan bar inside `SiteMapView.vue`
+- **Test Criteria**:
+  - [x] Unit tests verify target normalization, relative/root/protocol-relative URL resolution, HTML/robots.txt/sitemap.xml/JS extraction, and static asset filtering (`spidertron-core::crawl`)
+  - [x] Loopback E2E integration test verifies auto-scoping, active `Exclude` rule enforcement, external link isolation, redirect/robots/sitemap/JS discovery, Site Map population, deduped baseline findings, and `quickscan.start` action audit (`spidertron-node::api_integration`)
+  - [x] Live CLI smoke test (`spidertron quickscan` + `spidertron sitemap --in-scope`), Vue UI (`cd ui && pnpm build` -> 0 errors, 48.96 kB gzipped), and native Tauri v2 desktop binary (`cargo build --manifest-path src-tauri/Cargo.toml`) pass cleanly
 
 ### Site Map & Target Endpoint Tree
 - **Stability**: stable
@@ -231,20 +246,20 @@
   - Provides high-density views for Site Map (`Alt+0`), HTTP History, Intercept, Replay (`Ctrl+Enter` + diff), WebSockets, Automate, Findings, Scope & Match/Replace, Decoder, and Tasks & Attribution Audit with `Alt+0..9` shortcuts
   - Built strictly with `pnpm` (minimal 49-package tree, strict TypeScript `vue-tsc`)
 - **Test Criteria**:
-  - [x] Frontend builds cleanly with strict TypeScript typechecking (`cd ui && pnpm build` -> 0 errors, 47.83 kB gzipped)
+  - [x] Frontend builds cleanly with strict TypeScript typechecking (`cd ui && pnpm build` -> 0 errors, 48.96 kB gzipped)
   - [x] Live connected Vue workbench verified in headless Chrome against running `spidertrond`, displaying captured exchanges, attributions, tasks, and findings
   - [x] Native Tauri v2 desktop binary compiles with `custom-protocol` embedded UI assets and passes live `xvfb-run` E2E verification (`spidertrond ready`, Tauri IPC `get_node_connection`, CORS-preflighted authenticated `GET /api/status`, and `/api/ws` live event stream)
   - [ ] Interactive desktop GUI session smoke-tested on local display by operator
 
 ### Headless CLI Controller
 - **Stability**: stable
-- **Description**: Inspectable CLI (`spidertron`) for daemon status, CA cert export, project & task management, attribution audits, history queries, raw request replay, intercept control, scope rules, active scans, and offline decoding.
+- **Description**: Inspectable CLI (`spidertron`) for daemon status, CA cert export, project & task management, attribution audits, history queries, hierarchical Site Map (`sitemap`), one-step Quickscan (`quickscan`), raw request replay, intercept control, scope rules, active scans, and offline decoding.
 - **Dependencies**: Local Node Daemon & Control API
 - **Properties**:
   - Supports `--api-url`, `--token`, `--project`, `--actor`, `--actor-kind`, `--task`, and `--json` for shell pipelines and autonomous agents
   - Replays raw HTTP request files or stdin directly through `spidertrond` with full logging and attribution
 - **Test Criteria**:
-  - [x] CLI verified end-to-end against live `spidertrond` for `status`, `ca-export`, `projects create`, `tasks create`, `scope add`, `replay`, `history`, `scan`, and `actions` with valid JSON output
+  - [x] CLI verified end-to-end against live `spidertrond` for `status`, `ca-export`, `projects create`, `tasks create`, `scope add`, `quickscan`, `sitemap`, `replay`, `history`, `scan`, and `actions` with valid JSON output
 
 ---
 

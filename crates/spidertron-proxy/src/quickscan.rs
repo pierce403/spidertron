@@ -1,0 +1,684 @@
+use crate::events::NodeEvent;
+use crate::replay::{send_raw_request, ReplayRequestParams};
+use crate::scanner::run_passive_checks_with_dedup;
+use serde::{Deserialize, Serialize};
+use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
+use spidertron_core::build_info::VERSION;
+use spidertron_core::crawl::{
+    extract_html_links, extract_js_paths, extract_robots_urls, extract_sitemap_xml_urls,
+    is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
+};
+use spidertron_core::http::{decoded_body_view, find_header_end, header_value, parse_raw_response};
+use spidertron_core::scope::{is_in_scope, ScopeRule, ScopeRuleType};
+use spidertron_store::ProjectStore;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::broadcast;
+use tokio::task::JoinSet;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartQuickScanRequest {
+    pub project_id: String,
+    pub target: String,
+    #[serde(default)]
+    pub include_subdomains: bool,
+    #[serde(default = "default_max_pages")]
+    pub max_pages: u32,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u32,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: u32,
+    #[serde(default)]
+    pub delay_ms: u64,
+    pub attribution: ActorAttribution,
+}
+
+fn default_max_pages() -> u32 {
+    40
+}
+
+fn default_max_depth() -> u32 {
+    3
+}
+
+fn default_concurrency() -> u32 {
+    4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickScanJobRecord {
+    pub id: String,
+    pub project_id: String,
+    pub target_input: String,
+    pub seed_url: String,
+    pub host: String,
+    pub scope_rule_ids: Vec<String>,
+    pub scope_added: bool,
+    pub status: String,
+    pub phase: String,
+    pub max_pages: u32,
+    pub max_depth: u32,
+    pub pages_crawled: u32,
+    pub urls_discovered: u32,
+    pub findings_count: u32,
+    pub current_url: String,
+    pub error_text: String,
+    pub actor_name: String,
+    pub actor_kind: ActorKind,
+    pub task_id: Option<String>,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+pub struct QuickScanRunner {
+    jobs: RwLock<HashMap<String, QuickScanJobRecord>>,
+    controls: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl QuickScanRunner {
+    pub fn new() -> Self {
+        Self {
+            jobs: RwLock::new(HashMap::new()),
+            controls: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn list_jobs(&self, project_id: &str) -> Vec<QuickScanJobRecord> {
+        let guard = self.jobs.read().unwrap();
+        let mut out: Vec<QuickScanJobRecord> = guard
+            .values()
+            .filter(|j| j.project_id == project_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        out
+    }
+
+    pub fn get_job(&self, project_id: &str, job_id: &str) -> Option<QuickScanJobRecord> {
+        let guard = self.jobs.read().unwrap();
+        guard
+            .get(job_id)
+            .filter(|j| j.project_id == project_id)
+            .cloned()
+    }
+
+    pub fn cancel(&self, project_id: &str, job_id: &str) -> Result<QuickScanJobRecord, String> {
+        let existing = self
+            .get_job(project_id, job_id)
+            .ok_or_else(|| format!("quickscan job {job_id} not found"))?;
+        if let Ok(guard) = self.controls.lock() {
+            if let Some(flag) = guard.get(job_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(existing)
+    }
+
+    fn update_job(
+        &self,
+        events: &broadcast::Sender<NodeEvent>,
+        job_id: &str,
+        mutate: impl FnOnce(&mut QuickScanJobRecord),
+    ) -> Option<QuickScanJobRecord> {
+        let snap = {
+            let mut guard = self.jobs.write().unwrap();
+            let job = guard.get_mut(job_id)?;
+            mutate(job);
+            job.clone()
+        };
+        let _ = events.send(NodeEvent::QuickScanUpdated(snap.clone()));
+        Some(snap)
+    }
+
+    fn prune_old_jobs(&self) {
+        let mut guard = self.jobs.write().unwrap();
+        if guard.len() <= 100 {
+            return;
+        }
+        let mut completed: Vec<(String, i64)> = guard
+            .values()
+            .filter(|j| j.status != "running")
+            .map(|j| (j.id.clone(), j.created_at_ms))
+            .collect();
+        completed.sort_by_key(|(_, ts)| *ts);
+        let to_drop = guard.len().saturating_sub(100);
+        for (id, _) in completed.into_iter().take(to_drop) {
+            guard.remove(&id);
+        }
+    }
+
+    /// Parse domain/URL, ensure explicit project Include scope (respecting existing Excludes),
+    /// and launch a bounded raw-wire crawl + basic passive security check job.
+    pub fn start_job(
+        self: &Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        events: broadcast::Sender<NodeEvent>,
+        req: StartQuickScanRequest,
+    ) -> Result<QuickScanJobRecord, String> {
+        let target = parse_quickscan_target(&req.target)?;
+        let max_pages = req.max_pages.clamp(1, 250);
+        let max_depth = req.max_depth.clamp(0, 8);
+        let concurrency = req.concurrency.clamp(1, 16);
+        let delay_ms = req.delay_ms.min(5000);
+
+        // Inspect existing scope rules: never override an explicit Exclude rule.
+        let existing_rules = store
+            .list_scope_rules(&req.project_id)
+            .map_err(|e| e.to_string())?;
+        let explicitly_excluded = existing_rules.iter().any(|r| {
+            r.enabled
+                && r.rule_type == ScopeRuleType::Exclude
+                && r.matches(
+                    &target.url.scheme,
+                    &target.url.host,
+                    target.url.port,
+                    &target.url.path,
+                )
+        });
+        if explicitly_excluded {
+            return Err(format!(
+                "quickscan refused: {} is excluded by an active project scope rule",
+                target.url.display_url()
+            ));
+        }
+
+        let mut scope_rule_ids = Vec::new();
+        let already_included = is_in_scope(
+            &existing_rules,
+            &target.url.scheme,
+            &target.url.host,
+            target.url.port,
+            &target.url.path,
+            false,
+        );
+
+        if !already_included {
+            let rule = ScopeRule {
+                id: new_id(),
+                project_id: req.project_id.clone(),
+                rule_type: ScopeRuleType::Include,
+                scheme: None,
+                host_pattern: target.url.host.clone(),
+                port: None,
+                path_pattern: None,
+                is_regex: false,
+                enabled: true,
+                priority: 0,
+            };
+            let saved = store
+                .upsert_scope_rule(&rule, &req.attribution.actor_name)
+                .map_err(|e| e.to_string())?;
+            scope_rule_ids.push(saved.id);
+        }
+
+        if req.include_subdomains && target.url.host.parse::<IpAddr>().is_err() {
+            let sub_pat = format!("*.{}", target.url.host);
+            let already_has_sub = existing_rules.iter().any(|r| {
+                r.enabled
+                    && r.rule_type == ScopeRuleType::Include
+                    && !r.is_regex
+                    && r.host_pattern.eq_ignore_ascii_case(&sub_pat)
+                    && r.path_pattern.as_deref().unwrap_or("").is_empty()
+            });
+            if !already_has_sub {
+                let sub_rule = ScopeRule {
+                    id: new_id(),
+                    project_id: req.project_id.clone(),
+                    rule_type: ScopeRuleType::Include,
+                    scheme: None,
+                    host_pattern: sub_pat,
+                    port: None,
+                    path_pattern: None,
+                    is_regex: false,
+                    enabled: true,
+                    priority: 0,
+                };
+                let saved = store
+                    .upsert_scope_rule(&sub_rule, &req.attribution.actor_name)
+                    .map_err(|e| e.to_string())?;
+                scope_rule_ids.push(saved.id);
+            }
+        }
+
+        let scope_rules = store
+            .list_scope_rules(&req.project_id)
+            .map_err(|e| e.to_string())?;
+
+        let job_id = new_id();
+        let initial = QuickScanJobRecord {
+            id: job_id.clone(),
+            project_id: req.project_id.clone(),
+            target_input: req.target.trim().to_string(),
+            seed_url: target.url.display_url(),
+            host: target.url.host.clone(),
+            scope_added: !scope_rule_ids.is_empty(),
+            scope_rule_ids,
+            status: "running".into(),
+            phase: "crawling".into(),
+            max_pages,
+            max_depth,
+            pages_crawled: 0,
+            urls_discovered: 1,
+            findings_count: 0,
+            current_url: target.url.display_url(),
+            error_text: String::new(),
+            actor_name: req.attribution.actor_name.clone(),
+            actor_kind: req.attribution.actor_kind.clone(),
+            task_id: req.attribution.task_id.clone(),
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+        };
+
+        {
+            let mut guard = self.jobs.write().unwrap();
+            guard.insert(job_id.clone(), initial.clone());
+        }
+        self.prune_old_jobs();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = self.controls.lock().unwrap();
+            guard.insert(job_id.clone(), Arc::clone(&cancelled));
+        }
+        let _ = events.send(NodeEvent::QuickScanUpdated(initial.clone()));
+
+        let runner = Arc::clone(self);
+        let project_id = req.project_id.clone();
+        let attribution = req.attribution.clone();
+        let jid = job_id.clone();
+
+        tokio::spawn(async move {
+            runner
+                .execute_crawl(
+                    store,
+                    events,
+                    jid,
+                    project_id,
+                    target,
+                    scope_rules,
+                    max_pages,
+                    max_depth,
+                    concurrency,
+                    delay_ms,
+                    attribution,
+                    cancelled,
+                )
+                .await;
+        });
+
+        Ok(initial)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_crawl(
+        self: Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        events: broadcast::Sender<NodeEvent>,
+        job_id: String,
+        project_id: String,
+        target: spidertron_core::crawl::QuickScanTarget,
+        scope_rules: Vec<ScopeRule>,
+        max_pages: u32,
+        max_depth: u32,
+        concurrency: u32,
+        delay_ms: u64,
+        attribution: ActorAttribution,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let mut visited: HashSet<CrawlUrl> = HashSet::new();
+        let mut path_query_counts: HashMap<String, usize> = HashMap::new();
+        let mut queue: VecDeque<(CrawlUrl, u32)> = VecDeque::new();
+        let mut origin_rule_seen: HashSet<(String, String)> = HashSet::new();
+
+        let mut pages_crawled: u32 = 0;
+        let mut findings_count: u32 = 0;
+        let mut active_seed = target.url.clone();
+
+        // 1. Fetch the seed URL first so bare domains can cleanly fall back from HTTPS -> HTTP if needed.
+        visited.insert(active_seed.clone());
+        *path_query_counts.entry(active_seed.path_key()).or_insert(0) += 1;
+
+        let mut first_outcome = fetch_crawl_url(
+            Arc::clone(&store),
+            events.clone(),
+            &project_id,
+            &active_seed,
+            &attribution,
+        )
+        .await;
+        pages_crawled += 1;
+
+        if first_outcome.raw_response.is_empty()
+            && !first_outcome.error_text.is_empty()
+            && !target.explicit_scheme
+            && !target.explicit_port
+            && active_seed.scheme == "https"
+            && pages_crawled < max_pages
+            && !cancelled.load(Ordering::SeqCst)
+        {
+            let http_fallback = CrawlUrl {
+                scheme: "http".into(),
+                host: active_seed.host.clone(),
+                port: 80,
+                path: active_seed.path.clone(),
+                query: active_seed.query.clone(),
+            };
+            if is_in_scope(
+                &scope_rules,
+                &http_fallback.scheme,
+                &http_fallback.host,
+                http_fallback.port,
+                &http_fallback.path,
+                false,
+            ) {
+                active_seed = http_fallback;
+                visited.insert(active_seed.clone());
+                *path_query_counts.entry(active_seed.path_key()).or_insert(0) += 1;
+                self.update_job(&events, &job_id, |j| {
+                    j.seed_url = active_seed.display_url();
+                    j.current_url = active_seed.display_url();
+                });
+                first_outcome = fetch_crawl_url(
+                    Arc::clone(&store),
+                    events.clone(),
+                    &project_id,
+                    &active_seed,
+                    &attribution,
+                )
+                .await;
+                pages_crawled += 1;
+            }
+        }
+
+        // Analyze seed response + enqueue discovered links and well-known discovery endpoints
+        if !first_outcome.raw_response.is_empty() {
+            let found = run_passive_checks_with_dedup(
+                Arc::clone(&store),
+                events.clone(),
+                &project_id,
+                &first_outcome.exchange.id,
+                attribution.task_id.clone(),
+                Some(&mut origin_rule_seen),
+            );
+            findings_count += found.len() as u32;
+
+            let discovered = extract_links_from_outcome(&active_seed, &first_outcome);
+            enqueue_candidates(
+                discovered,
+                1,
+                max_depth,
+                &scope_rules,
+                &mut visited,
+                &mut path_query_counts,
+                &mut queue,
+            );
+
+            // Seed standard discovery endpoints on the working origin if max_depth >= 1.
+            if max_depth >= 1 {
+                let well_known = [
+                    active_seed.with_path("/robots.txt"),
+                    active_seed.with_path("/sitemap.xml"),
+                    active_seed.with_path("/.well-known/security.txt"),
+                ];
+                enqueue_candidates(
+                    well_known.into_iter().collect(),
+                    1,
+                    max_depth,
+                    &scope_rules,
+                    &mut visited,
+                    &mut path_query_counts,
+                    &mut queue,
+                );
+            }
+        } else if !first_outcome.error_text.is_empty() {
+            let err_msg = first_outcome.error_text.clone();
+            self.update_job(&events, &job_id, |j| {
+                j.pages_crawled = pages_crawled;
+                j.urls_discovered = visited.len() as u32;
+                j.findings_count = findings_count;
+                j.status = "failed".into();
+                j.phase = "failed".into();
+                j.error_text = err_msg;
+                j.finished_at_ms = Some(now_ms());
+            });
+            if let Ok(mut guard) = self.controls.lock() {
+                guard.remove(&job_id);
+            }
+            return;
+        }
+
+        self.update_job(&events, &job_id, |j| {
+            j.pages_crawled = pages_crawled;
+            j.urls_discovered = visited.len() as u32;
+            j.findings_count = findings_count;
+        });
+
+        // 2. Bounded concurrent BFS crawl loop
+        while !queue.is_empty() && pages_crawled < max_pages && !cancelled.load(Ordering::SeqCst) {
+            let remaining = (max_pages - pages_crawled) as usize;
+            let batch_size = (concurrency as usize).min(remaining).min(queue.len());
+            let mut batch = Vec::with_capacity(batch_size);
+            for _ in 0..batch_size {
+                if let Some(item) = queue.pop_front() {
+                    batch.push(item);
+                }
+            }
+
+            if let Some((first_url, _)) = batch.first() {
+                let cur = first_url.display_url();
+                self.update_job(&events, &job_id, |j| {
+                    j.current_url = cur;
+                });
+            }
+
+            let mut set = JoinSet::new();
+            for (url, depth) in batch {
+                let store_c = Arc::clone(&store);
+                let events_c = events.clone();
+                let pid_c = project_id.clone();
+                let attr_c = attribution.clone();
+                let cancel_c = Arc::clone(&cancelled);
+                set.spawn(async move {
+                    if cancel_c.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    if cancel_c.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let outcome = fetch_crawl_url(store_c, events_c, &pid_c, &url, &attr_c).await;
+                    Some((url, depth, outcome))
+                });
+            }
+
+            while let Some(joined) = set.join_next().await {
+                let Ok(Some((url, depth, outcome))) = joined else {
+                    continue;
+                };
+                pages_crawled += 1;
+
+                if !outcome.raw_response.is_empty() {
+                    let found = run_passive_checks_with_dedup(
+                        Arc::clone(&store),
+                        events.clone(),
+                        &project_id,
+                        &outcome.exchange.id,
+                        attribution.task_id.clone(),
+                        Some(&mut origin_rule_seen),
+                    );
+                    findings_count += found.len() as u32;
+
+                    if depth < max_depth {
+                        let discovered = extract_links_from_outcome(&url, &outcome);
+                        enqueue_candidates(
+                            discovered,
+                            depth + 1,
+                            max_depth,
+                            &scope_rules,
+                            &mut visited,
+                            &mut path_query_counts,
+                            &mut queue,
+                        );
+                    }
+                }
+            }
+
+            self.update_job(&events, &job_id, |j| {
+                j.pages_crawled = pages_crawled;
+                j.urls_discovered = visited.len() as u32;
+                j.findings_count = findings_count;
+            });
+        }
+
+        let was_cancelled = cancelled.load(Ordering::SeqCst);
+        let final_status = if was_cancelled {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        self.update_job(&events, &job_id, |j| {
+            j.pages_crawled = pages_crawled;
+            j.urls_discovered = visited.len() as u32;
+            j.findings_count = findings_count;
+            j.status = final_status.into();
+            j.phase = final_status.into();
+            j.finished_at_ms = Some(now_ms());
+        });
+
+        if let Ok(mut guard) = self.controls.lock() {
+            guard.remove(&job_id);
+        }
+    }
+}
+
+impl Default for QuickScanRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn fetch_crawl_url(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    project_id: &str,
+    url: &CrawlUrl,
+    attribution: &ActorAttribution,
+) -> crate::replay::ReplaySendOutcome {
+    let raw_request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Spidertron-QuickScan/{}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        url.request_target(),
+        url.host_header(),
+        VERSION,
+    )
+    .into_bytes();
+
+    send_raw_request(
+        store,
+        events,
+        ReplayRequestParams {
+            project_id: project_id.to_string(),
+            target_host: url.host.clone(),
+            target_port: url.port,
+            use_tls: url.use_tls(),
+            raw_request,
+            auto_content_length: false,
+            source: TrafficSource::Crawler,
+            attribution: attribution.clone(),
+            parent_exchange_id: None,
+            run_passive: false, // QuickScan runs deduped passive checks synchronously for accurate counts
+        },
+    )
+    .await
+}
+
+fn extract_links_from_outcome(
+    url: &CrawlUrl,
+    outcome: &crate::replay::ReplaySendOutcome,
+) -> Vec<CrawlUrl> {
+    let Ok(parsed) = parse_raw_response(&outcome.raw_response) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    if (300..400).contains(&parsed.status_code) {
+        if let Some(loc) = header_value(&parsed.headers, "location") {
+            if let Some(target) = resolve_url(url, loc) {
+                if is_crawlable_asset(&target.path) {
+                    out.push(target);
+                }
+            }
+        }
+    }
+
+    let body_offset = find_header_end(&outcome.raw_response)
+        .map(|(_, off, _)| off)
+        .unwrap_or(outcome.raw_response.len());
+    // Cap body parsing to 512 KiB per response so huge responses don't slow down link extraction.
+    let decoded = decoded_body_view(&outcome.raw_response, &parsed.headers, body_offset);
+    let capped = &decoded[..decoded.len().min(512 * 1024)];
+    let body_text = String::from_utf8_lossy(capped);
+    let ct = header_value(&parsed.headers, "content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_lower = url.path.to_ascii_lowercase();
+
+    if path_lower == "/robots.txt" && (200..300).contains(&parsed.status_code) {
+        out.extend(extract_robots_urls(url, &body_text));
+    } else if (path_lower.ends_with(".xml") || ct.contains("xml"))
+        && (200..300).contains(&parsed.status_code)
+    {
+        out.extend(extract_sitemap_xml_urls(url, &body_text));
+    } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
+    {
+        out.extend(extract_html_links(url, &body_text));
+    } else if ct.contains("javascript") || path_lower.ends_with(".js") {
+        out.extend(extract_js_paths(url, &body_text));
+    }
+
+    out
+}
+
+fn enqueue_candidates(
+    candidates: Vec<CrawlUrl>,
+    depth: u32,
+    max_depth: u32,
+    scope_rules: &[ScopeRule],
+    visited: &mut HashSet<CrawlUrl>,
+    path_query_counts: &mut HashMap<String, usize>,
+    queue: &mut VecDeque<(CrawlUrl, u32)>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    for cand in candidates {
+        if !is_crawlable_asset(&cand.path) {
+            continue;
+        }
+        // Strict scope enforcement: NEVER enqueue anything outside active project scope!
+        if !is_in_scope(
+            scope_rules,
+            &cand.scheme,
+            &cand.host,
+            cand.port,
+            &cand.path,
+            false,
+        ) {
+            continue;
+        }
+        if visited.contains(&cand) {
+            continue;
+        }
+        let pk = cand.path_key();
+        let q_count = path_query_counts.entry(pk).or_insert(0);
+        if *q_count >= 3 {
+            continue;
+        }
+        *q_count += 1;
+        visited.insert(cand.clone());
+        queue.push_back((cand, depth));
+    }
+}

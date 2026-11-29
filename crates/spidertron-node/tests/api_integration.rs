@@ -345,3 +345,299 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
 
     node.shutdown();
 }
+
+#[tokio::test]
+async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    // Spin up a local loopback target site with HTML links, robots.txt, sitemap.xml, JS routes, redirect, and seeded hygiene issues.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (status, ct, extra_hdrs, body) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "Server: TestHTTP/2.4\r\n",
+                        r#"<!doctype html><html><body>
+                            <a href="/about">About</a>
+                            <a href="/login">Login</a>
+                            <a href="/redirect">Redirect</a>
+                            <a href="/excluded/secret">Excluded</a>
+                            <a href="http://outofscope.invalid/escape">External</a>
+                            <script src="/static/app.js"></script>
+                        </body></html>"#,
+                    ),
+                    "/about" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "Server: TestHTTP/2.4\r\n",
+                        "<html><body><h1>About</h1></body></html>",
+                    ),
+                    "/login" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "Server: TestHTTP/2.4\r\nSet-Cookie: sid=demo123; Path=/\r\n",
+                        r#"<html><body><form action="/login" method="POST"><input type="password" name="pw"></form></body></html>"#,
+                    ),
+                    "/redirect" => (
+                        "302 Found",
+                        "text/plain",
+                        "Location: /landed\r\n",
+                        "moving",
+                    ),
+                    "/landed" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><body>Landed</body></html>",
+                    ),
+                    "/static/app.js" => (
+                        "200 OK",
+                        "application/javascript",
+                        "",
+                        r#"const endpoint = "/api/v1/health";"#,
+                    ),
+                    "/api/v1/health" => (
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"ok":true}"#,
+                    ),
+                    "/robots.txt" => (
+                        "200 OK",
+                        "text/plain",
+                        "",
+                        "User-agent: *\nDisallow: /admin/debug\nSitemap: /sitemap.xml\n",
+                    ),
+                    "/sitemap.xml" => (
+                        "200 OK",
+                        "application/xml",
+                        "",
+                        "<?xml version=\"1.0\"?><urlset><url><loc>/files/</loc></url></urlset>",
+                    ),
+                    "/files/" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><head><title>Index of /files/</title></head><body><h1>Index of /files/</h1></body></html>",
+                    ),
+                    "/admin/debug" => (
+                        "500 Internal Server Error",
+                        "text/plain",
+                        "",
+                        "Traceback (most recent call last):\n  File \"app.py\", line 12\n",
+                    ),
+                    "/excluded/secret" => (
+                        "200 OK",
+                        "text/plain",
+                        "",
+                        "SHOULD NEVER BE CRAWLED",
+                    ),
+                    _ => ("404 Not Found", "text/plain", "", "not found"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "quickscan-token";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "quickscan-proj".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+
+    // Pre-add an Exclude rule for /excluded* to prove Quickscan honors active excludes
+    let (ex_code, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/scope"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"rule_type":"exclude","host_pattern":"127.0.0.1","path_pattern":"/excluded*","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(ex_code, 200);
+
+    // Trigger Quickscan with bare host:port (no prior Include rule)
+    let (start_code, start_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/quickscan"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&format!(
+            r#"{{"target":"127.0.0.1:{target_port}","max_pages":40,"max_depth":3,"concurrency":4}}"#
+        )),
+    )
+    .await;
+    assert_eq!(start_code, 200, "start_body={start_body}");
+    let started: serde_json::Value = serde_json::from_str(&start_body).unwrap();
+    assert_eq!(started["scope_added"], true);
+    let jid = started["id"].as_str().unwrap().to_string();
+
+    // Poll until completed
+    let mut job = started;
+    for _ in 0..100 {
+        if job["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (c, b) = http_call(
+            node.api_addr,
+            "GET",
+            &format!("/api/projects/{pid}/quickscan/{jid}"),
+            Some(token),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(c, 200);
+        job = serde_json::from_str(&b).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "job={job}");
+    assert!(job["pages_crawled"].as_u64().unwrap() >= 10, "job={job}");
+    assert!(job["findings_count"].as_u64().unwrap() >= 5, "job={job}");
+
+    // Verify scope rule was persisted for 127.0.0.1
+    let (sc_code, sc_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/scope"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sc_code, 200);
+    let scope_rules: serde_json::Value = serde_json::from_str(&sc_body).unwrap();
+    assert!(scope_rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["rule_type"] == "include" && r["host_pattern"] == "127.0.0.1"));
+
+    // Verify crawled exchanges were logged with source=crawler and actor=fabian, and NEVER hit /excluded/secret or outofscope.invalid
+    let (h_code, h_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(h_code, 200);
+    let crawled: Vec<serde_json::Value> = serde_json::from_str(&h_body).unwrap();
+    let paths: Vec<&str> = crawled
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"/"), "paths={paths:?}");
+    assert!(paths.contains(&"/about"), "paths={paths:?}");
+    assert!(paths.contains(&"/login"), "paths={paths:?}");
+    assert!(paths.contains(&"/landed"), "paths={paths:?}");
+    assert!(paths.contains(&"/static/app.js"), "paths={paths:?}");
+    assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
+    assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
+    assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
+    assert!(paths.contains(&"/files/"), "paths={paths:?}");
+    assert!(paths.contains(&"/admin/debug"), "paths={paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with("/excluded")), "excluded path crawled: {paths:?}");
+    assert!(crawled.iter().all(|e| e["host"] == "127.0.0.1" && e["actor_name"] == "fabian"));
+
+    // Verify Site Map populated in-scope hierarchy
+    let (sm_code, sm_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/sitemap?in_scope_only=true"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sm_code, 200);
+    let sm: serde_json::Value = serde_json::from_str(&sm_body).unwrap();
+    assert_eq!(sm["total_hosts"], 1);
+    assert_eq!(sm["roots"][0]["host"], "127.0.0.1");
+    assert_eq!(sm["roots"][0]["in_scope"], true);
+    assert!(sm["total_nodes"].as_u64().unwrap() >= 10, "sm={sm}");
+    assert!(sm["total_findings"].as_u64().unwrap() >= 5, "sm={sm}");
+
+    // Verify findings include deduped site-wide checks + per-endpoint checks
+    let (f_code, f_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/findings"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(f_code, 200);
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&f_body).unwrap();
+    let count_rule = |rule: &str| findings.iter().filter(|f| f["rule_id"] == rule).count();
+    assert_eq!(count_rule("passive.missing_csp"), 1, "site-wide CSP should deduplicate once per origin");
+    assert_eq!(count_rule("passive.cleartext_http"), 1, "site-wide HTTP check should deduplicate once per origin");
+    assert_eq!(count_rule("passive.server_version_disclosure"), 1);
+    assert_eq!(count_rule("passive.cleartext_password_form"), 1);
+    assert_eq!(count_rule("passive.insecure_cookie"), 1);
+    assert_eq!(count_rule("passive.directory_listing"), 1);
+    assert_eq!(count_rule("passive.verbose_error"), 1);
+
+    // Verify quickscan.start audit action was recorded
+    let (a_code, a_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/actions?actor_name=fabian"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a_code, 200);
+    let actions: Vec<serde_json::Value> = serde_json::from_str(&a_body).unwrap();
+    assert!(actions.iter().any(|a| a["action_type"] == "quickscan.start"));
+
+    server_handle.abort();
+    node.shutdown();
+}

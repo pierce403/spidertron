@@ -22,7 +22,8 @@ use spidertron_core::sitemap::{
 use spidertron_core::ws::WsDirection;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
-    run_active_scan, send_raw_request, ActiveScanRequest, ReplayRequestParams, StartFuzzRequest,
+    run_active_scan, send_raw_request, ActiveScanRequest, QuickScanJobRecord, ReplayRequestParams,
+    StartFuzzRequest, StartQuickScanRequest,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
@@ -136,6 +137,16 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/findings", get(list_findings))
         .route("/api/projects/{pid}/findings/{fid}", patch(update_finding_status))
         .route("/api/projects/{pid}/scan/active", post(trigger_active_scan))
+        // Quickscan (auto-scope + crawl + basic checks)
+        .route(
+            "/api/projects/{pid}/quickscan",
+            get(list_quickscans).post(start_quickscan),
+        )
+        .route("/api/projects/{pid}/quickscan/{jid}", get(get_quickscan))
+        .route(
+            "/api/projects/{pid}/quickscan/{jid}/cancel",
+            post(cancel_quickscan),
+        )
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&runtime),
             auth_middleware,
@@ -1784,6 +1795,123 @@ async fn trigger_active_scan(
         serde_json::json!({ "probes_sent": summary.probes_sent, "findings": summary.findings.len() }),
     );
     Ok(Json(summary))
+}
+
+// --- Quickscan (Domain -> Auto-Scope -> Crawl -> Basic Checks) ---
+
+async fn list_quickscans(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<QuickScanJobRecord>> {
+    Json(rt.quickscan.list_jobs(&pid))
+}
+
+async fn get_quickscan(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+) -> Result<Json<QuickScanJobRecord>, ApiErr> {
+    rt.quickscan
+        .get_job(&pid, &jid)
+        .map(Json)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))
+}
+
+#[derive(Deserialize)]
+struct StartQuickScanApiReq {
+    target: String,
+    #[serde(default)]
+    include_subdomains: bool,
+    #[serde(default = "default_qs_max_pages")]
+    max_pages: u32,
+    #[serde(default = "default_qs_max_depth")]
+    max_depth: u32,
+    #[serde(default = "default_qs_concurrency")]
+    concurrency: u32,
+    #[serde(default)]
+    delay_ms: u64,
+}
+
+fn default_qs_max_pages() -> u32 {
+    40
+}
+
+fn default_qs_max_depth() -> u32 {
+    3
+}
+
+fn default_qs_concurrency() -> u32 {
+    4
+}
+
+async fn start_quickscan(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<StartQuickScanApiReq>,
+) -> Result<Json<QuickScanJobRecord>, ApiErr> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let job = rt
+        .quickscan
+        .start_job(
+            Arc::clone(&rt.store),
+            rt.proxy_ctx.events.clone(),
+            StartQuickScanRequest {
+                project_id: pid.clone(),
+                target: body.target,
+                include_subdomains: body.include_subdomains,
+                max_pages: body.max_pages,
+                max_depth: body.max_depth,
+                concurrency: body.concurrency,
+                delay_ms: body.delay_ms,
+                attribution: attr.clone(),
+            },
+        )
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "quickscan.start",
+        "quickscan",
+        &job.id,
+        format!(
+            "Started Quickscan on {} (max_pages={}, max_depth={}, scope_added={})",
+            job.seed_url, job.max_pages, job.max_depth, job.scope_added
+        ),
+        serde_json::json!({
+            "target": job.target_input,
+            "seed_url": job.seed_url,
+            "host": job.host,
+            "scope_added": job.scope_added,
+            "scope_rule_ids": job.scope_rule_ids,
+            "max_pages": job.max_pages,
+            "max_depth": job.max_depth,
+        }),
+    );
+
+    Ok(Json(job))
+}
+
+async fn cancel_quickscan(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<QuickScanJobRecord>, ApiErr> {
+    let job = rt
+        .quickscan
+        .cancel(&pid, &jid)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "quickscan.cancel",
+        "quickscan",
+        &jid,
+        format!("Cancelled Quickscan {jid} ({})", job.host),
+        serde_json::json!({ "job_id": jid, "host": job.host }),
+    );
+    Ok(Json(job))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

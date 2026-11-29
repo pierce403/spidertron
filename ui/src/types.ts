@@ -284,6 +284,30 @@ export interface SiteMapTree {
   roots: SiteMapNode[];
 }
 
+export interface QuickScanJobRecord {
+  id: string;
+  project_id: string;
+  target_input: string;
+  seed_url: string;
+  host: string;
+  scope_rule_ids: string[];
+  scope_added: boolean;
+  status: "running" | "completed" | "cancelled" | "failed" | string;
+  phase: string;
+  max_pages: number;
+  max_depth: number;
+  pages_crawled: number;
+  urls_discovered: number;
+  findings_count: number;
+  current_url: string;
+  error_text: string;
+  actor_name: string;
+  actor_kind: ActorKind;
+  task_id: string | null;
+  created_at_ms: number;
+  finished_at_ms: number | null;
+}
+
 export interface ActionRecord {
   id: string;
   project_id: string;

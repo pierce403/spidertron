@@ -6,7 +6,7 @@ use spidertron_core::updater::{
 };
 use spidertron_proxy::{
     AutomateRunner, CertificateAuthority, InterceptController, NodeEvent, ProxyContext,
-    ProxyServer, WsActiveRegistry,
+    ProxyServer, QuickScanRunner, WsActiveRegistry,
 };
 use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, StorageConfig};
 use std::net::SocketAddr;
@@ -51,6 +51,7 @@ pub struct NodeRuntime {
     pub store: Arc<dyn ProjectStore>,
     pub proxy_ctx: Arc<ProxyContext>,
     pub automate: Arc<AutomateRunner>,
+    pub quickscan: Arc<QuickScanRunner>,
     pub identity: NodeIdentity,
     pub peer_status: PeerLayerStatus,
     pub auth_token: Option<String>,
@@ -309,6 +310,7 @@ impl RunningNode {
             store,
             proxy_ctx,
             automate: Arc::new(AutomateRunner::new()),
+            quickscan: Arc::new(QuickScanRunner::new()),
             identity,
             peer_status: PeerLayerStatus::default(),
             auth_token: config.auth_token.clone(),

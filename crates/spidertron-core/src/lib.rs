@@ -1,6 +1,7 @@
 pub mod attribution;
 pub mod build_info;
 pub mod codec;
+pub mod crawl;
 pub mod fuzzer;
 pub mod http;
 pub mod rewrite;

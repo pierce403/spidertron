@@ -140,6 +140,7 @@ async function exportArtifact() {
       <option value="replay">replay</option>
       <option value="automate">automate</option>
       <option value="scanner">scanner</option>
+      <option value="crawler">crawler</option>
       <option value="cli">cli</option>
     </select>
     <input v-model="filterActor" class="input mono" placeholder="Actor..." style="width: 105px" />

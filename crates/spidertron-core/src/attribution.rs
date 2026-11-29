@@ -39,6 +39,7 @@ pub enum TrafficSource {
     Replay,
     Automate,
     Scanner,
+    Crawler,
     Cli,
     Api,
 }
@@ -51,6 +52,7 @@ impl TrafficSource {
             TrafficSource::Replay => "replay",
             TrafficSource::Automate => "automate",
             TrafficSource::Scanner => "scanner",
+            TrafficSource::Crawler => "crawler",
             TrafficSource::Cli => "cli",
             TrafficSource::Api => "api",
         }
@@ -63,6 +65,7 @@ impl TrafficSource {
             "replay" => TrafficSource::Replay,
             "automate" => TrafficSource::Automate,
             "scanner" => TrafficSource::Scanner,
+            "crawler" => TrafficSource::Crawler,
             "cli" => TrafficSource::Cli,
             "api" => TrafficSource::Api,
             _ => TrafficSource::Proxy,

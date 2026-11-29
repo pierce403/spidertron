@@ -134,6 +134,29 @@ enum Commands {
     },
     /// Run active scanner checks against an in-scope exchange
     Scan { exchange_id: String },
+    /// Quickscan a domain or URL: auto-add to scope, crawl in-scope pages, and run basic issue checks
+    Quickscan {
+        /// Target domain or URL (e.g. example.com, https://app.example.com, 127.0.0.1:8080)
+        target: String,
+        /// Also add *.domain to project include scope
+        #[arg(long, default_value_t = false)]
+        include_subdomains: bool,
+        /// Maximum number of pages to fetch (1..=250)
+        #[arg(long, default_value_t = 40)]
+        max_pages: u32,
+        /// Maximum link crawl depth (0..=8)
+        #[arg(long, default_value_t = 3)]
+        max_depth: u32,
+        /// Concurrent crawl workers (1..=16)
+        #[arg(long, default_value_t = 4)]
+        concurrency: u32,
+        /// Optional delay in ms between requests per worker
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+        /// Return immediately after starting the job without waiting for completion
+        #[arg(long, default_value_t = false)]
+        no_wait: bool,
+    },
     /// Run Decoder/Codec transformations locally (offline-capable)
     Decode {
         #[arg(long)]
@@ -822,6 +845,87 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             print_output(cli.json, &val);
+        }
+        Commands::Quickscan {
+            target,
+            include_subdomains,
+            max_pages,
+            max_depth,
+            concurrency,
+            delay_ms,
+            no_wait,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let mut job = client
+                .request_json(
+                    "POST",
+                    &format!("/api/projects/{pid}/quickscan"),
+                    Some(json!({
+                        "target": target,
+                        "include_subdomains": include_subdomains,
+                        "max_pages": max_pages,
+                        "max_depth": max_depth,
+                        "concurrency": concurrency,
+                        "delay_ms": delay_ms
+                    })),
+                )
+                .await?;
+            let jid = job["id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing quickscan job id"))?
+                .to_string();
+
+            if !no_wait {
+                while job["status"].as_str() == Some("running") {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    job = client
+                        .request_json("GET", &format!("/api/projects/{pid}/quickscan/{jid}"), None)
+                        .await?;
+                }
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            } else {
+                let host = job["host"].as_str().unwrap_or("");
+                println!(
+                    "Quickscan {} [{}] -> {} | pages={}/{} discovered={} findings={} scope_added={}",
+                    jid,
+                    job["status"].as_str().unwrap_or(""),
+                    job["seed_url"].as_str().unwrap_or(""),
+                    job["pages_crawled"].as_u64().unwrap_or(0),
+                    job["max_pages"].as_u64().unwrap_or(0),
+                    job["urls_discovered"].as_u64().unwrap_or(0),
+                    job["findings_count"].as_u64().unwrap_or(0),
+                    job["scope_added"].as_bool().unwrap_or(false),
+                );
+                if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
+                    eprintln!("Error: {err}");
+                }
+                if !no_wait && !host.is_empty() {
+                    if let Ok(sm) = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/sitemap?host={}", urlencode(host)),
+                            None,
+                        )
+                        .await
+                    {
+                        println!(
+                            "\nSite Map ({} host, {} nodes, {} reqs, {} active findings):",
+                            sm["total_hosts"].as_u64().unwrap_or(0),
+                            sm["total_nodes"].as_u64().unwrap_or(0),
+                            sm["total_exchanges"].as_u64().unwrap_or(0),
+                            sm["total_findings"].as_u64().unwrap_or(0),
+                        );
+                        if let Some(roots) = sm["roots"].as_array() {
+                            for root in roots {
+                                print_sitemap_node(root, 0);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
     }
