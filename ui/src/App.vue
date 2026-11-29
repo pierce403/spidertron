@@ -13,6 +13,7 @@ import InterceptView from "./components/InterceptView.vue";
 import ReplayView from "./components/ReplayView.vue";
 import ScannerView from "./components/ScannerView.vue";
 import ScopeView from "./components/ScopeView.vue";
+import SiteMapView from "./components/SiteMapView.vue";
 import TasksAuditView from "./components/TasksAuditView.vue";
 import WebSocketsView from "./components/WebSocketsView.vue";
 import type {
@@ -29,6 +30,7 @@ import type {
 } from "./types";
 
 type NavView =
+  | "sitemap"
   | "history"
   | "intercept"
   | "replay"
@@ -54,6 +56,7 @@ const interceptQueue = ref<PendingInterceptView[]>([]);
 const replaySessions = ref<ReplaySession[]>([]);
 const activeReplaySessionId = ref<string | null>(null);
 const findings = ref<FindingRecord[]>([]);
+const sitemapRefreshTick = ref(0);
 const automateDraft = ref<{ host: string; port: number; useTls: boolean; raw: string } | null>(null);
 
 const toastMsg = ref("");
@@ -197,6 +200,7 @@ function onNodeEvent(ev: NodeEvent) {
     const ex = ev.data as ExchangeSummary;
     if (ex.project_id === activeProjectId.value) {
       exchanges.value = [ex, ...exchanges.value.filter((x) => x.id !== ex.id)].slice(0, 1000);
+      sitemapRefreshTick.value += 1;
     }
   } else if (ev.type === "intercept_queued") {
     const item = ev.data as PendingInterceptView;
@@ -213,6 +217,7 @@ function onNodeEvent(ev: NodeEvent) {
     const f = ev.data as FindingRecord;
     if (f.project_id === activeProjectId.value) {
       findings.value = [f, ...findings.value];
+      sitemapRefreshTick.value += 1;
     }
   }
 }
@@ -356,6 +361,7 @@ function saveConnection() {
 function onGlobalKeydown(e: KeyboardEvent) {
   if (!e.altKey) return;
   const map: Record<string, NavView> = {
+    "0": "sitemap",
     "1": "history",
     "2": "intercept",
     "3": "replay",
@@ -457,6 +463,9 @@ onBeforeUnmount(() => {
 
     <div class="workspace">
       <nav class="sidebar" aria-label="Workspace">
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'sitemap' }" @click="activeView = 'sitemap'">
+          <span>0. Site Map</span>
+        </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'history' }" @click="activeView = 'history'">
           <span>1. HTTP History</span>
           <span class="badge-count">{{ exchanges.length }}</span>
@@ -521,8 +530,22 @@ onBeforeUnmount(() => {
       </nav>
 
       <main class="main-pane">
+        <SiteMapView
+          v-if="activeView === 'sitemap'"
+          :client="client"
+          :project-id="activeProjectId"
+          :findings="findings"
+          :refresh-tick="sitemapRefreshTick"
+          @open-exchange="openExchangeFromChild"
+          @send-to-replay="sendExchangeToReplay"
+          @send-to-automate="sendExchangeToAutomate"
+          @run-active-scan="runActiveScan"
+          @refresh-all="refreshProjectData"
+          @notify="notify"
+        />
+
         <HistoryView
-          v-if="activeView === 'history'"
+          v-else-if="activeView === 'history'"
           :client="client"
           :project-id="activeProjectId"
           :exchanges="exchanges"

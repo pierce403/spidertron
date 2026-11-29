@@ -1,0 +1,541 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import type {
+  ExchangeDetail,
+  ExchangeSummary,
+  FindingRecord,
+  SiteMapNode,
+  SiteMapTree,
+} from "../types";
+
+interface FlatTreeRow {
+  node: SiteMapNode;
+  depth: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+}
+
+const props = defineProps<{
+  client: SpidertronClient;
+  projectId: string;
+  findings: FindingRecord[];
+  refreshTick: number;
+}>();
+
+const emit = defineEmits<{
+  (e: "open-exchange", exchangeId: string): void;
+  (e: "send-to-replay", detail: ExchangeDetail): void;
+  (e: "send-to-automate", detail: ExchangeDetail): void;
+  (e: "run-active-scan", exchangeId: string): void;
+  (e: "refresh-all"): void;
+  (e: "notify", msg: string): void;
+}>();
+
+const hostFilter = ref("");
+const inScopeOnly = ref(false);
+const loadingTree = ref(false);
+const tree = ref<SiteMapTree>({
+  total_hosts: 0,
+  total_nodes: 0,
+  total_exchanges: 0,
+  total_findings: 0,
+  roots: [],
+});
+
+const expandedIds = ref<Set<string>>(new Set());
+const hasInitializedExpansion = ref(false);
+const selectedNodeId = ref<string | null>(null);
+const selectedNode = ref<SiteMapNode | null>(null);
+
+const rightTab = ref<"exchanges" | "findings">("exchanges");
+const nodeExchanges = ref<ExchangeSummary[]>([]);
+const selectedExchangeId = ref<string | null>(null);
+const exchangeDetail = ref<ExchangeDetail | null>(null);
+const reqTab = ref<"raw" | "hex">("raw");
+const respTab = ref<"raw" | "hex">("raw");
+const artifactJson = ref("");
+
+let refreshTimer: number | undefined;
+
+function collectAllExpandable(nodes: SiteMapNode[], out: Set<string>) {
+  for (const n of nodes) {
+    if (n.children.length > 0) {
+      out.add(n.id);
+      collectAllExpandable(n.children, out);
+    }
+  }
+}
+
+function findNodeById(nodes: SiteMapNode[], id: string | null): SiteMapNode | null {
+  if (!id) return null;
+  for (const n of nodes) {
+    if (n.id === id) return n;
+    const found = findNodeById(n.children, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+const flatRows = computed<FlatTreeRow[]>(() => {
+  const rows: FlatTreeRow[] = [];
+  const exp = expandedIds.value;
+  function walk(nodes: SiteMapNode[], depth: number) {
+    for (const node of nodes) {
+      const hasChildren = node.children.length > 0;
+      const isExpanded = hasChildren && exp.has(node.id);
+      rows.push({ node, depth, hasChildren, isExpanded });
+      if (isExpanded) {
+        walk(node.children, depth + 1);
+      }
+    }
+  }
+  walk(tree.value.roots, 0);
+  return rows;
+});
+
+const matchingFindings = computed<FindingRecord[]>(() => {
+  const exIds = new Set(nodeExchanges.value.map((e) => e.id));
+  return props.findings.filter((f) => f.exchange_id && exIds.has(f.exchange_id));
+});
+
+function statusClass(code: number | null): string {
+  if (!code) return "muted";
+  if (code < 300) return "status-2xx";
+  if (code < 400) return "status-3xx";
+  if (code < 500) return "status-4xx";
+  return "status-5xx";
+}
+
+function sevClass(sev: string | null): string {
+  if (!sev) return "";
+  if (sev === "critical" || sev === "high") return "sev-high";
+  if (sev === "medium") return "sev-medium";
+  return "sev-low";
+}
+
+function toggleExpand(id: string) {
+  const next = new Set(expandedIds.value);
+  if (next.has(id)) {
+    next.delete(id);
+  } else {
+    next.add(id);
+  }
+  expandedIds.value = next;
+}
+
+function expandAll() {
+  const next = new Set<string>();
+  collectAllExpandable(tree.value.roots, next);
+  expandedIds.value = next;
+}
+
+function collapseAll() {
+  expandedIds.value = new Set();
+}
+
+async function loadTree() {
+  if (!props.projectId) return;
+  loadingTree.value = true;
+  try {
+    const qs = new URLSearchParams();
+    if (hostFilter.value.trim()) qs.set("host", hostFilter.value.trim());
+    if (inScopeOnly.value) qs.set("in_scope_only", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await props.client.get<SiteMapTree>(
+      `/api/projects/${props.projectId}/sitemap${suffix}`
+    );
+    tree.value = data;
+
+    if (!hasInitializedExpansion.value && data.roots.length > 0) {
+      const next = new Set<string>();
+      for (const r of data.roots) {
+        if (r.children.length > 0) next.add(r.id);
+      }
+      expandedIds.value = next;
+      hasInitializedExpansion.value = true;
+    }
+
+    const existing = findNodeById(data.roots, selectedNodeId.value);
+    if (existing) {
+      selectedNode.value = existing;
+      await loadNodeExchanges(existing);
+    } else if (data.roots.length > 0) {
+      await selectNode(data.roots[0]);
+    } else {
+      selectedNodeId.value = null;
+      selectedNode.value = null;
+      nodeExchanges.value = [];
+      selectedExchangeId.value = null;
+      exchangeDetail.value = null;
+    }
+  } catch (err) {
+    emit("notify", `Site Map load failed: ${String(err)}`);
+  } finally {
+    loadingTree.value = false;
+  }
+}
+
+async function selectNode(node: SiteMapNode) {
+  selectedNodeId.value = node.id;
+  selectedNode.value = node;
+  artifactJson.value = "";
+  await loadNodeExchanges(node);
+}
+
+async function loadNodeExchanges(node: SiteMapNode) {
+  if (!props.projectId) return;
+  try {
+    const qs = new URLSearchParams({
+      scheme: node.scheme,
+      host_exact: node.host,
+      port: String(node.port),
+      path_prefix: node.path,
+      limit: "250",
+    });
+    const list = await props.client.get<ExchangeSummary[]>(
+      `/api/projects/${props.projectId}/exchanges?${qs.toString()}`
+    );
+    nodeExchanges.value = list;
+    if (list.length > 0) {
+      const stillPresent = list.find((x) => x.id === selectedExchangeId.value);
+      const targetId = stillPresent ? stillPresent.id : list[0].id;
+      await selectExchange(targetId);
+    } else {
+      selectedExchangeId.value = null;
+      exchangeDetail.value = null;
+    }
+  } catch (err) {
+    emit("notify", `Failed to load node exchanges: ${String(err)}`);
+  }
+}
+
+async function selectExchange(eid: string) {
+  selectedExchangeId.value = eid;
+  artifactJson.value = "";
+  try {
+    exchangeDetail.value = await props.client.get<ExchangeDetail>(
+      `/api/projects/${props.projectId}/exchanges/${eid}`
+    );
+  } catch (err) {
+    emit("notify", `Failed to load exchange detail: ${String(err)}`);
+  }
+}
+
+async function addHostToScope(node: SiteMapNode) {
+  try {
+    await props.client.post(`/api/projects/${props.projectId}/scope`, {
+      rule_type: "include",
+      host_pattern: node.host,
+      enabled: true,
+    });
+    emit("notify", `Added ${node.host} to project scope`);
+    await loadTree();
+  } catch (err) {
+    emit("notify", `Failed to add scope rule: ${String(err)}`);
+  }
+}
+
+async function exportGraphArtifact() {
+  if (!props.projectId) return;
+  try {
+    const qs = new URLSearchParams();
+    if (hostFilter.value.trim()) qs.set("host", hostFilter.value.trim());
+    if (inScopeOnly.value) qs.set("in_scope_only", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const env = await props.client.get<Record<string, unknown>>(
+      `/api/projects/${props.projectId}/sitemap/artifact${suffix}`
+    );
+    artifactJson.value = JSON.stringify(env, null, 2);
+    emit("notify", "Generated endpoint_graph ScanArtifactEnvelope");
+  } catch (err) {
+    emit("notify", `Export failed: ${String(err)}`);
+  }
+}
+
+watch(
+  () => props.projectId,
+  () => {
+    hasInitializedExpansion.value = false;
+    selectedNodeId.value = null;
+    selectedNode.value = null;
+    loadTree();
+  },
+  { immediate: true }
+);
+
+watch(
+  () => props.refreshTick,
+  () => {
+    if (refreshTimer) window.clearTimeout(refreshTimer);
+    refreshTimer = window.setTimeout(() => {
+      loadTree();
+    }, 350);
+  }
+);
+
+onBeforeUnmount(() => {
+  if (refreshTimer) window.clearTimeout(refreshTimer);
+});
+</script>
+
+<template>
+  <form class="toolbar" @submit.prevent="loadTree">
+    <input
+      v-model="hostFilter"
+      class="input mono"
+      placeholder="Filter host..."
+      style="width: 190px"
+    />
+    <label class="check-label">
+      <input v-model="inScopeOnly" type="checkbox" @change="loadTree" /> In-Scope Only
+    </label>
+    <button type="submit" class="btn btn-primary" :disabled="loadingTree">
+      {{ loadingTree ? "Loading..." : "Refresh" }}
+    </button>
+    <button type="button" class="btn" @click="expandAll">Expand All</button>
+    <button type="button" class="btn" @click="collapseAll">Collapse All</button>
+    <button type="button" class="btn" @click="exportGraphArtifact">Export Graph JSON</button>
+
+    <div class="spacer"></div>
+    <span class="pill mono">{{ tree.total_hosts }} hosts</span>
+    <span class="pill mono">{{ tree.total_nodes }} nodes</span>
+    <span class="pill mono">{{ tree.total_exchanges }} reqs</span>
+    <span class="pill mono" :class="tree.total_findings > 0 ? 'warn' : ''">
+      {{ tree.total_findings }} findings
+    </span>
+  </form>
+
+  <div class="sitemap-split">
+    <section class="panel">
+      <div class="panel-head">
+        <span>Target Site Map</span>
+        <span class="muted">Host → Directory → Endpoint</span>
+      </div>
+      <div class="tree-list" role="tree" aria-label="Target Site Map">
+        <div
+          v-for="row in flatRows"
+          :key="row.node.id"
+          class="tree-row"
+          :class="{ selected: selectedNodeId === row.node.id }"
+          role="treeitem"
+          :aria-expanded="row.hasChildren ? row.isExpanded : undefined"
+          :style="{ paddingLeft: `${8 + row.depth * 16}px` }"
+          @click="selectNode(row.node)"
+        >
+          <button
+            v-if="row.hasChildren"
+            type="button"
+            class="tree-toggle"
+            :aria-label="row.isExpanded ? 'Collapse' : 'Expand'"
+            @click.stop="toggleExpand(row.node.id)"
+          >
+            {{ row.isExpanded ? "▾" : "▸" }}
+          </button>
+          <span v-else class="tree-toggle" aria-hidden="true">·</span>
+
+          <span
+            class="tree-label"
+            :class="{
+              'tree-host': row.node.kind === 'host',
+              'tree-dir': row.node.kind === 'directory',
+            }"
+            :title="row.node.id"
+          >
+            {{ row.node.label }}
+          </span>
+
+          <span v-if="row.node.has_params" class="tree-tag" title="Query parameters observed">?</span>
+          <span v-if="row.node.has_websockets" class="tree-tag" title="WebSocket upgrade">WS</span>
+          <span v-if="row.node.kind === 'host' && row.node.in_scope" class="tree-tag scope">SCOPE</span>
+
+          <span class="spacer"></span>
+
+          <span
+            v-if="row.node.latest_status_code"
+            class="mono"
+            style="font-size: 11px"
+            :class="statusClass(row.node.latest_status_code)"
+          >
+            {{ row.node.latest_status_code }}
+          </span>
+          <span class="tree-tag" :title="`${row.node.subtree_exchange_count} exchange(s) in subtree`">
+            {{ row.node.subtree_exchange_count }}
+          </span>
+          <span
+            v-if="row.node.subtree_finding_count > 0"
+            class="tree-tag"
+            :class="sevClass(row.node.subtree_max_severity)"
+            :title="`${row.node.subtree_finding_count} active finding(s)`"
+          >
+            !{{ row.node.subtree_finding_count }}
+          </span>
+          <button
+            v-if="row.node.kind === 'host' && !row.node.in_scope"
+            type="button"
+            class="btn"
+            style="padding: 1px 6px; font-size: 10.5px"
+            title="Add host to project include scope"
+            @click.stop="addHostToScope(row.node)"
+          >
+            + Scope
+          </button>
+        </div>
+
+        <div v-if="!flatRows.length" class="empty-state">
+          {{
+            inScopeOnly
+              ? "No in-scope hosts discovered yet. Uncheck In-Scope Only or add a scope rule."
+              : "Site Map is empty. Proxy traffic through spidertrond or replay requests to populate hosts and endpoints."
+          }}
+        </div>
+      </div>
+    </section>
+
+    <div class="sitemap-right">
+      <section class="panel">
+        <div class="panel-head">
+          <span class="mono" style="overflow: hidden; text-overflow: ellipsis">
+            {{ selectedNode ? `${selectedNode.scheme}://${selectedNode.host}:${selectedNode.port}${selectedNode.path}` : "Select a Site Map node" }}
+          </span>
+          <div class="tabs-row">
+            <button
+              type="button"
+              class="tab-chip"
+              :class="{ active: rightTab === 'exchanges' }"
+              @click="rightTab = 'exchanges'"
+            >
+              Exchanges ({{ nodeExchanges.length }})
+            </button>
+            <button
+              type="button"
+              class="tab-chip"
+              :class="{ active: rightTab === 'findings' }"
+              @click="rightTab = 'findings'"
+            >
+              Findings ({{ matchingFindings.length }})
+            </button>
+          </div>
+        </div>
+
+        <div v-if="rightTab === 'exchanges'" class="table-wrap">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Method</th>
+                <th>Path</th>
+                <th>Status</th>
+                <th>Type</th>
+                <th>Bytes</th>
+                <th>Source</th>
+                <th>Actor</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="ex in nodeExchanges"
+                :key="ex.id"
+                :class="{ selected: selectedExchangeId === ex.id }"
+                @click="selectExchange(ex.id)"
+              >
+                <td class="mono muted">#{{ ex.sequence_num }}</td>
+                <td class="mono">{{ ex.method }}</td>
+                <td class="mono">{{ ex.path }}{{ ex.query ? "?" + ex.query : "" }}</td>
+                <td class="mono" :class="statusClass(ex.status_code)">
+                  {{ ex.status_code ?? (ex.error_text ? "ERR" : "-") }}
+                </td>
+                <td class="mono muted">{{ ex.content_type.split(";")[0] || "-" }}</td>
+                <td class="mono muted">{{ ex.resp_len }}</td>
+                <td class="mono">{{ ex.source }}</td>
+                <td class="mono">{{ ex.actor_name }}</td>
+              </tr>
+              <tr v-if="!nodeExchanges.length">
+                <td colspan="8" class="empty-state">No exchanges under this node yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-else class="table-wrap">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th>Sev</th>
+                <th>Title</th>
+                <th>Rule</th>
+                <th>Evidence</th>
+                <th>Time</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="f in matchingFindings" :key="f.id">
+                <td class="mono" :class="sevClass(f.severity)">{{ f.severity.toUpperCase() }}</td>
+                <td><strong>{{ f.title }}</strong><div class="muted">{{ f.description }}</div></td>
+                <td class="mono muted">{{ f.rule_id }}</td>
+                <td class="mono">{{ f.evidence }}</td>
+                <td class="mono muted">{{ formatTime(f.created_at_ms) }}</td>
+                <td>
+                  <button
+                    v-if="f.exchange_id"
+                    type="button"
+                    class="btn"
+                    @click="selectExchange(f.exchange_id); rightTab = 'exchanges'"
+                  >
+                    Inspect
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!matchingFindings.length">
+                <td colspan="6" class="empty-state">No findings recorded under this node.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section v-if="artifactJson" class="panel">
+        <div class="panel-head">
+          <span>endpoint_graph ScanArtifactEnvelope</span>
+          <button type="button" class="btn" @click="artifactJson = ''">Close</button>
+        </div>
+        <pre class="code-view">{{ artifactJson }}</pre>
+      </section>
+
+      <section v-else-if="exchangeDetail" class="split-h">
+        <div class="panel">
+          <div class="panel-head">
+            <span>Request #{{ exchangeDetail.summary.sequence_num }}</span>
+            <div class="tabs-row">
+              <button type="button" class="tab-chip" :class="{ active: reqTab === 'raw' }" @click="reqTab = 'raw'">Raw</button>
+              <button type="button" class="tab-chip" :class="{ active: reqTab === 'hex' }" @click="reqTab = 'hex'">Hex</button>
+              <button type="button" class="btn btn-primary" @click="emit('send-to-replay', exchangeDetail)">→ Replay</button>
+              <button type="button" class="btn" @click="emit('send-to-automate', exchangeDetail)">→ Automate</button>
+              <button type="button" class="btn btn-mint" @click="emit('run-active-scan', exchangeDetail.summary.id)">Active Scan</button>
+            </div>
+          </div>
+          <pre v-if="reqTab === 'raw'" class="code-view">{{ exchangeDetail.req_text }}</pre>
+          <pre v-else class="code-view">{{ base64ToHexdump(exchangeDetail.req_raw_base64) }}</pre>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <span>Response · {{ exchangeDetail.summary.status_code ?? "ERR" }} · {{ exchangeDetail.summary.duration_ms }}ms</span>
+            <div class="tabs-row">
+              <button type="button" class="tab-chip" :class="{ active: respTab === 'raw' }" @click="respTab = 'raw'">Raw</button>
+              <button type="button" class="tab-chip" :class="{ active: respTab === 'hex' }" @click="respTab = 'hex'">Hex</button>
+              <button type="button" class="btn" @click="emit('open-exchange', exchangeDetail.summary.id)">History</button>
+            </div>
+          </div>
+          <pre v-if="respTab === 'raw'" class="code-view">{{ exchangeDetail.resp_text || exchangeDetail.summary.error_text || "(empty response)" }}</pre>
+          <pre v-else class="code-view">{{ base64ToHexdump(exchangeDetail.resp_raw_base64) }}</pre>
+        </div>
+      </section>
+
+      <section v-else class="panel">
+        <div class="empty-state">Select a node and exchange to inspect raw wire bytes.</div>
+      </section>
+    </div>
+  </div>
+</template>

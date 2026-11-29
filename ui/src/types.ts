@@ -248,6 +248,42 @@ export interface FindingRecord {
   created_at_ms: number;
 }
 
+export type SiteMapNodeKind = "host" | "directory" | "endpoint";
+
+export interface SiteMapNode {
+  id: string;
+  kind: SiteMapNodeKind;
+  label: string;
+  scheme: string;
+  host: string;
+  port: number;
+  path: string;
+  in_scope: boolean;
+  request_count: number;
+  methods: string[];
+  status_codes: number[];
+  content_types: string[];
+  latest_exchange_id: string | null;
+  latest_status_code: number | null;
+  latest_seen_ms: number;
+  finding_count: number;
+  max_severity: string | null;
+  subtree_exchange_count: number;
+  subtree_finding_count: number;
+  subtree_max_severity: string | null;
+  has_params: boolean;
+  has_websockets: boolean;
+  children: SiteMapNode[];
+}
+
+export interface SiteMapTree {
+  total_hosts: number;
+  total_nodes: number;
+  total_exchanges: number;
+  total_findings: number;
+  roots: SiteMapNode[];
+}
+
 export interface ActionRecord {
   id: string;
   project_id: string;

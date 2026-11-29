@@ -5,5 +5,6 @@ pub mod fuzzer;
 pub mod http;
 pub mod rewrite;
 pub mod scope;
+pub mod sitemap;
 pub mod updater;
 pub mod ws;

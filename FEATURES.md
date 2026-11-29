@@ -197,6 +197,19 @@
   - [x] Active scanner refuses out-of-scope target, then detects reflected HTML and SQL error anomalies once in-scope (`spidertron-proxy::integration` + live E2E)
   - [x] Every emitted finding references a stored `exchange_id` and attribution metadata
 
+### Site Map & Target Endpoint Tree
+- **Stability**: stable
+- **Description**: Hierarchical host -> directory -> endpoint Site Map (`crates/spidertron-core/src/sitemap.rs`) derived live from project exchanges, active findings, and scope rules across Control API (`/api/projects/{pid}/sitemap`), CLI (`spidertron sitemap`), and the Vue desktop client (`SiteMapView.vue`).
+- **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store, Scope & Match/Replace Engine, Passive & Active Scanner + Extensible Harness
+- **Properties**:
+  - Builds a deterministic host/directory/endpoint tree from lightweight summary queries (`list_exchange_summaries`, without loading raw request/response blobs) on both SQLite and PostgreSQL backends
+  - Evaluates live project scope rules per node, rolls up subtree exchange counts and highest active finding severity (`critical` > `high` > `medium` > `low` > `info`, excluding `false_positive`/`fixed`), and supports `in_scope_only` and `host` filters
+  - Supports exact origin + segment-boundary `path_prefix` filtering on `/api/projects/{pid}/exchanges`, one-click `+ Scope` host pinning, raw request/response inspection, Replay/Automate/Active Scan handoff, and content-addressed `endpoint_graph` `ScanArtifactEnvelope` export (`/api/projects/{pid}/sitemap/artifact`)
+- **Test Criteria**:
+  - [x] Unit tests verify path hierarchy, directory promotion, finding severity rollup, segment-boundary `path_prefix` matching, and live scope/host filtering (`spidertron-core::sitemap`)
+  - [x] Control API integration test verifies `/api/projects/{pid}/sitemap`, `in_scope_only=true`, `path_prefix` exchange lookup, and `endpoint_graph` artifact export (`spidertron-node::api_integration`)
+  - [x] CLI `spidertron sitemap` and Vue UI `SiteMapView` (`Alt+0`) build cleanly with strict TypeScript (`cd ui && pnpm build`)
+
 ### WebSocket Interception & Replay
 - **Stability**: stable
 - **Description**: Transparent RFC 6455 WebSocket upgrade (`101 Switching Protocols`) proxying, persistent frame logging, live frame interception, and live frame injection.
@@ -215,10 +228,10 @@
 - **Dependencies**: Local Node Daemon & Control API
 - **Properties**:
   - Embeds local `spidertron-node` runtime in-process by default (with automatic port fallback and per-session bearer token injected via `get_node_connection` IPC) or attaches to external `SPIDERTRON_API_URL`
-  - Provides high-density views for HTTP History, Intercept, Replay (`Ctrl+Enter` + diff), WebSockets, Automate, Findings, Scope & Match/Replace, Decoder, and Tasks & Attribution Audit with `Alt+1..9` shortcuts
+  - Provides high-density views for Site Map (`Alt+0`), HTTP History, Intercept, Replay (`Ctrl+Enter` + diff), WebSockets, Automate, Findings, Scope & Match/Replace, Decoder, and Tasks & Attribution Audit with `Alt+0..9` shortcuts
   - Built strictly with `pnpm` (minimal 49-package tree, strict TypeScript `vue-tsc`)
 - **Test Criteria**:
-  - [x] Frontend builds cleanly with strict TypeScript typechecking (`cd ui && pnpm build` -> 0 errors, 44.56 kB gzipped)
+  - [x] Frontend builds cleanly with strict TypeScript typechecking (`cd ui && pnpm build` -> 0 errors, 47.83 kB gzipped)
   - [x] Live connected Vue workbench verified in headless Chrome against running `spidertrond`, displaying captured exchanges, attributions, tasks, and findings
   - [x] Native Tauri v2 desktop binary compiles with `custom-protocol` embedded UI assets and passes live `xvfb-run` E2E verification (`spidertrond ready`, Tauri IPC `get_node_connection`, CORS-preflighted authenticated `GET /api/status`, and `/api/ws` live event stream)
   - [ ] Interactive desktop GUI session smoke-tested on local display by operator

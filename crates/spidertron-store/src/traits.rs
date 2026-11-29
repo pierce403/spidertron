@@ -42,6 +42,7 @@ pub trait ProjectStore: Send + Sync {
     fn insert_exchange(&self, ex: &NewExchange) -> StoreResult<ExchangeSummary>;
     fn get_exchange(&self, project_id: &str, exchange_id: &str) -> StoreResult<Option<ExchangeDetail>>;
     fn list_exchanges(&self, project_id: &str, filter: &ExchangeFilter) -> StoreResult<Vec<ExchangeSummary>>;
+    fn list_exchange_summaries(&self, project_id: &str, limit: usize) -> StoreResult<Vec<ExchangeSummary>>;
     fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()>;
 
     // WebSocket frames

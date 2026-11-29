@@ -100,6 +100,13 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Display hierarchical target Site Map built from project exchanges and findings
+    Sitemap {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = false)]
+        in_scope: bool,
+    },
     /// Show full raw request & response for an exchange ID
     Show { exchange_id: String },
     /// Replay a raw HTTP request file or stdin through spidertrond
@@ -301,6 +308,49 @@ fn print_output(json_mode: bool, val: &Value) {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
     } else {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    }
+}
+
+fn print_sitemap_node(node: &Value, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let kind = node["kind"].as_str().unwrap_or("");
+    let label = node["label"].as_str().unwrap_or("");
+    let prefix = match kind {
+        "host" => "●",
+        "directory" => "▸",
+        _ => "·",
+    };
+    let scope_tag = if kind == "host" && node["in_scope"].as_bool().unwrap_or(false) {
+        " [IN SCOPE]"
+    } else {
+        ""
+    };
+    let reqs = node["request_count"].as_u64().unwrap_or(0);
+    let status = node["latest_status_code"]
+        .as_u64()
+        .map(|s| format!(" {s}"))
+        .unwrap_or_default();
+    let methods: Vec<&str> = node["methods"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let method_str = if methods.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", methods.join(","))
+    };
+    let fcount = node["subtree_finding_count"].as_u64().unwrap_or(0);
+    let ftag = if fcount > 0 {
+        let sev = node["subtree_max_severity"].as_str().unwrap_or("info");
+        format!(" !{fcount} ({sev})")
+    } else {
+        String::new()
+    };
+    println!("{indent}{prefix} {label}{scope_tag}{method_str}{status} ({reqs} req){ftag}");
+    if let Some(children) = node["children"].as_array() {
+        for ch in children {
+            print_sitemap_node(ch, depth + 1);
+        }
     }
 }
 
@@ -590,6 +640,40 @@ async fn main() -> Result<()> {
                         row["actor_name"].as_str().unwrap_or(""),
                         row["source"].as_str().unwrap_or(""),
                     );
+                }
+            }
+        }
+        Commands::Sitemap { host, in_scope } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let mut qs = Vec::new();
+            if let Some(h) = host {
+                qs.push(format!("host={}", urlencode(&h)));
+            }
+            if in_scope {
+                qs.push("in_scope_only=true".into());
+            }
+            let suffix = if qs.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", qs.join("&"))
+            };
+            let val = client
+                .request_json("GET", &format!("/api/projects/{pid}/sitemap{suffix}"), None)
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!(
+                    "Site Map: {} host(s), {} node(s), {} exchange(s), {} active finding(s)",
+                    val["total_hosts"].as_u64().unwrap_or(0),
+                    val["total_nodes"].as_u64().unwrap_or(0),
+                    val["total_exchanges"].as_u64().unwrap_or(0),
+                    val["total_findings"].as_u64().unwrap_or(0),
+                );
+                if let Some(roots) = val["roots"].as_array() {
+                    for root in roots {
+                        print_sitemap_node(root, 0);
+                    }
                 }
             }
         }

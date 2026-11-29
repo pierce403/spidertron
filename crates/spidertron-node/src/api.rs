@@ -16,6 +16,9 @@ use spidertron_core::codec::{apply_pipeline, CodecOp};
 use spidertron_core::fuzzer::AttackMode;
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
+use spidertron_core::sitemap::{
+    build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
+};
 use spidertron_core::ws::WsDirection;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
@@ -58,6 +61,11 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/actions", get(list_actions))
         // Exchanges / History
         .route("/api/projects/{pid}/exchanges", get(list_exchanges))
+        .route("/api/projects/{pid}/sitemap", get(get_site_map))
+        .route(
+            "/api/projects/{pid}/sitemap/artifact",
+            get(export_site_map_artifact),
+        )
         .route(
             "/api/projects/{pid}/exchanges/{eid}",
             get(get_exchange).patch(annotate_exchange),
@@ -649,9 +657,13 @@ async fn list_actions(
 
 #[derive(Deserialize, Default)]
 struct ExchangeQuery {
+    scheme: Option<String>,
     host: Option<String>,
+    host_exact: Option<String>,
+    port: Option<u16>,
     method: Option<String>,
     path: Option<String>,
+    path_prefix: Option<String>,
     status_min: Option<u16>,
     status_max: Option<u16>,
     content_type: Option<String>,
@@ -672,9 +684,13 @@ async fn list_exchanges(
     Query(q): Query<ExchangeQuery>,
 ) -> Result<Json<Vec<spidertron_store::ExchangeSummary>>, ApiErr> {
     let filter = ExchangeFilter {
+        scheme: q.scheme,
         host: q.host,
+        host_exact: q.host_exact,
+        port: q.port,
         method: q.method,
         path_contains: q.path,
+        path_prefix: q.path_prefix,
         status_min: q.status_min,
         status_max: q.status_max,
         content_type: q.content_type,
@@ -693,6 +709,102 @@ async fn list_exchanges(
         .list_exchanges(&pid, &filter)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize, Default)]
+struct SiteMapQuery {
+    in_scope_only: Option<bool>,
+    host: Option<String>,
+}
+
+fn compute_site_map(rt: &NodeRuntime, pid: &str, opts: &SiteMapOptions) -> Result<SiteMapTree, ApiErr> {
+    let summaries = rt
+        .store
+        .list_exchange_summaries(pid, 25_000)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let findings = rt
+        .store
+        .list_findings(pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let scope_rules = rt
+        .store
+        .list_scope_rules(pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let ex_inputs: Vec<SiteMapExchangeInput> = summaries
+        .into_iter()
+        .map(|s| SiteMapExchangeInput {
+            id: s.id,
+            sequence_num: s.sequence_num,
+            scheme: s.scheme,
+            host: s.host,
+            port: s.port,
+            method: s.method,
+            path: s.path,
+            query: s.query,
+            status_code: s.status_code,
+            content_type: s.content_type,
+            resp_len: s.resp_len,
+            in_scope: s.in_scope,
+            is_websocket: s.is_websocket,
+            created_at_ms: s.created_at_ms,
+        })
+        .collect();
+    let finding_inputs: Vec<SiteMapFindingInput> = findings
+        .into_iter()
+        .map(|f| SiteMapFindingInput {
+            exchange_id: f.exchange_id,
+            severity: f.severity,
+            status: f.status,
+        })
+        .collect();
+
+    Ok(build_site_map(&ex_inputs, &finding_inputs, &scope_rules, opts))
+}
+
+async fn get_site_map(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<SiteMapQuery>,
+) -> Result<Json<SiteMapTree>, ApiErr> {
+    let tree = compute_site_map(
+        &rt,
+        &pid,
+        &SiteMapOptions {
+            in_scope_only: q.in_scope_only.unwrap_or(false),
+            host_filter: q.host,
+        },
+    )?;
+    Ok(Json(tree))
+}
+
+async fn export_site_map_artifact(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<SiteMapQuery>,
+    headers: HeaderMap,
+) -> Result<Json<ScanArtifactEnvelope>, ApiErr> {
+    let tree = compute_site_map(
+        &rt,
+        &pid,
+        &SiteMapOptions {
+            in_scope_only: q.in_scope_only.unwrap_or(false),
+            host_filter: q.host,
+        },
+    )?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let payload = serde_json::to_value(&tree)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let envelope = ScanArtifactEnvelope::build(
+        "endpoint_graph",
+        rt.identity.node_id.clone(),
+        pid,
+        &attr,
+        false,
+        now_ms(),
+        payload,
+    );
+    Ok(Json(envelope))
 }
 
 async fn get_exchange(

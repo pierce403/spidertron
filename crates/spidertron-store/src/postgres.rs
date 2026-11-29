@@ -454,6 +454,25 @@ impl ProjectStore for PostgresStore {
         Ok(results)
     }
 
+    fn list_exchange_summaries(&self, project_id: &str, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        let mut c = self.lock()?;
+        let cap = if limit == 0 { 25_000 } else { limit.min(100_000) } as i64;
+        let rows = c
+            .query(
+                "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
+                        status_code, content_type, req_len, resp_len, duration_ms,
+                        source, actor_name, actor_kind, task_id, parent_exchange_id,
+                        in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms
+                 FROM exchanges
+                 WHERE project_id = $1
+                 ORDER BY sequence_num DESC
+                 LIMIT $2",
+                &[&project_id, &cap],
+            )
+            .map_err(map_pg)?;
+        Ok(rows.iter().map(pg_row_exchange_summary).collect())
+    }
+
     fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()> {
         let mut c = self.lock()?;
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
@@ -1336,6 +1355,21 @@ fn pg_matches_filter(
     if f.websockets_only && !s.is_websocket {
         return false;
     }
+    if let Some(ref scheme) = f.scheme {
+        if !scheme.is_empty() && !s.scheme.eq_ignore_ascii_case(scheme) {
+            return false;
+        }
+    }
+    if let Some(ref host_exact) = f.host_exact {
+        if !host_exact.is_empty() && !s.host.eq_ignore_ascii_case(host_exact) {
+            return false;
+        }
+    }
+    if let Some(port) = f.port {
+        if s.port != port {
+            return false;
+        }
+    }
     if let Some(ref host) = f.host {
         if !host.is_empty() && !s.host.to_ascii_lowercase().contains(&host.to_ascii_lowercase()) {
             return false;
@@ -1348,6 +1382,11 @@ fn pg_matches_filter(
     }
     if let Some(ref path) = f.path_contains {
         if !path.is_empty() && !s.path.to_ascii_lowercase().contains(&path.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(ref prefix) = f.path_prefix {
+        if !prefix.is_empty() && !spidertron_core::sitemap::path_matches_prefix(&s.path, prefix) {
             return false;
         }
     }

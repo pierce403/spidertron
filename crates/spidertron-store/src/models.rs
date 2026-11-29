@@ -134,9 +134,13 @@ impl ExchangeDetail {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExchangeFilter {
+    pub scheme: Option<String>,
     pub host: Option<String>,
+    pub host_exact: Option<String>,
+    pub port: Option<u16>,
     pub method: Option<String>,
     pub path_contains: Option<String>,
+    pub path_prefix: Option<String>,
     pub status_min: Option<u16>,
     pub status_max: Option<u16>,
     pub content_type: Option<String>,
