@@ -7,6 +7,7 @@ import type {
   RewriteRule,
   RoutingConfig,
   ScopeRule,
+  SessionWorkspace,
 } from "../types";
 
 const props = defineProps<{
@@ -18,13 +19,23 @@ const emit = defineEmits<{
   (e: "notify", msg: string): void;
 }>();
 
-const activeTab = ref<"scope" | "routing">("scope");
+const activeTab = ref<"scope" | "routing" | "sessions">("scope");
 
 const scopeRules = ref<ScopeRule[]>([]);
 const rewriteRules = ref<RewriteRule[]>([]);
 const routing = ref<RoutingConfig | null>(null);
 const listeners = ref<ListenerSpec[]>([]);
 const caInfo = ref<CaInfo | null>(null);
+const sessionWs = ref<SessionWorkspace>({ sessions: [], environments: [], rules: [] });
+
+// Session / Env drafts
+const sessName = ref("alice");
+const sessAuthHdr = ref("Authorization");
+const sessAuthVal = ref("Bearer {{access_token}}");
+const envName = ref("default-env");
+const envKey = ref("access_token");
+const envVal = ref("");
+const envSecret = ref(true);
 
 const sType = ref<"include" | "exclude">("include");
 const sScheme = ref("");
@@ -67,18 +78,90 @@ const lRedirTls = ref(false);
 
 async function reload() {
   if (!props.projectId) return;
-  const [sc, rw, rt, ls, ca] = await Promise.all([
+  const [sc, rw, rt, ls, ca, sw] = await Promise.all([
     props.client.get<ScopeRule[]>(`/api/projects/${props.projectId}/scope`),
     props.client.get<RewriteRule[]>(`/api/projects/${props.projectId}/rewrites`),
     props.client.get<RoutingConfig>(`/api/projects/${props.projectId}/routing`),
     props.client.get<ListenerSpec[]>("/api/listeners"),
     props.client.get<CaInfo>("/api/ca/info"),
+    props.client.get<SessionWorkspace>(`/api/projects/${props.projectId}/sessions/workspace`),
   ]);
   scopeRules.value = sc;
   rewriteRules.value = rw;
   routing.value = rt;
   listeners.value = ls;
   caInfo.value = ca;
+  sessionWs.value = sw;
+}
+
+async function saveSessionsWorkspace(next: SessionWorkspace) {
+  try {
+    sessionWs.value = await props.client.put<SessionWorkspace>(
+      `/api/projects/${props.projectId}/sessions/workspace`,
+      next
+    );
+    emit("notify", "Saved sessions & environments (secrets stored & redacted in view)");
+  } catch (err) {
+    emit("notify", `Session workspace save failed: ${String(err)}`);
+  }
+}
+
+async function addSessionProfile() {
+  if (!sessName.value.trim()) return;
+  const authHeaders = sessAuthHdr.value.trim() && sessAuthVal.value.trim()
+    ? [{ name: sessAuthHdr.value.trim(), value_template: sessAuthVal.value.trim(), is_secret: true }]
+    : [];
+  await saveSessionsWorkspace({
+    ...sessionWs.value,
+    sessions: [
+      ...sessionWs.value.sessions,
+      {
+        id: `sess-${Date.now()}`,
+        name: sessName.value.trim(),
+        description: "",
+        enabled: true,
+        cookie_jar: { cookies: [] },
+        vars: [],
+        auth_headers: authHeaders,
+      },
+    ],
+  });
+}
+
+async function removeSessionProfile(id: string) {
+  await saveSessionsWorkspace({
+    ...sessionWs.value,
+    sessions: sessionWs.value.sessions.filter((s) => s.id !== id),
+  });
+}
+
+async function addEnvVar() {
+  if (!envKey.value.trim()) return;
+  const existing = sessionWs.value.environments.find((e) => e.name === envName.value.trim());
+  const nextEnvs = existing
+    ? sessionWs.value.environments.map((e) =>
+        e.id === existing.id
+          ? {
+              ...e,
+              vars: [
+                ...e.vars.filter((v) => v.key !== envKey.value.trim()),
+                { key: envKey.value.trim(), value: envVal.value, is_secret: envSecret.value },
+              ],
+            }
+          : e
+      )
+    : [
+        ...sessionWs.value.environments,
+        {
+          id: `env-${Date.now()}`,
+          name: envName.value.trim() || "default",
+          enabled: true,
+          priority: 100,
+          vars: [{ key: envKey.value.trim(), value: envVal.value, is_secret: envSecret.value }],
+        },
+      ];
+  await saveSessionsWorkspace({ ...sessionWs.value, environments: nextEnvs });
+  envVal.value = "";
 }
 
 watch(() => props.projectId, reload, { immediate: true });
@@ -278,6 +361,14 @@ async function rotateCa() {
       >
         Routing, DNS, Listeners &amp; TLS ({{ routing?.routes.length ?? 0 }} routes · {{ listeners.length }} listeners)
       </button>
+      <button
+        type="button"
+        class="tab-chip"
+        :class="{ active: activeTab === 'sessions' }"
+        @click="activeTab = 'sessions'"
+      >
+        Sessions &amp; Env Secrets ({{ sessionWs.sessions.length }} · {{ sessionWs.environments.length }})
+      </button>
     </div>
   </div>
 
@@ -382,7 +473,7 @@ async function rotateCa() {
     </section>
   </div>
 
-  <div v-else-if="routing" class="split-h">
+  <div v-else-if="activeTab === 'routing' && routing" class="split-h">
     <section class="panel">
       <div class="panel-head">
         <span>Shared Upstream Routes &amp; DNS (Proxy · Replay · Automate · Scanner)</span>
@@ -520,6 +611,85 @@ async function rotateCa() {
               <td>
                 <button v-if="l.id !== 'primary'" type="button" class="btn btn-danger" @click="delListener(l.id)">Stop</button>
               </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <div v-else-if="activeTab === 'sessions'" class="split-h">
+    <section class="panel">
+      <div class="panel-head">
+        <span>Isolated Session / Identity Profiles ({{ sessionWs.sessions.length }})</span>
+        <span class="muted">Secrets &amp; cookies redacted in API/UI views</span>
+      </div>
+      <form class="toolbar" style="border-radius: 0; border-inline: 0; flex-wrap: wrap" @submit.prevent="addSessionProfile">
+        <input v-model="sessName" class="input mono" placeholder="Identity name" style="width: 115px" />
+        <input v-model="sessAuthHdr" class="input mono" placeholder="Header (e.g. Authorization)" style="width: 145px" />
+        <input v-model="sessAuthVal" class="input mono" placeholder="Bearer {{access_token}}" style="flex: 1" />
+        <button type="submit" class="btn btn-primary">+ Session</button>
+      </form>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>ID / Name</th>
+              <th>Cookies</th>
+              <th>Auth Headers</th>
+              <th>Vars</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="s in sessionWs.sessions" :key="s.id">
+              <td class="mono">{{ s.name }} <span class="muted">({{ s.id }})</span></td>
+              <td class="mono muted">{{ s.cookie_jar.cookies.length }}</td>
+              <td class="mono">{{ s.auth_headers.map((h) => h.name).join(", ") || "-" }}</td>
+              <td class="mono muted">{{ s.vars.length }}</td>
+              <td><button type="button" class="btn btn-danger" @click="removeSessionProfile(s.id)">Del</button></td>
+            </tr>
+            <tr v-if="!sessionWs.sessions.length">
+              <td colspan="5" class="empty-state">No session profiles yet. Create one above or via `spidertron sessions set-json`.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span>Environment Variables &amp; Secrets ({{ sessionWs.environments.length }})</span>
+        <span class="muted">Precedence: Session vars &gt; higher-priority Env</span>
+      </div>
+      <form class="toolbar" style="border-radius: 0; border-inline: 0; flex-wrap: wrap" @submit.prevent="addEnvVar">
+        <input v-model="envName" class="input mono" placeholder="Env name" style="width: 110px" />
+        <input v-model="envKey" class="input mono" placeholder="Var key" style="width: 120px" />
+        <input v-model="envVal" :type="envSecret ? 'password' : 'text'" class="input mono" placeholder="Value" style="flex: 1" />
+        <label class="check-label"><input v-model="envSecret" type="checkbox" /> Secret</label>
+        <button type="submit" class="btn btn-primary">+ Var</button>
+      </form>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>Environment</th>
+              <th>Key</th>
+              <th>Value</th>
+              <th>Secret</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template v-for="env in sessionWs.environments" :key="env.id">
+              <tr v-for="v in env.vars" :key="`${env.id}-${v.key}`">
+                <td class="mono">{{ env.name }} (p={{ env.priority }})</td>
+                <td class="mono">{{ v.key }}</td>
+                <td class="mono muted">{{ v.value }}</td>
+                <td class="mono">{{ v.is_secret ? "YES (redacted)" : "no" }}</td>
+              </tr>
+            </template>
+            <tr v-if="!sessionWs.environments.length">
+              <td colspan="4" class="empty-state">No environments defined. Reference vars with <code>&#123;&#123;key&#125;&#125;</code>.</td>
             </tr>
           </tbody>
         </table>

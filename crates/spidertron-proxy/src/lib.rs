@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod quickscan;
 pub mod replay;
 pub mod scanner;
+pub mod sessions;
 pub mod transport;
 pub mod wire;
 
@@ -22,6 +23,10 @@ pub use replay::{
 pub use scanner::{
     run_active_scan, run_passive_checks, run_passive_checks_with_dedup, ActiveScanRequest,
     ActiveScanSummary,
+};
+pub use sessions::{
+    global_session_coordinator, load_session_workspace, save_session_workspace_preserving_secrets,
+    save_session_workspace_raw,
 };
 pub use transport::{
     connect_target, connect_target_tcp, load_project_routing_config, save_project_routing_config,

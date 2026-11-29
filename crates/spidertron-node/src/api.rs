@@ -24,13 +24,15 @@ use spidertron_core::inspector::{
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
+use spidertron_core::sessions::SessionWorkspace;
 use spidertron_core::sitemap::{
     build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
 };
 use spidertron_core::ws::WsDirection;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
-    load_project_routing_config, run_active_scan, save_project_routing_config, send_raw_request,
+    load_project_routing_config, load_session_workspace, run_active_scan,
+    save_project_routing_config, save_session_workspace_preserving_secrets, send_raw_request,
     ActiveScanRequest, CaInfo, QuickScanJobRecord, ReplayRequestParams, StartFuzzRequest,
     StartQuickScanRequest,
 };
@@ -143,6 +145,11 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route(
             "/api/projects/{pid}/routing",
             get(get_routing_config).put(put_routing_config),
+        )
+        // Sessions, Cookie Jars, Environments, Secrets & Auth Workflows (PAR-08)
+        .route(
+            "/api/projects/{pid}/sessions/workspace",
+            get(get_session_workspace).put(put_session_workspace),
         )
         // Decoder, Inspector & Comparer Workbench (PAR-05)
         .route("/api/decoder/apply", post(apply_decoder))
@@ -584,6 +591,43 @@ async fn put_routing_config(
         }),
     );
     Ok(Json(cfg.redacted()))
+}
+
+async fn get_session_workspace(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<SessionWorkspace> {
+    Json(load_session_workspace(rt.store.as_ref(), &pid).redacted())
+}
+
+async fn put_session_workspace(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(ws): Json<SessionWorkspace>,
+) -> Result<Json<SessionWorkspace>, ApiErr> {
+    let saved = save_session_workspace_preserving_secrets(rt.store.as_ref(), &pid, ws)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "sessions.update",
+        "sessions",
+        &pid,
+        format!(
+            "Updated sessions workspace ({} session(s), {} env(s), {} rule(s))",
+            saved.sessions.len(),
+            saved.environments.len(),
+            saved.rules.len()
+        ),
+        serde_json::json!({
+            "sessions_count": saved.sessions.len(),
+            "environments_count": saved.environments.len(),
+            "rules_count": saved.rules.len(),
+        }),
+    );
+    Ok(Json(saved))
 }
 
 async fn ws_events(ws: WebSocketUpgrade, State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
@@ -1443,6 +1487,8 @@ struct SendReplayOverride {
     protocol: ProtocolOverride,
     #[serde(default)]
     raw_h2_headers: Option<Vec<(String, String)>>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn send_replay_session(
@@ -1496,6 +1542,8 @@ async fn send_replay_session(
             sni_override: body.sni_override,
             protocol: body.protocol,
             raw_h2_headers: body.raw_h2_headers,
+            session_id: body.session_id,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1577,6 +1625,8 @@ struct OneShotReplayReq {
     protocol: ProtocolOverride,
     #[serde(default)]
     raw_h2_headers: Option<Vec<(String, String)>>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn replay_oneshot(
@@ -1611,6 +1661,8 @@ async fn replay_oneshot(
             sni_override: body.sni_override,
             protocol: body.protocol,
             raw_h2_headers: body.raw_h2_headers,
+            session_id: body.session_id,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -2034,6 +2086,8 @@ struct StartFuzzApiReq {
     delay_ms: u64,
     #[serde(default = "default_true")]
     auto_content_length: bool,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 fn default_concurrency() -> u32 {
@@ -2067,6 +2121,7 @@ async fn start_fuzz_job(
                 delay_ms: body.delay_ms,
                 auto_content_length: body.auto_content_length,
                 attribution: attr.clone(),
+                session_id: body.session_id,
             },
         )
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
@@ -2249,6 +2304,8 @@ struct StartQuickScanApiReq {
     concurrency: u32,
     #[serde(default)]
     delay_ms: u64,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 fn default_qs_max_pages() -> u32 {
@@ -2284,6 +2341,7 @@ async fn start_quickscan(
                 concurrency: body.concurrency,
                 delay_ms: body.delay_ms,
                 attribution: attr.clone(),
+                session_id: body.session_id,
             },
         )
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;

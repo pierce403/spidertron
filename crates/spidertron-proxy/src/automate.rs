@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, TrafficSource};
 use spidertron_core::fuzzer::{generate_cases, AttackMode};
+use spidertron_core::sessions::detect_fuzz_protected_fields;
 use spidertron_store::{FuzzJobRecord, FuzzResultRecord, ProjectStore};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +26,8 @@ pub struct StartFuzzRequest {
     pub delay_ms: u64,
     pub auto_content_length: bool,
     pub attribution: ActorAttribution,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 struct JobControl {
@@ -136,6 +139,8 @@ impl AutomateRunner {
         let runner = Arc::clone(self);
         let job_meta = saved_job.clone();
         let attribution = req.attribution;
+        let session_id = req.session_id.clone();
+        let protected_fields = detect_fuzz_protected_fields(&req.template_raw);
 
         tokio::spawn(async move {
             let sem = Arc::new(Semaphore::new(concurrency as usize));
@@ -172,6 +177,8 @@ impl AutomateRunner {
                 let use_tls = job_meta.use_tls;
                 let auto_cl = job_meta.auto_content_length;
                 let attr_c = attribution.clone();
+                let sess_c = session_id.clone();
+                let prot_c = protected_fields.clone();
 
                 let h = tokio::spawn(async move {
                     let _permit = permit;
@@ -196,9 +203,14 @@ impl AutomateRunner {
                             sni_override: None,
                             protocol: Default::default(),
                             raw_h2_headers: None,
+                            session_id: sess_c,
+                            protected_fields: prot_c,
                         },
                     )
                     .await;
+                    if outcome.exchange.failure_stage == "session_recovery" {
+                        ctrl_c.paused.store(true, Ordering::SeqCst);
+                    }
 
                     let resp_str = String::from_utf8_lossy(&outcome.raw_response);
                     let word_count = resp_str.split_whitespace().count() as i64;

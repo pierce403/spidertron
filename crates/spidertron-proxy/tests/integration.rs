@@ -324,6 +324,8 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -405,6 +407,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
                 delay_ms: 0,
                 auto_content_length: true,
                 attribution: ActorAttribution::new("fuzz-agent", ActorKind::Agent, Some(task_id.clone())),
+                session_id: None,
             },
         )
         .unwrap();
@@ -586,6 +589,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -615,6 +620,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -644,6 +651,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
         WireReadLimits {
             max_header_bytes: 4096,
@@ -718,6 +727,8 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail:
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1139,6 +1150,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1266,6 +1279,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             sni_override: Some("sni-host.local".into()),
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1292,6 +1307,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1320,6 +1337,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1359,6 +1378,7 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
                 delay_ms: 0,
                 auto_content_length: false,
                 attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
             },
         )
         .unwrap();
@@ -1390,6 +1410,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1484,6 +1506,8 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1930,6 +1954,8 @@ async fn par03_http2_dual_leg_multiplex_trailers_resets_raw_frames_and_live_sse_
             sni_override: None,
             protocol: ProtocolOverride::H2c,
             raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -1962,6 +1988,8 @@ async fn par03_http2_dual_leg_multiplex_trailers_resets_raw_frames_and_live_sse_
                 (":path".into(), "/first".into()),
                 (":path".into(), "/duplicate".into()),
             ]),
+            session_id: None,
+            protected_fields: Vec::new(),
         },
     )
     .await;
@@ -2025,4 +2053,521 @@ async fn par03_http2_dual_leg_multiplex_trailers_resets_raw_frames_and_live_sse_
     h2c_srv.abort();
     sse_srv.abort();
     proxy.shutdown();
+}
+
+#[tokio::test]
+async fn par08_sessions_expired_cookie_csrf_oauth_single_flight_isolation_and_post_macro() {
+    use spidertron_core::sessions::{
+        AuthHeaderSpec, CookieJar, EnvVar, EnvironmentProfile, ExtractorSource, MacroStep,
+        SessionProfile, SessionRule, SessionWorkspace, TokenExtractor, TokenInjection,
+        ValidityCheck, SECRET_REDACTED,
+    };
+    use spidertron_proxy::{load_session_workspace, save_session_workspace_raw};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let csrf_seq = Arc::new(AtomicUsize::new(0));
+    let oauth_refresh_hits = Arc::new(AtomicUsize::new(0));
+    let post_effect_hits = Arc::new(AtomicUsize::new(0));
+    let active_csrf = Arc::new(std::sync::Mutex::new(String::new()));
+
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = app_listener.local_addr().unwrap().port();
+    let csrf_seq_c = Arc::clone(&csrf_seq);
+    let oauth_hits_c = Arc::clone(&oauth_refresh_hits);
+    let post_hits_c = Arc::clone(&post_effect_hits);
+    let active_csrf_c = Arc::clone(&active_csrf);
+
+    let app_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = app_listener.accept().await {
+            let csrf_seq_s = Arc::clone(&csrf_seq_c);
+            let oauth_hits_s = Arc::clone(&oauth_hits_c);
+            let post_hits_s = Arc::clone(&post_hits_c);
+            let active_csrf_s = Arc::clone(&active_csrf_c);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let get_hdr = |name: &str| -> String {
+                    req.lines()
+                        .skip(1)
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case(name) {
+                                Some(v.trim().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
+                };
+                let cookie_hdr = get_hdr("cookie");
+                let auth_hdr = get_hdr("authorization");
+                let csrf_hdr = get_hdr("x-csrf-token");
+
+                let (status, extra_hdrs, body) = match path {
+                    "/login" => (
+                        "200 OK",
+                        "Set-Cookie: sid=alice-fresh-session; Path=/; HttpOnly\r\n",
+                        "{\"logged_in\":true}".to_string(),
+                    ),
+                    "/login-fail" => (
+                        "403 Forbidden",
+                        "",
+                        "{\"error\":\"invalid credentials\"}".to_string(),
+                    ),
+                    "/csrf" => {
+                        let next = csrf_seq_s.fetch_add(1, Ordering::SeqCst) + 1;
+                        let tok = format!("csrf-rot-{next}");
+                        *active_csrf_s.lock().unwrap() = tok.clone();
+                        (
+                            "200 OK",
+                            "Content-Type: application/json\r\n",
+                            format!("{{\"csrf\":\"{tok}\"}}"),
+                        )
+                    }
+                    "/action" => {
+                        if !cookie_hdr.contains("sid=alice-fresh-session") {
+                            ("401 Unauthorized", "", "session expired".to_string())
+                        } else {
+                            let expected = active_csrf_s.lock().unwrap().clone();
+                            if csrf_hdr != expected || expected.is_empty() {
+                                ("403 Forbidden", "", format!("bad csrf got={csrf_hdr} want={expected}"))
+                            } else {
+                                ("200 OK", "", "action_committed=yes".to_string())
+                            }
+                        }
+                    }
+                    "/verify-effect" => {
+                        post_hits_s.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "Content-Type: application/json\r\n",
+                            "{\"effect\":\"confirmed\"}".to_string(),
+                        )
+                    }
+                    "/oauth/token" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        oauth_hits_s.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "Content-Type: application/json\r\n",
+                            "{\"access_token\":\"fresh-oauth-bearer-999\"}".to_string(),
+                        )
+                    }
+                    "/oauth/protected" => {
+                        if auth_hdr == "Bearer fresh-oauth-bearer-999" {
+                            ("200 OK", "", "oauth_ok".to_string())
+                        } else {
+                            ("401 Unauthorized", "", "token expired".to_string())
+                        }
+                    }
+                    "/whoami" => ("200 OK", "", format!("cookie={cookie_hdr}")),
+                    _ => ("404 Not Found", "", "missing".to_string()),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let proj = store.create_project("par08-proj", "", "test").unwrap();
+    let pid = proj.id.clone();
+    let (events, _) = broadcast::channel::<NodeEvent>(256);
+
+    // Build workspace with:
+    // - `alice`: stale cookie + rotating CSRF pre-macro + 401 login recovery + post-effect macro
+    // - `bob`: isolated distinct cookie jar (never shares with alice!)
+    // - `oauth-user`: expired bearer token + secret refresh_token + single-flight OAuth refresh macro
+    // - `broken-auth`: 401 with failing recovery macro -> must stop with visible `session_recovery` reason
+    let mut alice_jar = CookieJar::default();
+    alice_jar.set_cookie("sid", "stale-expired-0", "127.0.0.1");
+    let mut bob_jar = CookieJar::default();
+    bob_jar.set_cookie("sid", "bob-isolated-777", "127.0.0.1");
+    let mut broken_jar = CookieJar::default();
+    broken_jar.set_cookie("sid", "broken-stale", "127.0.0.1");
+
+    let workspace = SessionWorkspace {
+        environments: vec![EnvironmentProfile {
+            id: "env-prod".into(),
+            name: "Local Test Env".into(),
+            enabled: true,
+            priority: 10,
+            vars: vec![EnvVar {
+                key: "oauth_refresh_secret".into(),
+                value: "SUPER-SECRET-REFRESH-TOKEN-DO-NOT-LOG".into(),
+                is_secret: true,
+            }],
+        }],
+        sessions: vec![
+            SessionProfile {
+                id: "alice".into(),
+                name: "Alice".into(),
+                description: "Expired cookie + rotating CSRF + post effect".into(),
+                enabled: true,
+                cookie_jar: alice_jar,
+                vars: Vec::new(),
+                auth_headers: Vec::new(),
+            },
+            SessionProfile {
+                id: "bob".into(),
+                name: "Bob".into(),
+                description: "Isolated parallel identity".into(),
+                enabled: true,
+                cookie_jar: bob_jar,
+                vars: Vec::new(),
+                auth_headers: Vec::new(),
+            },
+            SessionProfile {
+                id: "oauth-user".into(),
+                name: "OAuth User".into(),
+                description: "OAuth bearer refresh".into(),
+                enabled: true,
+                cookie_jar: CookieJar::default(),
+                vars: vec![EnvVar {
+                    key: "access_token".into(),
+                    value: "expired-jwt-token".into(),
+                    is_secret: true,
+                }],
+                auth_headers: vec![AuthHeaderSpec {
+                    name: "Authorization".into(),
+                    value_template: "Bearer {{access_token}}".into(),
+                    is_secret: true,
+                }],
+            },
+            SessionProfile {
+                id: "broken-auth".into(),
+                name: "Broken Auth".into(),
+                description: "Failing recovery".into(),
+                enabled: true,
+                cookie_jar: broken_jar,
+                vars: Vec::new(),
+                auth_headers: Vec::new(),
+            },
+        ],
+        rules: vec![
+            SessionRule {
+                id: "rule-alice".into(),
+                name: "Alice CSRF + Cookie Recovery + Post Effect".into(),
+                enabled: true,
+                priority: 10,
+                session_id: "alice".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: Some("/action".into()),
+                use_cookie_jar: true,
+                inject_auth_headers: true,
+                pre_macro: vec![MacroStep {
+                    name: "fetch-csrf".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: app_port,
+                    use_tls: false,
+                    raw_request_template: format!(
+                        "GET /csrf HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                    ),
+                    use_cookie_jar: true,
+                    extractors: vec![TokenExtractor {
+                        var_name: "csrf_token".into(),
+                        source: ExtractorSource::ResponseJsonField {
+                            path: "csrf".into(),
+                        },
+                        is_secret: true,
+                    }],
+                    expected_status_codes: vec![200],
+                }],
+                inject_targets: vec![TokenInjection::Header {
+                    name: "X-CSRF-Token".into(),
+                    var_name: "csrf_token".into(),
+                    prefix: String::new(),
+                }],
+                validity_check: Some(ValidityCheck {
+                    invalid_status_codes: vec![401],
+                    invalid_body_regex: Some("session expired".into()),
+                    invalid_location_regex: None,
+                }),
+                recovery_macro: vec![MacroStep {
+                    name: "relogin".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: app_port,
+                    use_tls: false,
+                    raw_request_template: format!(
+                        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    use_cookie_jar: true,
+                    extractors: Vec::new(),
+                    expected_status_codes: vec![200],
+                }],
+                post_macro: vec![MacroStep {
+                    name: "verify-effect".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: app_port,
+                    use_tls: false,
+                    raw_request_template: format!(
+                        "GET /verify-effect HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                    ),
+                    use_cookie_jar: true,
+                    extractors: vec![TokenExtractor {
+                        var_name: "effect_status".into(),
+                        source: ExtractorSource::ResponseJsonField {
+                            path: "effect".into(),
+                        },
+                        is_secret: false,
+                    }],
+                    expected_status_codes: vec![200],
+                }],
+                max_recovery_retries: 2,
+            },
+            SessionRule {
+                id: "rule-oauth".into(),
+                name: "OAuth Single-Flight Refresh".into(),
+                enabled: true,
+                priority: 10,
+                session_id: "oauth-user".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: Some("/oauth/".into()),
+                use_cookie_jar: false,
+                inject_auth_headers: true,
+                pre_macro: Vec::new(),
+                inject_targets: Vec::new(),
+                validity_check: Some(ValidityCheck {
+                    invalid_status_codes: vec![401],
+                    invalid_body_regex: None,
+                    invalid_location_regex: None,
+                }),
+                recovery_macro: vec![MacroStep {
+                    name: "oauth-refresh".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: app_port,
+                    use_tls: false,
+                    raw_request_template: format!(
+                        "POST /oauth/token HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nConnection: close\r\n\r\ngrant_type=refresh_token&refresh_token={{{{oauth_refresh_secret}}}}"
+                    ),
+                    use_cookie_jar: false,
+                    extractors: vec![TokenExtractor {
+                        var_name: "access_token".into(),
+                        source: ExtractorSource::ResponseJsonField {
+                            path: "access_token".into(),
+                        },
+                        is_secret: true,
+                    }],
+                    expected_status_codes: vec![200],
+                }],
+                post_macro: Vec::new(),
+                max_recovery_retries: 1,
+            },
+            SessionRule {
+                id: "rule-broken".into(),
+                name: "Failing Recovery".into(),
+                enabled: true,
+                priority: 10,
+                session_id: "broken-auth".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: None,
+                use_cookie_jar: true,
+                inject_auth_headers: false,
+                pre_macro: Vec::new(),
+                inject_targets: Vec::new(),
+                validity_check: Some(ValidityCheck {
+                    invalid_status_codes: vec![401],
+                    invalid_body_regex: None,
+                    invalid_location_regex: None,
+                }),
+                recovery_macro: vec![MacroStep {
+                    name: "failing-login".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: app_port,
+                    use_tls: false,
+                    raw_request_template: format!(
+                        "POST /login-fail HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    use_cookie_jar: true,
+                    extractors: Vec::new(),
+                    expected_status_codes: vec![200],
+                }],
+                post_macro: Vec::new(),
+                max_recovery_retries: 1,
+            },
+        ],
+    };
+    save_session_workspace_raw(store.as_ref(), &pid, &workspace).unwrap();
+
+    // --- 1. Alice: Expired cookie -> auto relogin + rotating CSRF pre-macro + post-effect macro! ---
+    let alice_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: app_port,
+            use_tls: false,
+            raw_request: format!(
+                "POST /action HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
+            session_id: Some("alice".into()),
+            protected_fields: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(alice_out.exchange.status_code, Some(200), "err={}", alice_out.error_text);
+    assert!(String::from_utf8_lossy(&alice_out.raw_response).contains("action_committed=yes"));
+    assert_eq!(post_effect_hits.load(Ordering::SeqCst), 1, "post-request-effect macro must run");
+    assert!(alice_out
+        .exchange
+        .transforms
+        .iter()
+        .any(|t| t == "session.single_flight_refresh"));
+
+    // --- 2. Concurrent OAuth expiry across 6 parallel workers triggers EXACTLY ONE refresh! ---
+    let mut futs = Vec::new();
+    for _ in 0..6 {
+        let store_c = Arc::clone(&store);
+        let ev_c = events.clone();
+        let pid_c = pid.clone();
+        futs.push(tokio::spawn(async move {
+            send_raw_request(
+                store_c,
+                ev_c,
+                ReplayRequestParams {
+                    project_id: pid_c,
+                    target_host: "127.0.0.1".into(),
+                    target_port: app_port,
+                    use_tls: false,
+                    raw_request: format!(
+                        "GET /oauth/protected HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    auto_content_length: false,
+                    source: TrafficSource::Automate,
+                    attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                    parent_exchange_id: None,
+                    run_passive: false,
+                    connect_ip: None,
+                    sni_override: None,
+                    protocol: Default::default(),
+                    raw_h2_headers: None,
+                    session_id: Some("oauth-user".into()),
+                    protected_fields: Vec::new(),
+                },
+            )
+            .await
+        }));
+    }
+    for f in futs {
+        let out = f.await.unwrap();
+        assert_eq!(out.exchange.status_code, Some(200), "err={}", out.error_text);
+        assert!(String::from_utf8_lossy(&out.raw_response).contains("oauth_ok"));
+        // Secret refresh token and secret bearer token must NEVER appear in mutation traces!
+        let trace_blob = out.exchange.transforms.join(" ");
+        assert!(!trace_blob.contains("SUPER-SECRET-REFRESH-TOKEN-DO-NOT-LOG"));
+        assert!(!trace_blob.contains("fresh-oauth-bearer-999"));
+    }
+    assert_eq!(
+        oauth_refresh_hits.load(Ordering::SeqCst),
+        1,
+        "concurrent expiry across 6 parallel requests must trigger exactly ONE single-flight OAuth refresh!"
+    );
+
+    // --- 3. Parallel requests with two distinct identities (`alice` vs `bob`) have ZERO cookie contamination! ---
+    let mut iso_futs = Vec::new();
+    for i in 0..8 {
+        let is_alice = i % 2 == 0;
+        let sid = if is_alice { "alice" } else { "bob" };
+        let expected = if is_alice {
+            "sid=alice-fresh-session"
+        } else {
+            "sid=bob-isolated-777"
+        };
+        let store_c = Arc::clone(&store);
+        let ev_c = events.clone();
+        let pid_c = pid.clone();
+        iso_futs.push(tokio::spawn(async move {
+            let out = send_raw_request(
+                store_c,
+                ev_c,
+                ReplayRequestParams {
+                    project_id: pid_c,
+                    target_host: "127.0.0.1".into(),
+                    target_port: app_port,
+                    use_tls: false,
+                    raw_request: format!(
+                        "GET /whoami HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    auto_content_length: false,
+                    source: TrafficSource::Replay,
+                    attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                    parent_exchange_id: None,
+                    run_passive: false,
+                    connect_ip: None,
+                    sni_override: None,
+                    protocol: Default::default(),
+                    raw_h2_headers: None,
+                    session_id: Some(sid.into()),
+                    protected_fields: Vec::new(),
+                },
+            )
+            .await;
+            (sid, expected, String::from_utf8_lossy(&out.raw_response).to_string())
+        }));
+    }
+    for f in iso_futs {
+        let (sid, expected, resp) = f.await.unwrap();
+        assert!(resp.contains(expected), "identity {sid} contaminated: {resp}");
+    }
+
+    // --- 4. Failed recovery stops cleanly with visible `session_recovery` failure reason! ---
+    let broken_out = send_raw_request(
+        Arc::clone(&store),
+        events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: app_port,
+            use_tls: false,
+            raw_request: format!(
+                "POST /action HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+            connect_ip: None,
+            sni_override: None,
+            protocol: Default::default(),
+            raw_h2_headers: None,
+            session_id: Some("broken-auth".into()),
+            protected_fields: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(broken_out.exchange.attempt_state, "failed");
+    assert_eq!(broken_out.exchange.failure_stage, "session_recovery");
+    assert!(broken_out.error_text.contains("session recovery failed"));
+
+    // --- 5. Redacted workspace view never exposes secret values ---
+    let redacted_ws = load_session_workspace(store.as_ref(), &pid).redacted();
+    let ws_json = serde_json::to_string(&redacted_ws).unwrap();
+    assert!(ws_json.contains(SECRET_REDACTED));
+    assert!(!ws_json.contains("SUPER-SECRET-REFRESH-TOKEN-DO-NOT-LOG"));
+    assert!(!ws_json.contains("fresh-oauth-bearer-999"));
+    assert!(!ws_json.contains("alice-fresh-session"));
+
+    app_srv.abort();
 }

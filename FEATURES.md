@@ -423,18 +423,17 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-08"></a>
 ### PAR-08 — Sessions, Secrets, and Authentication Workflows
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P0
 - **Dependencies**: PAR-01, PAR-02; browser recovery uses PAR-06
 - **Properties**:
-  - Add isolated cookie jars and named identity/session profiles, environment variables with explicit precedence, secret references, and redacted display/export. Document the actual at-rest protection model.
-  - Support scoped ordered session rules, validity checks, conditional recovery, token/header/parameter extraction, pre/post macros, and a trace of every mutation. Protect the current fuzz insertion point from accidental overwrite.
-  - Support recorded login/browser recovery, Basic/Digest/NTLM where applicable, bearer/API keys, OAuth token requests and refresh, CSRF rotation, and operator-assisted interactive/SSO flows. TOTP/WebAuthn adapters require separate verified support; do not promise CAPTCHA automation.
-  - Define cookie/token ownership, concurrent refresh locking, expiry/401 recovery, retry limits, and authenticated crawler state separately from generic request macros.
+  - Provides isolated per-identity cookie jars (`CookieJar`), named session profiles (`SessionProfile`), environment variables with explicit precedence (`Session vars > higher-priority Env > lower-priority Env`), secret flags, and `<REDACTED>` display/export views (`crates/spidertron-core/src/sessions.rs`, `crates/spidertron-proxy/src/sessions.rs`, `/api/projects/{pid}/sessions/workspace`, `spidertron sessions`). At-rest protection relies on the local OS-permissioned SQLite/PostgreSQL project store (no separate HSM/keychain claim); secrets are redacted from API reads, mutation traces, and error logs.
+  - Supports scoped ordered session handling rules (`SessionRule`), validity checks (status code, body regex, `Location` header regex), pre-request macros (e.g. rotating CSRF extraction), token/header/cookie/query/form/JSON injection, conditional recovery macros (login/OAuth refresh), post-request-effect macros, and redacted mutation traces. Fuzz insertion points (`§...§`) are automatically detected (`detect_fuzz_protected_fields`) and protected from session overwrite.
+  - Enforces per-`(project_id, session_id)` single-flight concurrent refresh locking (`SessionCoordinator`) with bounded retry limits so parallel requests observing expiry trigger one observable refresh and reuse fresh credentials; failed recovery stops or pauses Automate jobs with a visible `failure_stage = "session_recovery"` reason. Recorded browser login, TOTP/WebAuthn, and Digest/NTLM remain planned.
 - **Test Criteria**:
-  - [ ] Expired-cookie, rotating-CSRF, OAuth-refresh, invalid-session, and post-request-effect fixtures complete without copying tokens by hand.
-  - [ ] Parallel jobs using different identities do not contaminate each other; concurrent expiry triggers bounded, observable refresh.
-  - [ ] Rule traces explain changes; secrets stay out of ordinary logs/exports; failed recovery stops or pauses work with a visible reason.
+  - [x] Expired-cookie, rotating-CSRF, OAuth-refresh, invalid-session, and post-request-effect fixtures complete without copying tokens by hand (`spidertron-proxy::integration::par08_*`).
+  - [x] Parallel jobs using different identities (`alice` vs `bob`) do not contaminate each other; concurrent expiry across 6 parallel requests triggers exactly one observable single-flight refresh (`spidertron-proxy::integration::par08_*`).
+  - [x] Rule traces explain changes; secrets stay out of ordinary logs/traces/redacted API exports; fuzz insertion points are protected; failed recovery stops with a visible reason (`spidertron-core::sessions`, `spidertron-proxy::integration::par08_*`).
 
 <a id="par-09"></a>
 ### PAR-09 — Payload Sources, Processing, and Fuzz Analysis

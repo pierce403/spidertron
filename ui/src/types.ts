@@ -542,6 +542,46 @@ export interface CaInfo {
   cert_pem: string;
 }
 
+export interface EnvVar {
+  key: string;
+  value: string;
+  is_secret: boolean;
+}
+
+export interface EnvironmentProfile {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  vars: EnvVar[];
+}
+
+export interface CookieEntry {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  http_only: boolean;
+  expires_at_ms: number | null;
+}
+
+export interface SessionProfile {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  cookie_jar: { cookies: CookieEntry[] };
+  vars: EnvVar[];
+  auth_headers: { name: string; value_template: string; is_secret: boolean }[];
+}
+
+export interface SessionWorkspace {
+  sessions: SessionProfile[];
+  environments: EnvironmentProfile[];
+  rules: Record<string, unknown>[];
+}
+
 export interface NodeEvent {
   type: string;
   data: unknown;

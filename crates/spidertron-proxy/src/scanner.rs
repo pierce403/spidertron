@@ -509,6 +509,8 @@ pub async fn run_active_scan(
                     sni_override: None,
                     protocol: Default::default(),
                     raw_h2_headers: None,
+                    session_id: None,
+                    protected_fields: Vec::new(),
                 },
             )
             .await;

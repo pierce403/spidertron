@@ -133,6 +133,14 @@ enum Commands {
         /// HTTP protocol mode: auto, http1, http2, h2c, http2_no_alpn
         #[arg(long, default_value = "auto")]
         protocol: String,
+        /// Optional named session/identity ID to attach cookies, env vars, and auth macros
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Manage isolated project sessions, cookie jars, environments, and auth macros
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionCmd,
     },
     /// Manage shared project routing, DNS overrides, TLS pass-through, and trust policy
     Route {
@@ -335,6 +343,13 @@ enum ListenerCmd {
 enum CaCmd {
     Info,
     Rotate,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum SessionCmd {
+    Show,
+    SetJson { file: PathBuf },
+    Clear,
 }
 
 struct ApiClient {
@@ -892,6 +907,7 @@ async fn main() -> Result<()> {
             connect_ip,
             sni,
             protocol,
+            session,
         } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             let raw_bytes = if let Some(path) = raw_file {
@@ -915,11 +931,52 @@ async fn main() -> Result<()> {
                         "connect_ip": connect_ip,
                         "sni_override": sni,
                         "protocol": protocol,
+                        "session_id": session,
                         "source": "cli"
                     })),
                 )
                 .await?;
             print_output(cli.json, &val);
+        }
+        Commands::Sessions { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                SessionCmd::Show => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/sessions/workspace"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                SessionCmd::SetJson { file } => {
+                    let txt = std::fs::read_to_string(file)?;
+                    let body: Value = serde_json::from_str(&txt)?;
+                    let val = client
+                        .request_json(
+                            "PUT",
+                            &format!("/api/projects/{pid}/sessions/workspace"),
+                            Some(body),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                SessionCmd::Clear => {
+                    let body = serde_json::to_value(
+                        spidertron_core::sessions::SessionWorkspace::default(),
+                    )?;
+                    let val = client
+                        .request_json(
+                            "PUT",
+                            &format!("/api/projects/{pid}/sessions/workspace"),
+                            Some(body),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
         }
         Commands::Route { cmd } => {
             let pid = client.resolve_project_id(&cli.project).await?;

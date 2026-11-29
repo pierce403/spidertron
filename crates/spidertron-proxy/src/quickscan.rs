@@ -33,6 +33,8 @@ pub struct StartQuickScanRequest {
     #[serde(default)]
     pub delay_ms: u64,
     pub attribution: ActorAttribution,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 fn default_max_pages() -> u32 {
@@ -287,6 +289,7 @@ impl QuickScanRunner {
         let runner = Arc::clone(self);
         let project_id = req.project_id.clone();
         let attribution = req.attribution.clone();
+        let session_id = req.session_id.clone();
         let jid = job_id.clone();
 
         tokio::spawn(async move {
@@ -303,6 +306,7 @@ impl QuickScanRunner {
                     concurrency,
                     delay_ms,
                     attribution,
+                    session_id,
                     cancelled,
                 )
                 .await;
@@ -325,6 +329,7 @@ impl QuickScanRunner {
         concurrency: u32,
         delay_ms: u64,
         attribution: ActorAttribution,
+        session_id: Option<String>,
         cancelled: Arc<AtomicBool>,
     ) {
         let mut visited: HashSet<CrawlUrl> = HashSet::new();
@@ -346,6 +351,7 @@ impl QuickScanRunner {
             &project_id,
             &active_seed,
             &attribution,
+            session_id.clone(),
         )
         .await;
         pages_crawled += 1;
@@ -386,6 +392,7 @@ impl QuickScanRunner {
                     &project_id,
                     &active_seed,
                     &attribution,
+                    session_id.clone(),
                 )
                 .await;
                 pages_crawled += 1;
@@ -479,6 +486,7 @@ impl QuickScanRunner {
                 let events_c = events.clone();
                 let pid_c = project_id.clone();
                 let attr_c = attribution.clone();
+                let sess_c = session_id.clone();
                 let cancel_c = Arc::clone(&cancelled);
                 set.spawn(async move {
                     if cancel_c.load(Ordering::SeqCst) {
@@ -490,7 +498,8 @@ impl QuickScanRunner {
                     if cancel_c.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let outcome = fetch_crawl_url(store_c, events_c, &pid_c, &url, &attr_c).await;
+                    let outcome =
+                        fetch_crawl_url(store_c, events_c, &pid_c, &url, &attr_c, sess_c).await;
                     Some((url, depth, outcome))
                 });
             }
@@ -567,6 +576,7 @@ async fn fetch_crawl_url(
     project_id: &str,
     url: &CrawlUrl,
     attribution: &ActorAttribution,
+    session_id: Option<String>,
 ) -> crate::replay::ReplaySendOutcome {
     let raw_request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Spidertron-QuickScan/{}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
@@ -594,6 +604,8 @@ async fn fetch_crawl_url(
             sni_override: None,
             protocol: Default::default(),
             raw_h2_headers: None,
+            session_id,
+            protected_fields: Vec::new(),
         },
     )
     .await

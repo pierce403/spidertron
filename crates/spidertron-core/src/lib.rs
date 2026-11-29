@@ -9,6 +9,7 @@ pub mod inspector;
 pub mod rewrite;
 pub mod routing;
 pub mod scope;
+pub mod sessions;
 pub mod sitemap;
 pub mod updater;
 pub mod ws;

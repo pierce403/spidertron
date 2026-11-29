@@ -48,6 +48,13 @@ pub struct ReplayRequestParams {
     /// (research mode: preserves duplicates, ordering, and unusual pseudoheaders without normalization).
     #[serde(default)]
     pub raw_h2_headers: Option<Vec<(String, String)>>,
+    /// Optional named session/identity profile ID (`SessionWorkspace`) for isolated cookies,
+    /// environments, pre/post macros, and single-flight recovery.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Field/header/cookie names protected from session overwrite (e.g. active fuzz insertion points).
+    #[serde(default)]
+    pub protected_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,8 +99,29 @@ pub async fn send_raw_request_with_limits(
     params: ReplayRequestParams,
     limits: WireReadLimits,
 ) -> ReplaySendOutcome {
+    if params
+        .session_id
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Box::pin(crate::sessions::execute_session_request(
+            store, events, params, limits,
+        ))
+        .await;
+    }
+    send_raw_request_direct(store, events, params, limits, Vec::new()).await
+}
+
+pub(crate) async fn send_raw_request_direct(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    params: ReplayRequestParams,
+    limits: WireReadLimits,
+    extra_transforms: Vec<String>,
+) -> ReplaySendOutcome {
     let exchange_id = new_id();
-    let mut transforms = Vec::new();
+    let mut transforms = extra_transforms;
     let (req_bytes, cl_changed) = if params.auto_content_length && params.raw_h2_headers.is_none() {
         recalculate_content_length_with_trace(&params.raw_request)
     } else {

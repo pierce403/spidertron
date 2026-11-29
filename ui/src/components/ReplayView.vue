@@ -14,6 +14,8 @@ import type {
   DiffMode,
   ReplayEntry,
   ReplaySession,
+  SessionProfile,
+  SessionWorkspace,
   SpanEditResponse,
 } from "../types";
 import MessageInspectorPanel from "./MessageInspectorPanel.vue";
@@ -39,6 +41,8 @@ const tlsDraft = ref(false);
 const protocolDraft = ref<"auto" | "http1" | "http2" | "h2c" | "http2_no_alpn">("auto");
 const connectIpDraft = ref("");
 const sniDraft = ref("");
+const sessionDraft = ref("");
+const sessionProfiles = ref<SessionProfile[]>([]);
 const autoClDraft = ref(true);
 const reqEditMode = ref<"text" | "hex" | "inspector">("text");
 const rawDraft = ref("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -74,6 +78,20 @@ const reqDirty = computed(() => {
   if (reqEditMode.value === "text") return rawDraft.value !== baselineText.value;
   return false;
 });
+
+watch(
+  () => props.projectId,
+  async (pid) => {
+    if (!pid) return;
+    try {
+      const ws = await props.client.get<SessionWorkspace>(`/api/projects/${pid}/sessions/workspace`);
+      sessionProfiles.value = ws.sessions || [];
+    } catch {
+      sessionProfiles.value = [];
+    }
+  },
+  { immediate: true }
+);
 
 watch(
   () => activeSession.value,
@@ -171,6 +189,7 @@ async function sendNow() {
     };
     if (connectIpDraft.value.trim()) body.connect_ip = connectIpDraft.value.trim();
     if (sniDraft.value.trim()) body.sni_override = sniDraft.value.trim();
+    if (sessionDraft.value) body.session_id = sessionDraft.value;
     if (!reqDirty.value && baselineBase64.value) {
       // Untouched: send exact original base64 bytes so binary/non-UTF-8 payloads are never mangled.
       body.raw_request_base64 = baselineBase64.value;
@@ -245,6 +264,10 @@ function onEditorKeydown(e: KeyboardEvent) {
     </select>
     <input v-model="connectIpDraft" class="input mono" placeholder="Connect IP (opt)" style="width: 125px" title="Override TCP connect IP separately from Host/SNI" />
     <input v-model="sniDraft" class="input mono" placeholder="TLS SNI (opt)" style="width: 125px" title="Override TLS SNI separately from Host/Connect IP" />
+    <select v-model="sessionDraft" class="select mono" title="Attach isolated Session/Identity profile (cookies, env secrets, auth macros)">
+      <option value="">No Session</option>
+      <option v-for="sp in sessionProfiles" :key="sp.id" :value="sp.id">Session: {{ sp.name }}</option>
+    </select>
     <label class="check-label"><input v-model="autoClDraft" type="checkbox" /> Auto CL</label>
     <div class="spacer"></div>
     <button type="button" class="btn btn-primary" :disabled="sending" @click="sendNow">
