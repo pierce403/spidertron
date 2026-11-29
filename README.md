@@ -7,7 +7,7 @@
 - **Website:** https://spidertron.org (`site/`)
 - **Repository:** https://github.com/pierce403/spidertron
 
-> **Status:** **Phase 1 (Single-Machine Attack Proxy Harness)** implemented — Rust local node daemon (`spidertrond`), raw-byte MITM HTTP/HTTPS/WS proxy, PostgreSQL-compatible SQLite project store with complete request/response logging & named attribution/task audit ledger, headless CLI (`spidertron`), Vue 3 + TypeScript client (`pnpm`), and Tauri v2 desktop wrapper.
+> **Status:** The **Phase 1 local workbench baseline is available**: Rust daemon, HTTP/1.1 MITM proxy, interception, Replay, fuzzing, heuristic checks, static crawling, WebSocket frame inspection/injection, project storage, CLI, and Vue/Tauri desktop client. Transport fidelity, failure-complete capture, authenticated workflows, and full Burp/Caido capability coverage remain in progress or planned. See [FEATURES.md](FEATURES.md) for exact boundaries and acceptance criteria.
 
 ## Install (Linux x86_64, no sudo)
 
@@ -43,6 +43,7 @@ cargo run -p spidertron-cli --bin spidertron -- --token <TOKEN> status
 ## Project Documentation
 
 - [FEATURES.md](FEATURES.md) — Behavioral specifications, stability levels, and test criteria.
+- [Competitive research](docs/COMPETITIVE-RESEARCH.md) — Dated Burp/Caido capability inventory, primary sources, implementation gaps, and roadmap mappings.
 - [docs/UPDATES.md](docs/UPDATES.md) — Website installer, build identity, automatic update lifecycle, and security trust model.
 - [docs/BRANDING.md](docs/BRANDING.md) — Primary icon, robotic mascot, palette, and reproducible asset exports.
 - [AGENTS.md](AGENTS.md) — Collaboration guide, project bounds, and conventions for coding agents (lead dev agent: **Fabian**).

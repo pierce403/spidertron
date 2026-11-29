@@ -121,6 +121,7 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 - Check dependencies and test criteria before modifying anything marked `stable`.
 - Update behavior, evidence, dependencies, and stability in `FEATURES.md` in the same contribution.
 - Use only exact stability values: `stable`, `in-progress`, or `planned`; mark `stable` only for verified, production-ready work.
+- Consult `docs/COMPETITIVE-RESEARCH.md` and the PAR requirements in `FEATURES.md` for competitive coverage. A matching tool name or compile-time trait does not establish workflow parity. Keep native/plugin/edition/experimental distinctions and research dates; investigate newer release notes when older guides conflict. Require implementation evidence and positive/negative fixtures before marking a new capability stable.
 
 ## Coding Conventions
 
@@ -133,6 +134,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 - **Git Hygiene:** Keep commits small, focused, and descriptive; avoid unrelated churn.
 
 ## Known Issues & Solutions
+
+- **Capability audit (2026-11-29, baseline `75a19eb`):** HTTP transport is currently HTTP/1.1-only. Lossy text paths in proxy/header rewriting and GUI Intercept/Replay, silent body limits, missing failure-path captures, eager fuzz-case expansion, and History live updates bypassing active filters require hardening. See PAR-01/04/05/10 and the implementation-evidence table in `docs/COMPETITIVE-RESEARCH.md`; do not repeat blanket byte-fidelity, complete-logging, or bounded-workload claims until the corresponding fixtures pass.
 
 - **Brand assets and static website (2026-11-29):** `site/assets/spidertron.svg` is the primary icon master. Run `python3 tools/build-brand-icons.py` (Inkscape) to sync native PNGs, favicons, and `ui/public/spidertron.svg`; run `node tools/build-social-card.mjs` to rebuild the robot-containing 1200x630 SVG/PNG. Open Graph/Twitter must reference `og-card.png`, not SVG. `python3 tools/check-site.py` checks metadata, mascot inclusion, and icon synchronization. See `docs/BRANDING.md`. The website remains buildless; it does not require the Vue dependency install.
 - **Website copy (2026-11-29):** Keep public-site text minimal and factual: product description, current features, install/source/docs links. Preserve the approved robot artwork and dark orange palette; omit quips, marketing narratives, and repeated pitches. The binary self-updater does not replace installed launcher icons; rerun `install.sh` to refresh those assets in a branding release.
