@@ -31,9 +31,9 @@ impl StorageConfig {
 /// - Explicit `project_id` foreign key partitioning on every domain table
 /// - Named attribution (`actor_name`, `actor_kind`, `task_id`) across traffic & action ledgers
 pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
-    let bin = match dialect {
-        SqlDialect::Sqlite => "BLOB",
-        SqlDialect::Postgres => "BYTEA",
+    let (bin, empty_bin) = match dialect {
+        SqlDialect::Sqlite => ("BLOB", "X''"),
+        SqlDialect::Postgres => ("BYTEA", "E'\\\\x'"),
     };
 
     vec![
@@ -89,6 +89,9 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
                 duration_ms BIGINT NOT NULL DEFAULT 0,
                 req_raw {bin} NOT NULL,
                 resp_raw {bin} NOT NULL,
+                req_original_raw {bin} NOT NULL DEFAULT {empty_bin},
+                resp_original_raw {bin} NOT NULL DEFAULT {empty_bin},
+                interim_resp_json TEXT NOT NULL DEFAULT '[]',
                 req_headers_json TEXT NOT NULL DEFAULT '[]',
                 resp_headers_json TEXT NOT NULL DEFAULT '[]',
                 source TEXT NOT NULL DEFAULT 'proxy',
@@ -103,6 +106,10 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 notes TEXT NOT NULL DEFAULT '',
                 error_text TEXT NOT NULL DEFAULT '',
+                attempt_state TEXT NOT NULL DEFAULT 'completed',
+                failure_stage TEXT NOT NULL DEFAULT '',
+                transforms_json TEXT NOT NULL DEFAULT '[]',
+                truncated INTEGER NOT NULL DEFAULT 0,
                 created_at_ms BIGINT NOT NULL,
                 UNIQUE(project_id, sequence_num)
             )"
@@ -302,6 +309,33 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
         "CREATE INDEX IF NOT EXISTS idx_actions_project_time ON actions(project_id, created_at_ms)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_actions_project_actor ON actions(project_id, actor_name)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_actions_project_task ON actions(project_id, task_id)".to_string(),
+    ]
+}
+
+/// Additive column upgrades for `exchanges` so pre-PAR-01 SQLite and PostgreSQL databases
+/// migrate cleanly in-place without losing existing records.
+pub fn exchange_upgrade_columns(dialect: SqlDialect) -> Vec<(&'static str, String)> {
+    let (bin, empty_bin) = match dialect {
+        SqlDialect::Sqlite => ("BLOB", "X''"),
+        SqlDialect::Postgres => ("BYTEA", "E'\\\\x'"),
+    };
+    vec![
+        (
+            "req_original_raw",
+            format!("{bin} NOT NULL DEFAULT {empty_bin}"),
+        ),
+        (
+            "resp_original_raw",
+            format!("{bin} NOT NULL DEFAULT {empty_bin}"),
+        ),
+        ("interim_resp_json", "TEXT NOT NULL DEFAULT '[]'".to_string()),
+        (
+            "attempt_state",
+            "TEXT NOT NULL DEFAULT 'completed'".to_string(),
+        ),
+        ("failure_stage", "TEXT NOT NULL DEFAULT ''".to_string()),
+        ("transforms_json", "TEXT NOT NULL DEFAULT '[]'".to_string()),
+        ("truncated", "INTEGER NOT NULL DEFAULT 0".to_string()),
     ]
 }
 

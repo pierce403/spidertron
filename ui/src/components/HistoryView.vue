@@ -31,8 +31,8 @@ const filterInScope = ref(false);
 const filterWsOnly = ref(false);
 
 const detail = ref<ExchangeDetail | null>(null);
-const reqTab = ref<"raw" | "headers" | "hex">("raw");
-const respTab = ref<"raw" | "headers" | "hex">("raw");
+const reqTab = ref<"raw" | "original" | "headers" | "hex">("raw");
+const respTab = ref<"raw" | "original" | "interim" | "headers" | "hex">("raw");
 const notesDraft = ref("");
 const tagsDraft = ref("");
 const artifactPreview = ref("");
@@ -193,7 +193,16 @@ async function exportArtifact() {
               <td class="mono">{{ ex.scheme }}://{{ ex.host }}:{{ ex.port }}</td>
               <td class="mono">{{ ex.path }}{{ ex.query ? "?" + ex.query : "" }}</td>
               <td class="mono" :class="statusClass(ex.status_code)">
-                {{ ex.status_code ?? (ex.error_text ? "ERR" : "-") }}
+                {{ ex.status_code ?? (ex.attempt_state && ex.attempt_state !== "completed" ? ex.attempt_state.toUpperCase() : "-") }}
+                <span
+                  v-if="ex.attempt_state && ex.attempt_state !== 'completed'"
+                  class="tree-tag"
+                  :class="ex.attempt_state === 'failed' || ex.attempt_state === 'dropped' ? 'sev-high' : 'sev-medium'"
+                  :title="ex.error_text || ex.failure_stage"
+                  style="margin-left: 4px"
+                >
+                  {{ ex.failure_stage || ex.attempt_state }}
+                </span>
               </td>
               <td class="mono muted">{{ ex.req_len }} / {{ ex.resp_len }}</td>
               <td class="mono muted">{{ ex.duration_ms }}</td>
@@ -218,7 +227,16 @@ async function exportArtifact() {
             Request #{{ detail.summary.sequence_num }} · {{ detail.summary.actor_name }} ({{ detail.summary.actor_kind }})
           </span>
           <div class="tabs-row">
-            <button type="button" class="tab-chip" :class="{ active: reqTab === 'raw' }" @click="reqTab = 'raw'">Raw</button>
+            <button type="button" class="tab-chip" :class="{ active: reqTab === 'raw' }" @click="reqTab = 'raw'">Transmitted</button>
+            <button
+              v-if="detail.req_original_raw_base64"
+              type="button"
+              class="tab-chip"
+              :class="{ active: reqTab === 'original' }"
+              @click="reqTab = 'original'"
+            >
+              Original
+            </button>
             <button type="button" class="tab-chip" :class="{ active: reqTab === 'headers' }" @click="reqTab = 'headers'">Headers</button>
             <button type="button" class="tab-chip" :class="{ active: reqTab === 'hex' }" @click="reqTab = 'hex'">Hex</button>
             <button type="button" class="btn btn-primary" @click="emit('send-to-replay', detail)">→ Replay</button>
@@ -226,7 +244,23 @@ async function exportArtifact() {
             <button type="button" class="btn btn-mint" @click="emit('run-active-scan', detail.summary.id)">Active Scan</button>
           </div>
         </div>
+        <div
+          v-if="detail.summary.transforms.length || detail.summary.attempt_state !== 'completed'"
+          class="toolbar mono"
+          style="border-radius: 0; border-inline: 0; border-top: 0; padding: 4px 8px; font-size: 11px"
+        >
+          <span
+            v-if="detail.summary.attempt_state !== 'completed'"
+            class="pill"
+            :class="detail.summary.attempt_state === 'failed' || detail.summary.attempt_state === 'dropped' ? 'err' : 'warn'"
+          >
+            {{ detail.summary.attempt_state.toUpperCase() }}{{ detail.summary.failure_stage ? ` · ${detail.summary.failure_stage}` : "" }}
+          </span>
+          <span v-if="detail.summary.truncated" class="pill warn">TRUNCATED</span>
+          <span v-for="(tr, idx) in detail.summary.transforms" :key="idx" class="pill">{{ tr }}</span>
+        </div>
         <pre v-if="reqTab === 'raw'" class="code-view">{{ detail.req_text }}</pre>
+        <pre v-else-if="reqTab === 'original'" class="code-view">{{ detail.req_original_text }}</pre>
         <div v-else-if="reqTab === 'headers'" class="panel-body">
           <table class="grid">
             <thead>
@@ -246,10 +280,28 @@ async function exportArtifact() {
       <div class="panel">
         <div class="panel-head">
           <span>
-            Response · {{ detail.summary.status_code ?? "ERR" }} · {{ detail.summary.duration_ms }}ms
+            Response · {{ detail.summary.status_code ?? detail.summary.attempt_state.toUpperCase() }} · {{ detail.summary.duration_ms }}ms
           </span>
           <div class="tabs-row">
-            <button type="button" class="tab-chip" :class="{ active: respTab === 'raw' }" @click="respTab = 'raw'">Raw</button>
+            <button type="button" class="tab-chip" :class="{ active: respTab === 'raw' }" @click="respTab = 'raw'">Final</button>
+            <button
+              v-if="detail.resp_original_raw_base64"
+              type="button"
+              class="tab-chip"
+              :class="{ active: respTab === 'original' }"
+              @click="respTab = 'original'"
+            >
+              Original
+            </button>
+            <button
+              v-if="detail.interim_responses_text.length"
+              type="button"
+              class="tab-chip"
+              :class="{ active: respTab === 'interim' }"
+              @click="respTab = 'interim'"
+            >
+              1xx ({{ detail.interim_responses_text.length }})
+            </button>
             <button type="button" class="tab-chip" :class="{ active: respTab === 'headers' }" @click="respTab = 'headers'">Headers</button>
             <button type="button" class="tab-chip" :class="{ active: respTab === 'hex' }" @click="respTab = 'hex'">Hex</button>
             <button type="button" class="btn" @click="exportArtifact">Artifact JSON</button>
@@ -257,6 +309,8 @@ async function exportArtifact() {
         </div>
         <pre v-if="artifactPreview" class="code-view">{{ artifactPreview }}</pre>
         <pre v-else-if="respTab === 'raw'" class="code-view">{{ detail.resp_text || detail.summary.error_text || "(empty response)" }}</pre>
+        <pre v-else-if="respTab === 'original'" class="code-view">{{ detail.resp_original_text }}</pre>
+        <pre v-else-if="respTab === 'interim'" class="code-view">{{ detail.interim_responses_text.join("\n---\n") }}</pre>
         <div v-else-if="respTab === 'headers'" class="panel-body">
           <table class="grid">
             <thead>

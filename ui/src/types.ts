@@ -79,6 +79,10 @@ export interface ExchangeSummary {
   tags: string[];
   notes: string;
   error_text: string;
+  attempt_state: string;
+  failure_stage: string;
+  transforms: string[];
+  truncated: boolean;
   created_at_ms: number;
 }
 
@@ -86,8 +90,14 @@ export interface ExchangeDetail {
   summary: ExchangeSummary;
   req_raw_base64: string;
   resp_raw_base64: string;
+  req_original_raw_base64: string;
+  resp_original_raw_base64: string;
+  interim_responses_base64: string[];
   req_text: string;
   resp_text: string;
+  req_original_text: string;
+  resp_original_text: string;
+  interim_responses_text: string[];
   req_headers: RawHeader[];
   resp_headers: RawHeader[];
 }
@@ -133,6 +143,7 @@ export interface ReplaySession {
   target_host: string;
   target_port: number;
   use_tls: boolean;
+  raw_request_base64: string;
   raw_request_text: string;
   auto_content_length: boolean;
   source_exchange_id: string | null;

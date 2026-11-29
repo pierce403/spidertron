@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use thiserror::Error;
 
+pub const DEFAULT_MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum HttpWireError {
     #[error("empty HTTP message")]
@@ -43,6 +45,19 @@ pub struct ParsedHttpResponse {
     pub raw: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkedDecodeResult {
+    pub body: Vec<u8>,
+    pub trailers: Vec<RawHeader>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedBodyView {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
 /// Find the byte offset immediately after the header terminator (`\r\n\r\n` or `\n\n`).
 /// Returns `(header_end_exclusive_of_sep, body_start_offset, line_sep)`.
 pub fn find_header_end(buf: &[u8]) -> Option<(usize, usize, &'static [u8])> {
@@ -57,17 +72,39 @@ pub fn find_header_end(buf: &[u8]) -> Option<(usize, usize, &'static [u8])> {
     None
 }
 
+/// Split raw header bytes into `(line_content_without_eol, original_eol_bytes)` tuples
+/// without UTF-8 conversion or line-ending normalization.
+pub fn split_raw_lines(header_bytes: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < header_bytes.len() {
+        if header_bytes[i] == b'\n' {
+            if i > start && header_bytes[i - 1] == b'\r' {
+                lines.push((&header_bytes[start..i - 1], &header_bytes[i - 1..=i]));
+            } else {
+                lines.push((&header_bytes[start..i], &header_bytes[i..=i]));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start <= header_bytes.len() {
+        lines.push((&header_bytes[start..], b""));
+    }
+    lines
+}
+
 pub fn parse_raw_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpWireError> {
     if raw.is_empty() {
         return Err(HttpWireError::Empty);
     }
     let (hdr_end, body_offset, _) = find_header_end(raw).ok_or(HttpWireError::IncompleteHeaders)?;
-    let header_block = String::from_utf8_lossy(&raw[..hdr_end]);
-    let mut lines = header_block.split('\n');
-    let first_line = lines
-        .next()
-        .ok_or(HttpWireError::Empty)?
-        .trim_end_matches('\r');
+    let raw_lines = split_raw_lines(&raw[..hdr_end]);
+    let Some((first_bytes, _)) = raw_lines.first() else {
+        return Err(HttpWireError::Empty);
+    };
+    let first_line = String::from_utf8_lossy(first_bytes);
     let mut parts = first_line.splitn(3, ' ');
     let method = parts
         .next()
@@ -82,11 +119,11 @@ pub fn parse_raw_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpWireError>
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
 
     let mut headers = Vec::new();
-    for line in lines {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
+    for &(line_bytes, _) in raw_lines.iter().skip(1) {
+        if line_bytes.is_empty() {
             continue;
         }
+        let line = String::from_utf8_lossy(line_bytes);
         if let Some((name, value)) = line.split_once(':') {
             headers.push(RawHeader {
                 name: name.to_string(),
@@ -120,12 +157,11 @@ pub fn parse_raw_response(raw: &[u8]) -> Result<ParsedHttpResponse, HttpWireErro
         return Err(HttpWireError::Empty);
     }
     let (hdr_end, body_offset, _) = find_header_end(raw).ok_or(HttpWireError::IncompleteHeaders)?;
-    let header_block = String::from_utf8_lossy(&raw[..hdr_end]);
-    let mut lines = header_block.split('\n');
-    let first_line = lines
-        .next()
-        .ok_or(HttpWireError::Empty)?
-        .trim_end_matches('\r');
+    let raw_lines = split_raw_lines(&raw[..hdr_end]);
+    let Some((first_bytes, _)) = raw_lines.first() else {
+        return Err(HttpWireError::Empty);
+    };
+    let first_line = String::from_utf8_lossy(first_bytes);
     let mut parts = first_line.splitn(3, ' ');
     let version = parts
         .next()
@@ -141,11 +177,11 @@ pub fn parse_raw_response(raw: &[u8]) -> Result<ParsedHttpResponse, HttpWireErro
     let reason = parts.next().unwrap_or("").to_string();
 
     let mut headers = Vec::new();
-    for line in lines {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
+    for &(line_bytes, _) in raw_lines.iter().skip(1) {
+        if line_bytes.is_empty() {
             continue;
         }
+        let line = String::from_utf8_lossy(line_bytes);
         if let Some((name, value)) = line.split_once(':') {
             headers.push(RawHeader {
                 name: name.to_string(),
@@ -240,172 +276,357 @@ pub fn is_websocket_upgrade(headers: &[RawHeader]) -> bool {
     has_upgrade && has_conn
 }
 
+fn ascii_starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn split_header_name_value_bytes(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let idx = line.iter().position(|&b| b == b':')?;
+    Some((&line[..idx], &line[idx + 1..]))
+}
+
 /// Convert proxy absolute-form request target (`GET http://host:port/path HTTP/1.1`)
-/// to origin-form (`GET /path HTTP/1.1`) while preserving all headers and raw body bytes verbatim.
+/// to origin-form (`GET /path HTTP/1.1`) while preserving EVERY other raw wire byte
+/// (invalid UTF-8, NULs, unusual line endings, duplicate headers, spacing, and body) verbatim.
 /// Also strips hop-by-hop `Proxy-Connection` and `Proxy-Authorization` headers per RFC 9110.
-pub fn rewrite_proxy_request_for_origin(raw: &[u8]) -> Vec<u8> {
-    let Some((hdr_end, body_offset, sep)) = find_header_end(raw) else {
-        return raw.to_vec();
+/// Returns `(rewritten_bytes, applied_transform_labels)`.
+pub fn rewrite_proxy_request_for_origin_with_trace(raw: &[u8]) -> (Vec<u8>, Vec<String>) {
+    let Some((hdr_end, body_offset, _)) = find_header_end(raw) else {
+        return (raw.to_vec(), Vec::new());
     };
-    let header_text = String::from_utf8_lossy(&raw[..hdr_end]);
-    let sep_str = if sep == b"\r\n" { "\r\n" } else { "\n" };
-    let mut lines = header_text.split('\n');
-    let Some(first_raw) = lines.next() else {
-        return raw.to_vec();
-    };
-    let first = first_raw.trim_end_matches('\r');
-    let mut parts = first.splitn(3, ' ');
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("HTTP/1.1");
-
-    let new_target = if let Some(rest) = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-    {
-        match rest.find('/') {
-            Some(idx) => &rest[idx..],
-            None => "/",
-        }
-    } else {
-        target
+    let raw_lines = split_raw_lines(&raw[..hdr_end]);
+    let Some(&(first_line, first_eol)) = raw_lines.first() else {
+        return (raw.to_vec(), Vec::new());
     };
 
+    let mut transforms = Vec::new();
     let mut out = Vec::with_capacity(raw.len());
-    out.extend_from_slice(format!("{method} {new_target} {version}").as_bytes());
-    for line_raw in lines {
-        let line = line_raw.trim_end_matches('\r');
-        if let Some((name, _)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("proxy-connection")
-                || name.eq_ignore_ascii_case("proxy-authorization")
-            {
+
+    // Rewrite only the absolute-form URI span in the start line if present.
+    let mut rewritten_first = false;
+    if let Some(sp1) = first_line.iter().position(|&b| b == b' ') {
+        let after_method = &first_line[sp1 + 1..];
+        let (target_bytes, rest_after_target) =
+            match after_method.iter().position(|&b| b == b' ') {
+                Some(sp2) => (&after_method[..sp2], &after_method[sp2..]),
+                None => (after_method, &b""[..]),
+            };
+        let rest_after_scheme = if ascii_starts_with_ignore_case(target_bytes, b"http://") {
+            Some(&target_bytes[7..])
+        } else if ascii_starts_with_ignore_case(target_bytes, b"https://") {
+            Some(&target_bytes[8..])
+        } else {
+            None
+        };
+        if let Some(after_scheme) = rest_after_scheme {
+            let origin_target: &[u8] = match after_scheme.iter().position(|&b| b == b'/') {
+                Some(slash_idx) => &after_scheme[slash_idx..],
+                None => b"/",
+            };
+            out.extend_from_slice(&first_line[..sp1 + 1]);
+            out.extend_from_slice(origin_target);
+            out.extend_from_slice(rest_after_target);
+            rewritten_first = true;
+            transforms.push("proxy.absolute_uri_to_origin_form".to_string());
+        }
+    }
+    if !rewritten_first {
+        out.extend_from_slice(first_line);
+    }
+
+    // Re-emit remaining headers verbatim except hop-by-hop Proxy-Connection / Proxy-Authorization.
+    let mut kept_lines: Vec<(&[u8], &[u8])> = Vec::with_capacity(raw_lines.len());
+    for &(line, eol) in raw_lines.iter().skip(1) {
+        if let Some((name, _)) = split_header_name_value_bytes(line) {
+            if name.eq_ignore_ascii_case(b"proxy-connection") {
+                transforms.push("proxy.strip_proxy_connection".to_string());
+                continue;
+            }
+            if name.eq_ignore_ascii_case(b"proxy-authorization") {
+                transforms.push("proxy.strip_proxy_authorization".to_string());
                 continue;
             }
         }
-        out.extend_from_slice(sep_str.as_bytes());
-        out.extend_from_slice(line.as_bytes());
+        kept_lines.push((line, eol));
     }
-    out.extend_from_slice(sep_str.as_bytes());
-    out.extend_from_slice(sep_str.as_bytes());
+
+    if !kept_lines.is_empty() {
+        out.extend_from_slice(first_eol);
+        for (idx, &(line, eol)) in kept_lines.iter().enumerate() {
+            out.extend_from_slice(line);
+            if idx + 1 < kept_lines.len() {
+                out.extend_from_slice(eol);
+            }
+        }
+    }
+
+    // Preserve the exact header terminator and raw body bytes verbatim.
+    out.extend_from_slice(&raw[hdr_end..body_offset]);
     out.extend_from_slice(&raw[body_offset..]);
-    out
+    (out, transforms)
 }
 
-/// Recalculate `Content-Length` strictly when requested by the operator (e.g., Replay / Intercept
-/// with `auto_content_length = true`). Preserves all other header names, casing, ordering, and body bytes.
-pub fn recalculate_content_length(raw: &[u8]) -> Vec<u8> {
+pub fn rewrite_proxy_request_for_origin(raw: &[u8]) -> Vec<u8> {
+    rewrite_proxy_request_for_origin_with_trace(raw).0
+}
+
+/// Recalculate `Content-Length` strictly on raw bytes when requested by the operator.
+/// Preserves all other header names, casing, ordering, invalid UTF-8/NUL bytes, line endings,
+/// and exact body bytes. Returns `(updated_bytes, changed)`.
+pub fn recalculate_content_length_with_trace(raw: &[u8]) -> (Vec<u8>, bool) {
     let Some((hdr_end, body_offset, sep)) = find_header_end(raw) else {
-        return raw.to_vec();
+        return (raw.to_vec(), false);
     };
     let body = &raw[body_offset..];
-    let sep_str = if sep == b"\r\n" { "\r\n" } else { "\n" };
-    let header_text = String::from_utf8_lossy(&raw[..hdr_end]);
-    let mut lines = header_text.split('\n');
-    let Some(first_raw) = lines.next() else {
-        return raw.to_vec();
+    let raw_lines = split_raw_lines(&raw[..hdr_end]);
+    let Some(&(first_line, first_eol)) = raw_lines.first() else {
+        return (raw.to_vec(), false);
     };
-
-    let mut rebuilt = Vec::with_capacity(raw.len() + 32);
-    rebuilt.extend_from_slice(first_raw.trim_end_matches('\r').as_bytes());
 
     let mut saw_cl = false;
     let mut is_chunked = false;
-    let mut collected_lines: Vec<String> = Vec::new();
-    for line_raw in lines {
-        let line = line_raw.trim_end_matches('\r');
-        if let Some((name, val)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
+    let mut rebuilt_lines: Vec<(Vec<u8>, &[u8])> = Vec::with_capacity(raw_lines.len() + 1);
+
+    for &(line, eol) in raw_lines.iter().skip(1) {
+        if let Some((name, val)) = split_header_name_value_bytes(line) {
+            if name.eq_ignore_ascii_case(b"transfer-encoding")
+                && String::from_utf8_lossy(val)
+                    .to_ascii_lowercase()
+                    .contains("chunked")
             {
                 is_chunked = true;
             }
-            if name.eq_ignore_ascii_case("content-length") {
+            if name.eq_ignore_ascii_case(b"content-length") {
                 saw_cl = true;
-                collected_lines.push(format!("{name}: {}", body.len()));
+                let mut cl_line = Vec::with_capacity(name.len() + 24);
+                cl_line.extend_from_slice(name);
+                cl_line.extend_from_slice(b": ");
+                cl_line.extend_from_slice(body.len().to_string().as_bytes());
+                rebuilt_lines.push((cl_line, eol));
                 continue;
             }
         }
-        collected_lines.push(line.to_string());
+        rebuilt_lines.push((line.to_vec(), eol));
     }
 
-    // Do not inject Content-Length if Transfer-Encoding: chunked is present and there was no CL
     if !saw_cl && !is_chunked && !body.is_empty() {
-        collected_lines.push(format!("Content-Length: {}", body.len()));
+        if let Some((_, last_eol)) = rebuilt_lines.last_mut() {
+            if last_eol.is_empty() {
+                *last_eol = sep;
+            }
+        }
+        let cl_line = format!("Content-Length: {}", body.len()).into_bytes();
+        rebuilt_lines.push((cl_line, b""));
     }
 
-    for l in collected_lines {
-        rebuilt.extend_from_slice(sep_str.as_bytes());
-        rebuilt.extend_from_slice(l.as_bytes());
+    let mut rebuilt = Vec::with_capacity(raw.len() + 32);
+    rebuilt.extend_from_slice(first_line);
+    if !rebuilt_lines.is_empty() {
+        rebuilt.extend_from_slice(if first_eol.is_empty() { sep } else { first_eol });
+        for (idx, (line, eol)) in rebuilt_lines.iter().enumerate() {
+            rebuilt.extend_from_slice(line);
+            if idx + 1 < rebuilt_lines.len() {
+                rebuilt.extend_from_slice(if eol.is_empty() { sep } else { eol });
+            }
+        }
     }
-    rebuilt.extend_from_slice(sep_str.as_bytes());
-    rebuilt.extend_from_slice(sep_str.as_bytes());
+    rebuilt.extend_from_slice(&raw[hdr_end..body_offset]);
     rebuilt.extend_from_slice(body);
-    rebuilt
+    let changed = rebuilt != raw;
+    (rebuilt, changed)
 }
 
-/// Decode an HTTP/1.1 chunked body purely for display/inspection/search (never mutates stored wire bytes).
-pub fn decode_chunked_body(raw_body: &[u8]) -> Result<Vec<u8>, HttpWireError> {
+pub fn recalculate_content_length(raw: &[u8]) -> Vec<u8> {
+    recalculate_content_length_with_trace(raw).0
+}
+
+/// Decode an HTTP/1.1 chunked body purely for display/inspection/search (never mutates stored wire bytes),
+/// preserving any trailing headers present after the `0` chunk.
+pub fn decode_chunked_body_detailed(raw_body: &[u8]) -> Result<ChunkedDecodeResult, HttpWireError> {
     let mut pos = 0usize;
     let mut out = Vec::new();
+    let mut trailers = Vec::new();
     while pos < raw_body.len() {
         let Some(rel_end) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(HttpWireError::InvalidChunked("missing chunk size CRLF".into()));
+            return Err(HttpWireError::InvalidChunked(
+                "missing chunk size CRLF".into(),
+            ));
         };
         let size_line = String::from_utf8_lossy(&raw_body[pos..pos + rel_end]);
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err(HttpWireError::InvalidChunked("empty chunk size".into()));
+        }
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| HttpWireError::InvalidChunked(format!("bad chunk size: {size_hex}")))?;
         pos += rel_end + 2;
         if size == 0 {
-            break;
+            // Parse optional trailer header lines terminated by CRLF.
+            while pos < raw_body.len() {
+                if raw_body[pos..].starts_with(b"\r\n") {
+                    break;
+                }
+                let Some(t_rel) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
+                    return Err(HttpWireError::InvalidChunked(
+                        "unterminated chunked trailer".into(),
+                    ));
+                };
+                let t_line = String::from_utf8_lossy(&raw_body[pos..pos + t_rel]);
+                if let Some((name, value)) = t_line.split_once(':') {
+                    trailers.push(RawHeader {
+                        name: name.to_string(),
+                        value: value.trim_start_matches([' ', '\t']).to_string(),
+                    });
+                } else if !t_line.is_empty() {
+                    trailers.push(RawHeader {
+                        name: t_line.to_string(),
+                        value: String::new(),
+                    });
+                }
+                pos += t_rel + 2;
+            }
+            return Ok(ChunkedDecodeResult {
+                body: out,
+                trailers,
+            });
         }
         if pos + size > raw_body.len() {
-            return Err(HttpWireError::InvalidChunked("truncated chunk payload".into()));
+            return Err(HttpWireError::InvalidChunked(
+                "truncated chunk payload".into(),
+            ));
         }
         out.extend_from_slice(&raw_body[pos..pos + size]);
         pos += size;
-        if raw_body[pos..].starts_with(b"\r\n") {
-            pos += 2;
+        if !raw_body[pos..].starts_with(b"\r\n") {
+            return Err(HttpWireError::InvalidChunked(
+                "missing trailing CRLF after chunk payload".into(),
+            ));
         }
+        pos += 2;
     }
-    Ok(out)
+    Err(HttpWireError::InvalidChunked(
+        "missing terminating zero-length chunk".into(),
+    ))
 }
 
-/// Produce a decoded/decompressed body view for pretty inspection & passive scanning.
-/// Always leaves stored `raw` wire bytes completely untouched.
-pub fn decoded_body_view(raw: &[u8], headers: &[RawHeader], body_offset: usize) -> Vec<u8> {
+pub fn decode_chunked_body(raw_body: &[u8]) -> Result<Vec<u8>, HttpWireError> {
+    decode_chunked_body_detailed(raw_body).map(|r| r.body)
+}
+
+fn read_bounded_decoder<R: Read>(
+    mut reader: R,
+    max_decoded_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut limited = (&mut reader).take((max_decoded_bytes as u64).saturating_add(1));
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("decompression failed: {e}"))?;
+    if buf.len() > max_decoded_bytes {
+        buf.truncate(max_decoded_bytes);
+        Ok((buf, true))
+    } else {
+        Ok((buf, false))
+    }
+}
+
+/// Produce a bounded decoded/decompressed body view for pretty inspection & passive scanning.
+/// Always leaves stored `raw` wire bytes completely untouched and bounds decompression
+/// independently from compressed input length.
+pub fn decoded_body_view_bounded(
+    raw: &[u8],
+    headers: &[RawHeader],
+    body_offset: usize,
+    max_decoded_bytes: usize,
+) -> DecodedBodyView {
     let slice = if body_offset <= raw.len() {
         &raw[body_offset..]
     } else {
         &[]
     };
+    let mut error: Option<String> = None;
     let unchunked = if has_chunked_encoding(headers) {
-        decode_chunked_body(slice).unwrap_or_else(|_| slice.to_vec())
+        match decode_chunked_body_detailed(slice) {
+            Ok(res) => res.body,
+            Err(e) => {
+                error = Some(e.to_string());
+                slice.to_vec()
+            }
+        }
     } else {
         slice.to_vec()
     };
+
     let enc = header_value(headers, "content-encoding")
         .unwrap_or("")
         .to_ascii_lowercase();
     if enc.contains("gzip") {
-        let mut dec = GzDecoder::new(unchunked.as_slice());
-        let mut buf = Vec::new();
-        if dec.read_to_end(&mut buf).is_ok() {
-            return buf;
+        match read_bounded_decoder(GzDecoder::new(unchunked.as_slice()), max_decoded_bytes) {
+            Ok((bytes, truncated)) => {
+                return DecodedBodyView {
+                    bytes,
+                    truncated,
+                    error: if truncated {
+                        Some(format!(
+                            "decompressed gzip body exceeded limit ({max_decoded_bytes} bytes)"
+                        ))
+                    } else {
+                        error
+                    },
+                };
+            }
+            Err(err) => {
+                error = Some(err);
+            }
         }
     } else if enc.contains("deflate") {
-        let mut dec = DeflateDecoder::new(unchunked.as_slice());
-        let mut buf = Vec::new();
-        if dec.read_to_end(&mut buf).is_ok() {
-            return buf;
+        match read_bounded_decoder(DeflateDecoder::new(unchunked.as_slice()), max_decoded_bytes) {
+            Ok((bytes, truncated)) => {
+                return DecodedBodyView {
+                    bytes,
+                    truncated,
+                    error: if truncated {
+                        Some(format!(
+                            "decompressed deflate body exceeded limit ({max_decoded_bytes} bytes)"
+                        ))
+                    } else {
+                        error
+                    },
+                };
+            }
+            Err(err) => {
+                error = Some(err);
+            }
         }
     }
-    unchunked
+
+    if unchunked.len() > max_decoded_bytes {
+        DecodedBodyView {
+            bytes: unchunked[..max_decoded_bytes].to_vec(),
+            truncated: true,
+            error: Some(format!(
+                "decoded body view exceeded limit ({max_decoded_bytes} bytes)"
+            )),
+        }
+    } else {
+        DecodedBodyView {
+            bytes: unchunked,
+            truncated: false,
+            error,
+        }
+    }
+}
+
+pub fn decoded_body_view(raw: &[u8], headers: &[RawHeader], body_offset: usize) -> Vec<u8> {
+    decoded_body_view_bounded(raw, headers, body_offset, DEFAULT_MAX_DECODED_BYTES).bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
 
     #[test]
     fn preserves_duplicate_and_odd_cased_headers() {
@@ -423,29 +644,58 @@ mod tests {
     }
 
     #[test]
-    fn recalculate_content_length_preserves_casing() {
-        let raw = b"POST /submit HTTP/1.1\r\nHoSt: demo\r\ncOnTeNt-LeNgTh: 1\r\n\r\n123456789";
-        let updated = recalculate_content_length(raw);
-        let text = String::from_utf8(updated).unwrap();
-        assert!(text.contains("HoSt: demo"));
-        assert!(text.contains("cOnTeNt-LeNgTh: 9"));
-        assert!(text.ends_with("\r\n\r\n123456789"));
+    fn recalculate_content_length_preserves_casing_invalid_utf8_and_nuls() {
+        let raw = b"POST /submit HTTP/1.1\r\nHoSt: demo\r\nX-Bin: \xff\xfe\x00abc\nX-Dup: 1\r\nX-Dup: 2\r\ncOnTeNt-LeNgTh: 1\r\n\r\n\x00\xff1234567";
+        let (updated, changed) = recalculate_content_length_with_trace(raw);
+        assert!(changed);
+        // Untouched raw header bytes including invalid UTF-8, NUL, and lone \n EOL survive verbatim!
+        assert!(updated.windows(14).any(|w| w == b"X-Bin: \xff\xfe\x00abc\n"));
+        assert!(updated.windows(17).any(|w| w == b"cOnTeNt-LeNgTh: 9"));
+        assert!(updated.ends_with(b"\r\n\r\n\x00\xff1234567"));
     }
 
     #[test]
-    fn decodes_chunked_body_for_view() {
-        let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let decoded = decode_chunked_body(chunked).unwrap();
-        assert_eq!(decoded, b"hello world");
+    fn decodes_chunked_body_and_trailers_for_view() {
+        let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let detailed = decode_chunked_body_detailed(chunked).unwrap();
+        assert_eq!(detailed.body, b"hello world");
+        assert_eq!(detailed.trailers.len(), 1);
+        assert_eq!(detailed.trailers[0].name, "X-Trailer");
+        assert_eq!(detailed.trailers[0].value, "ok");
     }
 
     #[test]
-    fn strips_proxy_auth_and_converts_absolute_uri() {
-        let raw = b"GET http://target.local:8080/x?y=1 HTTP/1.1\r\nHost: target.local:8080\r\nProxy-Authorization: Basic ZmFiaWFuOnRhc2sx\r\nX-Keep: yes\r\n\r\n";
-        let rewritten = rewrite_proxy_request_for_origin(raw);
-        let s = String::from_utf8(rewritten).unwrap();
-        assert!(s.starts_with("GET /x?y=1 HTTP/1.1\r\n"));
-        assert!(!s.contains("Proxy-Authorization"));
-        assert!(s.contains("X-Keep: yes"));
+    fn bounds_gzip_decompression_independently_of_compressed_size() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![b'A'; 65_536]).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(gz.len() < 1024);
+
+        let mut msg = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
+        let body_off = msg.len();
+        msg.extend_from_slice(&gz);
+        let parsed = parse_raw_response(&msg).unwrap();
+
+        let view = decoded_body_view_bounded(&msg, &parsed.headers, body_off, 1024);
+        assert_eq!(view.bytes.len(), 1024);
+        assert!(view.truncated);
+        assert!(view.error.as_deref().unwrap().contains("exceeded limit"));
+    }
+
+    #[test]
+    fn strips_proxy_auth_and_converts_absolute_uri_without_corrupting_binary_headers() {
+        let raw = b"GET http://target.local:8080/x?y=1 HTTP/1.1\r\nHost: target.local:8080\r\nProxy-Authorization: Basic ZmFiaWFuOnRhc2sx\r\nX-Bin: \x80\x00\xff\r\nX-Keep: yes\r\n\r\n\x00\xfe";
+        let (rewritten, transforms) = rewrite_proxy_request_for_origin_with_trace(raw);
+        assert!(rewritten.starts_with(b"GET /x?y=1 HTTP/1.1\r\n"));
+        assert!(!rewritten.windows(19).any(|w| w == b"Proxy-Authorization"));
+        assert!(rewritten.windows(10).any(|w| w == b"X-Bin: \x80\x00\xff"));
+        assert!(rewritten.ends_with(b"\r\n\r\n\x00\xfe"));
+        assert_eq!(
+            transforms,
+            vec![
+                "proxy.absolute_uri_to_origin_form".to_string(),
+                "proxy.strip_proxy_authorization".to_string()
+            ]
+        );
     }
 }

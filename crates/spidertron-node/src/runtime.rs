@@ -6,7 +6,7 @@ use spidertron_core::updater::{
 };
 use spidertron_proxy::{
     AutomateRunner, CertificateAuthority, InterceptController, NodeEvent, ProxyContext,
-    ProxyServer, QuickScanRunner, WsActiveRegistry,
+    ProxyServer, QuickScanRunner, WireReadLimits, WsActiveRegistry,
 };
 use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, StorageConfig};
 use std::net::SocketAddr;
@@ -295,6 +295,7 @@ impl RunningNode {
             active_task_id: RwLock::new(None),
             default_actor_name: RwLock::new("browser".into()),
             upstream_proxy: RwLock::new(config.upstream_proxy.clone()),
+            wire_limits: RwLock::new(WireReadLimits::default()),
         });
 
         let proxy_server = ProxyServer::start(&config.proxy_addr, Arc::clone(&proxy_ctx)).await?;

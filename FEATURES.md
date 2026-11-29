@@ -312,18 +312,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-01"></a>
 ### PAR-01 — Byte Fidelity and Failure-Complete Capture
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P0; first implementation slice
 - **Dependencies**: Existing proxy, Replay, Intercept, and store
 - **Properties**:
-  - Preserve received, edited, transmitted, and partially transferred bytes independently, with explicit transformation records. Parsed/decoded views must not replace original evidence.
-  - Assign an attempt ID before network I/O; retain stage, error, available bytes, byte counts, timestamps, protocol, and terminal state for connect/TLS/write/read/timeout/cancel/drop/client-disconnect failures.
-  - Replace silent size clamps and malformed-chunk fallbacks with explicit configurable limits, truncation/error states, bounded buffers, and spool-to-disk policies. Bound decompression separately from compressed input.
-  - Handle interim responses, final responses, trailers, Expect/continue, and incomplete framing without silently turning a partial capture into success. Make intentional Content-Length/newline/proxy-hop changes inspectable.
+  - Preserve received, edited, transmitted, and partially transferred bytes independently, with explicit transformation records (`req_original_raw`, `resp_original_raw`, `transforms`, `interim_responses_raw`). Parsed/decoded views must not replace original evidence.
+  - Assign an attempt ID before network I/O; retain stage (`failure_stage`), error (`error_text`), available bytes, byte counts, timestamps, protocol, and terminal state (`attempt_state`: `completed`/`failed`/`incomplete`/`truncated`/`dropped`) for client-TLS/client-read/connect/TLS/write/read/timeout/drop/client-disconnect/storage failures without panicking.
+  - Replace silent size clamps and malformed-chunk fallbacks with explicit configurable limits (`WireReadLimits`), truncation/error states (`WireCompleteness`), and bounded buffers; spool-to-disk for captures exceeding memory limits remains pending. Bound decompression separately from compressed input (`decoded_body_view_bounded`).
+  - Handle interim responses (`100`/`103`), final responses, chunked trailers, and incomplete framing without silently turning a partial capture into success. Make intentional `Content-Length`/newline/proxy-hop changes inspectable.
 - **Test Criteria**:
-  - [ ] Invalid UTF-8, NUL, duplicate headers, unusual casing/line endings, and binary bodies survive untouched Proxy/Intercept/Replay roundtrips; allowed hop changes are asserted byte-for-byte.
-  - [ ] Fault injection at each I/O/storage stage yields a visible failed or incomplete attempt, retains available evidence, and neither panics nor claims complete capture.
-  - [ ] Large bodies, compressed expansion, 100/103 then final responses, trailers, malformed framing, and midstream disconnect fixtures obey documented limits.
+  - [x] Invalid UTF-8, NUL, duplicate headers, unusual casing/line endings, and binary bodies survive untouched Proxy/Intercept/Replay roundtrips; allowed hop changes are asserted byte-for-byte (`spidertron-core::http`, `spidertron-core::rewrite`, `spidertron-proxy::integration::par01_*`, lossless `InterceptView`/`ReplayView`).
+  - [x] Fault injection at each I/O/storage stage yields a visible failed or incomplete attempt, retains available evidence, and neither panics nor claims complete capture (`spidertron-proxy::integration::par01_*`).
+  - [x] Large bodies, compressed expansion, 100/103 then final responses, trailers, malformed framing, and midstream disconnect fixtures obey documented limits (`spidertron-core::http::tests`, `spidertron-proxy::wire::tests`, `spidertron-proxy::integration::par01_*`).
 
 <a id="par-02"></a>
 ### PAR-02 — Listeners, Routing, DNS, and TLS Profiles

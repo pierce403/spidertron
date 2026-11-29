@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import {
+  base64ToHexdump,
+  base64ToHexPairs,
+  formatTime,
+  hasNonUtf8OrNulBytes,
+  hexPairsToBase64,
+  SpidertronClient,
+} from "../api";
 import type { ReplayEntry, ReplaySession } from "../types";
 
 const props = defineProps<{
@@ -21,7 +28,13 @@ const hostDraft = ref("127.0.0.1");
 const portDraft = ref(80);
 const tlsDraft = ref(false);
 const autoClDraft = ref(true);
+const reqEditMode = ref<"text" | "hex">("text");
 const rawDraft = ref("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+const hexDraft = ref("");
+const baselineText = ref("");
+const baselineHex = ref("");
+const baselineBase64 = ref("");
+const isBinaryReq = ref(false);
 
 const entries = ref<ReplayEntry[]>([]);
 const selectedEntryId = ref<string | null>(null);
@@ -39,6 +52,11 @@ const previousEntry = computed(() => {
   const idx = entries.value.findIndex((e) => e.id === activeEntry.value?.id);
   return idx >= 0 && idx + 1 < entries.value.length ? entries.value[idx + 1] : null;
 });
+const reqDirty = computed(() =>
+  reqEditMode.value === "hex"
+    ? hexDraft.value !== baselineHex.value
+    : rawDraft.value !== baselineText.value
+);
 
 watch(
   () => activeSession.value,
@@ -52,7 +70,13 @@ watch(
     portDraft.value = sess.target_port;
     tlsDraft.value = sess.use_tls;
     autoClDraft.value = sess.auto_content_length;
-    rawDraft.value = sess.raw_request_text;
+    baselineBase64.value = sess.raw_request_base64 || "";
+    baselineText.value = sess.raw_request_text;
+    baselineHex.value = sess.raw_request_base64 ? base64ToHexPairs(sess.raw_request_base64) : "";
+    rawDraft.value = baselineText.value;
+    hexDraft.value = baselineHex.value;
+    isBinaryReq.value = sess.raw_request_base64 ? hasNonUtf8OrNulBytes(sess.raw_request_base64) : false;
+    reqEditMode.value = isBinaryReq.value ? "hex" : "text";
     await loadEntries(sess.id);
   },
   { immediate: true }
@@ -94,16 +118,30 @@ async function sendNow() {
   if (!activeSession.value || sending.value) return;
   sending.value = true;
   try {
+    const body: Record<string, unknown> = {
+      target_host: hostDraft.value.trim(),
+      target_port: Number(portDraft.value),
+      use_tls: tlsDraft.value,
+      auto_content_length: autoClDraft.value,
+    };
+    if (!reqDirty.value && baselineBase64.value) {
+      // Untouched: send exact original base64 bytes so binary/non-UTF-8 payloads are never mangled.
+      body.raw_request_base64 = baselineBase64.value;
+    } else if (reqEditMode.value === "hex") {
+      body.raw_request_base64 = hexPairsToBase64(hexDraft.value);
+    } else {
+      body.raw_request_text = rawDraft.value;
+    }
     const entry = await props.client.post<ReplayEntry>(
       `/api/projects/${props.projectId}/replay/${activeSession.value.id}/send`,
-      {
-        target_host: hostDraft.value.trim(),
-        target_port: Number(portDraft.value),
-        use_tls: tlsDraft.value,
-        raw_request_text: rawDraft.value,
-        auto_content_length: autoClDraft.value,
-      }
+      body
     );
+    baselineBase64.value = entry.raw_request_base64;
+    baselineText.value = entry.raw_request_text;
+    baselineHex.value = base64ToHexPairs(entry.raw_request_base64);
+    rawDraft.value = baselineText.value;
+    hexDraft.value = baselineHex.value;
+    isBinaryReq.value = hasNonUtf8OrNulBytes(entry.raw_request_base64);
     entries.value = [entry, ...entries.value];
     selectedEntryId.value = entry.id;
     emit("notify", `Replayed -> HTTP ${entry.status_code ?? "ERR"} (${entry.duration_ms}ms)`);
@@ -176,12 +214,43 @@ const simpleDiff = computed(() => {
   <div v-if="activeSession" class="split-h">
     <section class="panel">
       <div class="panel-head">
-        <span>Raw Request Editor</span>
-        <span class="muted">Uncheck Auto CL for raw framing / smuggling tests</span>
+        <span>
+          Raw Request Editor
+          <span v-if="isBinaryReq" class="pill warn" style="margin-left: 6px">BINARY</span>
+        </span>
+        <div class="tabs-row">
+          <button
+            type="button"
+            class="tab-chip"
+            :class="{ active: reqEditMode === 'text' }"
+            @click="reqEditMode = 'text'"
+          >
+            Text
+          </button>
+          <button
+            type="button"
+            class="tab-chip"
+            :class="{ active: reqEditMode === 'hex' }"
+            @click="reqEditMode = 'hex'"
+          >
+            Hex (Lossless)
+          </button>
+        </div>
       </div>
-      <div class="panel-body" style="display: flex; flex-direction: column">
+      <div class="panel-body" style="display: flex; flex-direction: column; gap: 6px">
+        <div v-if="isBinaryReq && reqEditMode === 'text'" class="pill warn" style="white-space: normal">
+          Request contains raw binary/non-UTF-8 bytes. Unedited sends preserve exact bytes; use Hex (Lossless) to edit safely.
+        </div>
         <textarea
+          v-if="reqEditMode === 'text'"
           v-model="rawDraft"
+          class="textarea mono"
+          style="flex: 1; min-height: 300px"
+          @keydown="onEditorKeydown"
+        ></textarea>
+        <textarea
+          v-else
+          v-model="hexDraft"
           class="textarea mono"
           style="flex: 1; min-height: 300px"
           @keydown="onEditorKeydown"

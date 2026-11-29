@@ -1135,6 +1135,7 @@ async fn create_replay_session(
         target_host: body.target_host,
         target_port: body.target_port,
         use_tls: body.use_tls,
+        raw_request_base64: STANDARD.encode(&raw),
         raw_request_text: String::from_utf8_lossy(&raw).to_string(),
         raw_request: raw,
         auto_content_length: body.auto_content_length,
@@ -1178,6 +1179,7 @@ async fn update_replay_session(
     existing.target_host = body.target_host;
     existing.target_port = body.target_port;
     existing.use_tls = body.use_tls;
+    existing.raw_request_base64 = STANDARD.encode(&raw);
     existing.raw_request_text = String::from_utf8_lossy(&raw).to_string();
     existing.raw_request = raw;
     existing.auto_content_length = body.auto_content_length;
@@ -1246,6 +1248,7 @@ async fn send_replay_session(
     }
     if body.raw_request_base64.is_some() || body.raw_request_text.is_some() {
         let raw = decode_raw_input(body.raw_request_base64, body.raw_request_text)?;
+        sess.raw_request_base64 = STANDARD.encode(&raw);
         sess.raw_request_text = String::from_utf8_lossy(&raw).to_string();
         sess.raw_request = raw;
     }

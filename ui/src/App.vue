@@ -65,6 +65,7 @@ const toastMsg = ref("");
 let toastTimer: number | undefined;
 let disconnectWs: (() => void) | null = null;
 let lastHistoryQuery: Record<string, string> = {};
+let historyRefetchTimer: number | undefined;
 
 const newProjectDialog = ref<HTMLDialogElement | null>(null);
 const newProjectName = ref("");
@@ -199,12 +200,31 @@ async function refreshHistory(query: Record<string, string>) {
   exchanges.value = await fetchExchanges(query);
 }
 
+function matchesActiveHistoryFilter(ex: ExchangeSummary, q: Record<string, string>): boolean {
+  if (q.in_scope_only === "true" && !ex.in_scope) return false;
+  if (q.websockets_only === "true" && !ex.is_websocket) return false;
+  if (q.host && !ex.host.toLowerCase().includes(q.host.toLowerCase())) return false;
+  if (q.method && ex.method.toUpperCase() !== q.method.toUpperCase()) return false;
+  if (q.source && ex.source.toLowerCase() !== q.source.toLowerCase()) return false;
+  if (q.actor_name && ex.actor_name.toLowerCase() !== q.actor_name.toLowerCase()) return false;
+  if (q.task_id && ex.task_id !== q.task_id) return false;
+  return true;
+}
+
 function onNodeEvent(ev: NodeEvent) {
   if (ev.type === "exchange_recorded") {
     const ex = ev.data as ExchangeSummary;
     if (ex.project_id === activeProjectId.value) {
-      exchanges.value = [ex, ...exchanges.value.filter((x) => x.id !== ex.id)].slice(0, 1000);
       sitemapRefreshTick.value += 1;
+      if (lastHistoryQuery.search) {
+        // Raw body/header search must be evaluated against stored wire bytes on the server.
+        if (historyRefetchTimer) window.clearTimeout(historyRefetchTimer);
+        historyRefetchTimer = window.setTimeout(() => {
+          refreshHistory(lastHistoryQuery).catch(() => {});
+        }, 250);
+      } else if (matchesActiveHistoryFilter(ex, lastHistoryQuery)) {
+        exchanges.value = [ex, ...exchanges.value.filter((x) => x.id !== ex.id)].slice(0, 1000);
+      }
     }
   } else if (ev.type === "intercept_queued") {
     const item = ev.data as PendingInterceptView;
@@ -397,6 +417,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKeydown);
   if (disconnectWs) disconnectWs();
   if (updatePollTimer) window.clearInterval(updatePollTimer);
+  if (historyRefetchTimer) window.clearTimeout(historyRefetchTimer);
 });
 </script>
 

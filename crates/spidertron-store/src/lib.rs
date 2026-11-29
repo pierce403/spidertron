@@ -66,6 +66,9 @@ mod compliance_tests {
                 duration_ms: 5,
                 req_raw: req_raw.clone(),
                 resp_raw: resp_raw.clone(),
+                req_original_raw: b"POST http://demo.local/v1/login HTTP/1.1\r\nHost: demo.local\r\n\r\n\x00\xffab".to_vec(),
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: vec![b"HTTP/1.1 100 Continue\r\n\r\n".to_vec()],
                 req_headers: vec![],
                 resp_headers: vec![],
                 source: TrafficSource::Proxy,
@@ -78,6 +81,10 @@ mod compliance_tests {
                 tags: vec!["auth".into()],
                 notes: "binary body check".into(),
                 error_text: String::new(),
+                attempt_state: "completed".into(),
+                failure_stage: String::new(),
+                transforms: vec!["proxy.absolute_uri_to_origin_form".into()],
+                truncated: false,
                 created_at_ms: now_ms(),
             })
             .unwrap();

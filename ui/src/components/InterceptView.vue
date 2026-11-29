@@ -1,6 +1,12 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
-import { formatTime, SpidertronClient } from "../api";
+import { computed, ref, watch } from "vue";
+import {
+  base64ToHexPairs,
+  formatTime,
+  hasNonUtf8OrNulBytes,
+  hexPairsToBase64,
+  SpidertronClient,
+} from "../api";
 import type { PendingInterceptView } from "../types";
 
 const props = defineProps<{
@@ -19,39 +25,92 @@ const emit = defineEmits<{
 }>();
 
 const activeId = ref<string | null>(null);
+const editorMode = ref<"text" | "hex">("text");
 const editorText = ref("");
+const editorHex = ref("");
+const originalText = ref("");
+const originalHex = ref("");
+const originalBase64 = ref("");
+const isBinary = ref(false);
 const autoCl = ref(true);
+
+const activeItem = computed(
+  () => props.queue.find((i) => i.id === activeId.value) ?? null
+);
+
+const isDirty = computed(() =>
+  editorMode.value === "hex"
+    ? editorHex.value !== originalHex.value
+    : editorText.value !== originalText.value
+);
+
+function loadItem(item: PendingInterceptView | null) {
+  if (!item) {
+    activeId.value = null;
+    editorText.value = "";
+    editorHex.value = "";
+    originalText.value = "";
+    originalHex.value = "";
+    originalBase64.value = "";
+    isBinary.value = false;
+    editorMode.value = "text";
+    return;
+  }
+  activeId.value = item.id;
+  originalBase64.value = item.raw_base64;
+  originalText.value = item.raw_text;
+  originalHex.value = base64ToHexPairs(item.raw_base64);
+  editorText.value = originalText.value;
+  editorHex.value = originalHex.value;
+  isBinary.value = hasNonUtf8OrNulBytes(item.raw_base64);
+  // Default binary/non-UTF-8 payloads to lossless Hex editing so untouched or hex-edited bytes survive verbatim.
+  editorMode.value = isBinary.value ? "hex" : "text";
+}
 
 watch(
   () => props.queue,
   (list) => {
     if (!list.length) {
-      activeId.value = null;
-      editorText.value = "";
+      loadItem(null);
       return;
     }
     const existing = list.find((i) => i.id === activeId.value);
     if (!existing) {
-      activeId.value = list[0].id;
-      editorText.value = list[0].raw_text;
+      loadItem(list[0]);
     }
   },
   { immediate: true, deep: true }
 );
 
 function selectItem(item: PendingInterceptView) {
-  activeId.value = item.id;
-  editorText.value = item.raw_text;
+  loadItem(item);
+}
+
+function resetDraft() {
+  if (activeItem.value) loadItem(activeItem.value);
 }
 
 async function forwardCurrent() {
   if (!activeId.value) return;
   try {
-    await props.client.post(`/api/projects/${props.projectId}/intercept/${activeId.value}/forward`, {
-      raw_text: editorText.value,
-      auto_content_length: autoCl.value,
-    });
-    emit("notify", "Forwarded intercepted payload");
+    let payload: Record<string, unknown>;
+    if (!isDirty.value) {
+      // Untouched: omit raw body so InterceptController forwards original_raw byte-for-byte with zero mutation.
+      payload = { auto_content_length: false };
+    } else if (editorMode.value === "hex") {
+      const b64 = hexPairsToBase64(editorHex.value);
+      payload = {
+        raw_base64: b64,
+        auto_content_length: autoCl.value,
+      };
+    } else {
+      payload = {
+        raw_text: editorText.value,
+        auto_content_length: autoCl.value,
+      };
+    }
+    await props.client.post(`/api/projects/${props.projectId}/intercept/${activeId.value}/forward`, payload);
+    emit("notify", isDirty.value ? "Forwarded edited payload" : "Forwarded untouched raw bytes");
     emit("refresh");
   } catch (err) {
     emit("notify", `Forward failed: ${String(err)}`);
@@ -110,10 +169,11 @@ async function dropCurrent() {
     </label>
     <div class="spacer"></div>
     <label class="check-label">
-      <input v-model="autoCl" type="checkbox" /> Auto Content-Length
+      <input v-model="autoCl" type="checkbox" /> Auto Content-Length (on edit)
     </label>
+    <button type="button" class="btn" :disabled="!isDirty" @click="resetDraft">Reset</button>
     <button type="button" class="btn btn-primary" :disabled="!activeId" @click="forwardCurrent">
-      Forward
+      {{ isDirty ? "Forward Edited" : "Forward Exact" }}
     </button>
     <button type="button" class="btn btn-danger" :disabled="!activeId" @click="dropCurrent">
       Drop
@@ -160,15 +220,47 @@ async function dropCurrent() {
 
     <section class="panel">
       <div class="panel-head">
-        <span>Raw Wire Editor</span>
-        <span class="muted">Exact bytes delivered on Forward</span>
+        <span>
+          Raw Wire Editor
+          <span v-if="isBinary" class="pill warn" style="margin-left: 6px">BINARY / NON-UTF8</span>
+          <span v-if="!isDirty && activeId" class="pill ok" style="margin-left: 6px">EXACT PASSTHROUGH</span>
+        </span>
+        <div class="tabs-row">
+          <button
+            type="button"
+            class="tab-chip"
+            :class="{ active: editorMode === 'text' }"
+            @click="editorMode = 'text'"
+          >
+            Text
+          </button>
+          <button
+            type="button"
+            class="tab-chip"
+            :class="{ active: editorMode === 'hex' }"
+            @click="editorMode = 'hex'"
+          >
+            Hex (Lossless)
+          </button>
+        </div>
       </div>
-      <div class="panel-body" style="display: flex; flex-direction: column">
+      <div class="panel-body" style="display: flex; flex-direction: column; gap: 6px">
+        <div v-if="isBinary && editorMode === 'text'" class="pill warn" style="white-space: normal">
+          Binary or non-UTF-8 bytes detected. Forwarding without editing preserves exact wire bytes; switch to Hex (Lossless) before modifying bytes.
+        </div>
         <textarea
+          v-if="editorMode === 'text'"
           v-model="editorText"
           class="textarea mono"
           style="flex: 1; min-height: 300px"
           placeholder="Select a held request/response to edit raw bytes before forwarding..."
+        ></textarea>
+        <textarea
+          v-else
+          v-model="editorHex"
+          class="textarea mono"
+          style="flex: 1; min-height: 300px"
+          placeholder="Space-separated hex byte pairs (e.g. 47 45 54 20 2f ...)"
         ></textarea>
       </div>
     </section>

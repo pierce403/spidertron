@@ -173,6 +173,66 @@ export class SpidertronClient {
   }
 }
 
+export function base64ToBytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+export function base64ToHexPairs(b64: string): string {
+  const bytes = base64ToBytes(b64);
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i++) {
+    parts.push(bytes[i].toString(16).padStart(2, "0"));
+  }
+  const lines: string[] = [];
+  for (let i = 0; i < parts.length; i += 16) {
+    lines.push(parts.slice(i, i + 16).join(" "));
+  }
+  return lines.join("\n");
+}
+
+export function hexPairsToBase64(hexText: string): string {
+  const cleaned = hexText.replace(/\s+/g, "");
+  if (cleaned.length % 2 !== 0) {
+    throw new Error("Hex input must contain an even number of hex digits");
+  }
+  if (!/^[0-9a-fA-F]*$/.test(cleaned)) {
+    throw new Error("Hex input contains non-hexadecimal characters");
+  }
+  const bytes = new Uint8Array(cleaned.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(cleaned.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytesToBase64(bytes);
+}
+
+export function hasNonUtf8OrNulBytes(b64: string): boolean {
+  const bytes = base64ToBytes(b64);
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function base64ToHexdump(b64: string): string {
   if (!b64) return "(empty)";
   const bin = atob(b64);

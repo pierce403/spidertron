@@ -217,6 +217,9 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
                 duration_ms: 5,
                 req_raw: format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes(),
                 resp_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                req_original_raw: Vec::new(),
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: Vec::new(),
                 req_headers: vec![],
                 resp_headers: vec![],
                 source: TrafficSource::Proxy,
@@ -229,6 +232,10 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
                 tags: vec![],
                 notes: String::new(),
                 error_text: String::new(),
+                attempt_state: "completed".into(),
+                failure_stage: String::new(),
+                transforms: Vec::new(),
+                truncated: false,
                 created_at_ms: now_ms(),
             })
             .unwrap();

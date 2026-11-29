@@ -1,5 +1,5 @@
 use crate::models::*;
-use crate::schema::{migration_statements, SqlDialect};
+use crate::schema::{exchange_upgrade_columns, migration_statements, SqlDialect};
 use crate::traits::{ProjectStore, StoreError, StoreResult};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -45,6 +45,25 @@ impl SqliteStore {
 
         for stmt in migration_statements(SqlDialect::Sqlite) {
             conn.execute(&stmt, []).map_err(map_db)?;
+        }
+
+        // Idempotent additive column upgrades for pre-PAR-01 SQLite files.
+        let existing_cols: std::collections::HashSet<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(exchanges)")
+                .map_err(map_db)?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(map_db)?
+                .collect::<Result<std::collections::HashSet<_>, _>>()
+                .map_err(map_db)?;
+            cols
+        };
+        for (col_name, col_def) in exchange_upgrade_columns(SqlDialect::Sqlite) {
+            if !existing_cols.contains(col_name) {
+                let alter = format!("ALTER TABLE exchanges ADD COLUMN {col_name} {col_def}");
+                conn.execute(&alter, []).map_err(map_db)?;
+            }
         }
 
         Ok(Self {
@@ -305,6 +324,18 @@ impl ProjectStore for SqliteStore {
         let req_headers_json = serde_json::to_string(&ex.req_headers).unwrap_or_else(|_| "[]".into());
         let resp_headers_json = serde_json::to_string(&ex.resp_headers).unwrap_or_else(|_| "[]".into());
         let tags_json = serde_json::to_string(&ex.tags).unwrap_or_else(|_| "[]".into());
+        let transforms_json = serde_json::to_string(&ex.transforms).unwrap_or_else(|_| "[]".into());
+        let interim_b64: Vec<String> = ex
+            .interim_responses_raw
+            .iter()
+            .map(|b| STANDARD.encode(b))
+            .collect();
+        let interim_resp_json = serde_json::to_string(&interim_b64).unwrap_or_else(|_| "[]".into());
+        let attempt_state = if ex.attempt_state.trim().is_empty() {
+            "completed".to_string()
+        } else {
+            ex.attempt_state.clone()
+        };
         let req_len = ex.req_raw.len() as i64;
         let resp_len = ex.resp_raw.len() as i64;
 
@@ -312,15 +343,19 @@ impl ProjectStore for SqliteStore {
             "INSERT INTO exchanges (
                 id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
                 status_code, content_type, req_len, resp_len, duration_ms,
-                req_raw, resp_raw, req_headers_json, resp_headers_json,
+                req_raw, resp_raw, req_original_raw, resp_original_raw, interim_resp_json,
+                req_headers_json, resp_headers_json,
                 source, actor_name, actor_kind, task_id, parent_exchange_id,
-                in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms
+                in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text,
+                attempt_state, failure_stage, transforms_json, truncated, created_at_ms
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32
+                ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27,
+                ?28, ?29, ?30, ?31, ?32, ?33, ?34,
+                ?35, ?36, ?37, ?38, ?39
              )",
             params![
                 ex.id,
@@ -340,6 +375,9 @@ impl ProjectStore for SqliteStore {
                 ex.duration_ms,
                 ex.req_raw,
                 ex.resp_raw,
+                ex.req_original_raw,
+                ex.resp_original_raw,
+                interim_resp_json,
                 req_headers_json,
                 resp_headers_json,
                 ex.source.as_str(),
@@ -354,6 +392,10 @@ impl ProjectStore for SqliteStore {
                 tags_json,
                 ex.notes,
                 ex.error_text,
+                attempt_state,
+                ex.failure_stage,
+                transforms_json,
+                bool_to_int(ex.truncated),
                 ex.created_at_ms,
             ],
         )
@@ -389,6 +431,10 @@ impl ProjectStore for SqliteStore {
             tags: ex.tags.clone(),
             notes: ex.notes.clone(),
             error_text: ex.error_text.clone(),
+            attempt_state,
+            failure_stage: ex.failure_stage.clone(),
+            transforms: ex.transforms.clone(),
+            truncated: ex.truncated,
             created_at_ms: ex.created_at_ms,
         })
     }
@@ -401,18 +447,37 @@ impl ProjectStore for SqliteStore {
                         status_code, content_type, req_len, resp_len, duration_ms,
                         source, actor_name, actor_kind, task_id, parent_exchange_id,
                         in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
-                        req_raw, resp_raw, req_headers_json, resp_headers_json
+                        attempt_state, failure_stage, transforms_json, truncated,
+                        req_raw, resp_raw, req_original_raw, resp_original_raw, interim_resp_json,
+                        req_headers_json, resp_headers_json
                  FROM exchanges WHERE id = ?1 AND project_id = ?2",
                 params![exchange_id, project_id],
                 |r| {
                     let summary = row_to_exchange_summary(r)?;
-                    let req_raw: Vec<u8> = r.get(28)?;
-                    let resp_raw: Vec<u8> = r.get(29)?;
-                    let req_h_str: String = r.get(30)?;
-                    let resp_h_str: String = r.get(31)?;
+                    let req_raw: Vec<u8> = r.get(32)?;
+                    let resp_raw: Vec<u8> = r.get(33)?;
+                    let req_orig: Vec<u8> = r.get(34)?;
+                    let resp_orig: Vec<u8> = r.get(35)?;
+                    let interim_json: String = r.get(36)?;
+                    let req_h_str: String = r.get(37)?;
+                    let resp_h_str: String = r.get(38)?;
                     let req_headers: Vec<RawHeader> = serde_json::from_str(&req_h_str).unwrap_or_default();
                     let resp_headers: Vec<RawHeader> = serde_json::from_str(&resp_h_str).unwrap_or_default();
-                    Ok(ExchangeDetail::from_parts(summary, req_raw, resp_raw, req_headers, resp_headers))
+                    let interim_b64: Vec<String> = serde_json::from_str(&interim_json).unwrap_or_default();
+                    let interim_raw: Vec<Vec<u8>> = interim_b64
+                        .into_iter()
+                        .filter_map(|s| STANDARD.decode(s).ok())
+                        .collect();
+                    Ok(ExchangeDetail::from_parts(
+                        summary,
+                        req_raw,
+                        resp_raw,
+                        req_orig,
+                        resp_orig,
+                        interim_raw,
+                        req_headers,
+                        resp_headers,
+                    ))
                 },
             )
             .optional()
@@ -442,6 +507,7 @@ impl ProjectStore for SqliteStore {
                         status_code, content_type, req_len, resp_len, duration_ms,
                         source, actor_name, actor_kind, task_id, parent_exchange_id,
                         in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
+                        attempt_state, failure_stage, transforms_json, truncated,
                         req_raw, resp_raw
                  FROM exchanges
                  WHERE project_id = ?1
@@ -455,8 +521,8 @@ impl ProjectStore for SqliteStore {
         let rows = stmt
             .query_map(params![project_id], |r| {
                 let summary = row_to_exchange_summary(r)?;
-                let req_raw: Vec<u8> = r.get(28)?;
-                let resp_raw: Vec<u8> = r.get(29)?;
+                let req_raw: Vec<u8> = r.get(32)?;
+                let resp_raw: Vec<u8> = r.get(33)?;
                 Ok((summary, req_raw, resp_raw))
             })
             .map_err(map_db)?;
@@ -487,7 +553,8 @@ impl ProjectStore for SqliteStore {
                 "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
                         status_code, content_type, req_len, resp_len, duration_ms,
                         source, actor_name, actor_kind, task_id, parent_exchange_id,
-                        in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms
+                        in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
+                        attempt_state, failure_stage, transforms_json, truncated
                  FROM exchanges
                  WHERE project_id = ?1
                  ORDER BY sequence_num DESC
@@ -1303,11 +1370,16 @@ fn row_to_exchange_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExchangeSu
         notes: r.get(25)?,
         error_text: r.get(26)?,
         created_at_ms: r.get(27)?,
+        attempt_state: r.get(28)?,
+        failure_stage: r.get(29)?,
+        transforms: serde_json::from_str(&r.get::<_, String>(30)?).unwrap_or_default(),
+        truncated: r.get::<_, i64>(31)? != 0,
     })
 }
 
 fn row_to_replay_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReplaySession> {
     let raw: Vec<u8> = r.get(6)?;
+    let raw_b64 = STANDARD.encode(&raw);
     let raw_text = String::from_utf8_lossy(&raw).to_string();
     Ok(ReplaySession {
         id: r.get(0)?,
@@ -1317,6 +1389,7 @@ fn row_to_replay_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReplaySessio
         target_port: r.get::<_, i64>(4)? as u16,
         use_tls: r.get::<_, i64>(5)? != 0,
         raw_request: raw,
+        raw_request_base64: raw_b64,
         raw_request_text: raw_text,
         auto_content_length: r.get::<_, i64>(7)? != 0,
         source_exchange_id: r.get(8)?,
@@ -1503,6 +1576,9 @@ mod tests {
                 duration_ms: 12,
                 req_raw: req_bytes.clone(),
                 resp_raw: resp_bytes.clone(),
+                req_original_raw: Vec::new(),
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: Vec::new(),
                 req_headers: vec![],
                 resp_headers: vec![],
                 source: TrafficSource::Replay,
@@ -1515,6 +1591,10 @@ mod tests {
                 tags: vec!["idor".into()],
                 notes: "confirmed".into(),
                 error_text: String::new(),
+                attempt_state: "completed".into(),
+                failure_stage: String::new(),
+                transforms: Vec::new(),
+                truncated: false,
                 created_at_ms: now_ms(),
             })
             .unwrap();

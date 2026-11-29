@@ -2,7 +2,10 @@ use crate::ca::{build_upstream_tls_config, CertificateAuthority};
 use crate::events::NodeEvent;
 use crate::intercept::{InterceptController, InterceptDecision, InterceptKind};
 use crate::scanner::run_passive_checks;
-use crate::wire::{read_raw_http_request, read_raw_http_response};
+use crate::wire::{
+    read_raw_http_request_detailed, read_raw_http_response, read_raw_http_response_detailed,
+    WireReadLimits,
+};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rustls::pki_types::ServerName;
@@ -10,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::http::{
     header_value, is_websocket_upgrade, parse_raw_request, parse_raw_response,
-    rewrite_proxy_request_for_origin, split_host_port,
+    rewrite_proxy_request_for_origin_with_trace, split_host_port,
 };
-use spidertron_core::rewrite::{apply_rewrite_rules, RewriteDirection};
+use spidertron_core::rewrite::{apply_rewrite_rules_with_trace, RewriteDirection};
 use spidertron_core::scope::is_in_scope;
 use spidertron_core::ws::{WsDirection, WsError, WsFrame};
 use spidertron_store::{NewExchange, ProjectStore, WsFrameRecord};
@@ -89,6 +92,7 @@ pub struct ProxyContext {
     pub active_task_id: RwLock<Option<String>>,
     pub default_actor_name: RwLock<String>,
     pub upstream_proxy: RwLock<Option<String>>,
+    pub wire_limits: RwLock<WireReadLimits>,
 }
 
 impl ProxyContext {
@@ -124,6 +128,14 @@ impl ProxyContext {
 
     pub fn set_upstream_proxy(&self, upstream: Option<String>) {
         *self.upstream_proxy.write().unwrap() = upstream;
+    }
+
+    pub fn current_wire_limits(&self) -> WireReadLimits {
+        *self.wire_limits.read().unwrap()
+    }
+
+    pub fn set_wire_limits(&self, limits: WireReadLimits) {
+        *self.wire_limits.write().unwrap() = limits;
     }
 }
 
@@ -217,20 +229,167 @@ fn extract_proxy_attribution(
     )
 }
 
+struct ExchangeCaptureMeta<'a> {
+    exchange_id: String,
+    project_id: &'a str,
+    scheme: &'a str,
+    host: &'a str,
+    port: u16,
+    req_bytes: &'a [u8],
+    resp_bytes: &'a [u8],
+    req_original_raw: Vec<u8>,
+    resp_original_raw: Vec<u8>,
+    interim_responses_raw: Vec<Vec<u8>>,
+    duration_ms: i64,
+    attribution: &'a ActorAttribution,
+    in_scope: bool,
+    intercepted: bool,
+    modified: bool,
+    is_websocket: bool,
+    error_text: String,
+    attempt_state: String,
+    failure_stage: String,
+    transforms: Vec<String>,
+    truncated: bool,
+}
+
 async fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) -> Result<(), String> {
     let mut client_buf = Vec::new();
-    let Some(first_req) = read_raw_http_request(&mut client, &mut client_buf)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
+    let limits = ctx.current_wire_limits();
+    let first_read = match read_raw_http_request_detailed(&mut client, &mut client_buf, limits).await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            if !client_buf.is_empty() {
+                let pid = ctx.current_project_id();
+                let attr = ActorAttribution::new(
+                    ctx.current_default_actor(),
+                    ActorKind::Browser,
+                    ctx.current_task_id(),
+                );
+                record_exchange_and_scan(
+                    &ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id: new_id(),
+                        project_id: &pid,
+                        scheme: "http",
+                        host: "client",
+                        port: 0,
+                        req_bytes: &client_buf,
+                        resp_bytes: &[],
+                        req_original_raw: Vec::new(),
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: 0,
+                        attribution: &attr,
+                        in_scope: false,
+                        intercepted: false,
+                        modified: false,
+                        is_websocket: false,
+                        error_text: format!("client request read error: {e}"),
+                        attempt_state: "failed".into(),
+                        failure_stage: "client_read".into(),
+                        transforms: Vec::new(),
+                        truncated: false,
+                    },
+                );
+            }
+            return Err(e.to_string());
+        }
     };
 
-    let parsed = parse_raw_request(&first_req).map_err(|e| e.to_string())?;
+    if !first_read.completeness.is_complete() {
+        let pid = ctx.current_project_id();
+        let attr = ActorAttribution::new(
+            ctx.current_default_actor(),
+            ActorKind::Browser,
+            ctx.current_task_id(),
+        );
+        let parsed_opt = parse_raw_request(&first_read.raw).ok();
+        let (host, port) = parsed_opt
+            .as_ref()
+            .map(extract_plain_target)
+            .unwrap_or_else(|| ("client".to_string(), 0));
+        let err_desc = first_read.completeness.describe();
+        let stage = first_read.completeness.failure_stage();
+        record_exchange_and_scan(
+            &ctx,
+            ExchangeCaptureMeta {
+                exchange_id: new_id(),
+                project_id: &pid,
+                scheme: "http",
+                host: &host,
+                port,
+                req_bytes: &first_read.raw,
+                resp_bytes: &[],
+                req_original_raw: Vec::new(),
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: Vec::new(),
+                duration_ms: 0,
+                attribution: &attr,
+                in_scope: false,
+                intercepted: false,
+                modified: false,
+                is_websocket: false,
+                error_text: format!("client request {}: {err_desc}", stage),
+                attempt_state: first_read.completeness.attempt_state().into(),
+                failure_stage: if stage.is_empty() {
+                    "client_read".into()
+                } else {
+                    format!("client_{stage}")
+                },
+                transforms: Vec::new(),
+                truncated: first_read.completeness.is_truncated(),
+            },
+        );
+        return Err(err_desc);
+    }
+
+    let first_req = first_read.raw;
+    let parsed = match parse_raw_request(&first_req) {
+        Ok(p) => p,
+        Err(e) => {
+            let pid = ctx.current_project_id();
+            let attr = ActorAttribution::new(
+                ctx.current_default_actor(),
+                ActorKind::Browser,
+                ctx.current_task_id(),
+            );
+            record_exchange_and_scan(
+                &ctx,
+                ExchangeCaptureMeta {
+                    exchange_id: new_id(),
+                    project_id: &pid,
+                    scheme: "http",
+                    host: "client",
+                    port: 0,
+                    req_bytes: &first_req,
+                    resp_bytes: &[],
+                    req_original_raw: Vec::new(),
+                    resp_original_raw: Vec::new(),
+                    interim_responses_raw: Vec::new(),
+                    duration_ms: 0,
+                    attribution: &attr,
+                    in_scope: false,
+                    intercepted: false,
+                    modified: false,
+                    is_websocket: false,
+                    error_text: format!("malformed client request: {e}"),
+                    attempt_state: "failed".into(),
+                    failure_stage: "client_framing".into(),
+                    transforms: Vec::new(),
+                    truncated: false,
+                },
+            );
+            return Err(e.to_string());
+        }
+    };
     let conn_attr = extract_proxy_attribution(&parsed.headers, &ctx);
 
     if parsed.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&parsed.target, 443);
+        let connect_start = Instant::now();
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -238,15 +397,79 @@ async fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>)
         client.flush().await.map_err(|e| e.to_string())?;
 
         // Perform TLS MITM handshake with dynamically signed leaf cert for `host`
-        let server_cfg = ctx
-            .ca
-            .server_config_for_host(&host)
-            .map_err(|e| e.to_string())?;
+        let server_cfg = match ctx.ca.server_config_for_host(&host) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let pid = ctx.current_project_id();
+                let scope_rules = ctx.store.list_scope_rules(&pid).unwrap_or_default();
+                let in_scope = is_in_scope(&scope_rules, "https", &host, port, "/", true);
+                let msg = format!("MITM leaf cert generation for {host} failed: {e}");
+                record_exchange_and_scan(
+                    &ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id: new_id(),
+                        project_id: &pid,
+                        scheme: "https",
+                        host: &host,
+                        port,
+                        req_bytes: &first_req,
+                        resp_bytes: &[],
+                        req_original_raw: Vec::new(),
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: connect_start.elapsed().as_millis() as i64,
+                        attribution: &conn_attr,
+                        in_scope,
+                        intercepted: false,
+                        modified: false,
+                        is_websocket: false,
+                        error_text: msg.clone(),
+                        attempt_state: "failed".into(),
+                        failure_stage: "client_tls".into(),
+                        transforms: Vec::new(),
+                        truncated: false,
+                    },
+                );
+                return Err(msg);
+            }
+        };
         let acceptor = TlsAcceptor::from(server_cfg);
-        let tls_client = acceptor
-            .accept(client)
-            .await
-            .map_err(|e| format!("MITM client TLS handshake for {host} failed: {e}"))?;
+        let tls_client = match acceptor.accept(client).await {
+            Ok(s) => s,
+            Err(e) => {
+                let pid = ctx.current_project_id();
+                let scope_rules = ctx.store.list_scope_rules(&pid).unwrap_or_default();
+                let in_scope = is_in_scope(&scope_rules, "https", &host, port, "/", true);
+                let msg = format!("MITM client TLS handshake for {host} failed: {e}");
+                record_exchange_and_scan(
+                    &ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id: new_id(),
+                        project_id: &pid,
+                        scheme: "https",
+                        host: &host,
+                        port,
+                        req_bytes: &first_req,
+                        resp_bytes: &[],
+                        req_original_raw: Vec::new(),
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: connect_start.elapsed().as_millis() as i64,
+                        attribution: &conn_attr,
+                        in_scope,
+                        intercepted: false,
+                        modified: false,
+                        is_websocket: false,
+                        error_text: msg.clone(),
+                        attempt_state: "failed".into(),
+                        failure_stage: "client_tls".into(),
+                        transforms: Vec::new(),
+                        truncated: false,
+                    },
+                );
+                return Err(msg);
+            }
+        };
 
         serve_http_session(tls_client, "https", &host, port, true, conn_attr, ctx).await
     } else {
@@ -265,11 +488,56 @@ async fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>)
 
         // Handle additional keep-alive requests on the same proxy TCP socket
         loop {
-            let next = match read_raw_http_request(&mut client, &mut client_buf).await {
-                Ok(Some(raw)) => raw,
+            let next_read = match read_raw_http_request_detailed(
+                &mut client,
+                &mut client_buf,
+                ctx.current_wire_limits(),
+            )
+            .await
+            {
+                Ok(Some(r)) => r,
                 Ok(None) => break,
                 Err(_) => break,
             };
+            if !next_read.completeness.is_complete() {
+                let pid = ctx.current_project_id();
+                let attr = ActorAttribution::new(
+                    ctx.current_default_actor(),
+                    ActorKind::Browser,
+                    ctx.current_task_id(),
+                );
+                let (host, port) = parse_raw_request(&next_read.raw)
+                    .map(|p| extract_plain_target(&p))
+                    .unwrap_or_else(|_| ("client".into(), 0));
+                record_exchange_and_scan(
+                    &ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id: new_id(),
+                        project_id: &pid,
+                        scheme: "http",
+                        host: &host,
+                        port,
+                        req_bytes: &next_read.raw,
+                        resp_bytes: &[],
+                        req_original_raw: Vec::new(),
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: 0,
+                        attribution: &attr,
+                        in_scope: false,
+                        intercepted: false,
+                        modified: false,
+                        is_websocket: false,
+                        error_text: next_read.completeness.describe(),
+                        attempt_state: next_read.completeness.attempt_state().into(),
+                        failure_stage: format!("client_{}", next_read.completeness.failure_stage()),
+                        transforms: Vec::new(),
+                        truncated: next_read.completeness.is_truncated(),
+                    },
+                );
+                break;
+            }
+            let next = next_read.raw;
             let parsed_next = match parse_raw_request(&next) {
                 Ok(p) => p,
                 Err(_) => break,
@@ -293,7 +561,7 @@ async fn process_single_plain_exchange(
 ) -> Result<bool, String> {
     let parsed = parse_raw_request(&raw_req).map_err(|e| e.to_string())?;
     let (host, port) = extract_plain_target(&parsed);
-    let origin_req = rewrite_proxy_request_for_origin(&raw_req);
+    let (origin_req, hop_transforms) = rewrite_proxy_request_for_origin_with_trace(&raw_req);
 
     execute_mitm_exchange_on_stream(
         client,
@@ -302,7 +570,9 @@ async fn process_single_plain_exchange(
         &host,
         port,
         false,
+        raw_req,
         origin_req,
+        hop_transforms,
         attribution,
         ctx,
     )
@@ -341,13 +611,85 @@ where
 {
     let mut client_buf = Vec::new();
     loop {
-        let Some(raw_req) = read_raw_http_request(&mut client, &mut client_buf)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            break;
+        let req_read = match read_raw_http_request_detailed(
+            &mut client,
+            &mut client_buf,
+            ctx.current_wire_limits(),
+        )
+        .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(e) => {
+                if !client_buf.is_empty() {
+                    let pid = ctx.current_project_id();
+                    let scope_rules = ctx.store.list_scope_rules(&pid).unwrap_or_default();
+                    let in_scope = is_in_scope(&scope_rules, scheme, host, port, "/", true);
+                    record_exchange_and_scan(
+                        &ctx,
+                        ExchangeCaptureMeta {
+                            exchange_id: new_id(),
+                            project_id: &pid,
+                            scheme,
+                            host,
+                            port,
+                            req_bytes: &client_buf,
+                            resp_bytes: &[],
+                            req_original_raw: Vec::new(),
+                            resp_original_raw: Vec::new(),
+                            interim_responses_raw: Vec::new(),
+                            duration_ms: 0,
+                            attribution: &attribution,
+                            in_scope,
+                            intercepted: false,
+                            modified: false,
+                            is_websocket: false,
+                            error_text: format!("client read error: {e}"),
+                            attempt_state: "failed".into(),
+                            failure_stage: "client_read".into(),
+                            transforms: Vec::new(),
+                            truncated: false,
+                        },
+                    );
+                }
+                return Err(e.to_string());
+            }
         };
 
+        if !req_read.completeness.is_complete() {
+            let pid = ctx.current_project_id();
+            let scope_rules = ctx.store.list_scope_rules(&pid).unwrap_or_default();
+            let in_scope = is_in_scope(&scope_rules, scheme, host, port, "/", true);
+            record_exchange_and_scan(
+                &ctx,
+                ExchangeCaptureMeta {
+                    exchange_id: new_id(),
+                    project_id: &pid,
+                    scheme,
+                    host,
+                    port,
+                    req_bytes: &req_read.raw,
+                    resp_bytes: &[],
+                    req_original_raw: Vec::new(),
+                    resp_original_raw: Vec::new(),
+                    interim_responses_raw: Vec::new(),
+                    duration_ms: 0,
+                    attribution: &attribution,
+                    in_scope,
+                    intercepted: false,
+                    modified: false,
+                    is_websocket: false,
+                    error_text: req_read.completeness.describe(),
+                    attempt_state: req_read.completeness.attempt_state().into(),
+                    failure_stage: format!("client_{}", req_read.completeness.failure_stage()),
+                    transforms: Vec::new(),
+                    truncated: req_read.completeness.is_truncated(),
+                },
+            );
+            break;
+        }
+
+        let raw_req = req_read.raw;
         let is_ws = execute_mitm_exchange_on_stream(
             &mut client,
             &mut client_buf,
@@ -355,7 +697,9 @@ where
             host,
             port,
             use_tls,
+            raw_req.clone(),
             raw_req,
+            Vec::new(),
             attribution.clone(),
             Arc::clone(&ctx),
         )
@@ -370,13 +714,13 @@ where
 }
 
 /// Core MITM exchange pipeline:
-/// 1. Scope & Match/Replace request rules
-/// 2. Optional live Intercept on request
-/// 3. Raw upstream TCP/TLS transmit (preserving wire bytes!)
-/// 4. Match/Replace response rules & optional live Intercept on response
-/// 5. Write exact bytes back to client
-/// 6. Persist EVERY exchange outbound+inbound into ProjectStore + emit live WS event + passive scanner
-/// 7. If `101 Switching Protocols` + WebSocket upgrade, pivot into logged/interceptable WebSocket frame proxy!
+/// 1. Pre-assign attempt ID before network I/O; apply byte-safe Match/Replace request rules
+/// 2. Optional live Intercept on request (retaining original vs edited bytes)
+/// 3. Raw upstream TCP/TLS transmit (preserving wire bytes and recording EVERY failure stage)
+/// 4. Interim 1xx forwarding, response Match/Replace, and optional live Intercept on response
+/// 5. Write exact bytes back to client (still logging if client disconnects mid-write)
+/// 6. Persist EVERY attempt into ProjectStore + emit live WS event + passive scanner
+/// 7. If `101 Switching Protocols` + WebSocket upgrade, pivot into logged/interceptable WebSocket tunnel
 #[allow(clippy::too_many_arguments)]
 async fn execute_mitm_exchange_on_stream<S>(
     client: &mut S,
@@ -385,18 +729,21 @@ async fn execute_mitm_exchange_on_stream<S>(
     host: &str,
     port: u16,
     use_tls: bool,
-    initial_req: Vec<u8>,
+    original_client_req: Vec<u8>,
+    initial_origin_req: Vec<u8>,
+    mut transforms: Vec<String>,
     attribution: ActorAttribution,
     ctx: Arc<ProxyContext>,
 ) -> Result<bool, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let exchange_id = new_id();
     let project_id = ctx.current_project_id();
     let scope_rules = ctx.store.list_scope_rules(&project_id).unwrap_or_default();
     let rewrite_rules = ctx.store.list_rewrite_rules(&project_id).unwrap_or_default();
 
-    let initial_parsed = parse_raw_request(&initial_req).ok();
+    let initial_parsed = parse_raw_request(&initial_origin_req).ok();
     let initial_path = initial_parsed
         .as_ref()
         .map(|p| p.path.clone())
@@ -407,9 +754,11 @@ where
         .unwrap_or_else(|| "RAW".into());
     let in_scope = is_in_scope(&scope_rules, scheme, host, port, &initial_path, true);
 
-    // 1. Request Match & Replace
-    let (mut req_bytes, mut modified) =
-        apply_rewrite_rules(&initial_req, &rewrite_rules, RewriteDirection::Request);
+    // 1. Byte-safe Request Match & Replace
+    let (mut req_bytes, req_rewrites) =
+        apply_rewrite_rules_with_trace(&initial_origin_req, &rewrite_rules, RewriteDirection::Request);
+    let mut modified = !req_rewrites.is_empty();
+    transforms.extend(req_rewrites);
     let mut intercepted = false;
 
     // 2. Request Intercept
@@ -437,32 +786,54 @@ where
                 req_bytes = raw;
                 if m {
                     modified = true;
+                    transforms.push("intercept.request_edit".to_string());
                 }
             }
             InterceptDecision::Drop => {
                 let drop_resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nDropped by Spidertron Intercept".to_vec();
                 let _ = client.write_all(&drop_resp).await;
                 let _ = client.flush().await;
+                let req_orig = if original_client_req != req_bytes {
+                    original_client_req
+                } else {
+                    Vec::new()
+                };
                 record_exchange_and_scan(
                     &ctx,
-                    &project_id,
-                    scheme,
-                    host,
-                    port,
-                    &req_bytes,
-                    &drop_resp,
-                    0,
-                    &attribution,
-                    in_scope,
-                    true,
-                    modified,
-                    false,
-                    "dropped by intercept".into(),
+                    ExchangeCaptureMeta {
+                        exchange_id,
+                        project_id: &project_id,
+                        scheme,
+                        host,
+                        port,
+                        req_bytes: &req_bytes,
+                        resp_bytes: &drop_resp,
+                        req_original_raw: req_orig,
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: 0,
+                        attribution: &attribution,
+                        in_scope,
+                        intercepted: true,
+                        modified,
+                        is_websocket: false,
+                        error_text: "dropped by intercept".into(),
+                        attempt_state: "dropped".into(),
+                        failure_stage: "intercept_drop".into(),
+                        transforms,
+                        truncated: false,
+                    },
                 );
                 return Err("request dropped by intercept".into());
             }
         }
     }
+
+    let req_original_raw = if original_client_req != req_bytes {
+        original_client_req
+    } else {
+        Vec::new()
+    };
 
     let final_req_parsed = parse_raw_request(&req_bytes).ok();
     let method = final_req_parsed
@@ -488,19 +859,29 @@ where
             let _ = client.flush().await;
             record_exchange_and_scan(
                 &ctx,
-                &project_id,
-                scheme,
-                host,
-                port,
-                &req_bytes,
-                &err_resp,
-                start.elapsed().as_millis() as i64,
-                &attribution,
-                in_scope,
-                intercepted,
-                modified,
-                false,
-                err.clone(),
+                ExchangeCaptureMeta {
+                    exchange_id,
+                    project_id: &project_id,
+                    scheme,
+                    host,
+                    port,
+                    req_bytes: &req_bytes,
+                    resp_bytes: &err_resp,
+                    req_original_raw,
+                    resp_original_raw: Vec::new(),
+                    interim_responses_raw: Vec::new(),
+                    duration_ms: start.elapsed().as_millis() as i64,
+                    attribution: &attribution,
+                    in_scope,
+                    intercepted,
+                    modified,
+                    is_websocket: false,
+                    error_text: err.clone(),
+                    attempt_state: "failed".into(),
+                    failure_stage: "upstream_connect".into(),
+                    transforms,
+                    truncated: false,
+                },
             );
             return Err(err);
         }
@@ -509,22 +890,99 @@ where
     if use_tls {
         let tls_cfg = build_upstream_tls_config();
         let connector = TlsConnector::from(tls_cfg);
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("invalid TLS server name: {host}"))?;
-        let mut upstream = connector
-            .connect(server_name, upstream_tcp)
-            .await
-            .map_err(|e| format!("upstream TLS connect failed: {e}"))?;
+        let server_name = match ServerName::try_from(host.to_string()) {
+            Ok(sn) => sn,
+            Err(_) => {
+                let err = format!("invalid TLS server name: {host}");
+                let err_resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                    err.len()
+                )
+                .into_bytes();
+                let _ = client.write_all(&err_resp).await;
+                let _ = client.flush().await;
+                record_exchange_and_scan(
+                    &ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id,
+                        project_id: &project_id,
+                        scheme,
+                        host,
+                        port,
+                        req_bytes: &req_bytes,
+                        resp_bytes: &err_resp,
+                        req_original_raw,
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: start.elapsed().as_millis() as i64,
+                        attribution: &attribution,
+                        in_scope,
+                        intercepted,
+                        modified,
+                        is_websocket: false,
+                        error_text: err.clone(),
+                        attempt_state: "failed".into(),
+                        failure_stage: "upstream_tls".into(),
+                        transforms,
+                        truncated: false,
+                    },
+                );
+                return Err(err);
+            }
+        };
+        let mut upstream = match connector.connect(server_name, upstream_tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+                let err = format!("upstream TLS connect failed: {e}");
+                let err_resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                    err.len()
+                )
+                .into_bytes();
+                let _ = client.write_all(&err_resp).await;
+                let _ = client.flush().await;
+                record_exchange_and_scan(
+                    &ctx,
+                    ExchangeCaptureMeta {
+                        exchange_id,
+                        project_id: &project_id,
+                        scheme,
+                        host,
+                        port,
+                        req_bytes: &req_bytes,
+                        resp_bytes: &err_resp,
+                        req_original_raw,
+                        resp_original_raw: Vec::new(),
+                        interim_responses_raw: Vec::new(),
+                        duration_ms: start.elapsed().as_millis() as i64,
+                        attribution: &attribution,
+                        in_scope,
+                        intercepted,
+                        modified,
+                        is_websocket: false,
+                        error_text: err.clone(),
+                        attempt_state: "failed".into(),
+                        failure_stage: "upstream_tls".into(),
+                        transforms,
+                        truncated: false,
+                    },
+                );
+                return Err(err);
+            }
+        };
 
         finish_upstream_roundtrip(
             client,
             client_leftover,
             &mut upstream,
+            exchange_id,
             scheme,
             host,
             port,
             &project_id,
             &req_bytes,
+            req_original_raw,
+            transforms,
             &method,
             wants_ws,
             &rewrite_rules,
@@ -542,11 +1000,14 @@ where
             client,
             client_leftover,
             &mut upstream,
+            exchange_id,
             scheme,
             host,
             port,
             &project_id,
             &req_bytes,
+            req_original_raw,
+            transforms,
             &method,
             wants_ws,
             &rewrite_rules,
@@ -566,11 +1027,14 @@ async fn finish_upstream_roundtrip<C, U>(
     client: &mut C,
     client_leftover: &mut Vec<u8>,
     upstream: &mut U,
+    exchange_id: String,
     scheme: &str,
     host: &str,
     port: u16,
     project_id: &str,
     req_bytes: &[u8],
+    req_original_raw: Vec<u8>,
+    mut transforms: Vec<String>,
     method: &str,
     wants_ws: bool,
     rewrite_rules: &[spidertron_core::rewrite::RewriteRule],
@@ -585,26 +1049,156 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    upstream
-        .write_all(req_bytes)
-        .await
-        .map_err(|e| format!("upstream write error: {e}"))?;
-    upstream
-        .flush()
-        .await
-        .map_err(|e| format!("upstream flush error: {e}"))?;
+    if let Err(e) = upstream.write_all(req_bytes).await.and_then(|_| Ok(())) {
+        let err = format!("upstream write error: {e}");
+        let err_resp = format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+            err.len()
+        )
+        .into_bytes();
+        let _ = client.write_all(&err_resp).await;
+        let _ = client.flush().await;
+        record_exchange_and_scan(
+            ctx,
+            ExchangeCaptureMeta {
+                exchange_id,
+                project_id,
+                scheme,
+                host,
+                port,
+                req_bytes,
+                resp_bytes: &err_resp,
+                req_original_raw,
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: Vec::new(),
+                duration_ms: start.elapsed().as_millis() as i64,
+                attribution,
+                in_scope,
+                intercepted,
+                modified,
+                is_websocket: false,
+                error_text: err.clone(),
+                attempt_state: "failed".into(),
+                failure_stage: "upstream_write".into(),
+                transforms,
+                truncated: false,
+            },
+        );
+        return Err(err);
+    }
+    if let Err(e) = upstream.flush().await {
+        let err = format!("upstream flush error: {e}");
+        let err_resp = format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+            err.len()
+        )
+        .into_bytes();
+        let _ = client.write_all(&err_resp).await;
+        let _ = client.flush().await;
+        record_exchange_and_scan(
+            ctx,
+            ExchangeCaptureMeta {
+                exchange_id,
+                project_id,
+                scheme,
+                host,
+                port,
+                req_bytes,
+                resp_bytes: &err_resp,
+                req_original_raw,
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: Vec::new(),
+                duration_ms: start.elapsed().as_millis() as i64,
+                attribution,
+                in_scope,
+                intercepted,
+                modified,
+                is_websocket: false,
+                error_text: err.clone(),
+                attempt_state: "failed".into(),
+                failure_stage: "upstream_write".into(),
+                transforms,
+                truncated: false,
+            },
+        );
+        return Err(err);
+    }
 
     let mut upstream_leftover = Vec::new();
-    let raw_resp = read_raw_http_response(upstream, &mut upstream_leftover, method)
-        .await
-        .map_err(|e| format!("upstream read error: {e}"))?;
+    let limits = ctx.current_wire_limits();
+    let wire_resp = match read_raw_http_response_detailed(
+        upstream,
+        &mut upstream_leftover,
+        method,
+        limits,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let err = format!("upstream read error: {e}");
+            let err_resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .into_bytes();
+            let _ = client.write_all(&err_resp).await;
+            let _ = client.flush().await;
+            record_exchange_and_scan(
+                ctx,
+                ExchangeCaptureMeta {
+                    exchange_id,
+                    project_id,
+                    scheme,
+                    host,
+                    port,
+                    req_bytes,
+                    resp_bytes: &upstream_leftover,
+                    req_original_raw,
+                    resp_original_raw: Vec::new(),
+                    interim_responses_raw: Vec::new(),
+                    duration_ms: start.elapsed().as_millis() as i64,
+                    attribution,
+                    in_scope,
+                    intercepted,
+                    modified,
+                    is_websocket: false,
+                    error_text: err.clone(),
+                    attempt_state: "failed".into(),
+                    failure_stage: "upstream_read".into(),
+                    transforms,
+                    truncated: false,
+                },
+            );
+            return Err(err);
+        }
+    };
     let duration_ms = start.elapsed().as_millis() as i64;
 
-    // 4. Response Match & Replace
-    let (mut resp_bytes, resp_rewritten) =
-        apply_rewrite_rules(&raw_resp, rewrite_rules, RewriteDirection::Response);
-    if resp_rewritten {
+    if !wire_resp.interim_raw.is_empty() {
+        transforms.push(format!(
+            "wire.interim_responses:{}",
+            wire_resp.interim_raw.len()
+        ));
+    }
+    if !wire_resp.trailers.is_empty() {
+        transforms.push(format!("wire.chunked_trailers:{}", wire_resp.trailers.len()));
+    }
+
+    let mut attempt_state = wire_resp.completeness.attempt_state().to_string();
+    let mut failure_stage = wire_resp.completeness.failure_stage().to_string();
+    let mut error_text = wire_resp.completeness.describe();
+    let truncated = wire_resp.completeness.is_truncated();
+
+    let raw_resp = wire_resp.raw;
+    let interim_raw = wire_resp.interim_raw;
+
+    // 4. Byte-safe Response Match & Replace
+    let (mut resp_bytes, resp_rewrites) =
+        apply_rewrite_rules_with_trace(&raw_resp, rewrite_rules, RewriteDirection::Response);
+    if !resp_rewrites.is_empty() {
         modified = true;
+        transforms.extend(resp_rewrites);
     }
 
     // Optional Response Intercept
@@ -635,46 +1229,90 @@ where
                 resp_bytes = raw;
                 if m {
                     modified = true;
+                    transforms.push("intercept.response_edit".to_string());
                 }
             }
             InterceptDecision::Drop => {
                 resp_bytes = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 32\r\nConnection: close\r\n\r\nResponse dropped by Spidertron!!".to_vec();
+                attempt_state = "dropped".into();
+                failure_stage = "intercept_drop".into();
+                error_text = "response dropped by intercept".into();
+                modified = true;
             }
         }
     }
+
+    let resp_original_raw = if raw_resp != resp_bytes {
+        raw_resp
+    } else {
+        Vec::new()
+    };
 
     let is_ws_101 = wants_ws
         && parse_raw_response(&resp_bytes)
             .map(|r| r.status_code == 101)
             .unwrap_or(false);
 
-    // 5. Deliver exact response bytes to client
-    client
-        .write_all(&resp_bytes)
-        .await
-        .map_err(|e| format!("client write error: {e}"))?;
-    client
-        .flush()
-        .await
-        .map_err(|e| format!("client flush error: {e}"))?;
+    // 5. Deliver interim 1xx responses + final response bytes to client.
+    // Even if the client disconnects mid-write, ALWAYS record the upstream exchange!
+    let mut client_write_err: Option<String> = None;
+    for interim in &interim_raw {
+        if let Err(e) = client.write_all(interim).await {
+            client_write_err = Some(format!("client interim write error: {e}"));
+            break;
+        }
+    }
+    if client_write_err.is_none() && !resp_bytes.is_empty() {
+        if let Err(e) = client.write_all(&resp_bytes).await {
+            client_write_err = Some(format!("client write error: {e}"));
+        } else if let Err(e) = client.flush().await {
+            client_write_err = Some(format!("client flush error: {e}"));
+        }
+    }
 
-    // 6. Log EVERY outbound + inbound exchange
-    let exchange_id = record_exchange_and_scan(
+    if let Some(ref cw_err) = client_write_err {
+        if attempt_state == "completed" {
+            attempt_state = "incomplete".into();
+            failure_stage = "client_write".into();
+        }
+        if error_text.is_empty() {
+            error_text = cw_err.clone();
+        } else {
+            error_text = format!("{error_text}; {cw_err}");
+        }
+    }
+
+    // 6. Log EVERY outbound + inbound exchange (including partial/truncated/failed/client-disconnect)
+    let recorded_id = record_exchange_and_scan(
         ctx,
-        project_id,
-        scheme,
-        host,
-        port,
-        req_bytes,
-        &resp_bytes,
-        duration_ms,
-        attribution,
-        in_scope,
-        intercepted,
-        modified,
-        is_ws_101,
-        String::new(),
+        ExchangeCaptureMeta {
+            exchange_id,
+            project_id,
+            scheme,
+            host,
+            port,
+            req_bytes,
+            resp_bytes: &resp_bytes,
+            req_original_raw,
+            resp_original_raw,
+            interim_responses_raw: interim_raw,
+            duration_ms,
+            attribution,
+            in_scope,
+            intercepted,
+            modified,
+            is_websocket: is_ws_101,
+            error_text,
+            attempt_state,
+            failure_stage,
+            transforms,
+            truncated,
+        },
     );
+
+    if let Some(cw_err) = client_write_err {
+        return Err(cw_err);
+    }
 
     // 7. WebSocket 101 tunnel with full RFC 6455 frame logging, interception, and live injection
     if is_ws_101 {
@@ -684,7 +1322,7 @@ where
             upstream,
             &mut upstream_leftover,
             project_id,
-            &exchange_id,
+            &recorded_id,
             scheme,
             host,
             port,
@@ -696,7 +1334,8 @@ where
         return Ok(true);
     }
 
-    Ok(should_close_connection(req_bytes, &resp_bytes))
+    let close_due_to_wire = !wire_resp.completeness.is_complete();
+    Ok(close_due_to_wire || should_close_connection(req_bytes, &resp_bytes))
 }
 
 fn should_close_connection(req_bytes: &[u8], resp_bytes: &[u8]) -> bool {
@@ -725,25 +1364,9 @@ fn should_close_connection(req_bytes: &[u8], resp_bytes: &[u8]) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_exchange_and_scan(
-    ctx: &Arc<ProxyContext>,
-    project_id: &str,
-    scheme: &str,
-    host: &str,
-    port: u16,
-    req_bytes: &[u8],
-    resp_bytes: &[u8],
-    duration_ms: i64,
-    attribution: &ActorAttribution,
-    in_scope: bool,
-    intercepted: bool,
-    modified: bool,
-    is_websocket: bool,
-    error_text: String,
-) -> String {
-    let parsed_req = parse_raw_request(req_bytes).ok();
-    let parsed_resp = parse_raw_response(resp_bytes).ok();
+fn record_exchange_and_scan(ctx: &Arc<ProxyContext>, meta: ExchangeCaptureMeta<'_>) -> String {
+    let parsed_req = parse_raw_request(meta.req_bytes).ok();
+    let parsed_resp = parse_raw_response(meta.resp_bytes).ok();
 
     let method = parsed_req
         .as_ref()
@@ -774,56 +1397,63 @@ fn record_exchange_and_scan(
         .unwrap_or("")
         .to_string();
 
-    let exchange_id = new_id();
+    let exchange_id = meta.exchange_id;
     let new_ex = NewExchange {
         id: exchange_id.clone(),
-        project_id: project_id.to_string(),
-        scheme: scheme.to_string(),
-        host: host.to_string(),
-        port,
+        project_id: meta.project_id.to_string(),
+        scheme: meta.scheme.to_string(),
+        host: meta.host.to_string(),
+        port: meta.port,
         method,
         path,
         query,
         http_version,
         status_code,
         content_type,
-        duration_ms,
-        req_raw: req_bytes.to_vec(),
-        resp_raw: resp_bytes.to_vec(),
+        duration_ms: meta.duration_ms,
+        req_raw: meta.req_bytes.to_vec(),
+        resp_raw: meta.resp_bytes.to_vec(),
+        req_original_raw: meta.req_original_raw,
+        resp_original_raw: meta.resp_original_raw,
+        interim_responses_raw: meta.interim_responses_raw,
         req_headers,
         resp_headers,
-        source: if intercepted {
+        source: if meta.intercepted {
             TrafficSource::Intercept
         } else {
             TrafficSource::Proxy
         },
-        attribution: attribution.clone(),
+        attribution: meta.attribution.clone(),
         parent_exchange_id: None,
-        in_scope,
-        intercepted,
-        modified,
-        is_websocket,
+        in_scope: meta.in_scope,
+        intercepted: meta.intercepted,
+        modified: meta.modified,
+        is_websocket: meta.is_websocket,
         tags: vec![],
         notes: String::new(),
-        error_text,
+        error_text: meta.error_text,
+        attempt_state: meta.attempt_state,
+        failure_stage: meta.failure_stage,
+        transforms: meta.transforms,
+        truncated: meta.truncated,
         created_at_ms: now_ms(),
     };
 
     match ctx.store.insert_exchange(&new_ex) {
         Ok(summary) => {
             let _ = ctx.events.send(NodeEvent::ExchangeRecorded(summary));
-            if !resp_bytes.is_empty() {
+            if !meta.resp_bytes.is_empty() && parsed_resp.is_some() {
                 let store_c = Arc::clone(&ctx.store);
                 let events_c = ctx.events.clone();
-                let pid = project_id.to_string();
+                let pid = meta.project_id.to_string();
                 let eid = exchange_id.clone();
-                let tid = attribution.task_id.clone();
+                let tid = meta.attribution.task_id.clone();
                 tokio::spawn(async move {
                     run_passive_checks(store_c, events_c, &pid, &eid, tid);
                 });
             }
         }
-        Err(err) => warn!("failed to record proxy exchange: {err}"),
+        Err(err) => warn!("failed to record proxy exchange {exchange_id}: {err}"),
     }
 
     exchange_id

@@ -157,6 +157,7 @@ fn setup_ctx() -> (Arc<SqliteStore>, Arc<ProxyContext>, String, String) {
         active_task_id: RwLock::new(Some(task.id.clone())),
         default_actor_name: RwLock::new("browser-user".into()),
         upstream_proxy: RwLock::new(None),
+        wire_limits: RwLock::new(spidertron_proxy::WireReadLimits::default()),
     });
     (store, ctx, proj.id, task.id)
 }
@@ -426,5 +427,284 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         .unwrap();
     assert_eq!(fuzz_exchanges.len(), 4);
 
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn par01_byte_fidelity_and_failure_complete_capture_across_proxy_intercept_and_replay() {
+    use spidertron_proxy::{send_raw_request_with_limits, WireReadLimits};
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let proxy = ProxyServer::start("127.0.0.1:0", ctx.clone()).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    // 1. Raw-byte echo loopback server capturing exact received request bytes
+    let captured_req = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let captured_c = Arc::clone(&captured_req);
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw_port = raw_listener.local_addr().unwrap().port();
+    let raw_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = raw_listener.accept().await {
+            let cap = Arc::clone(&captured_c);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let received = buf[..n].to_vec();
+                *cap.lock().unwrap() = received.clone();
+                if received.windows(12).any(|w| w == b"/interim-100") {
+                    let resp = b"HTTP/1.1 100 Continue\r\n\r\n\
+HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n\
+HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail: ok\r\n\r\n";
+                    let _ = s.write_all(resp).await;
+                } else if received.windows(14).any(|w| w == b"/midstream-eof") {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npartial_body")
+                        .await;
+                } else if received.windows(10).any(|w| w == b"/bad-chunk") {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nNOTHEX\r\nzzz\r\n")
+                        .await;
+                } else if received.windows(9).any(|w| w == b"/big-body") {
+                    let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n".to_vec();
+                    resp.extend_from_slice(&vec![b'Z'; 200]);
+                    let _ = s.write_all(&resp).await;
+                } else {
+                    let mut resp = b"HTTP/1.1 200 OK\r\nX-Resp-Bin: \xfe\x00\xff\r\nContent-Length: 6\r\nConnection: close\r\n\r\n".to_vec();
+                    resp.extend_from_slice(b"\x00\x80\xffOK!");
+                    let _ = s.write_all(&resp).await;
+                }
+            });
+        }
+    });
+
+    // 1a. Binary request with invalid UTF-8, NUL, duplicate headers, unusual casing, and LF line ending
+    // forwarded UNTOUCHED through Proxy + Intercept (raw_base64 / edited=None)!
+    ctx.intercept.set_config(true, Some(false), Some(false));
+    let mut proxy_client = TcpStream::connect(proxy_addr).await.unwrap();
+    let bin_req = format!(
+        "POST http://127.0.0.1:{raw_port}/bin HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\nX-Dup: 1\r\nX-Dup: 2\r\nX-Bin: "
+    );
+    let mut full_bin_req = bin_req.into_bytes();
+    full_bin_req.extend_from_slice(b"\xff\x00\xfe\nProxy-Authorization: Basic ZmFiaWFuOnQx\r\nContent-Length: 5\r\nConnection: close\r\n\r\n\x00\x80\xffab");
+    proxy_client.write_all(&full_bin_req).await.unwrap();
+
+    // Wait for intercept hold, then forward untouched (None) -> byte-exact passthrough!
+    let held = loop {
+        let items = ctx.intercept.list_pending(&project_id);
+        if !items.is_empty() {
+            break items[0].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    ctx.intercept.forward(&held.id, None, true).unwrap();
+
+    let mut resp_buf = Vec::new();
+    proxy_client.read_to_end(&mut resp_buf).await.unwrap();
+    ctx.intercept.set_config(false, Some(false), Some(false));
+
+    // Verify exact transmitted request at upstream preserved invalid UTF-8, NUL, duplicate headers, and lone LF,
+    // while recording hop transforms & exact original client request!
+    let up_req = captured_req.lock().unwrap().clone();
+    assert!(up_req.starts_with(b"POST /bin HTTP/1.1\r\n"));
+    assert!(up_req.windows(11).any(|w| w == b"X-Bin: \xff\x00\xfe\n"));
+    assert!(up_req.ends_with(b"\r\n\r\n\x00\x80\xffab"));
+    assert!(!up_req.windows(19).any(|w| w == b"Proxy-Authorization"));
+    assert!(resp_buf.ends_with(b"\x00\x80\xffOK!"));
+
+    let bin_ex = store
+        .list_exchanges(&project_id, &ExchangeFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == "/bin")
+        .expect("binary exchange logged");
+    assert_eq!(bin_ex.attempt_state, "completed");
+    assert!(bin_ex
+        .transforms
+        .contains(&"proxy.absolute_uri_to_origin_form".to_string()));
+    assert!(bin_ex
+        .transforms
+        .contains(&"proxy.strip_proxy_authorization".to_string()));
+    let bin_detail = store.get_exchange(&project_id, &bin_ex.id).unwrap().unwrap();
+    assert_eq!(bin_detail.req_original_raw, full_bin_req);
+    assert_eq!(bin_detail.req_raw, up_req);
+    assert_eq!(bin_detail.resp_raw, resp_buf);
+
+    // 2. Interim 100 Continue + 103 Early Hints + chunked trailers preserved through Proxy
+    {
+        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{raw_port}/interim-100 HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        assert!(out.starts_with(b"HTTP/1.1 100 Continue\r\n\r\n"));
+        assert!(out.windows(24).any(|w| w == b"HTTP/1.1 103 Early Hints"));
+        assert!(out.ends_with(b"0\r\nX-Trail: ok\r\n\r\n"));
+    }
+    let interim_ex = store
+        .list_exchanges(&project_id, &ExchangeFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == "/interim-100")
+        .expect("interim exchange logged");
+    let interim_detail = store.get_exchange(&project_id, &interim_ex.id).unwrap().unwrap();
+    assert_eq!(interim_detail.summary.attempt_state, "completed");
+    assert_eq!(interim_detail.interim_responses_raw.len(), 2);
+    assert!(interim_detail
+        .summary
+        .transforms
+        .contains(&"wire.interim_responses:2".to_string()));
+    assert!(interim_detail
+        .summary
+        .transforms
+        .contains(&"wire.chunked_trailers:1".to_string()));
+
+    // 3. Fault injection: midstream EOF -> recorded as incomplete with partial body retained!
+    let eof_out = send_raw_request(
+        store.clone(),
+        ctx.events.clone(),
+        ReplayRequestParams {
+            project_id: project_id.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: raw_port,
+            use_tls: false,
+            raw_request: format!(
+                "GET /midstream-eof HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            parent_exchange_id: None,
+            run_passive: false,
+        },
+    )
+    .await;
+    assert_eq!(eof_out.exchange.attempt_state, "incomplete");
+    assert_eq!(eof_out.exchange.failure_stage, "eof");
+    assert!(eof_out.raw_response.ends_with(b"partial_body"));
+
+    // 4. Fault injection: malformed chunked framing -> recorded as failed with framing stage!
+    let bad_chunk_out = send_raw_request(
+        store.clone(),
+        ctx.events.clone(),
+        ReplayRequestParams {
+            project_id: project_id.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: raw_port,
+            use_tls: false,
+            raw_request: format!(
+                "GET /bad-chunk HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            parent_exchange_id: None,
+            run_passive: false,
+        },
+    )
+    .await;
+    assert_eq!(bad_chunk_out.exchange.attempt_state, "failed");
+    assert_eq!(bad_chunk_out.exchange.failure_stage, "framing");
+    assert!(bad_chunk_out.raw_response.windows(6).any(|w| w == b"NOTHEX"));
+
+    // 5. Fault injection: configurable body limit truncation -> recorded as truncated (never silent complete!)
+    let trunc_out = send_raw_request_with_limits(
+        store.clone(),
+        ctx.events.clone(),
+        ReplayRequestParams {
+            project_id: project_id.clone(),
+            target_host: "127.0.0.1".into(),
+            target_port: raw_port,
+            use_tls: false,
+            raw_request: format!(
+                "GET /big-body HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            parent_exchange_id: None,
+            run_passive: false,
+        },
+        WireReadLimits {
+            max_header_bytes: 4096,
+            max_body_bytes: 32,
+            max_interim_responses: 4,
+        },
+    )
+    .await;
+    assert_eq!(trunc_out.exchange.attempt_state, "truncated");
+    assert_eq!(trunc_out.exchange.failure_stage, "limit");
+    assert!(trunc_out.exchange.truncated);
+    assert!(trunc_out.raw_response.ends_with(&vec![b'Z'; 32]));
+
+    // 6. Fault injection: upstream TLS handshake failure against plain-TCP server through Proxy -> logged!
+    {
+        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{raw_port} HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\n\r\n"
+        );
+        s.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut resp_line = vec![0u8; 64];
+        let _ = s.read(&mut resp_line).await.unwrap();
+
+        // Establish valid MITM TLS with proxy using Spidertron's CA, then send HTTPS GET to plain-TCP upstream
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(
+                ctx.ca.cert_der().to_vec(),
+            ))
+            .unwrap();
+        let client_tls_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_cfg));
+        let sn = rustls::pki_types::ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let mut tls_s = connector.connect(sn, s).await.unwrap();
+        let req = format!(
+            "GET /tls-fail HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\nConnection: close\r\n\r\n"
+        );
+        tls_s.write_all(req.as_bytes()).await.unwrap();
+        let mut err_buf = Vec::new();
+        let _ = tls_s.read_to_end(&mut err_buf).await;
+    }
+    let tls_fail_ex = store
+        .list_exchanges(&project_id, &ExchangeFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == "/tls-fail")
+        .expect("upstream TLS failure must be logged in exchanges");
+    assert_eq!(tls_fail_ex.attempt_state, "failed");
+    assert_eq!(tls_fail_ex.failure_stage, "upstream_tls");
+
+    // 7. Fault injection: storage failure on invalid project_id -> must NOT panic in send_raw_request!
+    let store_fail = send_raw_request(
+        store.clone(),
+        ctx.events.clone(),
+        ReplayRequestParams {
+            project_id: "nonexistent-project-id".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: raw_port,
+            use_tls: false,
+            raw_request: format!(
+                "GET /storage-fail HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            parent_exchange_id: None,
+            run_passive: false,
+        },
+    )
+    .await;
+    assert_eq!(store_fail.exchange.attempt_state, "failed");
+    assert_eq!(store_fail.exchange.failure_stage, "storage");
+    assert!(store_fail.error_text.contains("storage persist failed"));
+
+    raw_srv.abort();
     proxy.shutdown();
 }

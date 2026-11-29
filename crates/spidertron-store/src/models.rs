@@ -46,6 +46,12 @@ pub struct NewExchange {
     pub duration_ms: i64,
     pub req_raw: Vec<u8>,
     pub resp_raw: Vec<u8>,
+    #[serde(default)]
+    pub req_original_raw: Vec<u8>,
+    #[serde(default)]
+    pub resp_original_raw: Vec<u8>,
+    #[serde(default)]
+    pub interim_responses_raw: Vec<Vec<u8>>,
     pub req_headers: Vec<RawHeader>,
     pub resp_headers: Vec<RawHeader>,
     pub source: TrafficSource,
@@ -58,7 +64,19 @@ pub struct NewExchange {
     pub tags: Vec<String>,
     pub notes: String,
     pub error_text: String,
+    #[serde(default = "default_attempt_state")]
+    pub attempt_state: String,
+    #[serde(default)]
+    pub failure_stage: String,
+    #[serde(default)]
+    pub transforms: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
     pub created_at_ms: i64,
+}
+
+pub fn default_attempt_state() -> String {
+    "completed".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +108,10 @@ pub struct ExchangeSummary {
     pub tags: Vec<String>,
     pub notes: String,
     pub error_text: String,
+    pub attempt_state: String,
+    pub failure_stage: String,
+    pub transforms: Vec<String>,
+    pub truncated: bool,
     pub created_at_ms: i64,
 }
 
@@ -98,34 +120,68 @@ pub struct ExchangeDetail {
     pub summary: ExchangeSummary,
     pub req_raw: Vec<u8>,
     pub resp_raw: Vec<u8>,
+    pub req_original_raw: Vec<u8>,
+    pub resp_original_raw: Vec<u8>,
+    pub interim_responses_raw: Vec<Vec<u8>>,
     pub req_raw_base64: String,
     pub resp_raw_base64: String,
+    pub req_original_raw_base64: String,
+    pub resp_original_raw_base64: String,
+    pub interim_responses_base64: Vec<String>,
     pub req_text: String,
     pub resp_text: String,
+    pub req_original_text: String,
+    pub resp_original_text: String,
+    pub interim_responses_text: Vec<String>,
     pub req_headers: Vec<RawHeader>,
     pub resp_headers: Vec<RawHeader>,
 }
 
 impl ExchangeDetail {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         summary: ExchangeSummary,
         req_raw: Vec<u8>,
         resp_raw: Vec<u8>,
+        req_original_raw: Vec<u8>,
+        resp_original_raw: Vec<u8>,
+        interim_responses_raw: Vec<Vec<u8>>,
         req_headers: Vec<RawHeader>,
         resp_headers: Vec<RawHeader>,
     ) -> Self {
         let req_raw_base64 = STANDARD.encode(&req_raw);
         let resp_raw_base64 = STANDARD.encode(&resp_raw);
+        let req_original_raw_base64 = STANDARD.encode(&req_original_raw);
+        let resp_original_raw_base64 = STANDARD.encode(&resp_original_raw);
+        let interim_responses_base64 = interim_responses_raw
+            .iter()
+            .map(|b| STANDARD.encode(b))
+            .collect();
         let req_text = String::from_utf8_lossy(&req_raw).to_string();
         let resp_text = String::from_utf8_lossy(&resp_raw).to_string();
+        let req_original_text = String::from_utf8_lossy(&req_original_raw).to_string();
+        let resp_original_text = String::from_utf8_lossy(&resp_original_raw).to_string();
+        let interim_responses_text = interim_responses_raw
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .collect();
         Self {
             summary,
             req_raw,
             resp_raw,
+            req_original_raw,
+            resp_original_raw,
+            interim_responses_raw,
             req_raw_base64,
             resp_raw_base64,
+            req_original_raw_base64,
+            resp_original_raw_base64,
+            interim_responses_base64,
             req_text,
             resp_text,
+            req_original_text,
+            resp_original_text,
+            interim_responses_text,
             req_headers,
             resp_headers,
         }
@@ -184,6 +240,7 @@ pub struct ReplaySession {
     pub target_port: u16,
     pub use_tls: bool,
     pub raw_request: Vec<u8>,
+    pub raw_request_base64: String,
     pub raw_request_text: String,
     pub auto_content_length: bool,
     pub source_exchange_id: Option<String>,

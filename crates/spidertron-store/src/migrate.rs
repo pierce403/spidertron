@@ -99,6 +99,9 @@ pub fn migrate_store(
                     duration_ms: detail.summary.duration_ms,
                     req_raw: detail.req_raw,
                     resp_raw: detail.resp_raw,
+                    req_original_raw: detail.req_original_raw,
+                    resp_original_raw: detail.resp_original_raw,
+                    interim_responses_raw: detail.interim_responses_raw,
                     req_headers: detail.req_headers,
                     resp_headers: detail.resp_headers,
                     source: detail.summary.source,
@@ -115,6 +118,10 @@ pub fn migrate_store(
                     tags: detail.summary.tags,
                     notes: detail.summary.notes,
                     error_text: detail.summary.error_text,
+                    attempt_state: detail.summary.attempt_state,
+                    failure_stage: detail.summary.failure_stage,
+                    transforms: detail.summary.transforms,
+                    truncated: detail.summary.truncated,
                     created_at_ms: detail.summary.created_at_ms,
                 };
                 dst.insert_exchange(&new_ex)?;
