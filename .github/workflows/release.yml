@@ -1,0 +1,112 @@
+name: Release — Build, Verify & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build, Package & Verify Linux x86_64 Release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate spidertron.org site, install.sh & gzip-release
+        run: |
+          python3 tools/check-site.py
+          python3 tools/test-gzip-release.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Enable Corepack for mandatory pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.34.1 --activate
+
+      - name: Install and build Vue 3 + TypeScript UI (strict pnpm)
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Install pinned Rust toolchain (1.91.1) and Linux Tauri v2 dependencies
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            desktop-file-utils
+
+      - name: Run locked Rust workspace tests
+        run: cargo +1.91.1 test --locked --workspace
+
+      - name: Build locked release binaries (CLI, daemon, Tauri desktop)
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          cargo +1.91.1 build --locked --release --bins
+          cargo +1.91.1 build --locked --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Verify tag matches compiled binary version and release notes exist
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="$(./target/release/spidertron --version | cut -d ' ' -f 2)"
+          test "$GITHUB_REF_NAME" = "v$version"
+          test -f "docs/RELEASE-$GITHUB_REF_NAME.md"
+
+      - name: Package deterministic Linux x86_64 release archive
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          bash tools/package-release.sh tmp/release
+
+      - name: Smoke-test packaged installer and built-in self-updater on exact artifact
+        env:
+          RUSTUP_TOOLCHAIN: 1.91.1
+        run: |
+          python3 tools/release-smoke.py tmp/release
+          SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
+            cargo +1.91.1 test --locked -p spidertron-core --lib updater::tests::packaged_update_smoke -- --ignored --nocapture
+
+      - name: Upload verified release payload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-payload
+          path: |
+            tmp/release/spidertron-linux-x86_64.tar.gz
+            tmp/release/spidertron-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-payload
+          path: release-assets
+      - name: Publish verified GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --verify-tag \
+            --latest \
+            --title "Spidertron $GITHUB_REF_NAME" \
+            --notes-file "docs/RELEASE-$GITHUB_REF_NAME.md"

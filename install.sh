@@ -46,7 +46,7 @@ read -r digest filename extra < "$scratch/$asset.sha256"
 tar -xzf "$scratch/$asset" -C "$scratch" --no-same-owner --no-same-permissions
 payload="$scratch/spidertron-linux-x86_64"
 
-ver_cli=$("$payload/spidertron" --version) || die 'Downloaded spidertron CLI cannot run. Requires Linux x86_64 with glibc 2.35 or newer.'
+ver_cli=$("$payload/spidertron" --version) || die 'Downloaded spidertron CLI cannot run. Requires Linux x86_64 with glibc 2.39 or newer.'
 ver_daemon=$("$payload/spidertrond" --version) || die 'Downloaded spidertrond daemon cannot run.'
 ver_desktop=$("$payload/spidertron-desktop" --version) || die 'Downloaded spidertron-desktop binary cannot run (ensure WebKitGTK 4.1 / GTK3 runtime libraries are installed).'
 

@@ -48,6 +48,18 @@
   - [x] `packaged_update_smoke` extracts, validates, and atomically installs all three real release binaries from `tmp/release/spidertron-linux-x86_64.tar.gz` over older executables
   - [x] Control API `/api/update` integration test, CLI `spidertron update --help`, Vue UI `pnpm build`, and native `spidertron-desktop` compile & pass cleanly (`cargo test --locked --workspace`)
 
+### Tag-Driven Release Pipeline & Publishing
+- **Stability**: in-progress
+- **Description**: Automated GitHub Actions release workflow (`.github/workflows/release.yml`) triggered on `v*` tags (and dry-run `workflow_dispatch`), plus operator update/release documentation (`docs/UPDATES.md`, `docs/RELEASE-v0.1.0.md`).
+- **Dependencies**: Build Identity & Per-Push CI Pipeline, Release Packaging & Hardened Website Installer, Hardened Built-In Self-Updater
+- **Properties**:
+  - Builds locked `--release` CLI, daemon, Vue UI (`pnpm --frozen-lockfile`), and Linux Tauri v2 desktop binaries with reproducible `SOURCE_DATE_EPOCH`
+  - Enforces tag-to-binary version match (`v$(spidertron --version)`) and required `docs/RELEASE-v<version>.md` release notes
+  - Runs both `tools/release-smoke.py` and `spidertron-core::updater::tests::packaged_update_smoke` against the exact packaged tarball BEFORE publishing via least-privilege `publish` job (`gh release create --verify-tag --latest`)
+- **Test Criteria**:
+  - [x] `.github/workflows/release.yml`, `docs/UPDATES.md`, and `docs/RELEASE-v0.1.0.md` pass syntax, site, and packaging checks locally
+  - [ ] Tagged release `v0.1.0` builds, verifies, and publishes `spidertron-linux-x86_64.tar.gz` + `.sha256` live on GitHub Releases
+
 ### Project Website (spidertron.org)
 - **Stability**: in-progress
 - **Description**: Zero-dependency static project homepage hosted via Cloudflare (`wrangler.jsonc` Static Assets / Pages-compatible `site/`) for `spidertron.org`, presenting Spidertron's mission, Phase 1/2+ roadmap, downloads/releases, and calls for contributors.

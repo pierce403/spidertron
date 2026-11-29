@@ -103,6 +103,15 @@ cd ui && pnpm dev
 # Native Tauri v2 desktop binary (embeds local spidertron-node by default)
 cd ui && pnpm build && cd ..
 cargo build --manifest-path src-tauri/Cargo.toml
+
+# Release packaging, website installer & self-updater verification
+python3 tools/check-site.py && python3 tools/test-gzip-release.py
+cargo build --locked --release --bins
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+bash tools/package-release.sh tmp/release
+python3 tools/release-smoke.py tmp/release
+SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
+  cargo test --locked -p spidertron-core --lib updater::tests::packaged_update_smoke -- --ignored
 ```
 
 ## Feature Specifications

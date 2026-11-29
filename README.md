@@ -7,7 +7,15 @@ An open-source attack proxy harness and distributed scan-data node network—bui
 
 > **Status:** **Phase 1 (Single-Machine Attack Proxy Harness)** implemented — Rust local node daemon (`spidertrond`), raw-byte MITM HTTP/HTTPS/WS proxy, PostgreSQL-compatible SQLite project store with complete request/response logging & named attribution/task audit ledger, headless CLI (`spidertron`), Vue 3 + TypeScript client (`pnpm`), and Tauri v2 desktop wrapper.
 
-## Quick Start (Single Machine)
+## Install (Linux x86_64, no sudo)
+
+```bash
+curl -fsSL https://spidertron.org/install.sh | bash
+```
+
+Installs `spidertron-desktop`, `spidertrond`, and `spidertron` into `~/.local/bin` after verifying the GitHub Release SHA-256 checksum. See [docs/UPDATES.md](docs/UPDATES.md) for the trust model, automatic update marker (`.spidertron-auto-update`), and opt-out controls (`--no-auto-update` / `SPIDERTRON_NO_AUTO_UPDATE=1`).
+
+## Build from Source (Single Machine)
 
 ```bash
 # 1. Run all Rust unit & loopback integration tests
@@ -33,6 +41,7 @@ cargo run -p spidertron-cli --bin spidertron -- --token <TOKEN> status
 ## Project Documentation
 
 - [FEATURES.md](FEATURES.md) — Behavioral specifications, stability levels, and test criteria.
+- [docs/UPDATES.md](docs/UPDATES.md) — Website installer, build identity, automatic update lifecycle, and security trust model.
 - [AGENTS.md](AGENTS.md) — Collaboration guide, project bounds, and conventions for coding agents (lead dev agent: **Fabian**).
 - [MEMORY.md](MEMORY.md) — Index to project charter, ADRs, notes, and dated logs.
 - [SKILLS.md](SKILLS.md) — Catalog of reusable project procedures.
