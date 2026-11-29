@@ -97,18 +97,23 @@ src-tauri/           # Tauri v2 native desktop wrapper controlling the local nod
 ## Coding Conventions
 
 - **Rust:** Prefer idiomatic, modular Rust crates with clean boundaries and minimal hidden magic. Preserve raw wire bytes (`Vec<u8>` / `Bytes`) alongside parsed metadata for all proxied and replayed traffic so low-level attacks (smuggling, casing, duplicate headers, non-UTF8 bodies) work faithfully.
-- **TypeScript / Vue 3:** Strict TypeScript, Composition API (`<script setup lang="ts">`), keyboard-first high-density UI suited to experienced Burp/Caido users. Keep the frontend decoupled from Tauri-only APIs where possible by talking to `spidertrond` over localhost HTTP/WS so browser dev and automated UI testing remain effortless.
+- **TypeScript / Vue 3 & Supply-Chain Security:**
+  - **`pnpm` is MANDATORY** for all JS/TS dependency management—**never use `npm` or `yarn`** (supply-chain hardening: strict dependency isolation, frozen lockfile, and pnpm v10's default blocking of arbitrary lifecycle scripts).
+  - Keep the frontend dependency tree minimal (avoid heavy meta-frameworks or bloated UI suites with deep transitive trees) and review any `onlyBuiltDependencies` allowlist explicitly.
+  - Strict TypeScript, Composition API (`<script setup lang="ts">`), keyboard-first high-density UI suited to experienced Burp/Caido users. Keep the frontend decoupled from Tauri-only APIs where possible by talking to `spidertrond` over localhost HTTP/WS so browser dev and automated UI testing remain effortless.
 - **Testing:** Every core proxy/parser/scope/store behavior must have automated unit/integration tests against local loopback test servers (no external internet targets in tests).
 - **Git Hygiene:** Keep commits small, focused, and descriptive; avoid unrelated churn.
 
 ## Known Issues & Solutions
 
-- **Tauri v2 Linux `-dev` packages (checked 2026-11-29 on Ubuntu 26.10):** Runtime libraries (`libwebkit2gtk-4.1-0`, `libgtk-3-0t64`, `librsvg2-2`, `libayatana-appindicator3-1`) and `libssl-dev` are installed, but `pkg-config` reports `webkit2gtk-4.1` and `gtk+-3.0` dev headers missing. Compiling `src-tauri` natively will require:
-  ```bash
-  sudo apt install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-  ```
-  Meanwhile, `spidertrond` + `ui/` (Vite) can be developed and tested in a standard browser immediately.
-- **Available local toolchains (checked 2026-11-29):** `rustc 1.91.1`, `cargo 1.91.1`, `node v24.19.0`, `npm 12.2.1`, `pnpm`, `yarn`, `bun`, `sqlite3`, `python3`, `uv`, `go`, `gh`.
+- **Tauri v2 Linux `-dev` packages (checked 2026-11-29 on Ubuntu 26.10):** Runtime libraries (`libwebkit2gtk-4.1-0`, `libgtk-3-0t64`, `librsvg2-2`, `libayatana-appindicator3-1`) and `libssl-dev` are installed, but `pkg-config` reports `webkit2gtk-4.1` and `gtk+-3.0` dev headers missing.
+  - On this Ubuntu 26.10 (`stonking`) host, `libbz2-1.0` and `bzip2` were left at orphaned `1.0.8-6ubuntu0.1` (sorting newer than `stonking/main`'s `1.0.8-6build2`), blocking `libbz2-dev` → `libcairo2-dev` → GTK/WebKitGTK dev headers. Pinning both `libbz2-1.0=1.0.8-6build2` and `bzip2=1.0.8-6build2` installs cleanly with zero removals (pinning only `libbz2-1.0` would try to remove `build-essential`/`dpkg-dev`!):
+    ```bash
+    sudo apt update && sudo apt install --allow-downgrades libbz2-1.0=1.0.8-6build2 bzip2=1.0.8-6build2 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+    ```
+  - Meanwhile, `spidertrond` + `ui/` (Vite) can be developed and tested in a standard browser immediately.
+- **Corepack parent `package.json` trap (checked 2026-11-29):** If a parent directory outside the repo has a `package.json` declaring another `"packageManager"`, Corepack will reject `pnpm` commands run inside subdirectories that don't yet have their own `package.json`. Always include `"packageManager": "pnpm@10.34.1"` in `ui/package.json` (and root `package.json` if present) so Corepack routes cleanly to `pnpm`.
+- **Available local toolchains (checked 2026-11-29):** `rustc 1.91.1`, `cargo 1.91.1`, `node v24.19.0`, `pnpm 10.34.1` (mandatory for JS/TS), `sqlite3`, `python3`, `uv`, `go`, `gh`.
 - **Memory indexing (`qmd`) & MCP (`mcporter`):** Not currently installed on `PATH` (checked 2026-11-29). Use `rg -n "<query>" memory/` until `qmd` is installed.
 
 ## Agent Tips

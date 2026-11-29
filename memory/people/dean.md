@@ -7,3 +7,4 @@
 - Prefers CLI-first workflows (e.g., `gh` for GitHub repo management) and open-source licensing (Apache 2.0 for Spidertron).
 - Named Spidertron's lead dev agent **Fabian** (*Children of Time*) to guide development and enforce project goal boundaries.
 - Favors Caido-style architecture (Rust core/daemon + TypeScript/Vue.js + Tauri desktop client), building core security tooling from scratch for low-level practitioner control, and iterating locally on one machine before expanding into distributed networking (`libp2p`, `nweb`, Ethereum reputation, `scantoken`).
+- Strongly supply-chain security conscious: **`pnpm` is mandatory** (never `npm`) for JS/TS dependencies; keep dependency footprints tight and auditable.
