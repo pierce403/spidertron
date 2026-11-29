@@ -5,7 +5,25 @@ An open-source attack proxy harness and distributed scan-data node network—bui
 - **Website:** https://spidertron.org (`site/`)
 - **Repository:** https://github.com/pierce403/spidertron
 
-> **Status:** Charter & architecture ratified; `spidertron.org` site ready. Starting **Phase 1** (single-machine local node + Tauri/Vue desktop client).
+> **Status:** **Phase 1 (Single-Machine Attack Proxy Harness)** implemented — Rust local node daemon (`spidertrond`), raw-byte MITM HTTP/HTTPS/WS proxy, PostgreSQL-compatible SQLite project store with complete request/response logging & named attribution/task audit ledger, headless CLI (`spidertron`), Vue 3 + TypeScript client (`pnpm`), and Tauri v2 desktop wrapper.
+
+## Quick Start (Single Machine)
+
+```bash
+# 1. Run all Rust unit & loopback integration tests
+cargo test --workspace
+
+# 2. Build the Vue 3 + TypeScript UI (pnpm mandatory)
+cd ui && pnpm install --frozen-lockfile && pnpm build && cd ..
+
+# 3. Build the native Tauri v2 desktop app (embeds local spidertrond node by default)
+cargo build --manifest-path src-tauri/Cargo.toml
+./src-tauri/target/debug/spidertron-desktop
+
+# Or run the local daemon & headless CLI directly:
+cargo run -p spidertron-node --bin spidertrond
+cargo run -p spidertron-cli --bin spidertron -- --token <TOKEN> status
+```
 
 ## Vision
 

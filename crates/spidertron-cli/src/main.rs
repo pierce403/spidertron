@@ -1,0 +1,630 @@
+use anyhow::{anyhow, Result};
+use base64::Engine;
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use spidertron_core::codec::{apply_pipeline, CodecOp};
+use spidertron_core::http::{decoded_body_view, find_header_end, parse_raw_response};
+use spidertron_proxy::wire::read_raw_http_response;
+use std::io::Read;
+use std::path::PathBuf;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+
+#[derive(Parser, Debug)]
+#[command(name = "spidertron", about = "Headless CLI controller for spidertrond")]
+struct Cli {
+    /// Control API base URL
+    #[arg(long, env = "SPIDERTRON_API_URL", default_value = "http://127.0.0.1:8443")]
+    api_url: String,
+
+    /// Control API bearer token
+    #[arg(long, env = "SPIDERTRON_TOKEN")]
+    token: Option<String>,
+
+    /// Explicit project ID (defaults to daemon's active project)
+    #[arg(long, env = "SPIDERTRON_PROJECT")]
+    project: Option<String>,
+
+    /// Named actor attribution stamped onto actions and requests
+    #[arg(long, env = "SPIDERTRON_ACTOR", default_value = "cli-operator")]
+    actor: String,
+
+    /// Actor kind: human, agent, browser, engine
+    #[arg(long, env = "SPIDERTRON_ACTOR_KIND", default_value = "human")]
+    actor_kind: String,
+
+    /// Task ID linking actions/requests to project task management
+    #[arg(long, env = "SPIDERTRON_TASK")]
+    task: Option<String>,
+
+    /// Emit raw JSON output for shell pipelines
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Inspect local node daemon status
+    Status,
+    /// Export Spidertron's local Root CA certificate (PEM or DER)
+    CaExport {
+        #[arg(long, default_value = "pem")]
+        format: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Manage isolated Spidertron projects
+    Projects {
+        #[command(subcommand)]
+        cmd: ProjectCmd,
+    },
+    /// Manage project tasks linked to agent/human actions
+    Tasks {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+    /// Inspect named attribution audit ledger
+    Actions {
+        #[arg(long)]
+        filter_actor: Option<String>,
+        #[arg(long)]
+        filter_task: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Query captured HTTP/HTTPS/WS exchange history
+    History {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long)]
+        filter_actor: Option<String>,
+        #[arg(long)]
+        filter_task: Option<String>,
+        #[arg(long, default_value_t = false)]
+        in_scope: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show full raw request & response for an exchange ID
+    Show { exchange_id: String },
+    /// Replay a raw HTTP request file or stdin through spidertrond
+    Replay {
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 80)]
+        port: u16,
+        #[arg(long, default_value_t = false)]
+        tls: bool,
+        #[arg(long)]
+        raw_file: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        no_auto_cl: bool,
+    },
+    /// Control live traffic interception
+    Intercept {
+        #[command(subcommand)]
+        cmd: InterceptCmd,
+    },
+    /// Manage project target scope rules
+    Scope {
+        #[command(subcommand)]
+        cmd: ScopeCmd,
+    },
+    /// Run active scanner checks against an in-scope exchange
+    Scan { exchange_id: String },
+    /// Run Decoder/Codec transformations locally (offline-capable)
+    Decode {
+        #[arg(long)]
+        input: String,
+        #[arg(required = true)]
+        ops: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ProjectCmd {
+    List,
+    Create {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value_t = true)]
+        activate: bool,
+    },
+    Use { project_id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum TaskCmd {
+    List,
+    Create {
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        assignee: String,
+        #[arg(long, default_value = "")]
+        external_ref: String,
+        #[arg(long, default_value_t = false)]
+        activate: bool,
+    },
+    Use { task_id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum InterceptCmd {
+    Status,
+    On {
+        #[arg(long, default_value_t = false)]
+        responses: bool,
+        #[arg(long, default_value_t = false)]
+        scope_only: bool,
+    },
+    Off,
+    List,
+    Forward { id: String },
+    Drop { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum ScopeCmd {
+    List,
+    Add {
+        #[arg(long, default_value = "include")]
+        rule_type: String,
+        host_pattern: String,
+        #[arg(long)]
+        scheme: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = false)]
+        regex: bool,
+    },
+    Delete { rule_id: String },
+}
+
+struct ApiClient {
+    host: String,
+    port: u16,
+    token: Option<String>,
+    actor: String,
+    actor_kind: String,
+    task: Option<String>,
+}
+
+impl ApiClient {
+    fn new(cli: &Cli) -> Result<Self> {
+        let stripped = cli
+            .api_url
+            .trim()
+            .strip_prefix("http://")
+            .unwrap_or(cli.api_url.trim());
+        let authority = stripped.split('/').next().unwrap_or("127.0.0.1:8443");
+        let (host, port) = spidertron_core::http::split_host_port(authority, 8443);
+        Ok(Self {
+            host,
+            port,
+            token: cli.token.clone(),
+            actor: cli.actor.clone(),
+            actor_kind: cli.actor_kind.clone(),
+            task: cli.task.clone(),
+        })
+    }
+
+    async fn request_bytes(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+        let mut stream = TcpStream::connect(format!("{}:{}", self.host, self.port)).await?;
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nX-Spidertron-Actor: {}\r\nX-Spidertron-Actor-Kind: {}\r\n",
+            self.host, self.port, self.actor, self.actor_kind
+        );
+        if let Some(ref tok) = self.token {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        if let Some(ref tid) = self.task {
+            req.push_str(&format!("X-Spidertron-Task: {tid}\r\n"));
+        }
+        if let Some(b) = body {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                b.len()
+            ));
+            stream.write_all(req.as_bytes()).await?;
+            stream.write_all(b).await?;
+        } else {
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await?;
+        }
+        stream.flush().await?;
+
+        let mut leftover = Vec::new();
+        let raw = read_raw_http_response(&mut stream, &mut leftover, method).await?;
+        let parsed = parse_raw_response(&raw).map_err(|e| anyhow!("{e}"))?;
+        let offset = find_header_end(&raw).map(|(_, o, _)| o).unwrap_or(raw.len());
+        let body_bytes = decoded_body_view(&raw, &parsed.headers, offset);
+        Ok((parsed.status_code, body_bytes))
+    }
+
+    async fn request_json(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        let payload = body.map(|v| serde_json::to_vec(&v).unwrap_or_default());
+        let (status, bytes) = self.request_bytes(method, path, payload.as_deref()).await?;
+        let val: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+        if status >= 400 {
+            return Err(anyhow!("API error ({status}): {val}"));
+        }
+        Ok(val)
+    }
+
+    async fn resolve_project_id(&self, explicit: &Option<String>) -> Result<String> {
+        if let Some(p) = explicit {
+            return Ok(p.clone());
+        }
+        let st = self.request_json("GET", "/api/status", None).await?;
+        st.get("active_project_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| anyhow!("could not determine active project id"))
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    let bytes = spidertron_core::codec::apply_single(s.as_bytes(), &CodecOp::UrlEncode)
+        .unwrap_or_else(|_| s.as_bytes().to_vec());
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+fn print_output(json_mode: bool, val: &Value) {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    } else {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if let Commands::Decode { ref input, ref ops } = cli.command {
+        let parsed_ops: Vec<CodecOp> = ops
+            .iter()
+            .map(|s| serde_json::from_value(Value::String(s.clone())))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| anyhow!("invalid codec op: {e}"))?;
+        let steps = apply_pipeline(input.as_bytes(), &parsed_ops)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&steps)?);
+        } else if let Some(last) = steps.last() {
+            println!("{}", last.output_text);
+        }
+        return Ok(());
+    }
+
+    let client = ApiClient::new(&cli)?;
+
+    match cli.command {
+        Commands::Status => {
+            let val = client.request_json("GET", "/api/status", None).await?;
+            print_output(cli.json, &val);
+        }
+        Commands::CaExport { format, out } => {
+            let path = if format.eq_ignore_ascii_case("der") {
+                "/api/ca.der"
+            } else {
+                "/api/ca.pem"
+            };
+            let (status, bytes) = client.request_bytes("GET", path, None).await?;
+            if status >= 400 {
+                return Err(anyhow!("CA export failed ({status})"));
+            }
+            if let Some(p) = out {
+                std::fs::write(&p, &bytes)?;
+                println!("Wrote {} bytes to {}", bytes.len(), p.display());
+            } else {
+                print!("{}", String::from_utf8_lossy(&bytes));
+            }
+        }
+        Commands::Projects { cmd } => match cmd {
+            ProjectCmd::List => {
+                let val = client.request_json("GET", "/api/projects", None).await?;
+                print_output(cli.json, &val);
+            }
+            ProjectCmd::Create {
+                name,
+                description,
+                activate,
+            } => {
+                let val = client
+                    .request_json(
+                        "POST",
+                        "/api/projects",
+                        Some(json!({ "name": name, "description": description, "activate": activate })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            ProjectCmd::Use { project_id } => {
+                let val = client
+                    .request_json(
+                        "POST",
+                        "/api/projects/active",
+                        Some(json!({ "project_id": project_id })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+        },
+        Commands::Tasks { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                TaskCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/tasks"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                TaskCmd::Create {
+                    title,
+                    description,
+                    assignee,
+                    external_ref,
+                    activate,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/tasks"),
+                            Some(json!({
+                                "title": title,
+                                "description": description,
+                                "assignee": assignee,
+                                "external_ref": external_ref,
+                                "activate": activate
+                            })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                TaskCmd::Use { task_id } => {
+                    let val = client
+                        .request_json("POST", "/api/tasks/active", Some(json!({ "task_id": task_id })))
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Actions {
+            filter_actor,
+            filter_task,
+            limit,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let mut qs = vec![format!("limit={limit}")];
+            if let Some(a) = filter_actor {
+                qs.push(format!("actor_name={}", urlencode(&a)));
+            }
+            if let Some(t) = filter_task {
+                qs.push(format!("task_id={}", urlencode(&t)));
+            }
+            let val = client
+                .request_json(
+                    "GET",
+                    &format!("/api/projects/{pid}/actions?{}", qs.join("&")),
+                    None,
+                )
+                .await?;
+            print_output(cli.json, &val);
+        }
+        Commands::History {
+            host,
+            method,
+            search,
+            filter_actor,
+            filter_task,
+            in_scope,
+            limit,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let mut qs = vec![format!("limit={limit}")];
+            if let Some(h) = host {
+                qs.push(format!("host={}", urlencode(&h)));
+            }
+            if let Some(m) = method {
+                qs.push(format!("method={}", urlencode(&m)));
+            }
+            if let Some(s) = search {
+                qs.push(format!("search={}", urlencode(&s)));
+            }
+            if let Some(a) = filter_actor {
+                qs.push(format!("actor_name={}", urlencode(&a)));
+            }
+            if let Some(t) = filter_task {
+                qs.push(format!("task_id={}", urlencode(&t)));
+            }
+            if in_scope {
+                qs.push("in_scope_only=true".into());
+            }
+            let val = client
+                .request_json(
+                    "GET",
+                    &format!("/api/projects/{pid}/exchanges?{}", qs.join("&")),
+                    None,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if let Some(arr) = val.as_array() {
+                for row in arr {
+                    println!(
+                        "#{:<4} {:<6} {:<4} {:<24} {:<30} actor={:<12} src={}",
+                        row["sequence_num"].as_i64().unwrap_or(0),
+                        row["method"].as_str().unwrap_or(""),
+                        row["status_code"].as_u64().map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
+                        row["host"].as_str().unwrap_or(""),
+                        row["path"].as_str().unwrap_or(""),
+                        row["actor_name"].as_str().unwrap_or(""),
+                        row["source"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        Commands::Show { exchange_id } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let val = client
+                .request_json("GET", &format!("/api/projects/{pid}/exchanges/{exchange_id}"), None)
+                .await?;
+            print_output(cli.json, &val);
+        }
+        Commands::Replay {
+            host,
+            port,
+            tls,
+            raw_file,
+            no_auto_cl,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let raw_bytes = if let Some(path) = raw_file {
+                std::fs::read(path)?
+            } else {
+                let mut buf = Vec::new();
+                std::io::stdin().read_to_end(&mut buf)?;
+                buf
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+            let val = client
+                .request_json(
+                    "POST",
+                    &format!("/api/projects/{pid}/replay/oneshot"),
+                    Some(json!({
+                        "target_host": host,
+                        "target_port": port,
+                        "use_tls": tls,
+                        "raw_request_base64": b64,
+                        "auto_content_length": !no_auto_cl,
+                        "source": "cli"
+                    })),
+                )
+                .await?;
+            print_output(cli.json, &val);
+        }
+        Commands::Intercept { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                InterceptCmd::Status => {
+                    let val = client.request_json("GET", "/api/intercept", None).await?;
+                    print_output(cli.json, &val);
+                }
+                InterceptCmd::On {
+                    responses,
+                    scope_only,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            "/api/intercept/config",
+                            Some(json!({ "enabled": true, "intercept_responses": responses, "scope_only": scope_only })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                InterceptCmd::Off => {
+                    let val = client
+                        .request_json("POST", "/api/intercept/config", Some(json!({ "enabled": false })))
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                InterceptCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/intercept"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                InterceptCmd::Forward { id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/intercept/{id}/forward"),
+                            Some(json!({})),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                InterceptCmd::Drop { id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/intercept/{id}/drop"),
+                            Some(json!({})),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Scope { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                ScopeCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/scope"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ScopeCmd::Add {
+                    rule_type,
+                    host_pattern,
+                    scheme,
+                    port,
+                    path,
+                    regex,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/scope"),
+                            Some(json!({
+                                "rule_type": rule_type,
+                                "host_pattern": host_pattern,
+                                "scheme": scheme,
+                                "port": port,
+                                "path_pattern": path,
+                                "is_regex": regex,
+                                "enabled": true
+                            })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                ScopeCmd::Delete { rule_id } => {
+                    let val = client
+                        .request_json("DELETE", &format!("/api/projects/{pid}/scope/{rule_id}"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Scan { exchange_id } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let val = client
+                .request_json(
+                    "POST",
+                    &format!("/api/projects/{pid}/scan/active"),
+                    Some(json!({ "exchange_id": exchange_id })),
+                )
+                .await?;
+            print_output(cli.json, &val);
+        }
+        Commands::Decode { .. } => unreachable!(),
+    }
+
+    Ok(())
+}

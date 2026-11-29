@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / pnpm / Vite
+node_modules/
+ui/dist/
+ui/.vite/
+*.local
+
+# Tauri build outputs
+src-tauri/target/
+src-tauri/gen/
+
+# Local Spidertron runtime data / SQLite DBs / CA keys
+*.db
+*.db-shm
+*.db-wal
+.spidertron/
+
+# Editor / OS
+.DS_Store
+*.swp

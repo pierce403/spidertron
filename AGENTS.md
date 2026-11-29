@@ -85,7 +85,21 @@ wrangler.jsonc       # Cloudflare Workers Static Assets config serving ./site on
 ## Build & Test Commands
 
 ```bash
-# Workspace not yet initialized — update with verified cargo, pnpm/npm, and tauri commands once scaffolded.
+# Rust workspace (core, store, proxy, node daemon, CLI)
+cargo test --workspace
+cargo build --bins
+
+# Run local node daemon + headless CLI
+./target/debug/spidertrond --api-addr 127.0.0.1:8443 --proxy-addr 127.0.0.1:8080
+./target/debug/spidertron --token <TOKEN> status
+
+# Frontend UI (MANDATORY: pnpm only, never npm/yarn)
+cd ui && pnpm install --frozen-lockfile && pnpm build
+cd ui && pnpm dev
+
+# Native Tauri v2 desktop binary (embeds local spidertron-node by default)
+cd ui && pnpm build && cd ..
+cargo build --manifest-path src-tauri/Cargo.toml
 ```
 
 ## Feature Specifications
@@ -108,6 +122,11 @@ wrangler.jsonc       # Cloudflare Workers Static Assets config serving ./site on
 
 ## Known Issues & Solutions
 
+- **Tauri v2 MSRV with `rustc 1.91.1` (discovered 2026-11-29):** Latest `tauri@2.13+` / `gtk@0.19+` / `webkit2gtk@3.0` crates require `rustc 1.92`. Setting `[workspace]\nresolver = "3"` and `rust-version = "1.91.1"` in `src-tauri/Cargo.toml` engages Cargo's MSRV-aware resolver so it automatically selects the newest Tauri v2 crate graph compatible with `rustc 1.91.1`.
+- **SQLite / PostgreSQL Portability & Logging Rules (ratified 2026-11-29):**
+  - Every outbound request and inbound response across Proxy, Intercept, Replay, Automate, Scanner, and CLI MUST be logged into `exchanges`.
+  - All domain tables are strictly partitioned by `project_id` and keep standard SQL-92 / PostgreSQL-compatible types (`TEXT` UUID PKs, `BIGINT`, `BLOB`/`BYTEA`, explicit FKs, no SQLite-only `AUTOINCREMENT`/`ROWID` reliance) behind `ProjectStore` so PostgreSQL can plug in cleanly when datasets scale.
+  - All requests and control mutations carry named attributions (`actor_name`, `actor_kind`, `task_id`) recorded in `exchanges` and the `actions` audit ledger (supporting `X-Spidertron-Actor`, `X-Spidertron-Actor-Kind`, `X-Spidertron-Task` headers and proxy-auth `Basic actor:task_id`).
 - **Tauri v2 Linux `-dev` packages (checked 2026-11-29 on Ubuntu 26.10):** Runtime libraries (`libwebkit2gtk-4.1-0`, `libgtk-3-0t64`, `librsvg2-2`, `libayatana-appindicator3-1`) and `libssl-dev` are installed, but `pkg-config` reports `webkit2gtk-4.1` and `gtk+-3.0` dev headers missing.
   - On this Ubuntu 26.10 (`stonking`) host, `libbz2-1.0` and `bzip2` were left at orphaned `1.0.8-6ubuntu0.1` (sorting newer than `stonking/main`'s `1.0.8-6build2`), blocking `libbz2-dev` → `libcairo2-dev` → GTK/WebKitGTK dev headers. Pinning both `libbz2-1.0=1.0.8-6build2` and `bzip2=1.0.8-6build2` installs cleanly with zero removals (pinning only `libbz2-1.0` would try to remove `build-essential`/`dpkg-dev`!):
     ```bash

@@ -1,0 +1,86 @@
+use crate::models::*;
+use spidertron_core::rewrite::RewriteRule;
+use spidertron_core::scope::ScopeRule;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Db(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("invalid query: {0}")]
+    InvalidQuery(String),
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Backend-agnostic project-scoped persistence contract.
+/// Implemented on SQLite in Phase 1; designed so a PostgreSQL backend drops in cleanly later.
+pub trait ProjectStore: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+
+    // Node metadata (identity, CA cert/key, settings)
+    fn get_meta(&self, key: &str) -> StoreResult<Option<String>>;
+    fn set_meta(&self, key: &str, value: &str) -> StoreResult<()>;
+
+    // Projects
+    fn create_project(&self, name: &str, description: &str, created_by: &str) -> StoreResult<Project>;
+    fn get_project(&self, id: &str) -> StoreResult<Option<Project>>;
+    fn get_project_by_name(&self, name: &str) -> StoreResult<Option<Project>>;
+    fn list_projects(&self) -> StoreResult<Vec<Project>>;
+
+    // Tasks
+    fn create_task(&self, task: &TaskRecord) -> StoreResult<TaskRecord>;
+    fn update_task(&self, project_id: &str, task_id: &str, status: Option<&str>, assignee: Option<&str>, title: Option<&str>, description: Option<&str>, external_ref: Option<&str>) -> StoreResult<TaskRecord>;
+    fn get_task(&self, project_id: &str, task_id: &str) -> StoreResult<Option<TaskRecord>>;
+    fn list_tasks(&self, project_id: &str) -> StoreResult<Vec<TaskRecord>>;
+
+    // Exchanges (complete outbound + inbound traffic log)
+    fn insert_exchange(&self, ex: &NewExchange) -> StoreResult<ExchangeSummary>;
+    fn get_exchange(&self, project_id: &str, exchange_id: &str) -> StoreResult<Option<ExchangeDetail>>;
+    fn list_exchanges(&self, project_id: &str, filter: &ExchangeFilter) -> StoreResult<Vec<ExchangeSummary>>;
+    fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()>;
+
+    // WebSocket frames
+    fn insert_ws_frame(&self, frame: &WsFrameRecord) -> StoreResult<WsFrameRecord>;
+    fn list_ws_frames(&self, project_id: &str, exchange_id: &str) -> StoreResult<Vec<WsFrameRecord>>;
+
+    // Replay sessions & entries
+    fn create_replay_session(&self, session: &ReplaySession) -> StoreResult<ReplaySession>;
+    fn update_replay_session(&self, session: &ReplaySession) -> StoreResult<ReplaySession>;
+    fn get_replay_session(&self, project_id: &str, session_id: &str) -> StoreResult<Option<ReplaySession>>;
+    fn list_replay_sessions(&self, project_id: &str) -> StoreResult<Vec<ReplaySession>>;
+    fn delete_replay_session(&self, project_id: &str, session_id: &str) -> StoreResult<()>;
+    fn insert_replay_entry(&self, entry: &ReplayEntry) -> StoreResult<ReplayEntry>;
+    fn list_replay_entries(&self, project_id: &str, session_id: &str) -> StoreResult<Vec<ReplayEntry>>;
+
+    // Scope & Match/Replace rules
+    fn upsert_scope_rule(&self, rule: &ScopeRule, created_by: &str) -> StoreResult<ScopeRule>;
+    fn list_scope_rules(&self, project_id: &str) -> StoreResult<Vec<ScopeRule>>;
+    fn delete_scope_rule(&self, project_id: &str, rule_id: &str) -> StoreResult<()>;
+
+    fn upsert_rewrite_rule(&self, rule: &RewriteRule, created_by: &str) -> StoreResult<RewriteRule>;
+    fn list_rewrite_rules(&self, project_id: &str) -> StoreResult<Vec<RewriteRule>>;
+    fn delete_rewrite_rule(&self, project_id: &str, rule_id: &str) -> StoreResult<()>;
+
+    // Automate / Fuzzer jobs & results
+    fn insert_fuzz_job(&self, job: &FuzzJobRecord) -> StoreResult<FuzzJobRecord>;
+    fn update_fuzz_job_progress(&self, project_id: &str, job_id: &str, status: &str, completed: i64, finished_at_ms: Option<i64>) -> StoreResult<()>;
+    fn get_fuzz_job(&self, project_id: &str, job_id: &str) -> StoreResult<Option<FuzzJobRecord>>;
+    fn list_fuzz_jobs(&self, project_id: &str) -> StoreResult<Vec<FuzzJobRecord>>;
+    fn insert_fuzz_result(&self, res: &FuzzResultRecord) -> StoreResult<FuzzResultRecord>;
+    fn list_fuzz_results(&self, project_id: &str, job_id: &str) -> StoreResult<Vec<FuzzResultRecord>>;
+
+    // Scanner findings
+    fn insert_finding(&self, finding: &FindingRecord) -> StoreResult<FindingRecord>;
+    fn list_findings(&self, project_id: &str) -> StoreResult<Vec<FindingRecord>>;
+    fn update_finding_status(&self, project_id: &str, finding_id: &str, status: &str) -> StoreResult<()>;
+    fn finding_exists(&self, project_id: &str, exchange_id: &str, rule_id: &str) -> StoreResult<bool>;
+
+    // Named attribution action audit ledger
+    fn record_action(&self, action: &ActionRecord) -> StoreResult<ActionRecord>;
+    fn list_actions(&self, project_id: &str, filter: &ActionFilter) -> StoreResult<Vec<ActionRecord>>;
+}

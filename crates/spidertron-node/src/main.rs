@@ -1,0 +1,81 @@
+use clap::Parser;
+use spidertron_node::{NodeConfig, RunningNode};
+use std::path::PathBuf;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(name = "spidertrond", about = "Spidertron local attack proxy node daemon")]
+struct Args {
+    /// Control HTTP/WS API bind address (localhost by default)
+    #[arg(long, env = "SPIDERTRON_API_ADDR", default_value = "127.0.0.1:8443")]
+    api_addr: String,
+
+    /// MITM HTTP/HTTPS/WS proxy bind address
+    #[arg(long, env = "SPIDERTRON_PROXY_ADDR", default_value = "127.0.0.1:8080")]
+    proxy_addr: String,
+
+    /// SQLite database path (defaults to ~/.spidertron/spidertron.db)
+    #[arg(long, env = "SPIDERTRON_DB")]
+    db: Option<PathBuf>,
+
+    /// Bearer token for authenticating Control API requests
+    #[arg(long, env = "SPIDERTRON_TOKEN")]
+    token: Option<String>,
+
+    /// Disable bearer auth (only recommended for loopback local dev)
+    #[arg(long, default_value_t = false)]
+    no_auth: bool,
+
+    /// Optional upstream HTTP proxy host:port to chain traffic through
+    #[arg(long, env = "SPIDERTRON_UPSTREAM_PROXY")]
+    upstream_proxy: Option<String>,
+
+    /// Default project name to initialize/activate
+    #[arg(long, default_value = "default")]
+    project: String,
+}
+
+fn default_db_path() -> PathBuf {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    home.join(".spidertron").join("spidertron.db")
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .init();
+
+    let args = Args::parse();
+    let db_path = args.db.unwrap_or_else(default_db_path);
+    let auth_token = if args.no_auth {
+        None
+    } else {
+        args.token.or_else(|| Some(spidertron_core::attribution::new_id()))
+    };
+
+    if let Some(ref tok) = auth_token {
+        println!("SPIDERTRON_API_TOKEN={tok}");
+    }
+
+    let node = RunningNode::start(NodeConfig {
+        api_addr: args.api_addr,
+        proxy_addr: args.proxy_addr,
+        db_path: Some(db_path),
+        auth_token,
+        upstream_proxy: args.upstream_proxy,
+        default_project_name: args.project,
+    })
+    .await?;
+
+    println!(
+        "spidertrond running (node_id={}, api=http://{}, proxy=http://{})",
+        node.runtime.identity.node_id, node.api_addr, node.proxy_addr
+    );
+
+    tokio::signal::ctrl_c().await?;
+    node.shutdown();
+    Ok(())
+}

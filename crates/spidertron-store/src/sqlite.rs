@@ -1,0 +1,1537 @@
+use crate::models::*;
+use crate::schema::{migration_statements, SqlDialect};
+use crate::traits::{ProjectStore, StoreError, StoreResult};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
+use spidertron_core::attribution::{new_id, now_ms, ActorKind, TrafficSource};
+use spidertron_core::fuzzer::AttackMode;
+use spidertron_core::http::RawHeader;
+use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
+use spidertron_core::scope::{ScopeRule, ScopeRuleType};
+use spidertron_core::ws::WsDirection;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| StoreError::Db(e.to_string()))?;
+            }
+        }
+        let conn = Connection::open(path).map_err(map_db)?;
+        Self::init_conn(conn)
+    }
+
+    pub fn open_in_memory() -> StoreResult<Self> {
+        let conn = Connection::open_in_memory().map_err(map_db)?;
+        Self::init_conn(conn)
+    }
+
+    fn init_conn(conn: Connection) -> StoreResult<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(map_db)?;
+
+        for stmt in migration_statements(SqlDialect::Sqlite) {
+            conn.execute(&stmt, []).map_err(map_db)?;
+        }
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| StoreError::Db("sqlite mutex poisoned".into()))
+    }
+}
+
+fn map_db(e: rusqlite::Error) -> StoreError {
+    match e {
+        rusqlite::Error::SqliteFailure(err, Some(msg))
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            StoreError::Conflict(msg)
+        }
+        other => StoreError::Db(other.to_string()),
+    }
+}
+
+/// Validates that a task_id actually belongs to `project_id`; returns None if missing/invalid
+/// so logging a request never fails due to a stale task header while keeping FK integrity strict.
+fn sanitize_task_id(conn: &Connection, project_id: &str, task_id: Option<&str>) -> Option<String> {
+    let tid = task_id?.trim();
+    if tid.is_empty() {
+        return None;
+    }
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT id FROM tasks WHERE id = ?1 AND project_id = ?2",
+            params![tid, project_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    exists
+}
+
+impl ProjectStore for SqliteStore {
+    fn backend_name(&self) -> &'static str {
+        "sqlite"
+    }
+
+    fn get_meta(&self, key: &str) -> StoreResult<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT value FROM node_meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO node_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(map_db)?;
+        Ok(())
+    }
+
+    fn create_project(&self, name: &str, description: &str, created_by: &str) -> StoreResult<Project> {
+        let conn = self.lock()?;
+        let now = now_ms();
+        let project = Project {
+            id: new_id(),
+            name: name.trim().to_string(),
+            description: description.to_string(),
+            created_by: created_by.to_string(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        conn.execute(
+            "INSERT INTO projects (id, name, description, created_by, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                project.id,
+                project.name,
+                project.description,
+                project.created_by,
+                project.created_at_ms,
+                project.updated_at_ms
+            ],
+        )
+        .map_err(map_db)?;
+        Ok(project)
+    }
+
+    fn get_project(&self, id: &str) -> StoreResult<Option<Project>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, name, description, created_by, created_at_ms, updated_at_ms
+             FROM projects WHERE id = ?1",
+            params![id],
+            row_to_project,
+        )
+        .optional()
+        .map_err(map_db)
+    }
+
+    fn get_project_by_name(&self, name: &str) -> StoreResult<Option<Project>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, name, description, created_by, created_at_ms, updated_at_ms
+             FROM projects WHERE name = ?1",
+            params![name],
+            row_to_project,
+        )
+        .optional()
+        .map_err(map_db)
+    }
+
+    fn list_projects(&self) -> StoreResult<Vec<Project>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, description, created_by, created_at_ms, updated_at_ms
+                 FROM projects ORDER BY created_at_ms ASC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map([], row_to_project)
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn create_task(&self, task: &TaskRecord) -> StoreResult<TaskRecord> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, title, description, status, assignee, external_ref, created_by, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                task.id,
+                task.project_id,
+                task.title,
+                task.description,
+                task.status,
+                task.assignee,
+                task.external_ref,
+                task.created_by,
+                task.created_at_ms,
+                task.updated_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        Ok(task.clone())
+    }
+
+    fn update_task(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        status: Option<&str>,
+        assignee: Option<&str>,
+        title: Option<&str>,
+        description: Option<&str>,
+        external_ref: Option<&str>,
+    ) -> StoreResult<TaskRecord> {
+        let existing = self
+            .get_task(project_id, task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        let updated = TaskRecord {
+            title: title.map(|s| s.to_string()).unwrap_or(existing.title),
+            description: description
+                .map(|s| s.to_string())
+                .unwrap_or(existing.description),
+            status: status.map(|s| s.to_string()).unwrap_or(existing.status),
+            assignee: assignee.map(|s| s.to_string()).unwrap_or(existing.assignee),
+            external_ref: external_ref
+                .map(|s| s.to_string())
+                .unwrap_or(existing.external_ref),
+            updated_at_ms: now_ms(),
+            ..existing
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE tasks SET title = ?1, description = ?2, status = ?3, assignee = ?4, external_ref = ?5, updated_at_ms = ?6
+             WHERE id = ?7 AND project_id = ?8",
+            params![
+                updated.title,
+                updated.description,
+                updated.status,
+                updated.assignee,
+                updated.external_ref,
+                updated.updated_at_ms,
+                updated.id,
+                updated.project_id,
+            ],
+        )
+        .map_err(map_db)?;
+        Ok(updated)
+    }
+
+    fn get_task(&self, project_id: &str, task_id: &str) -> StoreResult<Option<TaskRecord>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, title, description, status, assignee, external_ref, created_by, created_at_ms, updated_at_ms
+             FROM tasks WHERE id = ?1 AND project_id = ?2",
+            params![task_id, project_id],
+            row_to_task,
+        )
+        .optional()
+        .map_err(map_db)
+    }
+
+    fn list_tasks(&self, project_id: &str) -> StoreResult<Vec<TaskRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, title, description, status, assignee, external_ref, created_by, created_at_ms, updated_at_ms
+                 FROM tasks WHERE project_id = ?1 ORDER BY updated_at_ms DESC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id], row_to_task)
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn insert_exchange(&self, ex: &NewExchange) -> StoreResult<ExchangeSummary> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(map_db)?;
+
+        let next_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence_num), 0) + 1 FROM exchanges WHERE project_id = ?1",
+                params![ex.project_id],
+                |r| r.get(0),
+            )
+            .map_err(map_db)?;
+
+        let valid_task_id = sanitize_task_id(&tx, &ex.project_id, ex.attribution.task_id.as_deref());
+        let valid_parent_id = ex.parent_exchange_id.as_deref().and_then(|pid| {
+            tx.query_row(
+                "SELECT id FROM exchanges WHERE id = ?1 AND project_id = ?2",
+                params![pid, ex.project_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+        let req_headers_json = serde_json::to_string(&ex.req_headers).unwrap_or_else(|_| "[]".into());
+        let resp_headers_json = serde_json::to_string(&ex.resp_headers).unwrap_or_else(|_| "[]".into());
+        let tags_json = serde_json::to_string(&ex.tags).unwrap_or_else(|_| "[]".into());
+        let req_len = ex.req_raw.len() as i64;
+        let resp_len = ex.resp_raw.len() as i64;
+
+        tx.execute(
+            "INSERT INTO exchanges (
+                id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
+                status_code, content_type, req_len, resp_len, duration_ms,
+                req_raw, resp_raw, req_headers_json, resp_headers_json,
+                source, actor_name, actor_kind, task_id, parent_exchange_id,
+                in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24,
+                ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32
+             )",
+            params![
+                ex.id,
+                ex.project_id,
+                next_seq,
+                ex.scheme,
+                ex.host,
+                ex.port as i64,
+                ex.method,
+                ex.path,
+                ex.query,
+                ex.http_version,
+                ex.status_code.map(|c| c as i64),
+                ex.content_type,
+                req_len,
+                resp_len,
+                ex.duration_ms,
+                ex.req_raw,
+                ex.resp_raw,
+                req_headers_json,
+                resp_headers_json,
+                ex.source.as_str(),
+                ex.attribution.actor_name,
+                ex.attribution.actor_kind.as_str(),
+                valid_task_id,
+                valid_parent_id,
+                bool_to_int(ex.in_scope),
+                bool_to_int(ex.intercepted),
+                bool_to_int(ex.modified),
+                bool_to_int(ex.is_websocket),
+                tags_json,
+                ex.notes,
+                ex.error_text,
+                ex.created_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+
+        tx.commit().map_err(map_db)?;
+
+        Ok(ExchangeSummary {
+            id: ex.id.clone(),
+            project_id: ex.project_id.clone(),
+            sequence_num: next_seq,
+            scheme: ex.scheme.clone(),
+            host: ex.host.clone(),
+            port: ex.port,
+            method: ex.method.clone(),
+            path: ex.path.clone(),
+            query: ex.query.clone(),
+            http_version: ex.http_version.clone(),
+            status_code: ex.status_code,
+            content_type: ex.content_type.clone(),
+            req_len,
+            resp_len,
+            duration_ms: ex.duration_ms,
+            source: ex.source.clone(),
+            actor_name: ex.attribution.actor_name.clone(),
+            actor_kind: ex.attribution.actor_kind.clone(),
+            task_id: valid_task_id,
+            parent_exchange_id: valid_parent_id,
+            in_scope: ex.in_scope,
+            intercepted: ex.intercepted,
+            modified: ex.modified,
+            is_websocket: ex.is_websocket,
+            tags: ex.tags.clone(),
+            notes: ex.notes.clone(),
+            error_text: ex.error_text.clone(),
+            created_at_ms: ex.created_at_ms,
+        })
+    }
+
+    fn get_exchange(&self, project_id: &str, exchange_id: &str) -> StoreResult<Option<ExchangeDetail>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
+                        status_code, content_type, req_len, resp_len, duration_ms,
+                        source, actor_name, actor_kind, task_id, parent_exchange_id,
+                        in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
+                        req_raw, resp_raw, req_headers_json, resp_headers_json
+                 FROM exchanges WHERE id = ?1 AND project_id = ?2",
+                params![exchange_id, project_id],
+                |r| {
+                    let summary = row_to_exchange_summary(r)?;
+                    let req_raw: Vec<u8> = r.get(28)?;
+                    let resp_raw: Vec<u8> = r.get(29)?;
+                    let req_h_str: String = r.get(30)?;
+                    let resp_h_str: String = r.get(31)?;
+                    let req_headers: Vec<RawHeader> = serde_json::from_str(&req_h_str).unwrap_or_default();
+                    let resp_headers: Vec<RawHeader> = serde_json::from_str(&resp_h_str).unwrap_or_default();
+                    Ok(ExchangeDetail::from_parts(summary, req_raw, resp_raw, req_headers, resp_headers))
+                },
+            )
+            .optional()
+            .map_err(map_db)?;
+        Ok(row)
+    }
+
+    fn list_exchanges(&self, project_id: &str, filter: &ExchangeFilter) -> StoreResult<Vec<ExchangeSummary>> {
+        let conn = self.lock()?;
+        let limit = if filter.limit == 0 { 200 } else { filter.limit.min(5000) };
+
+        let regex_search = match (&filter.search, filter.is_regex) {
+            (Some(s), true) if !s.is_empty() => Some(
+                Regex::new(s).map_err(|e| StoreError::InvalidQuery(format!("invalid regex: {e}")))?,
+            ),
+            _ => None,
+        };
+        let substr_search = match (&filter.search, filter.is_regex) {
+            (Some(s), false) if !s.is_empty() => Some(s.to_ascii_lowercase()),
+            _ => None,
+        };
+
+        // Standard SQL query compatible with PostgreSQL as well; raw body search runs in Rust so exact bytes & regex work reliably.
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
+                        status_code, content_type, req_len, resp_len, duration_ms,
+                        source, actor_name, actor_kind, task_id, parent_exchange_id,
+                        in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
+                        req_raw, resp_raw
+                 FROM exchanges
+                 WHERE project_id = ?1
+                 ORDER BY sequence_num DESC",
+            )
+            .map_err(map_db)?;
+
+        let mut results = Vec::new();
+        let mut skipped = 0usize;
+
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                let summary = row_to_exchange_summary(r)?;
+                let req_raw: Vec<u8> = r.get(28)?;
+                let resp_raw: Vec<u8> = r.get(29)?;
+                Ok((summary, req_raw, resp_raw))
+            })
+            .map_err(map_db)?;
+
+        for item in rows {
+            let (summary, req_raw, resp_raw) = item.map_err(map_db)?;
+            if !matches_filter(&summary, &req_raw, &resp_raw, filter, regex_search.as_ref(), substr_search.as_deref()) {
+                continue;
+            }
+            if skipped < filter.offset {
+                skipped += 1;
+                continue;
+            }
+            results.push(summary);
+            if results.len() >= limit {
+                break;
+            }
+        }
+
+        Ok(results)
+    }
+
+    fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()> {
+        let conn = self.lock()?;
+        let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+        let changed = conn
+            .execute(
+                "UPDATE exchanges SET tags_json = ?1, notes = ?2 WHERE id = ?3 AND project_id = ?4",
+                params![tags_json, notes, exchange_id, project_id],
+            )
+            .map_err(map_db)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("exchange {exchange_id}")));
+        }
+        Ok(())
+    }
+
+    fn insert_ws_frame(&self, frame: &WsFrameRecord) -> StoreResult<WsFrameRecord> {
+        let conn = self.lock()?;
+        let valid_task = sanitize_task_id(&conn, &frame.project_id, frame.task_id.as_deref());
+        conn.execute(
+            "INSERT INTO ws_frames (
+                id, project_id, exchange_id, frame_index, direction, opcode, fin,
+                payload_raw, payload_text, modified, dropped, actor_name, actor_kind, task_id, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                frame.id,
+                frame.project_id,
+                frame.exchange_id,
+                frame.frame_index,
+                frame.direction.as_str(),
+                frame.opcode as i64,
+                bool_to_int(frame.fin),
+                frame.payload_raw,
+                frame.payload_text,
+                bool_to_int(frame.modified),
+                bool_to_int(frame.dropped),
+                frame.actor_name,
+                frame.actor_kind.as_str(),
+                valid_task,
+                frame.created_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        let mut saved = frame.clone();
+        saved.task_id = valid_task;
+        Ok(saved)
+    }
+
+    fn list_ws_frames(&self, project_id: &str, exchange_id: &str) -> StoreResult<Vec<WsFrameRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, exchange_id, frame_index, direction, opcode, fin,
+                        payload_raw, payload_text, modified, dropped, actor_name, actor_kind, task_id, created_at_ms
+                 FROM ws_frames WHERE project_id = ?1 AND exchange_id = ?2 ORDER BY frame_index ASC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id, exchange_id], |r| {
+                let raw: Vec<u8> = r.get(7)?;
+                let b64 = STANDARD.encode(&raw);
+                Ok(WsFrameRecord {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    exchange_id: r.get(2)?,
+                    frame_index: r.get(3)?,
+                    direction: WsDirection::parse(&r.get::<_, String>(4)?),
+                    opcode: r.get::<_, i64>(5)? as u8,
+                    fin: r.get::<_, i64>(6)? != 0,
+                    payload_raw: raw,
+                    payload_base64: b64,
+                    payload_text: r.get(8)?,
+                    modified: r.get::<_, i64>(9)? != 0,
+                    dropped: r.get::<_, i64>(10)? != 0,
+                    actor_name: r.get(11)?,
+                    actor_kind: ActorKind::parse(&r.get::<_, String>(12)?),
+                    task_id: r.get(13)?,
+                    created_at_ms: r.get(14)?,
+                })
+            })
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn create_replay_session(&self, session: &ReplaySession) -> StoreResult<ReplaySession> {
+        let conn = self.lock()?;
+        let valid_task = sanitize_task_id(&conn, &session.project_id, session.task_id.as_deref());
+        conn.execute(
+            "INSERT INTO replay_sessions (
+                id, project_id, name, target_host, target_port, use_tls, raw_request,
+                auto_content_length, source_exchange_id, actor_name, actor_kind, task_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                session.id,
+                session.project_id,
+                session.name,
+                session.target_host,
+                session.target_port as i64,
+                bool_to_int(session.use_tls),
+                session.raw_request,
+                bool_to_int(session.auto_content_length),
+                session.source_exchange_id,
+                session.actor_name,
+                session.actor_kind.as_str(),
+                valid_task,
+                session.created_at_ms,
+                session.updated_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        let mut s = session.clone();
+        s.task_id = valid_task;
+        Ok(s)
+    }
+
+    fn update_replay_session(&self, session: &ReplaySession) -> StoreResult<ReplaySession> {
+        let conn = self.lock()?;
+        let valid_task = sanitize_task_id(&conn, &session.project_id, session.task_id.as_deref());
+        let updated_at = now_ms();
+        let changed = conn
+            .execute(
+                "UPDATE replay_sessions
+                 SET name = ?1, target_host = ?2, target_port = ?3, use_tls = ?4,
+                     raw_request = ?5, auto_content_length = ?6, task_id = ?7, updated_at_ms = ?8
+                 WHERE id = ?9 AND project_id = ?10",
+                params![
+                    session.name,
+                    session.target_host,
+                    session.target_port as i64,
+                    bool_to_int(session.use_tls),
+                    session.raw_request,
+                    bool_to_int(session.auto_content_length),
+                    valid_task,
+                    updated_at,
+                    session.id,
+                    session.project_id,
+                ],
+            )
+            .map_err(map_db)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("replay session {}", session.id)));
+        }
+        let mut s = session.clone();
+        s.task_id = valid_task;
+        s.updated_at_ms = updated_at;
+        Ok(s)
+    }
+
+    fn get_replay_session(&self, project_id: &str, session_id: &str) -> StoreResult<Option<ReplaySession>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, name, target_host, target_port, use_tls, raw_request,
+                    auto_content_length, source_exchange_id, actor_name, actor_kind, task_id, created_at_ms, updated_at_ms
+             FROM replay_sessions WHERE id = ?1 AND project_id = ?2",
+            params![session_id, project_id],
+            row_to_replay_session,
+        )
+        .optional()
+        .map_err(map_db)
+    }
+
+    fn list_replay_sessions(&self, project_id: &str) -> StoreResult<Vec<ReplaySession>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, name, target_host, target_port, use_tls, raw_request,
+                        auto_content_length, source_exchange_id, actor_name, actor_kind, task_id, created_at_ms, updated_at_ms
+                 FROM replay_sessions WHERE project_id = ?1 ORDER BY updated_at_ms DESC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id], row_to_replay_session)
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn delete_replay_session(&self, project_id: &str, session_id: &str) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM replay_sessions WHERE id = ?1 AND project_id = ?2",
+            params![session_id, project_id],
+        )
+        .map_err(map_db)?;
+        Ok(())
+    }
+
+    fn insert_replay_entry(&self, entry: &ReplayEntry) -> StoreResult<ReplayEntry> {
+        let conn = self.lock()?;
+        let valid_task = sanitize_task_id(&conn, &entry.project_id, entry.task_id.as_deref());
+        let req_bytes = STANDARD.decode(&entry.raw_request_base64).unwrap_or_else(|_| entry.raw_request_text.as_bytes().to_vec());
+        let resp_bytes = STANDARD.decode(&entry.raw_response_base64).unwrap_or_else(|_| entry.raw_response_text.as_bytes().to_vec());
+        conn.execute(
+            "INSERT INTO replay_entries (
+                id, project_id, session_id, exchange_id, raw_request, raw_response,
+                status_code, duration_ms, actor_name, actor_kind, task_id, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                entry.id,
+                entry.project_id,
+                entry.session_id,
+                entry.exchange_id,
+                req_bytes,
+                resp_bytes,
+                entry.status_code.map(|c| c as i64),
+                entry.duration_ms,
+                entry.actor_name,
+                entry.actor_kind.as_str(),
+                valid_task,
+                entry.created_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        let mut e = entry.clone();
+        e.task_id = valid_task;
+        Ok(e)
+    }
+
+    fn list_replay_entries(&self, project_id: &str, session_id: &str) -> StoreResult<Vec<ReplayEntry>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, session_id, exchange_id, raw_request, raw_response,
+                        status_code, duration_ms, actor_name, actor_kind, task_id, created_at_ms
+                 FROM replay_entries WHERE project_id = ?1 AND session_id = ?2 ORDER BY created_at_ms DESC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id, session_id], |r| {
+                let req: Vec<u8> = r.get(4)?;
+                let resp: Vec<u8> = r.get(5)?;
+                Ok(ReplayEntry {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    exchange_id: r.get(3)?,
+                    raw_request_text: String::from_utf8_lossy(&req).to_string(),
+                    raw_response_text: String::from_utf8_lossy(&resp).to_string(),
+                    raw_request_base64: STANDARD.encode(&req),
+                    raw_response_base64: STANDARD.encode(&resp),
+                    status_code: r.get::<_, Option<i64>>(6)?.map(|c| c as u16),
+                    duration_ms: r.get(7)?,
+                    actor_name: r.get(8)?,
+                    actor_kind: ActorKind::parse(&r.get::<_, String>(9)?),
+                    task_id: r.get(10)?,
+                    created_at_ms: r.get(11)?,
+                })
+            })
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn upsert_scope_rule(&self, rule: &ScopeRule, created_by: &str) -> StoreResult<ScopeRule> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO scope_rules (
+                id, project_id, rule_type, scheme, host_pattern, port, path_pattern,
+                is_regex, enabled, priority, created_by, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                rule_type = excluded.rule_type,
+                scheme = excluded.scheme,
+                host_pattern = excluded.host_pattern,
+                port = excluded.port,
+                path_pattern = excluded.path_pattern,
+                is_regex = excluded.is_regex,
+                enabled = excluded.enabled,
+                priority = excluded.priority",
+            params![
+                rule.id,
+                rule.project_id,
+                rule.rule_type.as_str(),
+                rule.scheme.as_deref().unwrap_or(""),
+                rule.host_pattern,
+                rule.port.map(|p| p as i64),
+                rule.path_pattern.as_deref().unwrap_or(""),
+                bool_to_int(rule.is_regex),
+                bool_to_int(rule.enabled),
+                rule.priority,
+                created_by,
+                now_ms(),
+            ],
+        )
+        .map_err(map_db)?;
+        Ok(rule.clone())
+    }
+
+    fn list_scope_rules(&self, project_id: &str) -> StoreResult<Vec<ScopeRule>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, rule_type, scheme, host_pattern, port, path_pattern, is_regex, enabled, priority
+                 FROM scope_rules WHERE project_id = ?1 ORDER BY priority ASC, created_at_ms ASC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                let scheme: String = r.get(3)?;
+                let path_pat: String = r.get(6)?;
+                Ok(ScopeRule {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    rule_type: ScopeRuleType::parse(&r.get::<_, String>(2)?),
+                    scheme: if scheme.is_empty() { None } else { Some(scheme) },
+                    host_pattern: r.get(4)?,
+                    port: r.get::<_, Option<i64>>(5)?.map(|p| p as u16),
+                    path_pattern: if path_pat.is_empty() { None } else { Some(path_pat) },
+                    is_regex: r.get::<_, i64>(7)? != 0,
+                    enabled: r.get::<_, i64>(8)? != 0,
+                    priority: r.get(9)?,
+                })
+            })
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn delete_scope_rule(&self, project_id: &str, rule_id: &str) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM scope_rules WHERE id = ?1 AND project_id = ?2",
+            params![rule_id, project_id],
+        )
+        .map_err(map_db)?;
+        Ok(())
+    }
+
+    fn upsert_rewrite_rule(&self, rule: &RewriteRule, created_by: &str) -> StoreResult<RewriteRule> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO rewrite_rules (
+                id, project_id, name, direction, target, match_pattern, replace_value,
+                is_regex, enabled, priority, created_by, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                direction = excluded.direction,
+                target = excluded.target,
+                match_pattern = excluded.match_pattern,
+                replace_value = excluded.replace_value,
+                is_regex = excluded.is_regex,
+                enabled = excluded.enabled,
+                priority = excluded.priority",
+            params![
+                rule.id,
+                rule.project_id,
+                rule.name,
+                rule.direction.as_str(),
+                rule.target.as_str(),
+                rule.match_pattern,
+                rule.replace_value,
+                bool_to_int(rule.is_regex),
+                bool_to_int(rule.enabled),
+                rule.priority,
+                created_by,
+                now_ms(),
+            ],
+        )
+        .map_err(map_db)?;
+        Ok(rule.clone())
+    }
+
+    fn list_rewrite_rules(&self, project_id: &str) -> StoreResult<Vec<RewriteRule>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, name, direction, target, match_pattern, replace_value, is_regex, enabled, priority
+                 FROM rewrite_rules WHERE project_id = ?1 ORDER BY priority ASC, created_at_ms ASC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(RewriteRule {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    name: r.get(2)?,
+                    direction: RewriteDirection::parse(&r.get::<_, String>(3)?),
+                    target: RewriteTarget::parse(&r.get::<_, String>(4)?),
+                    match_pattern: r.get(5)?,
+                    replace_value: r.get(6)?,
+                    is_regex: r.get::<_, i64>(7)? != 0,
+                    enabled: r.get::<_, i64>(8)? != 0,
+                    priority: r.get(9)?,
+                })
+            })
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn delete_rewrite_rule(&self, project_id: &str, rule_id: &str) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM rewrite_rules WHERE id = ?1 AND project_id = ?2",
+            params![rule_id, project_id],
+        )
+        .map_err(map_db)?;
+        Ok(())
+    }
+
+    fn insert_fuzz_job(&self, job: &FuzzJobRecord) -> StoreResult<FuzzJobRecord> {
+        let conn = self.lock()?;
+        let valid_task = sanitize_task_id(&conn, &job.project_id, job.task_id.as_deref());
+        let sets_json = serde_json::to_string(&job.payload_sets).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO fuzz_jobs (
+                id, project_id, name, target_host, target_port, use_tls, attack_mode,
+                template_raw, payload_sets_json, grep_pattern, concurrency, delay_ms,
+                auto_content_length, status, total_requests, completed_requests,
+                actor_name, actor_kind, task_id, created_at_ms, finished_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            params![
+                job.id,
+                job.project_id,
+                job.name,
+                job.target_host,
+                job.target_port as i64,
+                bool_to_int(job.use_tls),
+                job.attack_mode.as_str(),
+                job.template_raw,
+                sets_json,
+                job.grep_pattern,
+                job.concurrency as i64,
+                job.delay_ms as i64,
+                bool_to_int(job.auto_content_length),
+                job.status,
+                job.total_requests,
+                job.completed_requests,
+                job.actor_name,
+                job.actor_kind.as_str(),
+                valid_task,
+                job.created_at_ms,
+                job.finished_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        let mut j = job.clone();
+        j.task_id = valid_task;
+        Ok(j)
+    }
+
+    fn update_fuzz_job_progress(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        status: &str,
+        completed: i64,
+        finished_at_ms: Option<i64>,
+    ) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE fuzz_jobs SET status = ?1, completed_requests = ?2, finished_at_ms = ?3
+             WHERE id = ?4 AND project_id = ?5",
+            params![status, completed, finished_at_ms, job_id, project_id],
+        )
+        .map_err(map_db)?;
+        Ok(())
+    }
+
+    fn get_fuzz_job(&self, project_id: &str, job_id: &str) -> StoreResult<Option<FuzzJobRecord>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, name, target_host, target_port, use_tls, attack_mode,
+                    template_raw, payload_sets_json, grep_pattern, concurrency, delay_ms,
+                    auto_content_length, status, total_requests, completed_requests,
+                    actor_name, actor_kind, task_id, created_at_ms, finished_at_ms
+             FROM fuzz_jobs WHERE id = ?1 AND project_id = ?2",
+            params![job_id, project_id],
+            row_to_fuzz_job,
+        )
+        .optional()
+        .map_err(map_db)
+    }
+
+    fn list_fuzz_jobs(&self, project_id: &str) -> StoreResult<Vec<FuzzJobRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, name, target_host, target_port, use_tls, attack_mode,
+                        template_raw, payload_sets_json, grep_pattern, concurrency, delay_ms,
+                        auto_content_length, status, total_requests, completed_requests,
+                        actor_name, actor_kind, task_id, created_at_ms, finished_at_ms
+                 FROM fuzz_jobs WHERE project_id = ?1 ORDER BY created_at_ms DESC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id], row_to_fuzz_job)
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn insert_fuzz_result(&self, res: &FuzzResultRecord) -> StoreResult<FuzzResultRecord> {
+        let conn = self.lock()?;
+        let payloads_json = serde_json::to_string(&res.payloads).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO fuzz_results (
+                id, project_id, job_id, exchange_id, iteration, payloads_json,
+                status_code, resp_len, word_count, line_count, duration_ms, grep_matched, error_text, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                res.id,
+                res.project_id,
+                res.job_id,
+                res.exchange_id,
+                res.iteration,
+                payloads_json,
+                res.status_code.map(|c| c as i64),
+                res.resp_len,
+                res.word_count,
+                res.line_count,
+                res.duration_ms,
+                bool_to_int(res.grep_matched),
+                res.error_text,
+                res.created_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        Ok(res.clone())
+    }
+
+    fn list_fuzz_results(&self, project_id: &str, job_id: &str) -> StoreResult<Vec<FuzzResultRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, job_id, exchange_id, iteration, payloads_json,
+                        status_code, resp_len, word_count, line_count, duration_ms, grep_matched, error_text, created_at_ms
+                 FROM fuzz_results WHERE project_id = ?1 AND job_id = ?2 ORDER BY iteration ASC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id, job_id], |r| {
+                let payloads_s: String = r.get(5)?;
+                Ok(FuzzResultRecord {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    job_id: r.get(2)?,
+                    exchange_id: r.get(3)?,
+                    iteration: r.get(4)?,
+                    payloads: serde_json::from_str(&payloads_s).unwrap_or_default(),
+                    status_code: r.get::<_, Option<i64>>(6)?.map(|c| c as u16),
+                    resp_len: r.get(7)?,
+                    word_count: r.get(8)?,
+                    line_count: r.get(9)?,
+                    duration_ms: r.get(10)?,
+                    grep_matched: r.get::<_, i64>(11)? != 0,
+                    error_text: r.get(12)?,
+                    created_at_ms: r.get(13)?,
+                })
+            })
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn insert_finding(&self, finding: &FindingRecord) -> StoreResult<FindingRecord> {
+        let conn = self.lock()?;
+        let valid_task = sanitize_task_id(&conn, &finding.project_id, finding.task_id.as_deref());
+        conn.execute(
+            "INSERT INTO findings (
+                id, project_id, exchange_id, rule_id, title, severity, category, confidence,
+                description, evidence, remediation, status, actor_name, actor_kind, task_id, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                finding.id,
+                finding.project_id,
+                finding.exchange_id,
+                finding.rule_id,
+                finding.title,
+                finding.severity,
+                finding.category,
+                finding.confidence,
+                finding.description,
+                finding.evidence,
+                finding.remediation,
+                finding.status,
+                finding.actor_name,
+                finding.actor_kind.as_str(),
+                valid_task,
+                finding.created_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        let mut f = finding.clone();
+        f.task_id = valid_task;
+        Ok(f)
+    }
+
+    fn list_findings(&self, project_id: &str) -> StoreResult<Vec<FindingRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, exchange_id, rule_id, title, severity, category, confidence,
+                        description, evidence, remediation, status, actor_name, actor_kind, task_id, created_at_ms
+                 FROM findings WHERE project_id = ?1 ORDER BY created_at_ms DESC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(FindingRecord {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    exchange_id: r.get(2)?,
+                    rule_id: r.get(3)?,
+                    title: r.get(4)?,
+                    severity: r.get(5)?,
+                    category: r.get(6)?,
+                    confidence: r.get(7)?,
+                    description: r.get(8)?,
+                    evidence: r.get(9)?,
+                    remediation: r.get(10)?,
+                    status: r.get(11)?,
+                    actor_name: r.get(12)?,
+                    actor_kind: ActorKind::parse(&r.get::<_, String>(13)?),
+                    task_id: r.get(14)?,
+                    created_at_ms: r.get(15)?,
+                })
+            })
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
+    fn update_finding_status(&self, project_id: &str, finding_id: &str, status: &str) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE findings SET status = ?1 WHERE id = ?2 AND project_id = ?3",
+            params![status, finding_id, project_id],
+        )
+        .map_err(map_db)?;
+        Ok(())
+    }
+
+    fn finding_exists(&self, project_id: &str, exchange_id: &str, rule_id: &str) -> StoreResult<bool> {
+        let conn = self.lock()?;
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM findings WHERE project_id = ?1 AND exchange_id = ?2 AND rule_id = ?3",
+                params![project_id, exchange_id, rule_id],
+                |r| r.get(0),
+            )
+            .map_err(map_db)?;
+        Ok(cnt > 0)
+    }
+
+    fn record_action(&self, action: &ActionRecord) -> StoreResult<ActionRecord> {
+        let conn = self.lock()?;
+        let valid_task = sanitize_task_id(&conn, &action.project_id, action.task_id.as_deref());
+        let details_json = serde_json::to_string(&action.details).unwrap_or_else(|_| "{}".into());
+        conn.execute(
+            "INSERT INTO actions (
+                id, project_id, actor_name, actor_kind, action_type, task_id,
+                target_type, target_id, summary, details_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                action.id,
+                action.project_id,
+                action.actor_name,
+                action.actor_kind.as_str(),
+                action.action_type,
+                valid_task,
+                action.target_type,
+                action.target_id,
+                action.summary,
+                details_json,
+                action.created_at_ms,
+            ],
+        )
+        .map_err(map_db)?;
+        let mut a = action.clone();
+        a.task_id = valid_task;
+        Ok(a)
+    }
+
+    fn list_actions(&self, project_id: &str, filter: &ActionFilter) -> StoreResult<Vec<ActionRecord>> {
+        let conn = self.lock()?;
+        let limit = if filter.limit == 0 { 200 } else { filter.limit.min(2000) };
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, actor_name, actor_kind, action_type, task_id,
+                        target_type, target_id, summary, details_json, created_at_ms
+                 FROM actions WHERE project_id = ?1 ORDER BY created_at_ms DESC",
+            )
+            .map_err(map_db)?;
+
+        let mut out = Vec::new();
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                let details_s: String = r.get(9)?;
+                Ok(ActionRecord {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    actor_name: r.get(2)?,
+                    actor_kind: ActorKind::parse(&r.get::<_, String>(3)?),
+                    action_type: r.get(4)?,
+                    task_id: r.get(5)?,
+                    target_type: r.get(6)?,
+                    target_id: r.get(7)?,
+                    summary: r.get(8)?,
+                    details: serde_json::from_str(&details_s).unwrap_or(serde_json::json!({})),
+                    created_at_ms: r.get(10)?,
+                })
+            })
+            .map_err(map_db)?;
+
+        for item in rows {
+            let act = item.map_err(map_db)?;
+            if let Some(ref actor) = filter.actor_name {
+                if !actor.is_empty() && !act.actor_name.eq_ignore_ascii_case(actor) {
+                    continue;
+                }
+            }
+            if let Some(ref kind) = filter.action_type {
+                if !kind.is_empty() && !act.action_type.eq_ignore_ascii_case(kind) {
+                    continue;
+                }
+            }
+            if let Some(ref tid) = filter.task_id {
+                if !tid.is_empty() && act.task_id.as_deref() != Some(tid.as_str()) {
+                    continue;
+                }
+            }
+            out.push(act);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn bool_to_int(v: bool) -> i64 {
+    if v { 1 } else { 0 }
+}
+
+fn row_to_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        created_by: r.get(3)?,
+        created_at_ms: r.get(4)?,
+        updated_at_ms: r.get(5)?,
+    })
+}
+
+fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    Ok(TaskRecord {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        title: r.get(2)?,
+        description: r.get(3)?,
+        status: r.get(4)?,
+        assignee: r.get(5)?,
+        external_ref: r.get(6)?,
+        created_by: r.get(7)?,
+        created_at_ms: r.get(8)?,
+        updated_at_ms: r.get(9)?,
+    })
+}
+
+fn row_to_exchange_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExchangeSummary> {
+    let tags_s: String = r.get(24)?;
+    Ok(ExchangeSummary {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        sequence_num: r.get(2)?,
+        scheme: r.get(3)?,
+        host: r.get(4)?,
+        port: r.get::<_, i64>(5)? as u16,
+        method: r.get(6)?,
+        path: r.get(7)?,
+        query: r.get(8)?,
+        http_version: r.get(9)?,
+        status_code: r.get::<_, Option<i64>>(10)?.map(|c| c as u16),
+        content_type: r.get(11)?,
+        req_len: r.get(12)?,
+        resp_len: r.get(13)?,
+        duration_ms: r.get(14)?,
+        source: TrafficSource::parse(&r.get::<_, String>(15)?),
+        actor_name: r.get(16)?,
+        actor_kind: ActorKind::parse(&r.get::<_, String>(17)?),
+        task_id: r.get(18)?,
+        parent_exchange_id: r.get(19)?,
+        in_scope: r.get::<_, i64>(20)? != 0,
+        intercepted: r.get::<_, i64>(21)? != 0,
+        modified: r.get::<_, i64>(22)? != 0,
+        is_websocket: r.get::<_, i64>(23)? != 0,
+        tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+        notes: r.get(25)?,
+        error_text: r.get(26)?,
+        created_at_ms: r.get(27)?,
+    })
+}
+
+fn row_to_replay_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReplaySession> {
+    let raw: Vec<u8> = r.get(6)?;
+    let raw_text = String::from_utf8_lossy(&raw).to_string();
+    Ok(ReplaySession {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        name: r.get(2)?,
+        target_host: r.get(3)?,
+        target_port: r.get::<_, i64>(4)? as u16,
+        use_tls: r.get::<_, i64>(5)? != 0,
+        raw_request: raw,
+        raw_request_text: raw_text,
+        auto_content_length: r.get::<_, i64>(7)? != 0,
+        source_exchange_id: r.get(8)?,
+        actor_name: r.get(9)?,
+        actor_kind: ActorKind::parse(&r.get::<_, String>(10)?),
+        task_id: r.get(11)?,
+        created_at_ms: r.get(12)?,
+        updated_at_ms: r.get(13)?,
+    })
+}
+
+fn row_to_fuzz_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<FuzzJobRecord> {
+    let tpl: Vec<u8> = r.get(7)?;
+    let tpl_text = String::from_utf8_lossy(&tpl).to_string();
+    let sets_s: String = r.get(8)?;
+    Ok(FuzzJobRecord {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        name: r.get(2)?,
+        target_host: r.get(3)?,
+        target_port: r.get::<_, i64>(4)? as u16,
+        use_tls: r.get::<_, i64>(5)? != 0,
+        attack_mode: AttackMode::parse(&r.get::<_, String>(6)?),
+        template_raw: tpl,
+        template_text: tpl_text,
+        payload_sets: serde_json::from_str(&sets_s).unwrap_or_default(),
+        grep_pattern: r.get(9)?,
+        concurrency: r.get::<_, i64>(10)? as u32,
+        delay_ms: r.get::<_, i64>(11)? as u64,
+        auto_content_length: r.get::<_, i64>(12)? != 0,
+        status: r.get(13)?,
+        total_requests: r.get(14)?,
+        completed_requests: r.get(15)?,
+        actor_name: r.get(16)?,
+        actor_kind: ActorKind::parse(&r.get::<_, String>(17)?),
+        task_id: r.get(18)?,
+        created_at_ms: r.get(19)?,
+        finished_at_ms: r.get(20)?,
+    })
+}
+
+fn matches_filter(
+    s: &ExchangeSummary,
+    req_raw: &[u8],
+    resp_raw: &[u8],
+    f: &ExchangeFilter,
+    regex_search: Option<&Regex>,
+    substr_search: Option<&str>,
+) -> bool {
+    if f.in_scope_only && !s.in_scope {
+        return false;
+    }
+    if f.websockets_only && !s.is_websocket {
+        return false;
+    }
+    if let Some(ref host) = f.host {
+        if !host.is_empty() && !s.host.to_ascii_lowercase().contains(&host.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(ref method) = f.method {
+        if !method.is_empty() && !s.method.eq_ignore_ascii_case(method) {
+            return false;
+        }
+    }
+    if let Some(ref path) = f.path_contains {
+        if !path.is_empty() && !s.path.to_ascii_lowercase().contains(&path.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(min) = f.status_min {
+        if s.status_code.map(|c| c < min).unwrap_or(true) {
+            return false;
+        }
+    }
+    if let Some(max) = f.status_max {
+        if s.status_code.map(|c| c > max).unwrap_or(true) {
+            return false;
+        }
+    }
+    if let Some(ref ct) = f.content_type {
+        if !ct.is_empty()
+            && !s
+                .content_type
+                .to_ascii_lowercase()
+                .contains(&ct.to_ascii_lowercase())
+        {
+            return false;
+        }
+    }
+    if let Some(ref src) = f.source {
+        if !src.is_empty() && !s.source.as_str().eq_ignore_ascii_case(src) {
+            return false;
+        }
+    }
+    if let Some(ref actor) = f.actor_name {
+        if !actor.is_empty() && !s.actor_name.eq_ignore_ascii_case(actor) {
+            return false;
+        }
+    }
+    if let Some(ref tid) = f.task_id {
+        if !tid.is_empty() && s.task_id.as_deref() != Some(tid.as_str()) {
+            return false;
+        }
+    }
+    if let Some(re) = regex_search {
+        let req_str = String::from_utf8_lossy(req_raw);
+        let resp_str = String::from_utf8_lossy(resp_raw);
+        if !re.is_match(&req_str) && !re.is_match(&resp_str) {
+            return false;
+        }
+    } else if let Some(needle) = substr_search {
+        let req_str = String::from_utf8_lossy(req_raw).to_ascii_lowercase();
+        let resp_str = String::from_utf8_lossy(resp_raw).to_ascii_lowercase();
+        if !req_str.contains(needle) && !resp_str.contains(needle) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spidertron_core::attribution::ActorAttribution;
+
+    #[test]
+    fn isolates_projects_logs_raw_bytes_and_tracks_attributions_and_tasks() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let p1 = store.create_project("target-alpha", "Alpha assessment", "dean").unwrap();
+        let p2 = store.create_project("target-beta", "Beta assessment", "dean").unwrap();
+
+        let task = store
+            .create_task(&TaskRecord {
+                id: new_id(),
+                project_id: p1.id.clone(),
+                title: "Test IDOR on /api/orders".into(),
+                description: "Check object-level auth".into(),
+                status: "in_progress".into(),
+                assignee: "fabian".into(),
+                external_ref: "GH-42".into(),
+                created_by: "dean".into(),
+                created_at_ms: now_ms(),
+                updated_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let req_bytes = b"GET /api/orders/1 HTTP/1.1\r\nHost: alpha.local\r\nx-WeiRd: 1\r\n\r\n".to_vec();
+        let resp_bytes = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"secret\":123}".to_vec();
+
+        let ex1 = store
+            .insert_exchange(&NewExchange {
+                id: new_id(),
+                project_id: p1.id.clone(),
+                scheme: "https".into(),
+                host: "alpha.local".into(),
+                port: 443,
+                method: "GET".into(),
+                path: "/api/orders/1".into(),
+                query: String::new(),
+                http_version: "HTTP/1.1".into(),
+                status_code: Some(200),
+                content_type: "application/json".into(),
+                duration_ms: 12,
+                req_raw: req_bytes.clone(),
+                resp_raw: resp_bytes.clone(),
+                req_headers: vec![],
+                resp_headers: vec![],
+                source: TrafficSource::Replay,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task.id.clone())),
+                parent_exchange_id: None,
+                in_scope: true,
+                intercepted: false,
+                modified: false,
+                is_websocket: false,
+                tags: vec!["idor".into()],
+                notes: "confirmed".into(),
+                error_text: String::new(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        assert_eq!(ex1.sequence_num, 1);
+        assert_eq!(ex1.actor_name, "fabian");
+        assert_eq!(ex1.task_id.as_deref(), Some(task.id.as_str()));
+
+        // Project 2 must not see project 1 traffic
+        let p2_list = store.list_exchanges(&p2.id, &ExchangeFilter::default()).unwrap();
+        assert!(p2_list.is_empty());
+
+        // Exact raw bytes preserved
+        let detail = store.get_exchange(&p1.id, &ex1.id).unwrap().unwrap();
+        assert_eq!(detail.req_raw, req_bytes);
+        assert_eq!(detail.resp_raw, resp_bytes);
+
+        // Filtering by actor, task, and raw body substring works
+        let filtered = store
+            .list_exchanges(
+                &p1.id,
+                &ExchangeFilter {
+                    actor_name: Some("fabian".into()),
+                    task_id: Some(task.id.clone()),
+                    search: Some("secret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, ex1.id);
+
+        // Named action ledger records and filters cleanly
+        store
+            .record_action(&ActionRecord {
+                id: new_id(),
+                project_id: p1.id.clone(),
+                actor_name: "fabian".into(),
+                actor_kind: ActorKind::Agent,
+                action_type: "replay.send".into(),
+                task_id: Some(task.id.clone()),
+                target_type: "exchange".into(),
+                target_id: ex1.id.clone(),
+                summary: "Replayed /api/orders/1".into(),
+                details: serde_json::json!({"status": 200}),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let actions = store
+            .list_actions(
+                &p1.id,
+                &ActionFilter {
+                    actor_name: Some("fabian".into()),
+                    task_id: Some(task.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].action_type, "replay.send");
+    }
+}

@@ -1,0 +1,459 @@
+use crate::events::NodeEvent;
+use crate::replay::{send_raw_request, ReplayRequestParams};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
+use spidertron_core::http::{decoded_body_view, find_header_end, header_value, parse_raw_response};
+use spidertron_core::scope::is_in_scope;
+use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone)]
+pub struct CandidateFinding {
+    pub rule_id: &'static str,
+    pub title: &'static str,
+    pub severity: &'static str,
+    pub category: &'static str,
+    pub confidence: &'static str,
+    pub description: String,
+    pub evidence: String,
+    pub remediation: &'static str,
+}
+
+/// Extensible passive analyzer trait for adding custom checks over recorded traffic.
+pub trait PassiveCheck: Send + Sync {
+    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding>;
+}
+
+struct BuiltinSecurityHeadersCheck;
+impl PassiveCheck for BuiltinSecurityHeadersCheck {
+    fn inspect(&self, ex: &ExchangeDetail, _decoded_body: &str) -> Vec<CandidateFinding> {
+        let mut out = Vec::new();
+        let ct = ex.summary.content_type.to_ascii_lowercase();
+        let is_html = ct.contains("text/html");
+
+        if is_html && header_value(&ex.resp_headers, "content-security-policy").is_none() {
+            out.push(CandidateFinding {
+                rule_id: "passive.missing_csp",
+                title: "Missing Content-Security-Policy header",
+                severity: "low",
+                category: "headers",
+                confidence: "high",
+                description: "HTML response does not declare a Content-Security-Policy header.".into(),
+                evidence: format!("{} {} returned text/html without CSP", ex.summary.method, ex.summary.path),
+                remediation: "Set a strict Content-Security-Policy header on HTML responses.",
+            });
+        }
+
+        if ex.summary.scheme == "https"
+            && header_value(&ex.resp_headers, "strict-transport-security").is_none()
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.missing_hsts",
+                title: "Missing Strict-Transport-Security header",
+                severity: "low",
+                category: "transport",
+                confidence: "high",
+                description: "HTTPS response omits Strict-Transport-Security (HSTS).".into(),
+                evidence: format!("https://{}:{}{}", ex.summary.host, ex.summary.port, ex.summary.path),
+                remediation: "Include Strict-Transport-Security with an appropriate max-age directive.",
+            });
+        }
+
+        // Check overly permissive CORS
+        let acao = header_value(&ex.resp_headers, "access-control-allow-origin").unwrap_or("");
+        let acac = header_value(&ex.resp_headers, "access-control-allow-credentials").unwrap_or("");
+        if acao.trim() == "*" && acac.eq_ignore_ascii_case("true") {
+            out.push(CandidateFinding {
+                rule_id: "passive.cors_wildcard_credentials",
+                title: "Wildcard CORS combined with Allow-Credentials",
+                severity: "high",
+                category: "cors",
+                confidence: "high",
+                description: "Response sets Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true.".into(),
+                evidence: "Access-Control-Allow-Origin: * / Access-Control-Allow-Credentials: true".into(),
+                remediation: "Allowlist explicit trusted origins when credentials are permitted.",
+            });
+        }
+
+        // Check Set-Cookie flags
+        for hdr in &ex.resp_headers {
+            if hdr.name.eq_ignore_ascii_case("set-cookie") {
+                let lower = hdr.value.to_ascii_lowercase();
+                let mut missing = Vec::new();
+                if !lower.contains("httponly") {
+                    missing.push("HttpOnly");
+                }
+                if ex.summary.scheme == "https" && !lower.contains("secure") {
+                    missing.push("Secure");
+                }
+                if !missing.is_empty() {
+                    out.push(CandidateFinding {
+                        rule_id: "passive.insecure_cookie",
+                        title: "Cookie missing protective flags",
+                        severity: "medium",
+                        category: "session",
+                        confidence: "high",
+                        description: format!("Set-Cookie header omits recommended flag(s): {}", missing.join(", ")),
+                        evidence: format!("Set-Cookie: {}", hdr.value),
+                        remediation: "Set HttpOnly, Secure, and SameSite attributes on sensitive cookies.",
+                    });
+                    break;
+                }
+            }
+        }
+
+        out
+    }
+}
+
+struct BuiltinSecretAndDisclosureCheck;
+impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
+    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
+        let mut out = Vec::new();
+
+        // Detect leaked secret-like tokens in responses
+        let patterns: &[(&str, &str, &str)] = &[
+            ("passive.leaked_aws_key", "Potential AWS Access Key in response", r"AKIA[0-9A-Z]{16}"),
+            ("passive.leaked_private_key", "Private key material in response", r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+            ("passive.leaked_secret_token", "Potential secret/API token exposed in response", r#"(?i)(api[_-]?key|secret[_-]?token|bearer_secret)\s*[:=]\s*["']?[A-Za-z0-9_\-]{16,}"#),
+        ];
+
+        for &(rule_id, title, pat) in patterns {
+            if let Ok(re) = Regex::new(pat) {
+                if let Some(m) = re.find(decoded_body) {
+                    out.push(CandidateFinding {
+                        rule_id,
+                        title,
+                        severity: "high",
+                        category: "disclosure",
+                        confidence: "medium",
+                        description: "Response body contains a pattern matching sensitive credential or key material.".into(),
+                        evidence: m.as_str().chars().take(120).collect(),
+                        remediation: "Remove embedded credentials/secrets from client-visible responses and rotate exposed keys.",
+                    });
+                }
+            }
+        }
+
+        // Detect unsigned JWT (alg: none) in request or response headers
+        let combined = format!("{}\n{}", ex.req_text, ex.resp_text);
+        if combined.contains("eyJhbGciOiJub25l") || combined.contains("eyJhbGciOiJOT05F") {
+            out.push(CandidateFinding {
+                rule_id: "passive.jwt_alg_none",
+                title: "Unsigned JWT (alg: none) observed",
+                severity: "high",
+                category: "auth",
+                confidence: "high",
+                description: "A JWT header declaring alg=none was observed in traffic.".into(),
+                evidence: "JWT header prefix eyJhbGciOiJub25l detected".into(),
+                remediation: "Reject unsigned JWTs and enforce an explicit asymmetric/HMAC algorithm allowlist.",
+            });
+        }
+
+        // Detect stack traces / verbose SQL errors
+        let error_markers = [
+            "Traceback (most recent call last):",
+            "SQLSTATE[",
+            "syntax error at or near",
+            "ORA-00933",
+            "java.lang.NullPointerException",
+        ];
+        for marker in error_markers {
+            if decoded_body.contains(marker) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.verbose_error",
+                    title: "Verbose stack trace or database error disclosed",
+                    severity: "medium",
+                    category: "disclosure",
+                    confidence: "high",
+                    description: "Response discloses internal exception or database diagnostic details.".into(),
+                    evidence: format!("Matched diagnostic marker: {marker}"),
+                    remediation: "Return generic error responses externally and log diagnostics server-side.",
+                });
+                break;
+            }
+        }
+
+        out
+    }
+}
+
+/// Run all built-in passive analyzers asynchronously over a recorded exchange, deduplicating findings per `(project, exchange, rule_id)`.
+pub fn run_passive_checks(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    project_id: &str,
+    exchange_id: &str,
+    task_id: Option<String>,
+) -> Vec<FindingRecord> {
+    let Ok(Some(detail)) = store.get_exchange(project_id, exchange_id) else {
+        return Vec::new();
+    };
+    if detail.resp_raw.is_empty() {
+        return Vec::new();
+    }
+
+    let body_offset = find_header_end(&detail.resp_raw)
+        .map(|(_, off, _)| off)
+        .unwrap_or(detail.resp_raw.len());
+    let decoded_bytes = decoded_body_view(&detail.resp_raw, &detail.resp_headers, body_offset);
+    let decoded_body = String::from_utf8_lossy(&decoded_bytes);
+
+    let checks: Vec<Box<dyn PassiveCheck>> = vec![
+        Box::new(BuiltinSecurityHeadersCheck),
+        Box::new(BuiltinSecretAndDisclosureCheck),
+    ];
+
+    let mut created = Vec::new();
+    for check in checks {
+        for cand in check.inspect(&detail, &decoded_body) {
+            if store
+                .finding_exists(project_id, exchange_id, cand.rule_id)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let rec = FindingRecord {
+                id: new_id(),
+                project_id: project_id.to_string(),
+                exchange_id: Some(exchange_id.to_string()),
+                rule_id: cand.rule_id.to_string(),
+                title: cand.title.to_string(),
+                severity: cand.severity.to_string(),
+                category: cand.category.to_string(),
+                confidence: cand.confidence.to_string(),
+                description: cand.description,
+                evidence: cand.evidence,
+                remediation: cand.remediation.to_string(),
+                status: "open".into(),
+                actor_name: "scanner-passive".into(),
+                actor_kind: ActorKind::Engine,
+                task_id: task_id.clone(),
+                created_at_ms: now_ms(),
+            };
+            if let Ok(saved) = store.insert_finding(&rec) {
+                let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
+                created.push(saved);
+            }
+        }
+    }
+    created
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveScanRequest {
+    pub project_id: String,
+    pub exchange_id: String,
+    pub attribution: ActorAttribution,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveScanSummary {
+    pub probes_sent: usize,
+    pub findings: Vec<FindingRecord>,
+}
+
+/// Active scanner running bounded verification probes strictly against explicitly in-scope targets.
+/// Refuses out-of-scope targets and logs EVERY probe request+response into `exchanges`.
+pub async fn run_active_scan(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+) -> Result<ActiveScanSummary, String> {
+    let base = store
+        .get_exchange(&req.project_id, &req.exchange_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("exchange {} not found", req.exchange_id))?;
+
+    let scope_rules = store
+        .list_scope_rules(&req.project_id)
+        .map_err(|e| e.to_string())?;
+    let in_scope = is_in_scope(
+        &scope_rules,
+        &base.summary.scheme,
+        &base.summary.host,
+        base.summary.port,
+        &base.summary.path,
+        false, // Active scanning REQUIRES explicit include scope!
+    );
+    if !in_scope {
+        return Err(format!(
+            "active scan refused: {}://{}:{}{} is not explicitly in project scope",
+            base.summary.scheme, base.summary.host, base.summary.port, base.summary.path
+        ));
+    }
+
+    let use_tls = base.summary.scheme == "https";
+    let mut probes_sent = 0usize;
+    let mut findings = Vec::new();
+
+    // Parse query parameters to probe (or inject a synthetic test parameter if none present)
+    let param_names: Vec<String> = if base.summary.query.is_empty() {
+        vec!["q".to_string()]
+    } else {
+        base.summary
+            .query
+            .split('&')
+            .filter_map(|kv| kv.split_once('=').map(|(k, _)| k.to_string()))
+            .filter(|k| !k.is_empty())
+            .collect()
+    };
+
+    let probes: &[(&str, &str, &str, &str, &str, &str)] = &[
+        (
+            "active.reflected_html_marker",
+            "Unencoded HTML reflection detected",
+            "high",
+            "xss",
+            "spdr_ref_\"'><probe>",
+            "spdr_ref_\"'><probe>",
+        ),
+        (
+            "active.sql_error_anomaly",
+            "Database syntax error triggered by quote probe",
+            "high",
+            "sqli",
+            "'\"`",
+            "sql",
+        ),
+        (
+            "active.header_injection_check",
+            "CRLF header reflection / response splitting signal",
+            "high",
+            "header_injection",
+            "spdr%0d%0aX-Spidertron-Probe:1",
+            "x-spidertron-probe",
+        ),
+    ];
+
+    for param in param_names.iter().take(6) {
+        for &(rule_id, title, severity, category, payload, indicator) in probes {
+            let mutated_raw = mutate_query_param(&base.req_raw, param, payload);
+            let outcome = send_raw_request(
+                Arc::clone(&store),
+                events.clone(),
+                ReplayRequestParams {
+                    project_id: req.project_id.clone(),
+                    target_host: base.summary.host.clone(),
+                    target_port: base.summary.port,
+                    use_tls,
+                    raw_request: mutated_raw,
+                    auto_content_length: true,
+                    source: TrafficSource::Scanner,
+                    attribution: req.attribution.clone(),
+                    parent_exchange_id: Some(base.summary.id.clone()),
+                    run_passive: false,
+                },
+            )
+            .await;
+            probes_sent += 1;
+
+            if outcome.raw_response.is_empty() {
+                continue;
+            }
+            let resp_text = String::from_utf8_lossy(&outcome.raw_response);
+            let matched = match rule_id {
+                "active.reflected_html_marker" => resp_text.contains(indicator),
+                "active.sql_error_anomaly" => {
+                    let lower = resp_text.to_ascii_lowercase();
+                    lower.contains("sqlstate")
+                        || lower.contains("syntax error")
+                        || lower.contains("sqlite_error")
+                        || lower.contains("you have an error in your sql")
+                }
+                "active.header_injection_check" => parse_raw_response(&outcome.raw_response)
+                    .map(|p| {
+                        p.headers
+                            .iter()
+                            .any(|h| h.name.eq_ignore_ascii_case("x-spidertron-probe"))
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+
+            if matched {
+                let rec = FindingRecord {
+                    id: new_id(),
+                    project_id: req.project_id.clone(),
+                    exchange_id: Some(outcome.exchange.id.clone()),
+                    rule_id: rule_id.into(),
+                    title: title.into(),
+                    severity: severity.into(),
+                    category: category.into(),
+                    confidence: "high".into(),
+                    description: format!(
+                        "Active verification probe on parameter `{param}` triggered `{rule_id}` against {}:{}{}.",
+                        base.summary.host, base.summary.port, base.summary.path
+                    ),
+                    evidence: format!(
+                        "Exchange #{} ({}) reflected indicator `{indicator}`",
+                        outcome.exchange.sequence_num, outcome.exchange.id
+                    ),
+                    remediation: "Validate, contextually encode, or parameterize untrusted input before rendering or executing queries.".into(),
+                    status: "open".into(),
+                    actor_name: req.attribution.actor_name.clone(),
+                    actor_kind: req.attribution.actor_kind.clone(),
+                    task_id: req.attribution.task_id.clone(),
+                    created_at_ms: now_ms(),
+                };
+                if let Ok(saved) = store.insert_finding(&rec) {
+                    let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
+                    findings.push(saved);
+                }
+            }
+        }
+    }
+
+    Ok(ActiveScanSummary {
+        probes_sent,
+        findings,
+    })
+}
+
+fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8> {
+    let Some((hdr_end, _, _)) = find_header_end(raw) else {
+        return raw.to_vec();
+    };
+    let head = String::from_utf8_lossy(&raw[..hdr_end]);
+    let mut lines = head.splitn(2, '\n');
+    let first_raw = lines.next().unwrap_or("");
+    let rest = lines.next().unwrap_or("");
+    let has_cr = first_raw.ends_with('\r');
+    let first = first_raw.trim_end_matches('\r');
+
+    let mut parts = first.splitn(3, ' ');
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    let new_target = if let Some((path, query)) = target.split_once('?') {
+        let mut replaced = false;
+        let mut pairs: Vec<String> = query
+            .split('&')
+            .filter(|s| !s.is_empty())
+            .map(|kv| {
+                if let Some((k, _)) = kv.split_once('=') {
+                    if k == param {
+                        replaced = true;
+                        return format!("{k}={value}");
+                    }
+                }
+                kv.to_string()
+            })
+            .collect();
+        if !replaced {
+            pairs.push(format!("{param}={value}"));
+        }
+        format!("{path}?{}", pairs.join("&"))
+    } else {
+        format!("{target}?{param}={value}")
+    };
+
+    let cr = if has_cr { "\r" } else { "" };
+    let mut out = Vec::with_capacity(raw.len() + value.len() + 16);
+    out.extend_from_slice(format!("{method} {new_target} {version}{cr}\n{rest}").as_bytes());
+    out.extend_from_slice(&raw[hdr_end..]);
+    out
+}

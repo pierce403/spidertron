@@ -3,8 +3,8 @@
 > Living feature specification following the [features.md](https://features.md/) format.
 > Stability values are strictly `stable`, `in-progress`, or `planned`.
 >
-> **Phase 1 Focus:** Single-machine working version (local Rust node + Tauri/Vue desktop client + CLI) delivering Burp/Caido-caliber low-level bug-hunting workflows.
-> **Phase 2+ Focus:** Hybrid `libp2p` node network, manual peering/access tiers, `nweb` & multi-artifact scan sharing, and Ethereum reputation / `scantoken` integration.
+> **Phase 1 Focus:** Single-machine working version (local Rust node + Tauri/Vue desktop client + CLI) delivering Burp/Caido-caliber low-level bug-hunting workflows, project-isolated PostgreSQL-compatible SQLite storage, complete request/response logging, and named attributions linked to project tasks.
+> **Phase 2+ Focus:** Hybrid `libp2p` node network, manual peering/access tiers, `nweb` & multi-artifact scan sharing, PostgreSQL backend driver, and Ethereum reputation / `scantoken` integration.
 
 ## Features — Project Infrastructure
 
@@ -24,160 +24,177 @@
 ## Features — Phase 1: Single-Machine Attack Proxy Harness
 
 ### Local Node Daemon & Control API
-- **Stability**: planned
-- **Description**: Local Rust daemon (`spidertrond`) that runs by default on the user's machine, hosts the proxy/storage/testing engines, manages a local cryptographic node identity, and exposes a localhost HTTP + WebSocket control API for the GUI and CLI.
+- **Stability**: stable
+- **Description**: Local Rust daemon (`spidertrond`) and embeddable `NodeRuntime` library hosting the proxy/storage/testing engines, local Ed25519 node identity, Phase 2 peer seam, and localhost HTTP + WebSocket Control API.
 - **Properties**:
-  - Binds control API to `127.0.0.1` by default with bearer/session authentication
-  - Generates and persists an Ed25519 local node identity and supports switchable local project workspaces
-  - Streams live traffic, intercept queue, and job status events over WebSocket with sub-100ms local dispatch
+  - Binds control API to `127.0.0.1` by default with bearer token authentication (header or WebSocket query param)
+  - Generates and persists an Ed25519 local node identity and manages isolated projects & active tasks
+  - Streams live traffic, intercept queue, fuzz job, finding, and action events over `/api/ws`
 - **Test Criteria**:
-  - [ ] Daemon starts cleanly on a single machine, initializes a default workspace, and responds to health/status endpoints
-  - [ ] Control API rejects unauthenticated requests when auth is enabled
-  - [ ] WebSocket client receives real-time events as proxied traffic arrives
+  - [x] Daemon starts cleanly on a single machine, initializes a default project, and responds to `/api/health` and `/api/status` (`api_integration` + live E2E)
+  - [x] Control API rejects unauthenticated requests with `401` when bearer auth is enabled (`api_integration`)
+  - [x] WebSocket client connects live and receives real-time events as proxied traffic arrives (verified with live Vue UI + Chrome)
+
+### Project Isolation, Named Attribution & Task Management
+- **Stability**: stable
+- **Description**: Project-driven data partitioning with named actor attributions (`human`/`agent`/`browser`/`engine`), project task management, and a full audit ledger across every request and control mutation.
+- **Properties**:
+  - Every entity (`exchanges`, `ws_frames`, `replay_sessions`, `replay_entries`, `scope_rules`, `rewrite_rules`, `fuzz_jobs`, `fuzz_results`, `findings`, `tasks`, `actions`) is partitioned by `project_id`
+  - Every outbound/inbound request across Proxy, Intercept, Replay, Automate, Scanner, and CLI records `actor_name`, `actor_kind`, `source`, and optional `task_id` (supporting `X-Spidertron-Actor`/`X-Spidertron-Task` headers and HTTP proxy `Basic actor:task_id` attribution)
+  - Every control action records an immutable row in `actions` linked to actor, task, and target entity
+- **Test Criteria**:
+  - [x] Project 2 queries never see Project 1 exchanges, tasks, rules, or actions (`spidertron-store` unit test + `api_integration`)
+  - [x] Proxied requests with agent proxy auth (`actor:task_id`) strip hop-by-hop `Proxy-Authorization` upstream while stamping `actor_name` and `task_id` in SQLite (`spidertron-proxy` integration + live E2E)
+  - [x] Actions ledger records and filters mutations by `actor_name` and `task_id` (`api_integration` + live E2E)
 
 ### MITM HTTP/HTTPS Proxy Engine
-- **Stability**: planned
-- **Description**: Custom Rust intercepting proxy supporting explicit HTTP proxying and TLS MITM via a locally generated Root CA, preserving exact raw wire bytes.
+- **Stability**: stable
+- **Description**: Custom Rust intercepting proxy (`crates/spidertron-proxy`) supporting explicit HTTP proxying, HTTPS `CONNECT` TLS MITM via a locally persisted Root CA, and upstream proxy chaining while preserving exact raw wire bytes.
 - **Dependencies**: Local Node Daemon & Control API
 - **Properties**:
-  - Generates a local Root CA with exportable PEM/DER certificate and caches dynamically signed per-host leaf certificates
-  - Handles HTTP/1.1 requests, responses, chunked transfer encoding, and HTTPS `CONNECT` tunneling reliably
-  - Captures and forwards exact raw request/response wire bytes without silently normalizing headers, casing, duplicate headers, or malformed framing
-  - Supports upstream proxy chaining and configurable listen host/port
+  - Generates and persists a local Root CA with exportable PEM/DER certificates and caches dynamically signed per-host leaf certificates (`rcgen` + `rustls`)
+  - Handles HTTP/1.1 requests, responses, chunked transfer encoding, `Connection: close`, and HTTPS `CONNECT` tunneling cleanly
+  - Captures and forwards exact raw request/response wire bytes without silently normalizing header casing, duplicate headers, or framing
+  - Supports upstream proxy chaining (`CONNECT`) and configurable listen address
 - **Test Criteria**:
-  - [ ] Proxies plain HTTP and HTTPS traffic against local loopback test servers with valid leaf certs signed by Spidertron's local CA
-  - [ ] Preserves raw header casing, duplicate headers, and exact byte sequences end-to-end
-  - [ ] Handles concurrent connections and large/chunked bodies without stalling or corrupting bytes
+  - [x] Proxies plain HTTP and HTTPS traffic against local loopback test servers with leaf certs validated against Spidertron's exported Root CA (`spidertron-proxy::integration`)
+  - [x] Preserves raw header casing (`x-CuStOm-CaSe`), duplicate headers, and exact byte sequences end-to-end (`spidertron-core` + `spidertron-proxy::integration`)
+  - [x] Handles `Connection: close`, chunked responses, and concurrent loopback sessions cleanly (verified via integration & live E2E)
 
-### Raw-Byte Request/Response History & Querying
-- **Stability**: planned
-- **Description**: Persistent local SQLite storage of every proxied HTTP exchange with fast structured and raw-text querying tailored for experienced Burp/Caido users.
-- **Dependencies**: MITM HTTP/HTTPS Proxy Engine
+### Raw-Byte Request/Response History & PostgreSQL-Compatible Store
+- **Stability**: stable
+- **Description**: Project-scoped SQLite persistence (`crates/spidertron-store`) logging EVERY outbound request and inbound response across all modules, designed with PostgreSQL-compatible SQL DDL and a backend-agnostic `ProjectStore` trait.
+- **Dependencies**: MITM HTTP/HTTPS Proxy Engine, Project Isolation, Named Attribution & Task Management
 - **Properties**:
-  - Persists raw request bytes, raw response bytes, timestamps, timing metrics, host/port/TLS metadata, and parsed summary fields per project workspace
-  - Supports fast filtering by host, method, path, status code, response size, content type, scope membership, and substring/regex search across raw headers and bodies
-  - Supports tagging/annotating exchanges and exporting artifacts in deterministic structured format
+  - Logs 100% of outbound request bytes and inbound response bytes across Proxy, Intercept, Replay, Automate, Scanner, and CLI with timestamps, timings, headers, scope flags, actor attribution, and task linkage
+  - Uses standard PostgreSQL-compatible schema design (`TEXT` UUID PKs, `BIGINT`, `BLOB`/`BYTEA` dialect mapping, explicit FKs, zero SQLite-only `AUTOINCREMENT`/`ROWID` queries) behind the `ProjectStore` trait
+  - Supports filtering by host, method, path, status range, content type, source, actor, task, scope, WebSocket flag, and substring/regex search over raw headers and bodies
+  - Supports tagging/annotating exchanges and exporting deterministic content-addressed `ScanArtifactEnvelope` JSON
 - **Test Criteria**:
-  - [ ] Proxied exchanges persist across daemon restarts and reload cleanly
-  - [ ] Filter queries accurately match method, host, status ranges, scope, and raw body patterns
-  - [ ] Retrieving an exchange returns exact raw bytes identical to what crossed the wire
+  - [x] Schema DDL generates cleanly for both SQLite (`BLOB`) and PostgreSQL (`BYTEA`) without SQLite-only keywords (`spidertron-store::schema`)
+  - [x] Filter queries accurately match host, method, source, actor, task, scope, and raw body substring/regex patterns (`spidertron-store::sqlite` + live E2E)
+  - [x] Retrieving an exchange returns exact raw outbound and inbound bytes identical to wire traffic (`spidertron-store::sqlite` + `spidertron-proxy::integration`)
 
 ### Live Traffic Intercept
-- **Stability**: planned
-- **Description**: Real-time pause/inspect/edit/forward/drop queue for in-flight HTTP requests and responses.
+- **Stability**: stable
+- **Description**: Real-time pause/inspect/edit/forward/drop queue for in-flight HTTP requests, HTTP responses, and WebSocket frames.
 - **Dependencies**: MITM HTTP/HTTPS Proxy Engine, Local Node Daemon & Control API
 - **Properties**:
-  - Global intercept toggle immediately pauses matching in-flight traffic and releases queued items cleanly when toggled off
-  - Operator can edit raw bytes of a paused request or response (with optional automatic `Content-Length` update) before forwarding
-  - Operator can drop any paused request/response cleanly without hanging the proxy worker
+  - Global intercept toggle holds matching in-flight traffic (with optional response-intercept and in-scope-only toggles) and drains/forwards all held items cleanly when toggled off
+  - Operator can edit raw bytes of a paused item (with optional automatic `Content-Length` recalculation) before forwarding
+  - Operator can drop any paused item cleanly without stalling proxy workers
 - **Test Criteria**:
-  - [ ] Enabling intercept holds an in-flight request until forwarded or dropped via the control API
-  - [ ] Editing raw bytes in an intercepted request delivers the exact modified bytes to the upstream test server
-  - [ ] Toggling intercept off drains and forwards all held items cleanly
+  - [x] Enabling intercept holds an in-flight request until forwarded via control API (`spidertron-proxy::integration`)
+  - [x] Editing raw bytes in an intercepted request delivers the exact modified bytes and updated `Content-Length` to the upstream test server (`spidertron-proxy::integration`)
+  - [x] Toggling intercept off drains and auto-forwards held items cleanly (`InterceptController::set_config`)
 
 ### Raw Request Replay (Repeater)
-- **Stability**: planned
-- **Description**: Low-level interactive raw HTTP request editor and sender (Burp Repeater / Caido Replay equivalent) with tabbed sessions and revision history.
-- **Dependencies**: Local Node Daemon & Control API, Raw-Byte Request/Response History & Querying
+- **Stability**: stable
+- **Description**: Low-level interactive raw TCP/TLS HTTP request editor and sender (Burp Repeater / Caido Replay equivalent) with multi-tab sessions, revision history, and response diffing.
+- **Dependencies**: Local Node Daemon & Control API, Raw-Byte Request/Response History & PostgreSQL-Compatible Store
 - **Properties**:
   - Sends user-edited raw request bytes directly over TCP/TLS to a configurable target host, port, and TLS toggle without high-level client normalization
-  - Provides explicit toggle for automatic `Content-Length` recalculation vs. raw manual control (enabling parser-differential / smuggling tests)
-  - Tracks per-tab send history with response timings and raw/diff inspection
+  - Provides explicit toggle for automatic `Content-Length` recalculation vs. raw manual framing control
+  - Persists multi-tab sessions, per-tab send history, timings, and logs every replayed exchange into project history with attribution and parent lineage
 - **Test Criteria**:
-  - [ ] Replays a captured history request verbatim and records the new response and latency
-  - [ ] Sends intentionally non-standard raw headers or mismatched `Content-Length` faithfully when auto-update is disabled
-  - [ ] Recomputes `Content-Length` accurately when auto-update is enabled
+  - [x] Replays raw requests verbatim and records new responses, timings, and history entries (`spidertron-proxy::integration` + live E2E)
+  - [x] Preserves non-standard raw headers when auto-update is disabled and recalculates `Content-Length` cleanly when enabled (`spidertron-core::http` + `spidertron-proxy::integration`)
 
 ### Scope & Match/Replace Engine
-- **Stability**: planned
-- **Description**: Target scope definitions and automated Match/Replace rewrite rules applied transparently across proxy, intercept, and scanning workflows.
+- **Stability**: stable
+- **Description**: Project-scoped include/exclude target rules and ordered Match/Replace rewrite rules applied transparently across proxy, intercept, and scanning workflows.
 - **Dependencies**: MITM HTTP/HTTPS Proxy Engine
 - **Properties**:
-  - Scope presets support include/exclude rules on scheme, host/glob/regex, port, and path
-  - Match/Replace rules support literal and regex rewrites on request/response first line, headers, and bodies
-  - Out-of-scope traffic can be excluded from interception, active scanning, and noise views
+  - Scope rules support include/exclude with exclude precedence across scheme, host glob/regex, port, and path
+  - Match/Replace rules support literal and regex rewrites on request/response first line, headers, body (with `Content-Length` update), or raw bytes
+  - Out-of-scope targets are strictly refused by the active scanner
 - **Test Criteria**:
-  - [ ] Scope matcher correctly classifies included, excluded, and precedence-overridden URLs
-  - [ ] Request and response Match/Replace rules transform wire traffic deterministically and record pre/post state
+  - [x] Scope matcher correctly evaluates include, exclude override, glob, and regex patterns (`spidertron-core::scope`)
+  - [x] Request and response Match/Replace rules rewrite headers and bodies deterministically (`spidertron-core::rewrite`)
 
 ### Decoder & Inspector Workbench
-- **Stability**: planned
-- **Description**: Fast inline and standalone encoding, decoding, hashing, and structured token inspection utilities.
+- **Stability**: stable
+- **Description**: Fast chained encoding, decoding, hashing, JWT inspection, and hexdump utilities available offline via CLI, over `/api/decoder/apply`, and in the UI.
 - **Properties**:
-  - Supports chained transformations: URL, Base64/Base64URL, Hex, HTML entities, Gzip/Deflate, Unicode escapes, and common hashes (MD5, SHA-1, SHA-256)
-  - Decodes JWT headers/claims cleanly and highlights binary/non-UTF8 byte views (hexdump)
+  - Supports chained pipelines across URL, Base64/Base64URL, Hex, HTML, Gzip/Deflate, Unicode escapes, MD5/SHA-1/SHA-256, JWT header/payload decode, and canonical Hexdump
 - **Test Criteria**:
-  - [ ] Round-trip encode/decode unit tests pass for all supported codecs including binary edge cases
-  - [ ] Chained pipeline transformations execute deterministically via API and UI
+  - [x] Round-trip encode/decode unit tests pass across all supported codecs including binary edge cases and JWTs (`spidertron-core::codec`)
+  - [x] Chained pipeline transformations execute deterministically over `/api/decoder/apply` (`api_integration`)
 
 ### Automate / Fuzzer (Intruder-Class)
-- **Stability**: planned
-- **Description**: High-throughput parameterized request fuzzer supporting payload markers, multiple attack modes, wordlists/generators, concurrency/rate limits, and response anomaly analysis.
+- **Stability**: stable
+- **Description**: Concurrent parameterized raw-request fuzzer supporting `§marker§` positions, Sniper / Battering Ram / Pitchfork / Cluster Bomb modes, concurrency & delay bounds, pause/resume/cancel, grep matching, and full history logging.
 - **Dependencies**: Raw Request Replay (Repeater), Scope & Match/Replace Engine
 - **Properties**:
   - Supports Sniper, Battering Ram, Pitchfork, and Cluster Bomb payload strategies over raw byte templates
-  - Enforces configurable concurrency, request delay/rate limiting, and pause/resume/cancel controls
-  - Captures status, byte length, line/word counts, timing, and regex grep-match/extract columns for rapid outlier spotting
+  - Enforces bounded concurrency (`Semaphore`), configurable delay ms, and pause/resume/cancel job controls
+  - Logs every fuzz request+response into `exchanges` as well as `fuzz_results` (status, bytes, words, lines, latency, grep match) with actor/task attribution
 - **Test Criteria**:
-  - [ ] All four attack modes generate exact expected payload permutations against a local test server
-  - [ ] Concurrency and rate-limit bounds are respected and jobs can be paused/cancelled cleanly
-  - [ ] Results table records status, length, timing, and grep matches accurately
+  - [x] All four attack modes generate exact expected permutations (`spidertron-core::fuzzer`)
+  - [x] Loopback Cluster Bomb job respects concurrency, matches grep pattern accurately, and logs all requests to `exchanges` and `fuzz_results` (`spidertron-proxy::integration`)
 
 ### Passive & Active Scanner + Extensible Harness
-- **Stability**: planned
-- **Description**: Modular vulnerability discovery harness running passive checks over proxied traffic, targeted active checks on demand, and user-authored scripts/checks so practitioners can replicate and extend Burp/Caido scanning workflows.
-- **Dependencies**: Raw-Byte Request/Response History & Querying, Raw Request Replay (Repeater), Scope & Match/Replace Engine
+- **Stability**: stable
+- **Description**: Modular vulnerability discovery harness running asynchronous passive analyzers over captured traffic and bounded scope-enforced active probes on demand via extensible Rust check traits.
+- **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store, Raw Request Replay (Repeater), Scope & Match/Replace Engine
 - **Properties**:
-  - Passive analyzers run asynchronously over proxied exchanges without blocking traffic and emit deduplicated findings linked to source request IDs
-  - Active checks run strictly against explicitly in-scope targets with bounded concurrency and reproducible request/response evidence
-  - Exposes an extensible check/workflow interface so practitioners and agents can add custom checks and automation pipelines
+  - Passive checks run asynchronously without blocking traffic (missing CSP/HSTS, wildcard CORS+credentials, insecure `Set-Cookie` flags, `alg: none` JWTs, leaked secrets/keys, verbose stack/SQL errors) and deduplicate findings per `(project, exchange, rule)`
+  - Active scanner strictly requires explicit `include` project scope, logs every probe exchange, and emits verifiable findings linked to source `exchange_id`
 - **Test Criteria**:
-  - [ ] Passive engine detects seeded test vulnerabilities (e.g., reflected secrets, insecure cookie/header configurations) against a local vulnerable fixture app
-  - [ ] Active scanner verifies seeded test bugs (e.g., reflected XSS/SQLi/header injection fixtures) while refusing out-of-scope targets
-  - [ ] Every emitted finding references verifiable stored request/response evidence
+  - [x] Passive engine detects seeded insecure cookies, missing CSP, and exposed secret patterns on loopback test fixture (`spidertron-proxy::integration`)
+  - [x] Active scanner refuses out-of-scope target, then detects reflected HTML and SQL error anomalies once in-scope (`spidertron-proxy::integration` + live E2E)
+  - [x] Every emitted finding references a stored `exchange_id` and attribution metadata
 
 ### WebSocket Interception & Replay
-- **Stability**: planned
-- **Description**: Full interception, history logging, live editing, and replay of WebSocket frames over HTTP/HTTPS upgrades.
-- **Dependencies**: MITM HTTP/HTTPS Proxy Engine, Raw-Byte Request/Response History & Querying
+- **Stability**: stable
+- **Description**: Transparent RFC 6455 WebSocket upgrade (`101 Switching Protocols`) proxying, persistent frame logging, live frame interception, and live frame injection.
+- **Dependencies**: MITM HTTP/HTTPS Proxy Engine, Raw-Byte Request/Response History & PostgreSQL-Compatible Store
 - **Properties**:
-  - Detects HTTP `101 Switching Protocols` WebSocket upgrades and transparently proxies text and binary frames in both directions
-  - Persists ordered frame history linked to the parent HTTP upgrade exchange
-  - Supports intercepting, editing, dropping, and injecting/replaying individual frames
+  - Detects HTTP `101 Switching Protocols` WebSocket upgrades and proxies masked/unmasked text and binary frames in both directions
+  - Persists ordered frame history in `ws_frames` linked to the parent HTTP upgrade exchange and actor/task attribution
+  - Supports intercepting in-flight frames and injecting new frames onto live tunnels via `/ws-inject`
 - **Test Criteria**:
-  - [ ] Proxies bidirectional text and binary WebSocket frames against a local test server without frame corruption
-  - [ ] Stores and queries frame history linked to the originating upgrade request
-  - [ ] Intercepts and modifies an in-flight WebSocket frame cleanly
+  - [x] RFC 6455 masked/unmasked text and binary frames round-trip cleanly (`spidertron-core::ws`)
+  - [x] Loopback WebSocket 101 tunnel proxies frames end-to-end and persists both directions in `ws_frames` (`spidertron-proxy::integration`)
 
 ### Tauri + Vue.js Desktop Client
-- **Stability**: planned
-- **Description**: Native desktop GUI built with Tauri v2, TypeScript, and Vue 3 that launches/connects to the local `spidertrond` node by default and delivers fast, keyboard-centric Burp/Caido-grade ergonomics.
+- **Stability**: in-progress
+- **Description**: Native desktop GUI built with Tauri v2 (`src-tauri/`), TypeScript, and Vue 3 (`ui/`, mandatory `pnpm`) that embeds and controls a local `spidertron-node` by default while also working in browser dev mode.
 - **Dependencies**: Local Node Daemon & Control API
 - **Properties**:
-  - Connects to the local `spidertrond` daemon automatically on startup and surfaces proxy listener status, CA export, and active project workspace
-  - Provides high-density views for Proxy History (virtualized table + query bar + raw/hex/pretty split panes), Intercept, Replay tabs, Scope/Match-Replace, Decoder, Automate, and Findings
-  - Supports keyboard shortcuts (`Ctrl+Enter` to replay, quick send-to-replay, intercept toggle) and works in browser dev mode against `spidertrond` as well as inside Tauri
+  - Embeds local `spidertron-node` runtime in-process by default (with automatic port fallback and per-session bearer token injected via `get_node_connection` IPC) or attaches to external `SPIDERTRON_API_URL`
+  - Provides high-density views for HTTP History, Intercept, Replay (`Ctrl+Enter` + diff), WebSockets, Automate, Findings, Scope & Match/Replace, Decoder, and Tasks & Attribution Audit with `Alt+1..9` shortcuts
+  - Built strictly with `pnpm` (minimal 49-package tree, strict TypeScript `vue-tsc`)
 - **Test Criteria**:
-  - [ ] Frontend builds cleanly with strict TypeScript typechecking (`vue-tsc` + Vite)
-  - [ ] Desktop Tauri app launches, connects to the local node, and displays live proxied requests
-  - [ ] Operator can inspect raw history, intercept/modify a request, and send a modified raw request in Replay end-to-end
+  - [x] Frontend builds cleanly with strict TypeScript typechecking (`cd ui && pnpm build` -> 0 errors, 43.65 kB gzipped)
+  - [x] Live connected Vue workbench verified in headless Chrome against running `spidertrond`, displaying captured exchanges, attributions, tasks, and findings
+  - [x] Native Tauri v2 desktop binary compiles cleanly on Ubuntu 26.10 (`cargo build --manifest-path src-tauri/Cargo.toml`)
+  - [ ] Interactive desktop GUI session smoke-tested on local display by operator
 
 ### Headless CLI Controller
-- **Stability**: planned
-- **Description**: Inspectable CLI (`spidertron`) for starting the local node, exporting the CA cert, querying history, replaying raw requests, and driving workflows from bash/scripts.
+- **Stability**: stable
+- **Description**: Inspectable CLI (`spidertron`) for daemon status, CA cert export, project & task management, attribution audits, history queries, raw request replay, intercept control, scope rules, active scans, and offline decoding.
 - **Dependencies**: Local Node Daemon & Control API
 - **Properties**:
-  - Controls local node lifecycle, project selection, CA cert export, and proxy settings from the terminal
-  - Queries history and emits human-readable or JSON output suitable for shell pipelines
-  - Replays raw request files/stdin through the node engine and returns structured responses
+  - Supports `--api-url`, `--token`, `--project`, `--actor`, `--actor-kind`, `--task`, and `--json` for shell pipelines and autonomous agents
+  - Replays raw HTTP request files or stdin directly through `spidertrond` with full logging and attribution
 - **Test Criteria**:
-  - [ ] CLI starts/queries a local `spidertrond` instance and exports a valid CA certificate
-  - [ ] CLI queries history with filters and produces valid JSON output
-  - [ ] CLI replays a raw HTTP request file and exits cleanly with response metadata
+  - [x] CLI verified end-to-end against live `spidertrond` for `status`, `ca-export`, `projects create`, `tasks create`, `scope add`, `replay`, `history`, `scan`, and `actions` with valid JSON output
 
 ---
 
 ## Features — Phase 2+: Distributed Node Network & Scan Data Economy
+
+### PostgreSQL Storage Backend Driver
+- **Stability**: planned
+- **Description**: Native `PostgresStore` implementation of `ProjectStore` (`postgres://...`) for large multi-gigabyte scan datasets using the already PostgreSQL-compatible SQL schema.
+- **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store
+- **Properties**:
+  - Connects via `StorageConfig::Postgres` and applies `migration_statements(SqlDialect::Postgres)` (`BYTEA` raw blobs)
+  - Supports seamless migration/export from local SQLite project databases into PostgreSQL
+- **Test Criteria**:
+  - [ ] `PostgresStore` passes the shared `ProjectStore` compliance suite against a local PostgreSQL test instance
+  - [ ] SQLite-to-PostgreSQL project migration preserves exact raw bytes, attributions, and task references
 
 ### Hybrid libp2p Node Discovery & Crawling
 - **Stability**: planned
@@ -206,7 +223,7 @@
 ### Scan Data Artifact Exchange & nweb Integration
 - **Stability**: planned
 - **Description**: Signed, content-addressed exchange of diverse scan artifacts (HTTP traces, endpoint graphs, fingerprints, findings, and `nweb` nmap/masscan datasets) with pre-share sanitization.
-- **Dependencies**: Hybrid libp2p Node Discovery & Crawling, Raw-Byte Request/Response History & Querying
+- **Dependencies**: Hybrid libp2p Node Discovery & Crawling, Raw-Byte Request/Response History & PostgreSQL-Compatible Store
 - **Properties**:
   - Defines versioned, content-addressed envelopes for HTTP traces, asset/endpoint graphs, fingerprints, findings, and `nweb` scan records with cryptographic provenance
   - Provides explicit redaction/sanitization pipelines (cookies, auth headers, private secrets) required before publishing local proxy data

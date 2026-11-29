@@ -23,8 +23,10 @@ Adopt a **daemon + thin client** architecture (similar to Caido), where even a s
    - Raw Replay engine (raw TCP/TLS socket sender with optional `Content-Length` recalculation so parser differentials and malformed requests work faithfully).
    - Subsequent modules in Phase 1: WebSocket MITM/replay, Automate/Fuzzer (Intruder-class), Passive/Active Scanner + extensible workflow harness.
 3. **`spidertron-store`**
-   - Local SQLite persistence (`rusqlite`, WAL mode) per project workspace.
-   - Fast query/filter engine over captured traffic, tags, Replay tabs, scope/rewrite rules, and findings.
+   - Project-driven SQLite persistence (`rusqlite` bundled, WAL mode, `foreign_keys = ON`) behind a backend-agnostic `ProjectStore` trait.
+   - **100% Request/Response Logging:** Every single request across Proxy, Intercept, Replay, Automate, Scanner, and CLI logs both raw outbound request bytes and raw inbound response bytes into `exchanges`.
+   - **PostgreSQL-Compatible Schema:** Uses `SqlDialect::{Sqlite, Postgres}` (`TEXT` UUID PKs, `BIGINT`, `BLOB`/`BYTEA`, explicit FKs, zero `AUTOINCREMENT`/`ROWID` reliance) so a `PostgresStore` (`postgres://...`) backend plugs in seamlessly when datasets scale.
+   - **Named Attribution & Task Linkage:** Built-in `tasks` table and `actions` audit ledger stamp `actor_name`, `actor_kind`, `source`, and `task_id` onto every request and control mutation (via `X-Spidertron-Actor`/`X-Spidertron-Task` headers and proxy-auth `Basic actor:task_id`).
 4. **`spidertron-node` (`spidertrond`)**
    - Local daemon binding `127.0.0.1` by default.
    - Holds a local Ed25519 node identity and manages proxy listeners, store, active jobs, and localhost HTTP + WebSocket Control API (`axum`).

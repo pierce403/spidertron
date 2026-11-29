@@ -1,0 +1,1618 @@
+use crate::runtime::NodeRuntime;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use spidertron_core::attribution::{
+    new_id, now_ms, ActorAttribution, ActorKind, ScanArtifactEnvelope, TrafficSource,
+};
+use spidertron_core::codec::{apply_pipeline, CodecOp};
+use spidertron_core::fuzzer::AttackMode;
+use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
+use spidertron_core::scope::{ScopeRule, ScopeRuleType};
+use spidertron_core::ws::WsDirection;
+use spidertron_proxy::proxy::InjectedWsFrame;
+use spidertron_proxy::{
+    run_active_scan, send_raw_request, ActiveScanRequest, ReplayRequestParams, StartFuzzRequest,
+};
+use spidertron_store::{
+    ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
+};
+use std::sync::Arc;
+use tower_http::cors::{Any, CorsLayer};
+
+type ApiErr = (StatusCode, Json<serde_json::Value>);
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> ApiErr {
+    (status, Json(serde_json::json!({ "error": msg.into() })))
+}
+
+pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let authed_routes = Router::new()
+        .route("/api/status", get(get_status))
+        .route("/api/ca.pem", get(get_ca_pem))
+        .route("/api/ca.der", get(get_ca_der))
+        .route("/api/ws", get(ws_events))
+        // Projects
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/active", post(set_active_project))
+        // Tasks
+        .route("/api/projects/{pid}/tasks", get(list_tasks).post(create_task))
+        .route("/api/projects/{pid}/tasks/{tid}", patch(update_task))
+        .route("/api/tasks/active", post(set_active_task))
+        // Named Actions / Attribution Audit Ledger
+        .route("/api/projects/{pid}/actions", get(list_actions))
+        // Exchanges / History
+        .route("/api/projects/{pid}/exchanges", get(list_exchanges))
+        .route(
+            "/api/projects/{pid}/exchanges/{eid}",
+            get(get_exchange).patch(annotate_exchange),
+        )
+        .route(
+            "/api/projects/{pid}/exchanges/{eid}/artifact",
+            get(export_exchange_artifact),
+        )
+        // WebSockets
+        .route(
+            "/api/projects/{pid}/exchanges/{eid}/ws-frames",
+            get(list_ws_frames),
+        )
+        .route(
+            "/api/projects/{pid}/exchanges/{eid}/ws-inject",
+            post(inject_ws_frame),
+        )
+        // Intercept
+        .route("/api/intercept", get(get_intercept_config))
+        .route("/api/intercept/config", post(set_intercept_config))
+        .route("/api/projects/{pid}/intercept", get(list_pending_intercept))
+        .route(
+            "/api/projects/{pid}/intercept/{id}/forward",
+            post(forward_intercept),
+        )
+        .route(
+            "/api/projects/{pid}/intercept/{id}/drop",
+            post(drop_intercept),
+        )
+        // Replay (Repeater)
+        .route(
+            "/api/projects/{pid}/replay",
+            get(list_replay_sessions).post(create_replay_session),
+        )
+        .route("/api/projects/{pid}/replay/oneshot", post(replay_oneshot))
+        .route(
+            "/api/projects/{pid}/replay/{sid}",
+            put(update_replay_session).delete(delete_replay_session),
+        )
+        .route("/api/projects/{pid}/replay/{sid}/send", post(send_replay_session))
+        .route(
+            "/api/projects/{pid}/replay/{sid}/entries",
+            get(list_replay_entries),
+        )
+        // Scope & Match/Replace
+        .route(
+            "/api/projects/{pid}/scope",
+            get(list_scope_rules).post(upsert_scope_rule),
+        )
+        .route("/api/projects/{pid}/scope/{rid}", delete(delete_scope_rule))
+        .route(
+            "/api/projects/{pid}/rewrites",
+            get(list_rewrite_rules).post(upsert_rewrite_rule),
+        )
+        .route(
+            "/api/projects/{pid}/rewrites/{rid}",
+            delete(delete_rewrite_rule),
+        )
+        // Decoder Workbench
+        .route("/api/decoder/apply", post(apply_decoder))
+        // Automate / Fuzzer
+        .route("/api/projects/{pid}/fuzz", get(list_fuzz_jobs).post(start_fuzz_job))
+        .route("/api/projects/{pid}/fuzz/{jid}/results", get(list_fuzz_results))
+        .route("/api/projects/{pid}/fuzz/{jid}/pause", post(pause_fuzz_job))
+        .route("/api/projects/{pid}/fuzz/{jid}/resume", post(resume_fuzz_job))
+        .route("/api/projects/{pid}/fuzz/{jid}/cancel", post(cancel_fuzz_job))
+        // Scanner & Findings
+        .route("/api/projects/{pid}/findings", get(list_findings))
+        .route("/api/projects/{pid}/findings/{fid}", patch(update_finding_status))
+        .route("/api/projects/{pid}/scan/active", post(trigger_active_scan))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&runtime),
+            auth_middleware,
+        ));
+
+    Router::new()
+        .route("/api/health", get(health))
+        .merge(authed_routes)
+        .layer(cors)
+        .with_state(runtime)
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": true, "service": "spidertrond" }))
+}
+
+async fn auth_middleware(
+    State(rt): State<Arc<NodeRuntime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(ref expected) = rt.auth_token else {
+        return next.run(req).await;
+    };
+
+    let bearer_ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|tok| tok == expected)
+        .unwrap_or(false);
+
+    let query_ok = req
+        .uri()
+        .query()
+        .map(|q| {
+            q.split('&').any(|pair| {
+                pair.split_once('=')
+                    .map(|(k, v)| k == "token" && v == expected)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+
+    if bearer_ok || query_ok {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "missing or invalid bearer token" })),
+        )
+            .into_response()
+    }
+}
+
+fn attribution_from_headers(
+    headers: &HeaderMap,
+    rt: &NodeRuntime,
+    actor_override: Option<&str>,
+    kind_override: Option<&str>,
+    task_override: Option<&str>,
+) -> ActorAttribution {
+    let actor = actor_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-spidertron-actor")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("operator");
+
+    let kind = kind_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-spidertron-actor-kind")
+                .and_then(|v| v.to_str().ok())
+        })
+        .map(ActorKind::parse)
+        .unwrap_or(ActorKind::Human);
+
+    let task = task_override
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            headers
+                .get("x-spidertron-task")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| rt.proxy_ctx.current_task_id());
+
+    ActorAttribution::new(actor, kind, task)
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    node_id: String,
+    public_key_hex: String,
+    storage_backend: &'static str,
+    proxy_addr: String,
+    upstream_proxy: Option<String>,
+    active_project_id: String,
+    active_task_id: Option<String>,
+    default_actor_name: String,
+    intercept_enabled: bool,
+    intercept_responses: bool,
+    intercept_scope_only: bool,
+    auth_enabled: bool,
+    peer_layer: crate::identity::PeerLayerStatus,
+}
+
+async fn get_status(State(rt): State<Arc<NodeRuntime>>) -> Json<StatusResponse> {
+    Json(StatusResponse {
+        node_id: rt.identity.node_id.clone(),
+        public_key_hex: rt.identity.public_key_hex.clone(),
+        storage_backend: rt.store.backend_name(),
+        proxy_addr: rt.proxy_listen_addr.read().unwrap().clone(),
+        upstream_proxy: rt.proxy_ctx.current_upstream_proxy(),
+        active_project_id: rt.proxy_ctx.current_project_id(),
+        active_task_id: rt.proxy_ctx.current_task_id(),
+        default_actor_name: rt.proxy_ctx.current_default_actor(),
+        intercept_enabled: rt.proxy_ctx.intercept.is_enabled(),
+        intercept_responses: rt.proxy_ctx.intercept.intercept_responses(),
+        intercept_scope_only: rt.proxy_ctx.intercept.scope_only(),
+        auth_enabled: rt.auth_token.is_some(),
+        peer_layer: rt.peer_status.clone(),
+    })
+}
+
+async fn get_ca_pem(State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-pem-file"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"spidertron-ca.pem\"",
+            ),
+        ],
+        rt.proxy_ctx.ca.cert_pem().to_string(),
+    )
+}
+
+async fn get_ca_der(State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/pkix-cert"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"spidertron-ca.der\"",
+            ),
+        ],
+        rt.proxy_ctx.ca.cert_der().to_vec(),
+    )
+}
+
+async fn ws_events(ws: WebSocketUpgrade, State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_events(socket, rt))
+}
+
+async fn handle_ws_events(mut socket: WebSocket, rt: Arc<NodeRuntime>) {
+    let mut rx = rt.proxy_ctx.events.subscribe();
+    while let Ok(ev) = rx.recv().await {
+        if let Ok(json) = serde_json::to_string(&ev) {
+            if socket.send(Message::Text(json.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+// --- Projects ---
+
+async fn list_projects(State(rt): State<Arc<NodeRuntime>>) -> Result<Json<serde_json::Value>, ApiErr> {
+    let projects = rt
+        .store
+        .list_projects()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let active_project_id = rt.proxy_ctx.current_project_id();
+    Ok(Json(serde_json::json!({
+        "active_project_id": active_project_id,
+        "projects": projects
+    })))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectReq {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    activate: bool,
+}
+
+async fn create_project(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateProjectReq>,
+) -> Result<Json<spidertron_store::Project>, ApiErr> {
+    if body.name.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "project name required"));
+    }
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let project = rt
+        .store
+        .create_project(&body.name, &body.description, &attr.actor_name)
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?;
+    if body.activate {
+        rt.proxy_ctx.set_active_project(project.id.clone());
+        rt.proxy_ctx.set_active_task(None);
+    }
+    rt.record_action(
+        &project.id,
+        &attr,
+        "project.create",
+        "project",
+        &project.id,
+        format!("Created project '{}'", project.name),
+        serde_json::json!({ "name": project.name, "activated": body.activate }),
+    );
+    Ok(Json(project))
+}
+
+#[derive(Deserialize)]
+struct SetActiveProjectReq {
+    project_id: String,
+    default_actor_name: Option<String>,
+    upstream_proxy: Option<String>,
+}
+
+async fn set_active_project(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<SetActiveProjectReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let proj = rt
+        .store
+        .get_project(&body.project_id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "project not found"))?;
+    rt.proxy_ctx.set_active_project(proj.id.clone());
+    rt.proxy_ctx.set_active_task(None);
+    if let Some(ref actor) = body.default_actor_name {
+        rt.proxy_ctx.set_default_actor(actor.clone());
+    }
+    if let Some(ref up) = body.upstream_proxy {
+        rt.proxy_ctx.set_upstream_proxy(if up.trim().is_empty() {
+            None
+        } else {
+            Some(up.trim().to_string())
+        });
+    }
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &proj.id,
+        &attr,
+        "project.activate",
+        "project",
+        &proj.id,
+        format!("Switched active project to '{}'", proj.name),
+        serde_json::json!({ "project_id": proj.id }),
+    );
+    Ok(Json(serde_json::json!({ "active_project_id": proj.id, "project": proj })))
+}
+
+// --- Tasks ---
+
+async fn list_tasks(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<Vec<TaskRecord>>, ApiErr> {
+    let tasks = rt
+        .store
+        .list_tasks(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(tasks))
+}
+
+#[derive(Deserialize)]
+struct CreateTaskReq {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_open")]
+    status: String,
+    #[serde(default)]
+    assignee: String,
+    #[serde(default)]
+    external_ref: String,
+    #[serde(default)]
+    activate: bool,
+}
+
+fn default_open() -> String {
+    "open".into()
+}
+
+async fn create_task(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CreateTaskReq>,
+) -> Result<Json<TaskRecord>, ApiErr> {
+    if body.title.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "task title required"));
+    }
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let now = now_ms();
+    let rec = TaskRecord {
+        id: new_id(),
+        project_id: pid.clone(),
+        title: body.title.trim().to_string(),
+        description: body.description,
+        status: body.status,
+        assignee: if body.assignee.is_empty() {
+            attr.actor_name.clone()
+        } else {
+            body.assignee
+        },
+        external_ref: body.external_ref,
+        created_by: attr.actor_name.clone(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let saved = rt
+        .store
+        .create_task(&rec)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if body.activate {
+        rt.proxy_ctx.set_active_task(Some(saved.id.clone()));
+    }
+    let mut act_attr = attr;
+    act_attr.task_id = Some(saved.id.clone());
+    rt.record_action(
+        &pid,
+        &act_attr,
+        "task.create",
+        "task",
+        &saved.id,
+        format!("Created task '{}'", saved.title),
+        serde_json::json!({ "external_ref": saved.external_ref, "assignee": saved.assignee }),
+    );
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct UpdateTaskReq {
+    status: Option<String>,
+    assignee: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    external_ref: Option<String>,
+}
+
+async fn update_task(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, tid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateTaskReq>,
+) -> Result<Json<TaskRecord>, ApiErr> {
+    let saved = rt
+        .store
+        .update_task(
+            &pid,
+            &tid,
+            body.status.as_deref(),
+            body.assignee.as_deref(),
+            body.title.as_deref(),
+            body.description.as_deref(),
+            body.external_ref.as_deref(),
+        )
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, Some(&tid));
+    rt.record_action(
+        &pid,
+        &attr,
+        "task.update",
+        "task",
+        &tid,
+        format!("Updated task '{}' (status={})", saved.title, saved.status),
+        serde_json::json!({ "status": saved.status, "assignee": saved.assignee }),
+    );
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct SetActiveTaskReq {
+    task_id: Option<String>,
+    default_actor_name: Option<String>,
+}
+
+async fn set_active_task(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<SetActiveTaskReq>,
+) -> Json<serde_json::Value> {
+    let cleaned = body
+        .task_id
+        .and_then(|t| if t.trim().is_empty() { None } else { Some(t) });
+    rt.proxy_ctx.set_active_task(cleaned.clone());
+    if let Some(ref actor) = body.default_actor_name {
+        rt.proxy_ctx.set_default_actor(actor.clone());
+    }
+    let pid = rt.proxy_ctx.current_project_id();
+    let attr = attribution_from_headers(&headers, &rt, None, None, cleaned.as_deref());
+    rt.record_action(
+        &pid,
+        &attr,
+        "task.activate",
+        "task",
+        cleaned.as_deref().unwrap_or(""),
+        format!("Set active proxy task to {:?}", cleaned),
+        serde_json::json!({ "task_id": cleaned, "default_actor_name": rt.proxy_ctx.current_default_actor() }),
+    );
+    Json(serde_json::json!({
+        "active_task_id": cleaned,
+        "default_actor_name": rt.proxy_ctx.current_default_actor()
+    }))
+}
+
+// --- Actions (Named Attribution Audit) ---
+
+#[derive(Deserialize, Default)]
+struct ActionQuery {
+    actor_name: Option<String>,
+    action_type: Option<String>,
+    task_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_actions(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<ActionQuery>,
+) -> Result<Json<Vec<spidertron_store::ActionRecord>>, ApiErr> {
+    let items = rt
+        .store
+        .list_actions(
+            &pid,
+            &ActionFilter {
+                actor_name: q.actor_name,
+                action_type: q.action_type,
+                task_id: q.task_id,
+                limit: q.limit.unwrap_or(200),
+            },
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
+// --- Exchanges / History ---
+
+#[derive(Deserialize, Default)]
+struct ExchangeQuery {
+    host: Option<String>,
+    method: Option<String>,
+    path: Option<String>,
+    status_min: Option<u16>,
+    status_max: Option<u16>,
+    content_type: Option<String>,
+    source: Option<String>,
+    actor_name: Option<String>,
+    task_id: Option<String>,
+    in_scope_only: Option<bool>,
+    websockets_only: Option<bool>,
+    search: Option<String>,
+    is_regex: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_exchanges(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<ExchangeQuery>,
+) -> Result<Json<Vec<spidertron_store::ExchangeSummary>>, ApiErr> {
+    let filter = ExchangeFilter {
+        host: q.host,
+        method: q.method,
+        path_contains: q.path,
+        status_min: q.status_min,
+        status_max: q.status_max,
+        content_type: q.content_type,
+        source: q.source,
+        actor_name: q.actor_name,
+        task_id: q.task_id,
+        in_scope_only: q.in_scope_only.unwrap_or(false),
+        websockets_only: q.websockets_only.unwrap_or(false),
+        search: q.search,
+        is_regex: q.is_regex.unwrap_or(false),
+        limit: q.limit.unwrap_or(250),
+        offset: q.offset.unwrap_or(0),
+    };
+    let rows = rt
+        .store
+        .list_exchanges(&pid, &filter)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(rows))
+}
+
+async fn get_exchange(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, eid)): Path<(String, String)>,
+) -> Result<Json<spidertron_store::ExchangeDetail>, ApiErr> {
+    let detail = rt
+        .store
+        .get_exchange(&pid, &eid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "exchange not found"))?;
+    Ok(Json(detail))
+}
+
+#[derive(Deserialize)]
+struct AnnotateExchangeReq {
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    notes: String,
+}
+
+async fn annotate_exchange(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, eid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<AnnotateExchangeReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.store
+        .update_exchange_annotation(&pid, &eid, &body.tags, &body.notes)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "exchange.annotate",
+        "exchange",
+        &eid,
+        format!("Updated tags/notes on exchange {eid}"),
+        serde_json::json!({ "tags": body.tags }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn export_exchange_artifact(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, eid)): Path<(String, String)>,
+) -> Result<Json<ScanArtifactEnvelope>, ApiErr> {
+    let detail = rt
+        .store
+        .get_exchange(&pid, &eid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "exchange not found"))?;
+
+    let attr = ActorAttribution::new(
+        detail.summary.actor_name.clone(),
+        detail.summary.actor_kind.clone(),
+        detail.summary.task_id.clone(),
+    );
+    let payload = serde_json::json!({
+        "scheme": detail.summary.scheme,
+        "host": detail.summary.host,
+        "port": detail.summary.port,
+        "method": detail.summary.method,
+        "path": detail.summary.path,
+        "query": detail.summary.query,
+        "status_code": detail.summary.status_code,
+        "req_raw_base64": detail.req_raw_base64,
+        "resp_raw_base64": detail.resp_raw_base64,
+    });
+    let envelope = ScanArtifactEnvelope::build(
+        "http_exchange",
+        rt.identity.node_id.clone(),
+        pid,
+        &attr,
+        false,
+        detail.summary.created_at_ms,
+        payload,
+    );
+    Ok(Json(envelope))
+}
+
+// --- WebSockets ---
+
+async fn list_ws_frames(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, eid)): Path<(String, String)>,
+) -> Result<Json<Vec<spidertron_store::WsFrameRecord>>, ApiErr> {
+    let frames = rt
+        .store
+        .list_ws_frames(&pid, &eid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(frames))
+}
+
+#[derive(Deserialize)]
+struct InjectWsReq {
+    #[serde(default = "default_c2s")]
+    direction: String,
+    #[serde(default = "default_text_opcode")]
+    opcode: u8,
+    payload_text: Option<String>,
+    payload_base64: Option<String>,
+}
+
+fn default_c2s() -> String {
+    "client_to_server".into()
+}
+fn default_text_opcode() -> u8 {
+    1
+}
+
+async fn inject_ws_frame(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, eid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<InjectWsReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let payload = if let Some(b64) = body.payload_base64 {
+        STANDARD
+            .decode(b64)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?
+    } else {
+        body.payload_text.unwrap_or_default().into_bytes()
+    };
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let direction = WsDirection::parse(&body.direction);
+    rt.proxy_ctx
+        .ws_registry
+        .inject(
+            &eid,
+            InjectedWsFrame {
+                direction,
+                opcode: body.opcode,
+                payload: payload.clone(),
+                attribution: attr.clone(),
+            },
+        )
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e))?;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "ws.inject",
+        "exchange",
+        &eid,
+        format!("Injected WebSocket frame ({} bytes)", payload.len()),
+        serde_json::json!({ "direction": direction, "opcode": body.opcode }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// --- Intercept ---
+
+async fn get_intercept_config(State(rt): State<Arc<NodeRuntime>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "enabled": rt.proxy_ctx.intercept.is_enabled(),
+        "intercept_responses": rt.proxy_ctx.intercept.intercept_responses(),
+        "scope_only": rt.proxy_ctx.intercept.scope_only(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SetInterceptReq {
+    enabled: bool,
+    intercept_responses: Option<bool>,
+    scope_only: Option<bool>,
+}
+
+async fn set_intercept_config(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<SetInterceptReq>,
+) -> Json<serde_json::Value> {
+    rt.proxy_ctx
+        .intercept
+        .set_config(body.enabled, body.intercept_responses, body.scope_only);
+    let pid = rt.proxy_ctx.current_project_id();
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "intercept.toggle",
+        "intercept",
+        "global",
+        format!("Set intercept enabled={}", body.enabled),
+        serde_json::json!({
+            "enabled": body.enabled,
+            "intercept_responses": rt.proxy_ctx.intercept.intercept_responses(),
+            "scope_only": rt.proxy_ctx.intercept.scope_only()
+        }),
+    );
+    Json(serde_json::json!({
+        "enabled": rt.proxy_ctx.intercept.is_enabled(),
+        "intercept_responses": rt.proxy_ctx.intercept.intercept_responses(),
+        "scope_only": rt.proxy_ctx.intercept.scope_only(),
+    }))
+}
+
+async fn list_pending_intercept(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<spidertron_proxy::PendingInterceptView>> {
+    Json(rt.proxy_ctx.intercept.list_pending(&pid))
+}
+
+#[derive(Deserialize)]
+struct ForwardInterceptReq {
+    raw_text: Option<String>,
+    raw_base64: Option<String>,
+    #[serde(default = "default_true")]
+    auto_content_length: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn forward_intercept(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ForwardInterceptReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let edited = if let Some(b64) = body.raw_base64 {
+        Some(
+            STANDARD
+                .decode(b64)
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?,
+        )
+    } else {
+        body.raw_text.map(|t| t.into_bytes())
+    };
+    rt.proxy_ctx
+        .intercept
+        .forward(&id, edited.clone(), body.auto_content_length)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "intercept.forward",
+        "intercept",
+        &id,
+        format!("Forwarded intercepted item {id}"),
+        serde_json::json!({ "edited": edited.is_some(), "auto_content_length": body.auto_content_length }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn drop_intercept(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.proxy_ctx
+        .intercept
+        .drop_item(&id)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "intercept.drop",
+        "intercept",
+        &id,
+        format!("Dropped intercepted item {id}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// --- Replay (Repeater) ---
+
+async fn list_replay_sessions(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<Vec<ReplaySession>>, ApiErr> {
+    let items = rt
+        .store
+        .list_replay_sessions(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+struct SaveReplaySessionReq {
+    name: String,
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    use_tls: bool,
+    raw_request_text: Option<String>,
+    raw_request_base64: Option<String>,
+    #[serde(default = "default_true")]
+    auto_content_length: bool,
+    source_exchange_id: Option<String>,
+}
+
+async fn create_replay_session(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SaveReplaySessionReq>,
+) -> Result<Json<ReplaySession>, ApiErr> {
+    let raw = decode_raw_input(body.raw_request_base64, body.raw_request_text)?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let now = now_ms();
+    let sess = ReplaySession {
+        id: new_id(),
+        project_id: pid.clone(),
+        name: if body.name.trim().is_empty() {
+            format!("Replay {}", body.target_host)
+        } else {
+            body.name
+        },
+        target_host: body.target_host,
+        target_port: body.target_port,
+        use_tls: body.use_tls,
+        raw_request_text: String::from_utf8_lossy(&raw).to_string(),
+        raw_request: raw,
+        auto_content_length: body.auto_content_length,
+        source_exchange_id: body.source_exchange_id,
+        actor_name: attr.actor_name.clone(),
+        actor_kind: attr.actor_kind.clone(),
+        task_id: attr.task_id.clone(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let saved = rt
+        .store
+        .create_replay_session(&sess)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay.create_session",
+        "replay_session",
+        &saved.id,
+        format!("Created replay tab '{}'", saved.name),
+        serde_json::json!({ "target": format!("{}:{}", saved.target_host, saved.target_port) }),
+    );
+    Ok(Json(saved))
+}
+
+async fn update_replay_session(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, sid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<SaveReplaySessionReq>,
+) -> Result<Json<ReplaySession>, ApiErr> {
+    let mut existing = rt
+        .store
+        .get_replay_session(&pid, &sid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "replay session not found"))?;
+    let raw = decode_raw_input(body.raw_request_base64, body.raw_request_text)?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    existing.name = body.name;
+    existing.target_host = body.target_host;
+    existing.target_port = body.target_port;
+    existing.use_tls = body.use_tls;
+    existing.raw_request_text = String::from_utf8_lossy(&raw).to_string();
+    existing.raw_request = raw;
+    existing.auto_content_length = body.auto_content_length;
+    existing.task_id = attr.task_id;
+    let saved = rt
+        .store
+        .update_replay_session(&existing)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(saved))
+}
+
+async fn delete_replay_session(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, sid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.store
+        .delete_replay_session(&pid, &sid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay.delete_session",
+        "replay_session",
+        &sid,
+        format!("Deleted replay tab {sid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct SendReplayOverride {
+    target_host: Option<String>,
+    target_port: Option<u16>,
+    use_tls: Option<bool>,
+    raw_request_text: Option<String>,
+    raw_request_base64: Option<String>,
+    auto_content_length: Option<bool>,
+}
+
+async fn send_replay_session(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, sid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<SendReplayOverride>,
+) -> Result<Json<ReplayEntry>, ApiErr> {
+    let mut sess = rt
+        .store
+        .get_replay_session(&pid, &sid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "replay session not found"))?;
+
+    if let Some(h) = body.target_host {
+        sess.target_host = h;
+    }
+    if let Some(p) = body.target_port {
+        sess.target_port = p;
+    }
+    if let Some(t) = body.use_tls {
+        sess.use_tls = t;
+    }
+    if let Some(acl) = body.auto_content_length {
+        sess.auto_content_length = acl;
+    }
+    if body.raw_request_base64.is_some() || body.raw_request_text.is_some() {
+        let raw = decode_raw_input(body.raw_request_base64, body.raw_request_text)?;
+        sess.raw_request_text = String::from_utf8_lossy(&raw).to_string();
+        sess.raw_request = raw;
+    }
+    let _ = rt.store.update_replay_session(&sess);
+
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let outcome = send_raw_request(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: sess.target_host.clone(),
+            target_port: sess.target_port,
+            use_tls: sess.use_tls,
+            raw_request: sess.raw_request.clone(),
+            auto_content_length: sess.auto_content_length,
+            source: TrafficSource::Replay,
+            attribution: attr.clone(),
+            parent_exchange_id: sess.source_exchange_id.clone(),
+            run_passive: true,
+        },
+    )
+    .await;
+
+    let entry = ReplayEntry {
+        id: new_id(),
+        project_id: pid.clone(),
+        session_id: sid.clone(),
+        exchange_id: outcome.exchange.id.clone(),
+        raw_request_text: String::from_utf8_lossy(&outcome.raw_request).to_string(),
+        raw_response_text: String::from_utf8_lossy(&outcome.raw_response).to_string(),
+        raw_request_base64: STANDARD.encode(&outcome.raw_request),
+        raw_response_base64: STANDARD.encode(&outcome.raw_response),
+        status_code: outcome.exchange.status_code,
+        duration_ms: outcome.exchange.duration_ms,
+        actor_name: attr.actor_name.clone(),
+        actor_kind: attr.actor_kind.clone(),
+        task_id: attr.task_id.clone(),
+        created_at_ms: now_ms(),
+    };
+    let saved = rt
+        .store
+        .insert_replay_entry(&entry)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay.send",
+        "exchange",
+        &outcome.exchange.id,
+        format!(
+            "Replayed {} {}:{}{} -> {:?}",
+            outcome.exchange.method,
+            sess.target_host,
+            sess.target_port,
+            outcome.exchange.path,
+            outcome.exchange.status_code
+        ),
+        serde_json::json!({
+            "session_id": sid,
+            "exchange_id": outcome.exchange.id,
+            "duration_ms": outcome.exchange.duration_ms,
+            "error": outcome.error_text
+        }),
+    );
+
+    Ok(Json(saved))
+}
+
+async fn list_replay_entries(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, sid)): Path<(String, String)>,
+) -> Result<Json<Vec<ReplayEntry>>, ApiErr> {
+    let items = rt
+        .store
+        .list_replay_entries(&pid, &sid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+struct OneShotReplayReq {
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    use_tls: bool,
+    raw_request_text: Option<String>,
+    raw_request_base64: Option<String>,
+    #[serde(default = "default_true")]
+    auto_content_length: bool,
+    parent_exchange_id: Option<String>,
+    source: Option<String>,
+}
+
+async fn replay_oneshot(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<OneShotReplayReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let raw = decode_raw_input(body.raw_request_base64, body.raw_request_text)?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let source = body
+        .source
+        .as_deref()
+        .map(TrafficSource::parse)
+        .unwrap_or(TrafficSource::Cli);
+
+    let outcome = send_raw_request(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: body.target_host.clone(),
+            target_port: body.target_port,
+            use_tls: body.use_tls,
+            raw_request: raw,
+            auto_content_length: body.auto_content_length,
+            source,
+            attribution: attr.clone(),
+            parent_exchange_id: body.parent_exchange_id,
+            run_passive: true,
+        },
+    )
+    .await;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay.oneshot",
+        "exchange",
+        &outcome.exchange.id,
+        format!(
+            "Sent raw request to {}:{} -> {:?}",
+            body.target_host, body.target_port, outcome.exchange.status_code
+        ),
+        serde_json::json!({ "duration_ms": outcome.exchange.duration_ms }),
+    );
+
+    Ok(Json(serde_json::json!({
+        "exchange": outcome.exchange,
+        "raw_request_text": String::from_utf8_lossy(&outcome.raw_request),
+        "raw_response_text": String::from_utf8_lossy(&outcome.raw_response),
+        "raw_response_base64": STANDARD.encode(&outcome.raw_response),
+        "error_text": outcome.error_text
+    })))
+}
+
+// --- Scope & Match/Replace ---
+
+async fn list_scope_rules(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<Vec<ScopeRule>>, ApiErr> {
+    let rules = rt
+        .store
+        .list_scope_rules(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rules))
+}
+
+#[derive(Deserialize)]
+struct UpsertScopeReq {
+    id: Option<String>,
+    rule_type: String,
+    scheme: Option<String>,
+    host_pattern: String,
+    port: Option<u16>,
+    path_pattern: Option<String>,
+    #[serde(default)]
+    is_regex: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    priority: i32,
+}
+
+async fn upsert_scope_rule(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertScopeReq>,
+) -> Result<Json<ScopeRule>, ApiErr> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let rule = ScopeRule {
+        id: body.id.unwrap_or_else(new_id),
+        project_id: pid.clone(),
+        rule_type: ScopeRuleType::parse(&body.rule_type),
+        scheme: body.scheme.filter(|s| !s.trim().is_empty()),
+        host_pattern: body.host_pattern,
+        port: body.port,
+        path_pattern: body.path_pattern.filter(|s| !s.trim().is_empty()),
+        is_regex: body.is_regex,
+        enabled: body.enabled,
+        priority: body.priority,
+    };
+    let saved = rt
+        .store
+        .upsert_scope_rule(&rule, &attr.actor_name)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "scope.upsert",
+        "scope_rule",
+        &saved.id,
+        format!("Saved {:?} scope rule '{}'", saved.rule_type, saved.host_pattern),
+        serde_json::json!({ "host_pattern": saved.host_pattern, "enabled": saved.enabled }),
+    );
+    Ok(Json(saved))
+}
+
+async fn delete_scope_rule(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, rid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.store
+        .delete_scope_rule(&pid, &rid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "scope.delete",
+        "scope_rule",
+        &rid,
+        format!("Deleted scope rule {rid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_rewrite_rules(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<Vec<RewriteRule>>, ApiErr> {
+    let rules = rt
+        .store
+        .list_rewrite_rules(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rules))
+}
+
+#[derive(Deserialize)]
+struct UpsertRewriteReq {
+    id: Option<String>,
+    name: String,
+    direction: String,
+    target: String,
+    match_pattern: String,
+    replace_value: String,
+    #[serde(default)]
+    is_regex: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    priority: i32,
+}
+
+async fn upsert_rewrite_rule(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertRewriteReq>,
+) -> Result<Json<RewriteRule>, ApiErr> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let rule = RewriteRule {
+        id: body.id.unwrap_or_else(new_id),
+        project_id: pid.clone(),
+        name: body.name,
+        direction: RewriteDirection::parse(&body.direction),
+        target: RewriteTarget::parse(&body.target),
+        match_pattern: body.match_pattern,
+        replace_value: body.replace_value,
+        is_regex: body.is_regex,
+        enabled: body.enabled,
+        priority: body.priority,
+    };
+    let saved = rt
+        .store
+        .upsert_rewrite_rule(&rule, &attr.actor_name)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "rewrite.upsert",
+        "rewrite_rule",
+        &saved.id,
+        format!("Saved match/replace rule '{}'", saved.name),
+        serde_json::json!({ "direction": saved.direction, "target": saved.target }),
+    );
+    Ok(Json(saved))
+}
+
+async fn delete_rewrite_rule(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, rid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.store
+        .delete_rewrite_rule(&pid, &rid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "rewrite.delete",
+        "rewrite_rule",
+        &rid,
+        format!("Deleted match/replace rule {rid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// --- Decoder ---
+
+#[derive(Deserialize)]
+struct DecoderReq {
+    input_text: Option<String>,
+    input_base64: Option<String>,
+    ops: Vec<CodecOp>,
+}
+
+async fn apply_decoder(
+    Json(body): Json<DecoderReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let input = decode_raw_input(body.input_base64, body.input_text)?;
+    let steps = apply_pipeline(&input, &body.ops)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "steps": steps })))
+}
+
+// --- Automate / Fuzzer ---
+
+async fn list_fuzz_jobs(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<Vec<spidertron_store::FuzzJobRecord>>, ApiErr> {
+    let jobs = rt
+        .store
+        .list_fuzz_jobs(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(jobs))
+}
+
+#[derive(Deserialize)]
+struct StartFuzzApiReq {
+    #[serde(default)]
+    name: String,
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    use_tls: bool,
+    attack_mode: AttackMode,
+    template_text: Option<String>,
+    template_base64: Option<String>,
+    payload_sets: Vec<Vec<String>>,
+    #[serde(default)]
+    grep_pattern: String,
+    #[serde(default = "default_concurrency")]
+    concurrency: u32,
+    #[serde(default)]
+    delay_ms: u64,
+    #[serde(default = "default_true")]
+    auto_content_length: bool,
+}
+
+fn default_concurrency() -> u32 {
+    4
+}
+
+async fn start_fuzz_job(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<StartFuzzApiReq>,
+) -> Result<Json<spidertron_store::FuzzJobRecord>, ApiErr> {
+    let tpl = decode_raw_input(body.template_base64, body.template_text)?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let job = rt
+        .automate
+        .start_job(
+            Arc::clone(&rt.store),
+            rt.proxy_ctx.events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: body.name,
+                target_host: body.target_host.clone(),
+                target_port: body.target_port,
+                use_tls: body.use_tls,
+                attack_mode: body.attack_mode,
+                template_raw: tpl,
+                payload_sets: body.payload_sets,
+                grep_pattern: body.grep_pattern,
+                concurrency: body.concurrency,
+                delay_ms: body.delay_ms,
+                auto_content_length: body.auto_content_length,
+                attribution: attr.clone(),
+            },
+        )
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "automate.start",
+        "fuzz_job",
+        &job.id,
+        format!(
+            "Started {:?} fuzz job '{}' ({} requests) against {}:{}",
+            job.attack_mode, job.name, job.total_requests, job.target_host, job.target_port
+        ),
+        serde_json::json!({ "total_requests": job.total_requests }),
+    );
+    Ok(Json(job))
+}
+
+async fn list_fuzz_results(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+) -> Result<Json<Vec<spidertron_store::FuzzResultRecord>>, ApiErr> {
+    let items = rt
+        .store
+        .list_fuzz_results(&pid, &jid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
+async fn pause_fuzz_job(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.automate
+        .pause(&jid)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(&pid, &attr, "automate.pause", "fuzz_job", &jid, format!("Paused fuzz job {jid}"), serde_json::json!({}));
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn resume_fuzz_job(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.automate
+        .resume(&jid)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(&pid, &attr, "automate.resume", "fuzz_job", &jid, format!("Resumed fuzz job {jid}"), serde_json::json!({}));
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn cancel_fuzz_job(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.automate
+        .cancel(&jid)
+        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(&pid, &attr, "automate.cancel", "fuzz_job", &jid, format!("Cancelled fuzz job {jid}"), serde_json::json!({}));
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// --- Scanner & Findings ---
+
+async fn list_findings(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<Vec<spidertron_store::FindingRecord>>, ApiErr> {
+    let items = rt
+        .store
+        .list_findings(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+struct UpdateFindingStatusReq {
+    status: String,
+}
+
+async fn update_finding_status(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, fid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateFindingStatusReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    rt.store
+        .update_finding_status(&pid, &fid, &body.status)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "finding.status",
+        "finding",
+        &fid,
+        format!("Marked finding {fid} as {}", body.status),
+        serde_json::json!({ "status": body.status }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct TriggerActiveScanReq {
+    exchange_id: String,
+}
+
+async fn trigger_active_scan(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TriggerActiveScanReq>,
+) -> Result<Json<spidertron_proxy::ActiveScanSummary>, ApiErr> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let summary = run_active_scan(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        ActiveScanRequest {
+            project_id: pid.clone(),
+            exchange_id: body.exchange_id.clone(),
+            attribution: attr.clone(),
+        },
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::FORBIDDEN, e))?;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "scanner.active_scan",
+        "exchange",
+        &body.exchange_id,
+        format!(
+            "Ran active scan on exchange {} ({} probes, {} findings)",
+            body.exchange_id,
+            summary.probes_sent,
+            summary.findings.len()
+        ),
+        serde_json::json!({ "probes_sent": summary.probes_sent, "findings": summary.findings.len() }),
+    );
+    Ok(Json(summary))
+}
+
+fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {
+    if let Some(b) = b64 {
+        STANDARD
+            .decode(b)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))
+    } else {
+        Ok(text.unwrap_or_default().into_bytes())
+    }
+}
