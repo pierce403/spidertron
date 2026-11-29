@@ -9,3 +9,4 @@
 - Favors Caido-style architecture (Rust core/daemon + TypeScript/Vue.js + Tauri desktop client), building core security tooling from scratch for low-level practitioner control, and iterating locally on one machine before expanding into distributed networking (`libp2p`, `nweb`, Ethereum reputation, `scantoken`).
 - Strongly supply-chain security conscious: **`pnpm` is mandatory** (never `npm`) for JS/TS dependencies; keep dependency footprints tight and auditable.
 - Hosts static project sites on **Cloudflare** (Workers Static Assets via `wrangler.jsonc`, keeping static output clean and host-portable).
+- Prefers **tight one-feature-at-a-time loops** (build one feature, verify, update `FEATURES.md`, commit, and push before starting the next). If automated content filters interfere with a feature, move cleanly to another unblocked feature and keep momentum.
