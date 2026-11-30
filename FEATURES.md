@@ -600,18 +600,17 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-19"></a>
 ### PAR-19 — Complete WebSocket Workflows
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-01, PAR-05, PAR-08, PAR-10
 - **Properties**:
-  - Preserve raw frame bytes and a separate reassembled message view, including fragmentation, masking, control frames, negotiated compression/extensions, close state, and directions.
-  - Support conditional interception/rewrites, bounded queues, message queries, annotations, structured/binary editing, and HTTP-handshake lineage.
-  - Create/clone/reconnect sessions with editable authenticated handshakes, replay saved conversations with order/timing/variables, and send to an attached client where possible.
-  - Add multi-message fuzzing, extractors, session renewal, and workflow/check hooks; label live injection separately from independent replay.
+  - Preserves every raw RFC 6455 frame alongside a separate **reassembled message view** (`crates/spidertron-core/src/ws.rs::reassemble_ws_messages`, `GET /api/projects/{pid}/exchanges/{eid}/ws-messages`, CLI `spidertron ws messages`) handling per-direction fragmentation (`fin=false` + continuation `0x0`), interleaved control frames (`ping`/`pong`/`close` with parsed status code & reason), bounded RFC 7692 `permessage-deflate` (`rsv1`) decompression, and protocol anomaly diagnostics without losing raw frames.
+  - Persists editable WebSocket conversations (`crates/spidertron-proxy/src/ws_replay.rs`, `/api/projects/{pid}/ws-conversations*`, CLI `spidertron ws conversations|save-conversation|replay`) supporting `{{var}}` interpolation, PAR-08 `session_id` cookie/variable authentication on the HTTP Upgrade handshake, and independent client reconnect replay (`replay_mode = "independent_reconnect"`, tagged `ws-replay` distinctly from live tunnel injection `ws-inject`) with bounded read frames/timeouts and full handshake + frame persistence.
+  - Remaining beyond core P1: conditional per-direction WS intercept/rewrite rules, multi-message WS fuzzer, and GUI WS conversation builder panel.
 - **Test Criteria**:
-  - [ ] Text, binary, continuation, ping/pong, close, compressed, and invalid-frame fixtures retain the documented raw/message representations.
-  - [ ] A saved authenticated conversation reconnects and replays after the original tunnel closes.
-  - [ ] Interception in one direction, queue pressure, reconnect failure, and cancellation preserve observable behavior without unbounded buffering.
+  - [x] Text, binary, fragmented continuation, interleaved ping/pong, close status/reason, bounded permessage-deflate, and invalid orphan-continuation fixtures preserve raw frames and accurate reassembled messages (`spidertron-core::ws::tests::reassemble_fragments_interleaved_controls_deflate_and_invalid_frames`).
+  - [x] Saved PAR-08 authenticated WebSocket conversation reconnects and replays end-to-end after no live tunnel exists, interpolating variables, reassembling fragmented server responses, and logging distinct `ws-replay` evidence (`spidertron-proxy::integration::par19_ws_fragment_reassembly_and_reconnectable_conversation_replay`).
+  - [x] Rejected handshakes (HTTP 403) and oversized deflate payloads fail closed with observable errors and logged failure exchanges without unbounded buffering (`spidertron-core::ws::tests`, `par19_*`).
 
 <a id="par-20"></a>
 ### PAR-20 — Content, Parameter, and Attack-Surface Discovery

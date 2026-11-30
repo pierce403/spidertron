@@ -229,6 +229,7 @@ pub fn authorize_request(
                 || path.contains("/queries")
                 || path.ends_with("/query/eval")
                 || path.ends_with("/ws-inject")
+                || path.contains("/ws-conversations")
                 || (path.contains("/exchanges/") && method_upper == "PATCH")
                 || path.contains("/findings")
                 || path.contains("/reports/")

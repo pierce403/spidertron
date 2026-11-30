@@ -57,15 +57,19 @@ use spidertron_core::sessions::{extract_token_from_response, CookieJar, SessionW
 use spidertron_core::sitemap::{
     build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
 };
-use spidertron_core::ws::WsDirection;
+use spidertron_core::ws::{
+    reassemble_ws_messages, WsDirection, WsFrameInput, DEFAULT_MAX_WS_DECOMPRESSED_BYTES,
+    DEFAULT_MAX_WS_MESSAGE_BYTES,
+};
 use spidertron_proxy::automate::load_fuzz_checkpoint;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
     execute_replay_group, global_pool_manager, load_project_pools, load_project_routing_config,
-    load_replay_collections, load_session_workspace, run_active_scan, save_project_pools,
-    save_project_routing_config, save_replay_collections, save_session_workspace_preserving_secrets,
-    send_raw_request, ActiveScanRequest, CaInfo, FuzzCheckpoint, PoolStats, QuickScanJobRecord,
-    ReplayRequestParams, ResourcePoolConfig, StartFuzzRequest, StartQuickScanRequest,
+    load_replay_collections, load_session_workspace, load_ws_conversations, replay_ws_conversation,
+    run_active_scan, save_project_pools, save_project_routing_config, save_replay_collections,
+    save_session_workspace_preserving_secrets, save_ws_conversations, send_raw_request,
+    ActiveScanRequest, CaInfo, FuzzCheckpoint, PoolStats, QuickScanJobRecord, ReplayRequestParams,
+    ResourcePoolConfig, StartFuzzRequest, StartQuickScanRequest, WsConversation, WsReplayResult,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
@@ -157,14 +161,30 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             "/api/projects/{pid}/exchanges/{eid}/artifact",
             get(export_exchange_artifact),
         )
-        // WebSockets
+        // WebSockets (PAR-19)
         .route(
             "/api/projects/{pid}/exchanges/{eid}/ws-frames",
             get(list_ws_frames),
         )
         .route(
+            "/api/projects/{pid}/exchanges/{eid}/ws-messages",
+            get(list_ws_messages),
+        )
+        .route(
             "/api/projects/{pid}/exchanges/{eid}/ws-inject",
             post(inject_ws_frame),
+        )
+        .route(
+            "/api/projects/{pid}/ws-conversations",
+            get(list_ws_conversations_handler).post(upsert_ws_conversation_handler),
+        )
+        .route(
+            "/api/projects/{pid}/ws-conversations/{cid}",
+            delete(delete_ws_conversation_handler),
+        )
+        .route(
+            "/api/projects/{pid}/ws-conversations/{cid}/replay",
+            post(replay_ws_conversation_handler),
         )
         // Intercept
         .route("/api/intercept", get(get_intercept_config))
@@ -4092,6 +4112,7 @@ const ARCHIVE_META_PREFIXES: &[&str] = &[
     "resource_pools:",
     "replay_groups:",
     "finding_collections:",
+    "ws_conversations:",
 ];
 
 #[derive(Deserialize, Default)]
@@ -4889,6 +4910,155 @@ async fn import_project_burp_xml(
         "exchange_ids": ids,
         "loss_report": loss_report,
     })))
+}
+
+// --- PAR-19: WebSocket Reassembled Message View & Reconnectable Conversation Replay ---
+
+async fn list_ws_messages(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, eid)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let raw_frames = rt
+        .store
+        .list_ws_frames(&pid, &eid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let inputs: Vec<WsFrameInput> = raw_frames
+        .iter()
+        .map(|f| WsFrameInput {
+            frame_index: f.frame_index,
+            direction: f.direction,
+            opcode: f.opcode,
+            fin: f.fin,
+            rsv: 0,
+            masked: f.direction == WsDirection::ClientToServer,
+            payload: f.payload_raw.clone(),
+        })
+        .collect();
+    let messages = reassemble_ws_messages(
+        &inputs,
+        DEFAULT_MAX_WS_MESSAGE_BYTES,
+        DEFAULT_MAX_WS_DECOMPRESSED_BYTES,
+    );
+    Ok(Json(serde_json::json!({
+        "exchange_id": eid,
+        "raw_frame_count": raw_frames.len(),
+        "message_count": messages.len(),
+        "messages": messages,
+    })))
+}
+
+async fn list_ws_conversations_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<WsConversation>> {
+    Json(load_ws_conversations(rt.store.as_ref(), &pid))
+}
+
+async fn upsert_ws_conversation_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(mut conv): Json<WsConversation>,
+) -> Result<Json<WsConversation>, ApiErr> {
+    if conv.name.trim().is_empty() || conv.target_host.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "name and target_host are required",
+        ));
+    }
+    if conv.id.trim().is_empty() {
+        conv.id = new_id();
+    }
+    conv.project_id = pid.clone();
+    if conv.created_at_ms == 0 {
+        conv.created_at_ms = now_ms();
+    }
+    let mut items = load_ws_conversations(rt.store.as_ref(), &pid);
+    if let Some(pos) = items.iter().position(|c| c.id == conv.id) {
+        items[pos] = conv.clone();
+    } else {
+        items.push(conv.clone());
+    }
+    save_ws_conversations(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "ws.conversation_upsert",
+        "ws_conversation",
+        &conv.id,
+        format!(
+            "Saved WS conversation '{}' ({}:{}, {} steps)",
+            conv.name,
+            conv.target_host,
+            conv.target_port,
+            conv.steps.len()
+        ),
+        serde_json::json!({ "steps": conv.steps.len() }),
+    );
+    Ok(Json(conv))
+}
+
+async fn delete_ws_conversation_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, cid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let mut items = load_ws_conversations(rt.store.as_ref(), &pid);
+    items.retain(|c| c.id != cid);
+    save_ws_conversations(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "ws.conversation_delete",
+        "ws_conversation",
+        &cid,
+        format!("Deleted WS conversation {cid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn replay_ws_conversation_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, cid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<WsReplayResult>, ApiErr> {
+    let items = load_ws_conversations(rt.store.as_ref(), &pid);
+    let conv = items
+        .into_iter()
+        .find(|c| c.id == cid)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("ws conversation '{cid}' not found")))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let res = replay_ws_conversation(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        &conv,
+        attr.clone(),
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "ws.conversation_replay",
+        "ws_conversation",
+        &cid,
+        format!(
+            "Replayed WS conversation '{}' (connected={}, sent={}, recv={})",
+            conv.name, res.connected, res.sent_frames, res.received_frames
+        ),
+        serde_json::json!({
+            "exchange_id": res.exchange_id,
+            "connected": res.connected,
+            "handshake_status": res.handshake_status,
+            "replay_mode": res.replay_mode,
+        }),
+    );
+    Ok(Json(res))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

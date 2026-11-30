@@ -695,6 +695,8 @@ enum FindingCmd {
 #[derive(Subcommand, Debug, Clone)]
 enum WsCmd {
     Frames { exchange_id: String },
+    /// View RFC 6455 reassembled messages (fragments, control frames, deflate, diagnostics)
+    Messages { exchange_id: String },
     Inject {
         exchange_id: String,
         #[arg(long, default_value = "client_to_server")]
@@ -706,6 +708,12 @@ enum WsCmd {
         #[arg(long)]
         base64: Option<String>,
     },
+    /// List saved reconnectable WebSocket conversations
+    Conversations,
+    /// Save a WebSocket conversation JSON definition
+    SaveConversation { file: PathBuf },
+    /// Reconnect and independently replay a saved WebSocket conversation
+    Replay { conversation_id: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1850,6 +1858,45 @@ async fn main() -> Result<()> {
                                 "payload_text": text,
                                 "payload_base64": base64,
                             })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                WsCmd::Messages { exchange_id } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/exchanges/{exchange_id}/ws-messages"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                WsCmd::Conversations => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/ws-conversations"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                WsCmd::SaveConversation { file } => {
+                    let body: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/ws-conversations"),
+                            Some(body),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                WsCmd::Replay { conversation_id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!(
+                                "/api/projects/{pid}/ws-conversations/{conversation_id}/replay"
+                            ),
+                            None,
                         )
                         .await?;
                     print_output(cli.json, &val);

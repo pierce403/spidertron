@@ -12,6 +12,7 @@ pub mod scanner;
 pub mod sessions;
 pub mod transport;
 pub mod wire;
+pub mod ws_replay;
 
 pub use automate::{AutomateRunner, FuzzCheckpoint, StartFuzzRequest};
 pub use ca::{CaInfo, CertificateAuthority};
@@ -42,3 +43,7 @@ pub use transport::{
     ConnectedTarget, TargetEndpoint, TransportError,
 };
 pub use wire::{WireCompleteness, WireMessageRead, WireReadLimits};
+pub use ws_replay::{
+    load_ws_conversations, replay_ws_conversation, save_ws_conversations, WsConversation,
+    WsConversationStep, WsReplayResult,
+};

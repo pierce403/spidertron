@@ -3858,3 +3858,204 @@ async fn par09_payload_generators_processors_recursive_grep_chain_and_concurrenc
     // Base64("id:01") = "aWQ6MDE=", Base64("id:02") = "aWQ6MDI=", Base64("id:03") = "aWQ6MDM="
     assert_eq!(got_proc, vec!["aWQ6MDE=", "aWQ6MDI=", "aWQ6MDM="]);
 }
+
+#[tokio::test]
+async fn par19_ws_fragment_reassembly_and_reconnectable_conversation_replay() {
+    use spidertron_core::sessions::{CookieEntry, CookieJar, SessionProfile, SessionWorkspace};
+    use spidertron_core::ws::WsFrame;
+    use spidertron_proxy::{
+        load_ws_conversations, replay_ws_conversation, save_session_workspace_raw,
+        save_ws_conversations, WsConversation, WsConversationStep,
+    };
+    use std::collections::BTreeMap;
+
+    // Loopback RFC 6455 server:
+    // - Requires Cookie: auth=ws-valid (returns 403 otherwise!)
+    // - Replies to each client message with a 2-frame fragmented message + interleaved Pong!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if !req_str.contains("auth=ws-valid") {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied")
+                        .await;
+                    return;
+                }
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                    )
+                    .await;
+                let mut rbuf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                while let Ok(k) = s.read(&mut tmp).await {
+                    if k == 0 {
+                        break;
+                    }
+                    rbuf.extend_from_slice(&tmp[..k]);
+                    while let Ok((f, consumed)) = WsFrame::decode(&rbuf) {
+                        rbuf.drain(..consumed);
+                        if f.opcode == 0x8 {
+                            return;
+                        }
+                        let txt = String::from_utf8_lossy(&f.payload).to_string();
+                        // Send fragmented 2-part reply with an interleaved ping in between!
+                        let p1 = WsFrame {
+                            fin: false,
+                            rsv: 0,
+                            opcode: 0x1,
+                            masked: false,
+                            masking_key: None,
+                            payload: format!("echo[").into_bytes(),
+                        };
+                        let ping = WsFrame {
+                            fin: true,
+                            rsv: 0,
+                            opcode: 0x9,
+                            masked: false,
+                            masking_key: None,
+                            payload: b"hb".to_vec(),
+                        };
+                        let p2 = WsFrame {
+                            fin: true,
+                            rsv: 0,
+                            opcode: 0x0,
+                            masked: false,
+                            masking_key: None,
+                            payload: format!("{txt}]").into_bytes(),
+                        };
+                        let _ = s.write_all(&p1.encode()).await;
+                        let _ = s.write_all(&ping.encode()).await;
+                        let _ = s.write_all(&p2.encode()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let (events, _) = broadcast::channel(64);
+    let project = store.create_project("par19-ws", "ws test", "fabian").unwrap();
+    let pid = project.id;
+
+    // Seed PAR-08 authenticated session cookie jar
+    let mut jar = CookieJar::default();
+    jar.cookies.push(CookieEntry {
+        name: "auth".into(),
+        value: "ws-valid".into(),
+        domain: "127.0.0.1".into(),
+        path: "/".into(),
+        secure: false,
+        http_only: true,
+        expires_at_ms: None,
+    });
+    let workspace = SessionWorkspace {
+        environments: Vec::new(),
+        sessions: vec![SessionProfile {
+            id: "ws-auth-sess".into(),
+            name: "WS Auth".into(),
+            description: String::new(),
+            enabled: true,
+            vars: Vec::new(),
+            cookie_jar: jar,
+            auth_headers: Vec::new(),
+        }],
+        rules: Vec::new(),
+    };
+    save_session_workspace_raw(store.as_ref(), &pid, &workspace).unwrap();
+
+    // 1. Save an authenticated WebSocket conversation and verify persistence
+    let mut vars = BTreeMap::new();
+    vars.insert("room".into(), "alpha".into());
+    let conv = WsConversation {
+        id: "conv-1".into(),
+        project_id: pid.clone(),
+        name: "Authenticated Chat Replay".into(),
+        target_host: "127.0.0.1".into(),
+        target_port: ws_port,
+        use_tls: false,
+        handshake_raw_base64: String::new(),
+        handshake_text: format!(
+            "GET /ws/{{{{room}}}} HTTP/1.1\r\nHost: 127.0.0.1:{ws_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ),
+        session_id: Some("ws-auth-sess".into()),
+        source_exchange_id: None,
+        variables: vars,
+        steps: vec![WsConversationStep {
+            label: "join".into(),
+            opcode: 0x1,
+            fin: true,
+            payload_text: Some("join:{{room}}".into()),
+            payload_base64: None,
+            delay_ms: 0,
+            expect_reply_frames: 3, // p1 + interleaved ping + p2
+        }],
+        read_timeout_ms: 1000,
+        created_at_ms: 1_700_000_000_000,
+    };
+    save_ws_conversations(store.as_ref(), &pid, &[conv.clone()]).unwrap();
+    assert_eq!(load_ws_conversations(store.as_ref(), &pid).len(), 1);
+
+    // 2. Reconnect and replay independently (even with no pre-existing live proxy tunnel!)
+    let res = replay_ws_conversation(
+        Arc::clone(&store),
+        events.clone(),
+        &conv,
+        ActorAttribution::new("fabian", ActorKind::Agent, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.replay_mode, "independent_reconnect");
+    assert!(res.connected, "err={}", res.error_text);
+    assert_eq!(res.handshake_status, Some(101));
+    assert_eq!(res.sent_frames, 1);
+    assert_eq!(res.received_frames, 3);
+    assert_eq!(res.raw_frames.len(), 4);
+
+    // Reassembled view preserves the interleaved ping AND combines the 2-frame server reply!
+    assert!(res
+        .reassembled_messages
+        .iter()
+        .any(|m| m.message_type == "ping" && m.payload_text.as_deref() == Some("hb")));
+    let echoed = res
+        .reassembled_messages
+        .iter()
+        .find(|m| m.message_type == "text" && m.fragmented)
+        .expect("expected fragmented server reply message");
+    assert_eq!(echoed.payload_text.as_deref(), Some("echo[join:alpha]"));
+    assert_eq!(echoed.frame_indices.len(), 2);
+
+    // Exchange is logged distinctly with `ws-replay` tag + `/ws/alpha` interpolated path
+    let ex = store.get_exchange(&pid, &res.exchange_id).unwrap().unwrap();
+    assert!(ex.summary.is_websocket);
+    assert_eq!(ex.summary.path, "/ws/alpha");
+    assert!(ex.summary.tags.iter().any(|t| t == "ws-replay"));
+
+    // 3. Unauthenticated reconnect fails cleanly (403) without panicking, and still records exchange!
+    let mut unauth = conv.clone();
+    unauth.session_id = None;
+    let bad = replay_ws_conversation(
+        Arc::clone(&store),
+        events.clone(),
+        &unauth,
+        ActorAttribution::new("fabian", ActorKind::Agent, None),
+    )
+    .await
+    .unwrap();
+    assert!(!bad.connected);
+    assert_eq!(bad.handshake_status, Some(403));
+    assert!(bad.error_text.contains("403"));
+    let bad_ex = store.get_exchange(&pid, &bad.exchange_id).unwrap().unwrap();
+    assert_eq!(bad_ex.summary.attempt_state, "failed");
+    assert_eq!(bad_ex.summary.failure_stage, "ws_handshake");
+
+    srv.abort();
+}
