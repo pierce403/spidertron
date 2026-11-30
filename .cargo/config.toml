@@ -1,0 +1,8 @@
+# Match Linux/macOS's 8 MiB default main-thread stack reserve on Windows MSVC targets.
+# Windows defaults to 1 MiB, which overflows in debug builds of large async state machines
+# (e.g. CLI command dispatch and Axum routers). Windows commits stack pages lazily on demand.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]

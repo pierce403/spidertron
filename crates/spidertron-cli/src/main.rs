@@ -1013,8 +1013,24 @@ fn print_sitemap_node(node: &Value, depth: usize) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Run on an 8 MiB stack so Windows (1 MiB default main-thread stack) matches Linux/macOS
+    // even in unoptimized debug builds of the large CLI subcommand state machine.
+    std::thread::Builder::new()
+        .name("spidertron-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()?;
+            rt.block_on(async_main())
+        })?
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.about {

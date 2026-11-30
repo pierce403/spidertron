@@ -49,6 +49,7 @@ fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("failed to start Tokio runtime for embedded spidertrond");
 
@@ -58,41 +59,44 @@ fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
         .map(PathBuf::from)
         .unwrap_or_else(|_| default_db_path());
 
-    let node = rt.block_on(async {
-        let database_url = std::env::var("SPIDERTRON_DATABASE_URL").ok();
-        let primary = NodeConfig {
-            api_addr: "127.0.0.1:8443".into(),
-            proxy_addr: "127.0.0.1:8080".into(),
-            db_path: Some(db_path.clone()),
-            database_url: database_url.clone(),
-            auth_token: Some(token.clone()),
-            upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
-            default_project_name: "default".into(),
-            no_auto_update,
-        };
-        match RunningNode::start(primary).await {
-            Ok(n) => n,
-            Err(err) => {
-                // Fall back to ephemeral localhost ports if 8443/8080 are already in use
-                tracing::warn!(
-                    "primary bind (127.0.0.1:8443 / 127.0.0.1:8080) unavailable ({err}); falling back to ephemeral localhost ports"
-                );
-                let fallback = NodeConfig {
-                    api_addr: "127.0.0.1:0".into(),
-                    proxy_addr: "127.0.0.1:0".into(),
-                    db_path: Some(db_path),
-                    database_url,
-                    auth_token: Some(token.clone()),
-                    upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
-                    default_project_name: "default".into(),
-                    no_auto_update,
-                };
-                RunningNode::start(fallback)
-                    .await
-                    .expect("failed to start embedded Spidertron local node")
+    let token_for_node = token.clone();
+    let node = rt
+        .block_on(rt.spawn(async move {
+            let database_url = std::env::var("SPIDERTRON_DATABASE_URL").ok();
+            let primary = NodeConfig {
+                api_addr: "127.0.0.1:8443".into(),
+                proxy_addr: "127.0.0.1:8080".into(),
+                db_path: Some(db_path.clone()),
+                database_url: database_url.clone(),
+                auth_token: Some(token_for_node.clone()),
+                upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
+                default_project_name: "default".into(),
+                no_auto_update,
+            };
+            match RunningNode::start(primary).await {
+                Ok(n) => n,
+                Err(err) => {
+                    // Fall back to ephemeral localhost ports if 8443/8080 are already in use
+                    tracing::warn!(
+                        "primary bind (127.0.0.1:8443 / 127.0.0.1:8080) unavailable ({err}); falling back to ephemeral localhost ports"
+                    );
+                    let fallback = NodeConfig {
+                        api_addr: "127.0.0.1:0".into(),
+                        proxy_addr: "127.0.0.1:0".into(),
+                        db_path: Some(db_path),
+                        database_url,
+                        auth_token: Some(token_for_node),
+                        upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
+                        default_project_name: "default".into(),
+                        no_auto_update,
+                    };
+                    RunningNode::start(fallback)
+                        .await
+                        .expect("failed to start embedded Spidertron local node")
+                }
             }
-        }
-    });
+        }))
+        .expect("embedded spidertrond startup task panicked");
 
     let connection = NodeConnectionInfo {
         api_url: format!("http://{}", node.api_addr),
