@@ -168,6 +168,7 @@ pub fn authorize_request(
         || path.starts_with("/api/ca/import")
         || path.starts_with("/api/ca/rotate")
         || path.starts_with("/api/update/apply")
+        || path.starts_with("/api/archive/import")
         || path.starts_with("/api/projects/active")
         || (path == "/api/projects" && !is_read);
 
@@ -191,6 +192,7 @@ pub fn authorize_request(
             let is_stateless_query = path == "/api/query/validate"
                 || path.ends_with("/query/eval")
                 || path.ends_with("/reports/export")
+                || path.ends_with("/archive/export")
                 || path.starts_with("/api/tools/sequencer/analyze")
                 || path.starts_with("/api/tools/jwt/")
                 || path.starts_with("/api/tools/saml/");
@@ -230,6 +232,9 @@ pub fn authorize_request(
                 || (path.contains("/exchanges/") && method_upper == "PATCH")
                 || path.contains("/findings")
                 || path.contains("/reports/")
+                || path.ends_with("/archive/export")
+                || path.contains("/import/har")
+                || path.contains("/import/burp-xml")
                 || path.contains("/tasks");
 
             if allowed_mutation {

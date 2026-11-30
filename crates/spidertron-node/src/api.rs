@@ -32,6 +32,12 @@ use spidertron_core::httpql::{
 use spidertron_core::inspector::{
     apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
 };
+use spidertron_core::interchange::{
+    export_burp_xml, export_har_1_2, import_burp_xml, import_har_1_2, parsed_headers_or_empty,
+    redact_raw_http_bytes, ArchiveExchangeItem, ArchiveFindingItem, ArchivePayload,
+    ArchivePendingJobDisposition, ArchiveReplaySessionItem, ArchiveTaskItem, ArchiveWsFrameItem,
+    InterchangeExchange, SpidertronArchive, DEFAULT_MAX_ARCHIVE_BYTES,
+};
 use spidertron_core::payloads::{
     preview_workload, FuzzExtractColumn, FuzzWorkloadPreview, PayloadSetSpec,
 };
@@ -292,6 +298,13 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         )
         .route("/api/projects/{pid}/findings/{fid}", patch(update_finding_status))
         .route("/api/projects/{pid}/reports/export", post(export_report_handler))
+        // Project Portability, Versioned Archives, HAR 1.2 & Burp XML Interchange (PAR-26)
+        .route("/api/projects/{pid}/archive/export", post(export_project_archive))
+        .route("/api/archive/import", post(import_project_archive))
+        .route("/api/projects/{pid}/export/har", get(export_project_har))
+        .route("/api/projects/{pid}/import/har", post(import_project_har))
+        .route("/api/projects/{pid}/export/burp-xml", get(export_project_burp_xml))
+        .route("/api/projects/{pid}/import/burp-xml", post(import_project_burp_xml))
         .route("/api/projects/{pid}/scan/active", post(trigger_active_scan))
         // Quickscan (auto-scope + crawl + basic checks)
         .route(
@@ -4067,6 +4080,814 @@ async fn export_report_handler(
         "redactions_applied": total_redactions,
         "bundle_sha256": fp,
         "content": content,
+    })))
+}
+
+// --- PAR-26: Project Portability, Versioned Archives, HAR 1.2 & Burp XML Interchange ---
+
+const ARCHIVE_META_PREFIXES: &[&str] = &[
+    "saved_queries:",
+    "capture_policy:",
+    "routing_config:",
+    "resource_pools:",
+    "replay_groups:",
+    "finding_collections:",
+];
+
+#[derive(Deserialize, Default)]
+struct ExportArchiveReq {
+    #[serde(default)]
+    redact: bool,
+    #[serde(default)]
+    redaction_policy: Option<RedactionPolicy>,
+    #[serde(default = "default_true_flag")]
+    include_exchanges: bool,
+    #[serde(default = "default_true_flag")]
+    include_ws_frames: bool,
+    #[serde(default = "default_true_flag")]
+    include_findings: bool,
+    #[serde(default = "default_true_flag")]
+    include_replay_sessions: bool,
+    #[serde(default = "default_true_flag")]
+    include_rules_and_configs: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+async fn export_project_archive(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    body_opt: Option<Json<ExportArchiveReq>>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let body = body_opt.map(|j| j.0).unwrap_or_default();
+    let project = rt
+        .store
+        .get_project(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("project '{pid}' not found")))?;
+
+    let policy = if body.redact || body.redaction_policy.is_some() {
+        Some(body.redaction_policy.unwrap_or_default())
+    } else {
+        None
+    };
+    let mut redactions_applied = 0usize;
+
+    let tasks: Vec<ArchiveTaskItem> = rt
+        .store
+        .list_tasks(&pid)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| ArchiveTaskItem {
+            id: t.id,
+            title: t.title,
+            description: t.description,
+            status: t.status,
+            assignee: t.assignee,
+            external_ref: t.external_ref,
+            created_by: t.created_by,
+            created_at_ms: t.created_at_ms,
+            updated_at_ms: t.updated_at_ms,
+        })
+        .collect();
+
+    let scope_rules = if body.include_rules_and_configs {
+        rt.store.list_scope_rules(&pid).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let rewrite_rules = if body.include_rules_and_configs {
+        rt.store.list_rewrite_rules(&pid).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut exchanges = Vec::new();
+    let mut ws_frames = Vec::new();
+    if body.include_exchanges {
+        let mut summaries = rt
+            .store
+            .list_exchanges(
+                &pid,
+                &ExchangeFilter {
+                    limit: 50_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_default();
+        summaries.sort_by_key(|s| s.sequence_num);
+        for s in summaries {
+            if let Ok(Some(d)) = rt.store.get_exchange(&pid, &s.id) {
+                let (req_raw, resp_raw, req_orig, resp_orig, notes) = if let Some(ref pol) = policy {
+                    let (r1, c1) = redact_raw_http_bytes(&d.req_raw, pol);
+                    let (r2, c2) = redact_raw_http_bytes(&d.resp_raw, pol);
+                    let (r3, c3) = redact_raw_http_bytes(&d.req_original_raw, pol);
+                    let (r4, c4) = redact_raw_http_bytes(&d.resp_original_raw, pol);
+                    let (rn, c5) = redact_text(&d.summary.notes, pol);
+                    redactions_applied += c1 + c2 + c3 + c4 + c5;
+                    (r1, r2, r3, r4, rn)
+                } else {
+                    (
+                        d.req_raw,
+                        d.resp_raw,
+                        d.req_original_raw,
+                        d.resp_original_raw,
+                        d.summary.notes,
+                    )
+                };
+                if body.include_ws_frames && d.summary.is_websocket {
+                    for f in rt.store.list_ws_frames(&pid, &d.summary.id).unwrap_or_default() {
+                        ws_frames.push(ArchiveWsFrameItem {
+                            id: f.id,
+                            exchange_id: f.exchange_id,
+                            frame_index: f.frame_index,
+                            direction: f.direction.as_str().to_string(),
+                            opcode: f.opcode,
+                            fin: f.fin,
+                            payload_base64: f.payload_base64,
+                            modified: f.modified,
+                            dropped: f.dropped,
+                            actor_name: f.actor_name,
+                            actor_kind: f.actor_kind.as_str().to_string(),
+                            task_id: f.task_id,
+                            created_at_ms: f.created_at_ms,
+                        });
+                    }
+                }
+                exchanges.push(ArchiveExchangeItem {
+                    id: d.summary.id,
+                    sequence_num: d.summary.sequence_num,
+                    scheme: d.summary.scheme,
+                    host: d.summary.host,
+                    port: d.summary.port,
+                    method: d.summary.method,
+                    path: d.summary.path,
+                    query: d.summary.query,
+                    http_version: d.summary.http_version,
+                    status_code: d.summary.status_code,
+                    content_type: d.summary.content_type,
+                    duration_ms: d.summary.duration_ms,
+                    req_raw_base64: STANDARD.encode(&req_raw),
+                    resp_raw_base64: STANDARD.encode(&resp_raw),
+                    req_original_raw_base64: STANDARD.encode(&req_orig),
+                    resp_original_raw_base64: STANDARD.encode(&resp_orig),
+                    interim_responses_base64: d.interim_responses_base64,
+                    source: d.summary.source.as_str().to_string(),
+                    actor_name: d.summary.actor_name,
+                    actor_kind: d.summary.actor_kind.as_str().to_string(),
+                    task_id: d.summary.task_id,
+                    parent_exchange_id: d.summary.parent_exchange_id,
+                    in_scope: d.summary.in_scope,
+                    intercepted: d.summary.intercepted,
+                    modified: d.summary.modified,
+                    is_websocket: d.summary.is_websocket,
+                    tags: d.summary.tags,
+                    notes,
+                    error_text: d.summary.error_text,
+                    attempt_state: d.summary.attempt_state,
+                    failure_stage: d.summary.failure_stage,
+                    transforms: d.summary.transforms,
+                    truncated: d.summary.truncated,
+                    created_at_ms: d.summary.created_at_ms,
+                });
+            }
+        }
+    }
+
+    let findings: Vec<ArchiveFindingItem> = if body.include_findings {
+        rt.store
+            .list_findings(&pid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| {
+                let (description, evidence) = if let Some(ref pol) = policy {
+                    let (d, c1) = redact_text(&f.description, pol);
+                    let (e, c2) = redact_text(&f.evidence, pol);
+                    redactions_applied += c1 + c2;
+                    (d, e)
+                } else {
+                    (f.description, f.evidence)
+                };
+                ArchiveFindingItem {
+                    id: f.id,
+                    exchange_id: f.exchange_id,
+                    rule_id: f.rule_id,
+                    title: f.title,
+                    severity: f.severity,
+                    category: f.category,
+                    confidence: f.confidence,
+                    description,
+                    evidence,
+                    remediation: f.remediation,
+                    status: f.status,
+                    actor_name: f.actor_name,
+                    actor_kind: f.actor_kind.as_str().to_string(),
+                    task_id: f.task_id,
+                    created_at_ms: f.created_at_ms,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let replay_sessions: Vec<ArchiveReplaySessionItem> = if body.include_replay_sessions {
+        rt.store
+            .list_replay_sessions(&pid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                let raw_req = if let Some(ref pol) = policy {
+                    let (r, c) = redact_raw_http_bytes(&s.raw_request, pol);
+                    redactions_applied += c;
+                    r
+                } else {
+                    s.raw_request
+                };
+                ArchiveReplaySessionItem {
+                    id: s.id,
+                    name: s.name,
+                    target_host: s.target_host,
+                    target_port: s.target_port,
+                    use_tls: s.use_tls,
+                    raw_request_base64: STANDARD.encode(&raw_req),
+                    auto_content_length: s.auto_content_length,
+                    source_exchange_id: s.source_exchange_id,
+                    actor_name: s.actor_name,
+                    actor_kind: s.actor_kind.as_str().to_string(),
+                    task_id: s.task_id,
+                    created_at_ms: s.created_at_ms,
+                    updated_at_ms: s.updated_at_ms,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let pending_job_dispositions: Vec<ArchivePendingJobDisposition> = rt
+        .store
+        .list_fuzz_jobs(&pid)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| j.status != "completed" && j.status != "cancelled")
+        .map(|j| ArchivePendingJobDisposition {
+            job_id: j.id,
+            job_kind: "fuzz".into(),
+            original_status: j.status,
+            restored_disposition: "interrupted".into(),
+        })
+        .collect();
+
+    let mut metadata_configs = std::collections::BTreeMap::new();
+    if body.include_rules_and_configs {
+        for prefix in ARCHIVE_META_PREFIXES {
+            let key = format!("{prefix}{pid}");
+            if let Ok(Some(raw)) = rt.store.get_meta(&key) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    metadata_configs.insert(prefix.trim_end_matches(':').to_string(), val);
+                }
+            }
+        }
+        // Only include session workspace with redacted view when redacted, or full when explicitly unredacted
+        let ws = load_session_workspace(rt.store.as_ref(), &pid);
+        let ws_val = if policy.is_some() {
+            serde_json::to_value(ws.redacted()).ok()
+        } else {
+            serde_json::to_value(ws).ok()
+        };
+        if let Some(v) = ws_val {
+            metadata_configs.insert("session_workspace".into(), v);
+        }
+    }
+
+    let payload = ArchivePayload {
+        project_id: project.id.clone(),
+        project_name: project.name.clone(),
+        project_description: project.description,
+        created_by: project.created_by,
+        exported_at_ms: now_ms(),
+        redacted: policy.is_some(),
+        redactions_applied,
+        tasks,
+        scope_rules,
+        rewrite_rules,
+        exchanges,
+        ws_frames,
+        findings,
+        replay_sessions,
+        pending_job_dispositions,
+        metadata_configs,
+    };
+
+    let archive = SpidertronArchive::seal(payload)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "project.archive_export",
+        "project",
+        &pid,
+        format!(
+            "Exported versioned project archive ({} exchanges, {} findings, redacted={})",
+            archive.payload.exchanges.len(),
+            archive.payload.findings.len(),
+            archive.payload.redacted
+        ),
+        serde_json::json!({
+            "content_sha256": archive.content_sha256,
+            "redacted": archive.payload.redacted,
+            "redactions_applied": archive.payload.redactions_applied,
+        }),
+    );
+
+    Ok(Json(serde_json::json!({
+        "archive_schema_version": archive.archive_schema_version,
+        "content_sha256": archive.content_sha256,
+        "signature_status": archive.signature_status,
+        "redacted": archive.payload.redacted,
+        "redactions_applied": archive.payload.redactions_applied,
+        "archive": archive,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ImportArchiveReq {
+    #[serde(default)]
+    archive_json: Option<String>,
+    #[serde(default)]
+    archive: Option<SpidertronArchive>,
+    #[serde(default)]
+    target_project_name: Option<String>,
+    #[serde(default = "default_conflict_policy")]
+    conflict_policy: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+fn default_conflict_policy() -> String {
+    "new_project".into()
+}
+
+async fn import_project_archive(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<ImportArchiveReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let limit = body
+        .max_bytes
+        .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+        .min(DEFAULT_MAX_ARCHIVE_BYTES);
+    let archive = if let Some(ref raw_json) = body.archive_json {
+        SpidertronArchive::parse_and_verify(raw_json, limit)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?
+    } else if let Some(arch) = body.archive {
+        arch.verify_integrity()
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+        arch
+    } else {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "provide either 'archive_json' or 'archive'",
+        ));
+    };
+
+    let desired_name = body
+        .target_project_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&archive.payload.project_name)
+        .to_string();
+
+    let name_exists = rt
+        .store
+        .get_project_by_name(&desired_name)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .is_some();
+
+    let final_name = if name_exists {
+        if body.conflict_policy == "fail" {
+            return Err(typed_err(
+                StatusCode::CONFLICT,
+                "project_conflict",
+                format!("project '{desired_name}' already exists (conflict_policy=fail)"),
+            ));
+        }
+        format!("{desired_name} (restored-{})", &new_id()[..8])
+    } else {
+        desired_name
+    };
+
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let created_project = rt
+        .store
+        .create_project(&final_name, &archive.payload.project_description, &attr.actor_name)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let new_pid = created_project.id.clone();
+
+    // Remap internal foreign keys cleanly so restored project is completely isolated from the source project
+    let mut task_id_map = std::collections::HashMap::<String, String>::new();
+    for t in &archive.payload.tasks {
+        let nid = new_id();
+        task_id_map.insert(t.id.clone(), nid.clone());
+        let _ = rt.store.create_task(&TaskRecord {
+            id: nid,
+            project_id: new_pid.clone(),
+            title: t.title.clone(),
+            description: t.description.clone(),
+            status: t.status.clone(),
+            assignee: t.assignee.clone(),
+            external_ref: t.external_ref.clone(),
+            created_by: t.created_by.clone(),
+            created_at_ms: t.created_at_ms,
+            updated_at_ms: t.updated_at_ms,
+        });
+    }
+
+    for sr in &archive.payload.scope_rules {
+        let mut cloned = sr.clone();
+        cloned.id = new_id();
+        cloned.project_id = new_pid.clone();
+        let _ = rt.store.upsert_scope_rule(&cloned, &attr.actor_name);
+    }
+    for rr in &archive.payload.rewrite_rules {
+        let mut cloned = rr.clone();
+        cloned.id = new_id();
+        cloned.project_id = new_pid.clone();
+        let _ = rt.store.upsert_rewrite_rule(&cloned, &attr.actor_name);
+    }
+
+    let mut exchange_id_map = std::collections::HashMap::<String, String>::new();
+    let mut restored_exchanges = 0usize;
+    for ex in &archive.payload.exchanges {
+        let nid = new_id();
+        exchange_id_map.insert(ex.id.clone(), nid.clone());
+        let req_raw = STANDARD.decode(&ex.req_raw_base64).unwrap_or_default();
+        let resp_raw = STANDARD.decode(&ex.resp_raw_base64).unwrap_or_default();
+        let req_orig = STANDARD.decode(&ex.req_original_raw_base64).unwrap_or_default();
+        let resp_orig = STANDARD.decode(&ex.resp_original_raw_base64).unwrap_or_default();
+        let interims: Vec<Vec<u8>> = ex
+            .interim_responses_base64
+            .iter()
+            .filter_map(|b| STANDARD.decode(b).ok())
+            .collect();
+        let parent_mapped = ex
+            .parent_exchange_id
+            .as_ref()
+            .and_then(|p| exchange_id_map.get(p).cloned());
+        let task_mapped = ex.task_id.as_ref().and_then(|t| task_id_map.get(t).cloned());
+        let rec = spidertron_store::NewExchange {
+            id: nid,
+            project_id: new_pid.clone(),
+            scheme: ex.scheme.clone(),
+            host: ex.host.clone(),
+            port: ex.port,
+            method: ex.method.clone(),
+            path: ex.path.clone(),
+            query: ex.query.clone(),
+            http_version: ex.http_version.clone(),
+            status_code: ex.status_code,
+            content_type: ex.content_type.clone(),
+            duration_ms: ex.duration_ms,
+            req_headers: parsed_headers_or_empty(&req_raw, true),
+            resp_headers: parsed_headers_or_empty(&resp_raw, false),
+            req_raw,
+            resp_raw,
+            req_original_raw: req_orig,
+            resp_original_raw: resp_orig,
+            interim_responses_raw: interims,
+            source: TrafficSource::parse(&ex.source),
+            attribution: ActorAttribution::new(
+                &ex.actor_name,
+                ActorKind::parse(&ex.actor_kind),
+                task_mapped,
+            ),
+            parent_exchange_id: parent_mapped,
+            in_scope: ex.in_scope,
+            intercepted: ex.intercepted,
+            modified: ex.modified,
+            is_websocket: ex.is_websocket,
+            tags: ex.tags.clone(),
+            notes: ex.notes.clone(),
+            error_text: ex.error_text.clone(),
+            attempt_state: ex.attempt_state.clone(),
+            failure_stage: ex.failure_stage.clone(),
+            transforms: ex.transforms.clone(),
+            truncated: ex.truncated,
+            created_at_ms: ex.created_at_ms,
+        };
+        if rt.store.insert_exchange(&rec).is_ok() {
+            restored_exchanges += 1;
+        }
+    }
+
+    let mut restored_ws = 0usize;
+    for f in &archive.payload.ws_frames {
+        let Some(mapped_eid) = exchange_id_map.get(&f.exchange_id) else {
+            continue;
+        };
+        let payload_raw = STANDARD.decode(&f.payload_base64).unwrap_or_default();
+        let payload_text = String::from_utf8_lossy(&payload_raw).to_string();
+        let rec = spidertron_store::WsFrameRecord {
+            id: new_id(),
+            project_id: new_pid.clone(),
+            exchange_id: mapped_eid.clone(),
+            frame_index: f.frame_index,
+            direction: WsDirection::parse(&f.direction),
+            opcode: f.opcode,
+            fin: f.fin,
+            payload_raw,
+            payload_base64: f.payload_base64.clone(),
+            payload_text,
+            modified: f.modified,
+            dropped: f.dropped,
+            actor_name: f.actor_name.clone(),
+            actor_kind: ActorKind::parse(&f.actor_kind),
+            task_id: f.task_id.as_ref().and_then(|t| task_id_map.get(t).cloned()),
+            created_at_ms: f.created_at_ms,
+        };
+        if rt.store.insert_ws_frame(&rec).is_ok() {
+            restored_ws += 1;
+        }
+    }
+
+    let mut restored_findings = 0usize;
+    for f in &archive.payload.findings {
+        let rec = spidertron_store::FindingRecord {
+            id: new_id(),
+            project_id: new_pid.clone(),
+            exchange_id: f.exchange_id.as_ref().and_then(|e| exchange_id_map.get(e).cloned()),
+            rule_id: f.rule_id.clone(),
+            title: f.title.clone(),
+            severity: f.severity.clone(),
+            category: f.category.clone(),
+            confidence: f.confidence.clone(),
+            description: f.description.clone(),
+            evidence: f.evidence.clone(),
+            remediation: f.remediation.clone(),
+            status: f.status.clone(),
+            actor_name: f.actor_name.clone(),
+            actor_kind: ActorKind::parse(&f.actor_kind),
+            task_id: f.task_id.as_ref().and_then(|t| task_id_map.get(t).cloned()),
+            created_at_ms: f.created_at_ms,
+        };
+        if rt.store.insert_finding(&rec).is_ok() {
+            restored_findings += 1;
+        }
+    }
+
+    let mut restored_replay = 0usize;
+    for rs in &archive.payload.replay_sessions {
+        let raw_req = STANDARD.decode(&rs.raw_request_base64).unwrap_or_default();
+        let rec = ReplaySession {
+            id: new_id(),
+            project_id: new_pid.clone(),
+            name: rs.name.clone(),
+            target_host: rs.target_host.clone(),
+            target_port: rs.target_port,
+            use_tls: rs.use_tls,
+            raw_request_text: String::from_utf8_lossy(&raw_req).to_string(),
+            raw_request_base64: rs.raw_request_base64.clone(),
+            raw_request: raw_req,
+            auto_content_length: rs.auto_content_length,
+            source_exchange_id: rs
+                .source_exchange_id
+                .as_ref()
+                .and_then(|e| exchange_id_map.get(e).cloned()),
+            actor_name: rs.actor_name.clone(),
+            actor_kind: ActorKind::parse(&rs.actor_kind),
+            task_id: rs.task_id.as_ref().and_then(|t| task_id_map.get(t).cloned()),
+            created_at_ms: rs.created_at_ms,
+            updated_at_ms: rs.updated_at_ms,
+        };
+        if rt.store.create_replay_session(&rec).is_ok() {
+            restored_replay += 1;
+        }
+    }
+
+    for (cfg_name, val) in &archive.payload.metadata_configs {
+        if let Ok(json_str) = serde_json::to_string(val) {
+            let key = format!("{cfg_name}:{new_pid}");
+            let _ = rt.store.set_meta(&key, &json_str);
+        }
+    }
+
+    rt.record_action(
+        &new_pid,
+        &attr,
+        "project.archive_import",
+        "project",
+        &new_pid,
+        format!(
+            "Restored project archive '{}' -> '{}' ({} exchanges, {} findings)",
+            archive.payload.project_name, final_name, restored_exchanges, restored_findings
+        ),
+        serde_json::json!({
+            "source_project_id": archive.payload.project_id,
+            "content_sha256": archive.content_sha256,
+            "exchanges": restored_exchanges,
+            "ws_frames": restored_ws,
+            "findings": restored_findings,
+            "replay_sessions": restored_replay,
+        }),
+    );
+
+    Ok(Json(serde_json::json!({
+        "project": created_project,
+        "content_sha256": archive.content_sha256,
+        "signature_status": archive.signature_status,
+        "restored": {
+            "tasks": archive.payload.tasks.len(),
+            "scope_rules": archive.payload.scope_rules.len(),
+            "rewrite_rules": archive.payload.rewrite_rules.len(),
+            "exchanges": restored_exchanges,
+            "ws_frames": restored_ws,
+            "findings": restored_findings,
+            "replay_sessions": restored_replay,
+        },
+        "pending_job_dispositions": archive.payload.pending_job_dispositions,
+    })))
+}
+
+fn collect_project_interchange_exchanges(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+) -> Vec<InterchangeExchange> {
+    let mut summaries = store
+        .list_exchanges(
+            pid,
+            &ExchangeFilter {
+                limit: 50_000,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_default();
+    summaries.sort_by_key(|s| s.sequence_num);
+    summaries
+        .into_iter()
+        .filter_map(|s| store.get_exchange(pid, &s.id).ok().flatten())
+        .map(|d| InterchangeExchange {
+            scheme: d.summary.scheme,
+            host: d.summary.host,
+            port: d.summary.port,
+            method: d.summary.method,
+            path: d.summary.path,
+            query: d.summary.query,
+            http_version: d.summary.http_version,
+            status_code: d.summary.status_code,
+            content_type: d.summary.content_type,
+            duration_ms: d.summary.duration_ms,
+            created_at_ms: d.summary.created_at_ms,
+            req_raw: d.req_raw,
+            resp_raw: d.resp_raw,
+            notes: d.summary.notes,
+        })
+        .collect()
+}
+
+fn insert_interchange_exchanges(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+    items: Vec<InterchangeExchange>,
+    attr: &ActorAttribution,
+    tag: &str,
+) -> Vec<String> {
+    let mut ids = Vec::with_capacity(items.len());
+    for ex in items {
+        let eid = new_id();
+        let rec = spidertron_store::NewExchange {
+            id: eid.clone(),
+            project_id: pid.to_string(),
+            scheme: ex.scheme,
+            host: ex.host,
+            port: ex.port,
+            method: ex.method,
+            path: ex.path,
+            query: ex.query,
+            http_version: ex.http_version,
+            status_code: ex.status_code,
+            content_type: ex.content_type,
+            duration_ms: ex.duration_ms,
+            req_headers: parsed_headers_or_empty(&ex.req_raw, true),
+            resp_headers: parsed_headers_or_empty(&ex.resp_raw, false),
+            req_raw: ex.req_raw,
+            resp_raw: ex.resp_raw,
+            req_original_raw: Vec::new(),
+            resp_original_raw: Vec::new(),
+            interim_responses_raw: Vec::new(),
+            source: TrafficSource::Api,
+            attribution: attr.clone(),
+            parent_exchange_id: None,
+            in_scope: false,
+            intercepted: false,
+            modified: false,
+            is_websocket: false,
+            tags: vec![tag.to_string()],
+            notes: ex.notes,
+            error_text: String::new(),
+            attempt_state: "completed".into(),
+            failure_stage: String::new(),
+            transforms: Vec::new(),
+            truncated: false,
+            created_at_ms: ex.created_at_ms,
+        };
+        if store.insert_exchange(&rec).is_ok() {
+            ids.push(eid);
+        }
+    }
+    ids
+}
+
+async fn export_project_har(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let items = collect_project_interchange_exchanges(rt.store.as_ref(), &pid);
+    let count = items.len();
+    let (har, loss_report) = export_har_1_2(&items);
+    Ok(Json(serde_json::json!({
+        "format": "har_1_2",
+        "exchanges_count": count,
+        "loss_report": loss_report,
+        "content": har,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ImportTextReq {
+    content: String,
+}
+
+async fn import_project_har(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ImportTextReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let (items, loss_report) =
+        import_har_1_2(&body.content).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let ids = insert_interchange_exchanges(rt.store.as_ref(), &pid, items, &attr, "imported:har");
+    rt.record_action(
+        &pid,
+        &attr,
+        "interchange.import_har",
+        "project",
+        &pid,
+        format!("Imported {} exchanges from HAR 1.2", ids.len()),
+        serde_json::json!({ "imported_count": ids.len() }),
+    );
+    Ok(Json(serde_json::json!({
+        "imported_count": ids.len(),
+        "exchange_ids": ids,
+        "loss_report": loss_report,
+    })))
+}
+
+async fn export_project_burp_xml(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let items = collect_project_interchange_exchanges(rt.store.as_ref(), &pid);
+    let count = items.len();
+    let (xml, loss_report) = export_burp_xml(&items);
+    Ok(Json(serde_json::json!({
+        "format": "burp_xml",
+        "exchanges_count": count,
+        "loss_report": loss_report,
+        "content": xml,
+    })))
+}
+
+async fn import_project_burp_xml(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ImportTextReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let (items, loss_report) =
+        import_burp_xml(&body.content).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let ids =
+        insert_interchange_exchanges(rt.store.as_ref(), &pid, items, &attr, "imported:burp-xml");
+    rt.record_action(
+        &pid,
+        &attr,
+        "interchange.import_burp_xml",
+        "project",
+        &pid,
+        format!("Imported {} exchanges from Burp XML", ids.len()),
+        serde_json::json!({ "imported_count": ids.len() }),
+    );
+    Ok(Json(serde_json::json!({
+        "imported_count": ids.len(),
+        "exchange_ids": ids,
+        "loss_report": loss_report,
     })))
 }
 

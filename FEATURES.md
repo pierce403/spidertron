@@ -714,18 +714,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-26"></a>
 ### PAR-26 — Project Portability, Backups, and Interchange
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-01, PAR-04, PAR-08, existing storage drivers
 - **Properties**:
-  - Provide versioned project archives, periodic/explicit backups, restore/recovery, schema migration, and selectable export of traffic, WS transcripts, Replay groups, jobs, findings, rules, queries, profiles, and UI configuration.
-  - Support HAR, cURL/raw HTTP, JSON/CSV, documented Burp XML, and compatible collection/config adapters. Document each format's information loss; do not claim lossless import of proprietary Burp/Caido project files.
-  - Preserve binary evidence, IDs, origin and timestamps, hashes, linkage, and migration provenance; distinguish content hashes from cryptographic author signatures.
-  - Add selection/redaction previews, secret inclusion policy, archive validation, import conflict handling, and safe opening of projects containing executable extensions/workflows.
+  - Provides versioned project archives (`ARCHIVE_SCHEMA_VERSION = "1"`, `crates/spidertron-core/src/interchange.rs`, `POST /api/projects/{pid}/archive/export`, `POST /api/archive/import`, CLI `spidertron archive export|import`) preserving binary request/response bytes, original pre-rewrite bytes, interim 1xx responses, WebSocket frames, tasks, scope/rewrite rules, findings, Replay sessions, project configs, and `pending_job_dispositions` (`interrupted` for incomplete jobs).
+  - Seals archives with canonical SHA-256 content hashes (`content_sha256`) explicitly distinguished from cryptographic author signatures (`signature_status = "unsigned_content_hash_only"`), supports previewable `RedactionPolicy` export without mutating stored originals, enforces size/schema/hash validation before writing, and supports safe conflict isolation (`new_project` ID remapping vs `fail` HTTP 409).
+  - Supports **HAR 1.2** (`/api/projects/{pid}/export|import/har`, `spidertron interchange export-har|import-har`) and **documented Burp XML** (`/api/projects/{pid}/export|import/burp-xml`, `spidertron interchange export-burp-xml|import-burp-xml`) with lossless Base64 Burp XML bytes, strict `<!DOCTYPE`/`<!ENTITY` XXE rejection, and explicit `InterchangeLossReport` tables (never claiming proprietary `.burp`/Caido project file import).
+  - Remaining beyond core P1: scheduled automatic backup rotation and GUI import/export wizard dialogs.
 - **Test Criteria**:
-  - [ ] A representative project backup/restore preserves bytes, lineage, configuration, and pending-job disposition across versions.
-  - [ ] Each supported interchange format has fixtures and an explicit unsupported/loss table.
-  - [ ] Corrupt/oversized/malicious archives, conflicting IDs, missing plugins, and interrupted migrations fail clearly without destroying the source project.
+  - [x] Representative project backup/restore roundtrip preserves exact non-UTF8 binary bytes, rules, findings, lineage, and pending-job disposition without touching the source project (`spidertron-core::interchange::tests`, `spidertron-node::api_integration::par26_archive_roundtrip_har_burp_xml_and_corrupt_rejection`).
+  - [x] HAR 1.2 and Burp XML fixtures roundtrip with explicit `loss_report` disclosures (`spidertron-core::interchange::tests`, `par26_*`).
+  - [x] Tampered SHA-256 hashes, unsupported schema versions, oversized archives, `conflict_policy=fail` name collisions, and XXE XML payloads fail closed without mutating existing projects (`spidertron-core::interchange::tests`, `par26_*`).
 
 <a id="par-27"></a>
 ### PAR-27 — Workbench Ergonomics and Accessibility

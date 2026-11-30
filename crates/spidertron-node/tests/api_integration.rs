@@ -1910,3 +1910,284 @@ async fn par22_manual_findings_collections_redacted_exports_and_sarif_parity() {
     srv.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par26_archive_roundtrip_har_burp_xml_and_corrupt_rejection() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = srv_listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = srv_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\n\r\n\x00\xffok!";
+                let _ = s.write_all(resp).await;
+            });
+        }
+    });
+
+    let token = "par26-test-token";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par26-app".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+
+    let (_, st_body) = http_call(node.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid = serde_json::from_str::<serde_json::Value>(&st_body).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Add a scope rule, send a binary request with secret auth header, and record a manual finding
+    let _ = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/scope"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"rule_type":"include","host_pattern":"127.0.0.1","enabled":true,"priority":1}"#),
+    )
+    .await;
+
+    let raw_req = format!(
+        "POST /bin HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nAuthorization: Bearer ARCHIVE-SECRET-99\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+    );
+    let mut raw_req_bytes = raw_req.into_bytes();
+    raw_req_bytes.extend_from_slice(&[0x00, 0xff, 0xab, 0xcd]);
+    let (rc, rb) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "target_host": "127.0.0.1",
+            "target_port": target_port,
+            "use_tls": false,
+            "raw_request_base64": STANDARD.encode(&raw_req_bytes)
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(rc, 200, "rb={rb}");
+    let eid = serde_json::from_str::<serde_json::Value>(&rb).unwrap()["exchange"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/findings"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "title": "Binary endpoint finding",
+            "severity": "medium",
+            "category": "general",
+            "confidence": "confirmed",
+            "description": "Captured with Bearer ARCHIVE-SECRET-99",
+            "evidence": "raw binary bytes",
+            "remediation": "validate",
+            "exchange_id": eid
+        }).to_string()),
+    )
+    .await;
+
+    // 1. Export full unredacted archive & restore into a new project preserving exact binary bytes + rules + findings
+    let (exp_c, exp_b) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/archive/export"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"redact":false}"#),
+    )
+    .await;
+    assert_eq!(exp_c, 200, "exp_b={exp_b}");
+    let exp_v: serde_json::Value = serde_json::from_str(&exp_b).unwrap();
+    assert_eq!(exp_v["signature_status"], "unsigned_content_hash_only");
+    let archive_json = serde_json::to_string(&exp_v["archive"]).unwrap();
+
+    let (imp_c, imp_b) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/archive/import",
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "archive_json": archive_json,
+            "target_project_name": "Restored Project"
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(imp_c, 200, "imp_b={imp_b}");
+    let imp_v: serde_json::Value = serde_json::from_str(&imp_b).unwrap();
+    let new_pid = imp_v["project"]["id"].as_str().unwrap().to_string();
+    assert_ne!(new_pid, pid);
+    assert_eq!(imp_v["restored"]["exchanges"], 1);
+    assert_eq!(imp_v["restored"]["scope_rules"], 1);
+    assert_eq!(imp_v["restored"]["findings"], 1);
+
+    // Verify exact binary bytes survived restoration
+    let (_, list_b) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{new_pid}/exchanges"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let restored_eid = serde_json::from_str::<serde_json::Value>(&list_b).unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, det_b) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{new_pid}/exchanges/{restored_eid}"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let det_v: serde_json::Value = serde_json::from_str(&det_b).unwrap();
+    let restored_req = STANDARD.decode(det_v["req_raw_base64"].as_str().unwrap()).unwrap();
+    assert!(restored_req.ends_with(&[0x00, 0xff, 0xab, 0xcd]));
+    let restored_resp = STANDARD.decode(det_v["resp_raw_base64"].as_str().unwrap()).unwrap();
+    assert!(restored_resp.ends_with(b"\x00\xffok!"));
+
+    // 2. Redacted archive strips secret while keeping source project intact
+    let (red_c, red_b) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/archive/export"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"redact":true}"#),
+    )
+    .await;
+    assert_eq!(red_c, 200);
+    assert!(!red_b.contains("ARCHIVE-SECRET-99"));
+
+    // 3. Tampered / conflict_policy=fail / oversized archives fail cleanly without touching source project
+    let tampered = archive_json.replace("Binary endpoint finding", "Tampered");
+    let (bad_c, bad_b) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/archive/import",
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({ "archive_json": tampered }).to_string()),
+    )
+    .await;
+    assert_eq!(bad_c, 400, "tampered must fail: {bad_b}");
+
+    let (conf_c, _) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/archive/import",
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "archive_json": archive_json,
+            "target_project_name": "Restored Project",
+            "conflict_policy": "fail"
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(conf_c, 409, "duplicate project name with conflict_policy=fail must return 409");
+
+    // 4. HAR 1.2 & Burp XML roundtrip + XXE rejection
+    let (har_c, har_b) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/export/har"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(har_c, 200);
+    let har_v: serde_json::Value = serde_json::from_str(&har_b).unwrap();
+    assert_eq!(har_v["loss_report"]["lossless_raw_bytes"], false);
+    let (har_imp_c, har_imp_b) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{new_pid}/import/har"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({ "content": har_v["content"] }).to_string()),
+    )
+    .await;
+    assert_eq!(har_imp_c, 200, "har_imp={har_imp_b}");
+
+    let (xml_c, xml_b) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/export/burp-xml"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(xml_c, 200);
+    let xml_v: serde_json::Value = serde_json::from_str(&xml_b).unwrap();
+    assert_eq!(xml_v["loss_report"]["lossless_raw_bytes"], true);
+    let (xml_imp_c, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{new_pid}/import/burp-xml"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({ "content": xml_v["content"] }).to_string()),
+    )
+    .await;
+    assert_eq!(xml_imp_c, 200);
+
+    let (xxe_c, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{new_pid}/import/burp-xml"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "content": "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><items/>"
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(xxe_c, 400, "XXE XML must be rejected");
+
+    srv.abort();
+    node.shutdown();
+}

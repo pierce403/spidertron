@@ -341,6 +341,47 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         check: bool,
     },
+    /// Export or restore versioned Spidertron project archives (PAR-26)
+    Archive {
+        #[command(subcommand)]
+        cmd: ArchiveCmd,
+    },
+    /// Export or import HAR 1.2 and documented Burp XML traffic (PAR-26)
+    Interchange {
+        #[command(subcommand)]
+        cmd: InterchangeCmd,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ArchiveCmd {
+    Export {
+        #[arg(long, default_value_t = false)]
+        redact: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "new_project")]
+        conflict_policy: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum InterchangeCmd {
+    ExportHar {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    ImportHar { file: PathBuf },
+    ExportBurpXml {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    ImportBurpXml { file: PathBuf },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2263,6 +2304,102 @@ async fn main() -> Result<()> {
                 .request_json("POST", "/api/compare", Some(payload))
                 .await?;
             print_output(cli.json, &val);
+        }
+        Commands::Archive { cmd } => match cmd {
+            ArchiveCmd::Export { redact, out } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json(
+                        "POST",
+                        &format!("/api/projects/{pid}/archive/export"),
+                        Some(json!({ "redact": redact })),
+                    )
+                    .await?;
+                if let Some(p) = out {
+                    let archive_json = serde_json::to_string_pretty(&val["archive"])?;
+                    std::fs::write(&p, archive_json.as_bytes())?;
+                    println!(
+                        "Wrote project archive to {} (sha256={}, redacted={})",
+                        p.display(),
+                        val["content_sha256"].as_str().unwrap_or(""),
+                        val["redacted"].as_bool().unwrap_or(false)
+                    );
+                } else {
+                    print_output(cli.json, &val);
+                }
+            }
+            ArchiveCmd::Import {
+                file,
+                name,
+                conflict_policy,
+            } => {
+                let raw_json = std::fs::read_to_string(&file)?;
+                let val = client
+                    .request_json(
+                        "POST",
+                        "/api/archive/import",
+                        Some(json!({
+                            "archive_json": raw_json,
+                            "target_project_name": name,
+                            "conflict_policy": conflict_policy,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+        },
+        Commands::Interchange { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                InterchangeCmd::ExportHar { out } => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/export/har"), None)
+                        .await?;
+                    if let Some(p) = out {
+                        std::fs::write(&p, val["content"].as_str().unwrap_or(""))?;
+                        println!("Wrote HAR 1.2 to {}", p.display());
+                    } else {
+                        print_output(cli.json, &val);
+                    }
+                }
+                InterchangeCmd::ImportHar { file } => {
+                    let content = std::fs::read_to_string(&file)?;
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/import/har"),
+                            Some(json!({ "content": content })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                InterchangeCmd::ExportBurpXml { out } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/export/burp-xml"),
+                            None,
+                        )
+                        .await?;
+                    if let Some(p) = out {
+                        std::fs::write(&p, val["content"].as_str().unwrap_or(""))?;
+                        println!("Wrote Burp XML to {}", p.display());
+                    } else {
+                        print_output(cli.json, &val);
+                    }
+                }
+                InterchangeCmd::ImportBurpXml { file } => {
+                    let content = std::fs::read_to_string(&file)?;
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/import/burp-xml"),
+                            Some(json!({ "content": content })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
         }
         Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
     }
