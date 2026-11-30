@@ -241,7 +241,7 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 - **Stability**: stable
 - **Description**: One-step target reconnaissance workflow (`crates/spidertron-core/src/crawl.rs`, `crates/spidertron-proxy/src/quickscan.rs`) that accepts a domain or URL, automatically adds it to project scope (respecting existing `Exclude` rules), crawls in-scope links/resources over raw wire HTTP/HTTPS, populates the Site Map live, and runs baseline passive security checks.
 - **Coverage boundary**: Anonymous GET-based static extraction; it does not execute JavaScript, submit forms, retain authenticated browser state, import API schemas, or perform OAST. PAR-08, PAR-11–12, and PAR-18 cover those workflows.
-- **Desktop coverage**: Site Map launches Quickscan from host rows. A URL path selects the starting page. Subsequent requests follow project scope. Job progress shows a page count and a count of newly saved findings. Per-response analysis completion, skips, and failures remain unreported.
+- **Desktop coverage**: Site Map launches Quickscan from host, directory, and endpoint rows using the selected node's full URL and the configured maximum depth. A URL path selects the starting page. Subsequent requests follow the job's domain and project scope. Job progress shows a page count and a count of newly saved findings. Per-response analysis completion, skips, and failures remain unreported.
 - **Dependencies**: Site Map & Target Endpoint Tree, Scope & Match/Replace Engine, Passive & Active Scanner + Extensible Harness
 - **Properties**:
   - Normalizes bare domains (`example.com`, with automatic HTTPS -> HTTP fallback when no explicit scheme/port is given) and explicit URLs/ports (`http://127.0.0.1:8080`)

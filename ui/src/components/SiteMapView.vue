@@ -514,12 +514,12 @@ onBeforeUnmount(() => {
             !{{ row.node.subtree_finding_count }}
           </span>
           <button
-            v-if="row.node.kind === 'host'"
             type="button"
             class="btn"
             style="padding: 1px 6px; font-size: 10.5px"
-            title="Run Quickscan against this host"
-            @click.stop="startQuickscan(row.node.label)"
+            :disabled="quickBusy"
+            :title="`Start Quickscan from this location, up to depth ${quickMaxDepth}`"
+            @click.stop="startQuickscan(row.node.id)"
           >
             Scan
           </button>
