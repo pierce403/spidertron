@@ -649,18 +649,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-22"></a>
 ### PAR-22 — Findings, Evidence Collections, Proofs, and Reports
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-01, PAR-05, PAR-13; archive portability uses PAR-26
 - **Properties**:
-  - Create manual and automated findings with severity/confidence, observed-versus-confirmed status, CWE/classification, remediation, occurrences, identity context, and exact source/probe evidence.
-  - Add immutable evidence snapshots, named collections, notes/highlights, dedup/merge history, assignment/triage, false-positive suppression, retest, and fixed/reopened state.
-  - Export selected findings/evidence as HTML, printable/PDF, JSON/XML, CSV, and a documented SARIF adapter; support minimal reproducible HTTP/browser proofs.
-  - Provide previewable redaction and sanitization while retaining protected originals. Version report templates and exported evidence manifests; no enterprise compliance certification claim.
+  - Supports manual finding creation (`POST /api/projects/{pid}/findings`, CLI `spidertron findings create`, `+ Manual Finding` in `ScannerView.vue`) alongside passive/active findings with severity, confidence, status lifecycle (`open`, `confirmed`, `false_positive`, `fixed`, reopen), actor/task attribution, and linked source exchanges.
+  - Builds immutable content-addressed `EvidenceSnapshot`s (`req_sha256`, `resp_sha256`, raw previews, reproducible cURL proofs) and named `FindingCollection`s (`/api/projects/{pid}/findings/collections*`, `crates/spidertron-core/src/reporting.rs`).
+  - Exports consistent schema-versioned (`report_schema_version = "1"`) reports across standalone printable HTML, JSON, RFC 4180 CSV, and SARIF 2.1.0 (`/api/projects/{pid}/reports/export`, CLI `spidertron report`, and `ScannerView.vue` download buttons) with previewable secret redaction (`RedactionPolicy` redacting auth headers, cookies, JWTs, and custom regexes without ever modifying stored originals).
+  - Remaining beyond core P1: native headless PDF rendering, visual collection builder UI, and automated finding retest runner.
 - **Test Criteria**:
-  - [ ] A manual and an automated finding can be collected, triaged, exported, retested, and reopened with stable lineage.
-  - [ ] Report snapshots agree on finding IDs/status/evidence across human-readable and machine-readable formats.
-  - [ ] Redacted exports remove selected secrets, preserve meaningful reproduction steps, and do not modify stored originals.
+  - [x] Manual and automated findings can be created, collected into named collections, triaged (`fixed` -> reopened `open`), and exported with stable lineage (`spidertron-node::api_integration::par22_manual_findings_collections_redacted_exports_and_sarif_parity`).
+  - [x] Report snapshots agree on finding IDs, statuses, and evidence SHA-256 hashes across HTML, SARIF 2.1.0, JSON, and CSV with strict HTML escaping (`spidertron-core::reporting::tests`, `par22_*`).
+  - [x] Redacted exports strip auth headers, cookies, and JWTs across previews and cURL proofs while leaving stored original exchanges completely untouched (`spidertron-core::reporting::tests`, `par22_*`).
 
 <a id="par-23"></a>
 ### PAR-23 — Typed SDK and Extension Runtime

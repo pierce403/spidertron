@@ -36,6 +36,10 @@ use spidertron_core::payloads::{
     preview_workload, FuzzExtractColumn, FuzzWorkloadPreview, PayloadSetSpec,
 };
 use spidertron_core::replay_groups::{ReplayCollection, ReplayGroupRunResult};
+use spidertron_core::reporting::{
+    build_evidence_snapshot, bundle_fingerprint, redact_text, render_report, FindingCollection,
+    RedactionPolicy, ReportBundle, ReportFindingItem, ReportFormat, REPORT_SCHEMA_VERSION,
+};
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
@@ -273,9 +277,21 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         )
         .route("/api/projects/{pid}/fuzz/{jid}/pool", post(reassign_fuzz_job_pool))
         .route("/api/projects/{pid}/fuzz/{jid}/cancel", post(cancel_fuzz_job))
-        // Scanner & Findings
-        .route("/api/projects/{pid}/findings", get(list_findings))
+        // Scanner, Findings, Evidence Collections & Multi-Format Reports (PAR-22)
+        .route(
+            "/api/projects/{pid}/findings",
+            get(list_findings).post(create_manual_finding),
+        )
+        .route(
+            "/api/projects/{pid}/findings/collections",
+            get(list_finding_collections).post(upsert_finding_collection),
+        )
+        .route(
+            "/api/projects/{pid}/findings/collections/{cid}",
+            delete(delete_finding_collection),
+        )
         .route("/api/projects/{pid}/findings/{fid}", patch(update_finding_status))
+        .route("/api/projects/{pid}/reports/export", post(export_report_handler))
         .route("/api/projects/{pid}/scan/active", post(trigger_active_scan))
         // Quickscan (auto-scope + crawl + basic checks)
         .route(
@@ -3705,6 +3721,353 @@ struct SamlInspectReq {
 
 async fn saml_inspect_handler(Json(body): Json<SamlInspectReq>) -> Json<SamlInspection> {
     Json(inspect_saml(&body.input))
+}
+
+// --- PAR-22: Manual Findings, Evidence Collections & Multi-Format Reports ---
+
+const META_FINDING_COLLECTIONS_PREFIX: &str = "finding_collections:";
+
+#[derive(Deserialize)]
+struct CreateManualFindingReq {
+    title: String,
+    #[serde(default = "default_sev_medium")]
+    severity: String,
+    #[serde(default = "default_cat_manual")]
+    category: String,
+    #[serde(default = "default_conf_confirmed")]
+    confidence: String,
+    #[serde(default = "default_rule_manual")]
+    rule_id: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    evidence: String,
+    #[serde(default)]
+    remediation: String,
+    #[serde(default)]
+    exchange_id: Option<String>,
+    #[serde(default = "default_status_open")]
+    status: String,
+}
+
+fn default_sev_medium() -> String {
+    "medium".into()
+}
+fn default_cat_manual() -> String {
+    "manual".into()
+}
+fn default_conf_confirmed() -> String {
+    "confirmed".into()
+}
+fn default_rule_manual() -> String {
+    "manual.finding".into()
+}
+fn default_status_open() -> String {
+    "open".into()
+}
+
+async fn create_manual_finding(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CreateManualFindingReq>,
+) -> Result<Json<spidertron_store::FindingRecord>, ApiErr> {
+    if body.title.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "finding title must not be empty"));
+    }
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let rec = spidertron_store::FindingRecord {
+        id: new_id(),
+        project_id: pid.clone(),
+        exchange_id: body.exchange_id.filter(|s| !s.trim().is_empty()),
+        rule_id: body.rule_id,
+        title: body.title.trim().to_string(),
+        severity: body.severity.trim().to_ascii_lowercase(),
+        category: body.category.trim().to_ascii_lowercase(),
+        confidence: body.confidence.trim().to_ascii_lowercase(),
+        description: body.description,
+        evidence: body.evidence,
+        remediation: body.remediation,
+        status: body.status,
+        actor_name: attr.actor_name.clone(),
+        actor_kind: attr.actor_kind.clone(),
+        task_id: attr.task_id.clone(),
+        created_at_ms: now_ms(),
+    };
+    let saved = rt
+        .store
+        .insert_finding(&rec)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = rt
+        .proxy_ctx
+        .events
+        .send(spidertron_proxy::NodeEvent::FindingRecorded(saved.clone()));
+    rt.record_action(
+        &pid,
+        &attr,
+        "finding.create",
+        "finding",
+        &saved.id,
+        format!("Created manual {} finding '{}'", saved.severity, saved.title),
+        serde_json::json!({ "severity": saved.severity, "rule_id": saved.rule_id }),
+    );
+    Ok(Json(saved))
+}
+
+fn load_finding_collections(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+) -> Vec<FindingCollection> {
+    store
+        .get_meta(&format!("{META_FINDING_COLLECTIONS_PREFIX}{pid}"))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<FindingCollection>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_finding_collections(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+    items: &[FindingCollection],
+) -> Result<(), String> {
+    let json = serde_json::to_string(items).map_err(|e| e.to_string())?;
+    store
+        .set_meta(&format!("{META_FINDING_COLLECTIONS_PREFIX}{pid}"), &json)
+        .map_err(|e| e.to_string())
+}
+
+async fn list_finding_collections(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<FindingCollection>> {
+    Json(load_finding_collections(rt.store.as_ref(), &pid))
+}
+
+async fn upsert_finding_collection(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(mut col): Json<FindingCollection>,
+) -> Result<Json<FindingCollection>, ApiErr> {
+    if col.name.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "collection name must not be empty"));
+    }
+    if col.id.trim().is_empty() {
+        col.id = new_id();
+    }
+    col.project_id = pid.clone();
+    if col.created_at_ms == 0 {
+        col.created_at_ms = now_ms();
+    }
+    let mut items = load_finding_collections(rt.store.as_ref(), &pid);
+    items.retain(|c| c.id != col.id);
+    items.push(col.clone());
+    save_finding_collections(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "finding_collection.save",
+        "finding_collection",
+        &col.id,
+        format!("Saved finding collection '{}' ({} findings)", col.name, col.finding_ids.len()),
+        serde_json::json!({ "count": col.finding_ids.len() }),
+    );
+    Ok(Json(col))
+}
+
+async fn delete_finding_collection(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, cid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let mut items = load_finding_collections(rt.store.as_ref(), &pid);
+    let before = items.len();
+    items.retain(|c| c.id != cid);
+    if items.len() == before {
+        return Err(err_resp(StatusCode::NOT_FOUND, format!("collection '{cid}' not found")));
+    }
+    save_finding_collections(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "finding_collection.delete",
+        "finding_collection",
+        &cid,
+        format!("Deleted finding collection {cid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ExportReportReq {
+    #[serde(default = "default_report_fmt")]
+    format: String,
+    #[serde(default)]
+    finding_ids: Vec<String>,
+    #[serde(default)]
+    collection_id: Option<String>,
+    #[serde(default)]
+    include_false_positives: bool,
+    #[serde(default)]
+    redact: bool,
+    #[serde(default)]
+    redaction_policy: Option<RedactionPolicy>,
+}
+
+fn default_report_fmt() -> String {
+    "json".into()
+}
+
+async fn export_report_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ExportReportReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let fmt = ReportFormat::parse(&body.format)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let project_name = rt
+        .store
+        .list_projects()
+        .ok()
+        .and_then(|ps| ps.into_iter().find(|p| p.id == pid).map(|p| p.name))
+        .unwrap_or_else(|| pid.clone());
+
+    let mut allowed_ids: Option<std::collections::HashSet<String>> = None;
+    if let Some(ref cid) = body.collection_id {
+        let cols = load_finding_collections(rt.store.as_ref(), &pid);
+        let col = cols
+            .into_iter()
+            .find(|c| c.id == *cid)
+            .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("collection '{cid}' not found")))?;
+        allowed_ids = Some(col.finding_ids.into_iter().collect());
+    } else if !body.finding_ids.is_empty() {
+        allowed_ids = Some(body.finding_ids.iter().cloned().collect());
+    }
+
+    let policy = if body.redact || body.redaction_policy.is_some() {
+        Some(body.redaction_policy.unwrap_or_default())
+    } else {
+        None
+    };
+
+    let all_findings = rt
+        .store
+        .list_findings(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut items = Vec::new();
+    let mut total_redactions = 0usize;
+
+    for f in all_findings {
+        if !body.include_false_positives && f.status == "false_positive" {
+            continue;
+        }
+        if let Some(ref set) = allowed_ids {
+            if !set.contains(&f.id) {
+                continue;
+            }
+        }
+        let snapshot = f.exchange_id.as_deref().and_then(|eid| {
+            rt.store.get_exchange(&pid, eid).ok().flatten().map(|ex| {
+                build_evidence_snapshot(
+                    &ex.summary.id,
+                    &ex.summary.scheme,
+                    &ex.summary.host,
+                    ex.summary.port,
+                    &ex.summary.method,
+                    &ex.summary.path,
+                    &ex.summary.query,
+                    ex.summary.status_code,
+                    &ex.req_raw,
+                    &ex.resp_raw,
+                    policy.as_ref(),
+                )
+            })
+        });
+        if let Some(ref snap) = snapshot {
+            total_redactions += snap.redactions_applied;
+        }
+        let (description, evidence) = if let Some(ref pol) = policy {
+            let (red_desc, c0) = redact_text(&f.description, pol);
+            let (red_ev, c1) = redact_text(&f.evidence, pol);
+            total_redactions += c0 + c1;
+            (red_desc, red_ev)
+        } else {
+            (f.description, f.evidence)
+        };
+        items.push(ReportFindingItem {
+            id: f.id,
+            rule_id: f.rule_id,
+            title: f.title,
+            severity: f.severity,
+            category: f.category,
+            confidence: f.confidence,
+            status: f.status,
+            cwe_id: None,
+            description,
+            evidence,
+            remediation: f.remediation,
+            actor_name: f.actor_name,
+            task_id: f.task_id,
+            created_at_ms: f.created_at_ms,
+            snapshot,
+        });
+    }
+
+    let bundle = ReportBundle {
+        report_schema_version: REPORT_SCHEMA_VERSION.into(),
+        generator: "Spidertron".into(),
+        generator_version: spidertron_core::build_info::VERSION.into(),
+        project_id: pid.clone(),
+        project_name: project_name.clone(),
+        generated_at_ms: now_ms(),
+        redacted: policy.is_some(),
+        total_redactions_applied: total_redactions,
+        findings: items,
+    };
+
+    let fp = bundle_fingerprint(&bundle);
+    let content = render_report(&bundle, fmt);
+    let filename = format!("spidertron-report-{}.{}", project_name.replace(' ', "-"), fmt.extension());
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "report.export",
+        "project",
+        &pid,
+        format!(
+            "Exported {:?} report ({} findings, redacted={})",
+            fmt,
+            bundle.findings.len(),
+            bundle.redacted
+        ),
+        serde_json::json!({
+            "format": fmt,
+            "findings_count": bundle.findings.len(),
+            "redacted": bundle.redacted,
+            "redactions_applied": total_redactions,
+            "bundle_sha256": fp,
+        }),
+    );
+
+    Ok(Json(serde_json::json!({
+        "format": fmt,
+        "content_type": fmt.content_type(),
+        "filename": filename,
+        "findings_count": bundle.findings.len(),
+        "redacted": bundle.redacted,
+        "redactions_applied": total_redactions,
+        "bundle_sha256": fp,
+        "content": content,
+    })))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

@@ -1732,3 +1732,181 @@ async fn par21_sequencer_live_collection_and_jwt_saml_inspection() {
     srv.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par22_manual_findings_collections_redacted_exports_and_sarif_parity() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = target.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nServer: LeakyServer/2.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "par22-tok";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par22-app".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let (_, st_body) = http_call(node.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid = serde_json::from_str::<serde_json::Value>(&st_body).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Send authenticated request with secret Authorization header -> triggers passive banner finding + stores raw exchange
+    let (rc, rb) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&format!(
+            r#"{{"target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"raw_request_text":"GET /vault HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nAuthorization: Bearer LIVE-TOP-SECRET-KEY\r\nConnection: close\r\n\r\n"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(rc, 200);
+    let eid = serde_json::from_str::<serde_json::Value>(&rb).unwrap()["exchange"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create a manual finding linked to that exchange
+    let (mf_code, mf_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/findings"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "title": "Manual IDOR on /vault",
+            "severity": "high",
+            "category": "authz",
+            "confidence": "confirmed",
+            "description": "Cross-tenant record returned",
+            "evidence": "Observed owner=bob record using Authorization: Bearer LIVE-TOP-SECRET-KEY",
+            "remediation": "Enforce tenant check",
+            "exchange_id": eid,
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(mf_code, 200, "mf_body={mf_body}");
+    let manual_fid = serde_json::from_str::<serde_json::Value>(&mf_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Collect findings into a named collection & triage manual finding -> confirmed -> fixed -> reopened
+    let (col_code, col_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/findings/collections"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "id": "",
+            "project_id": pid,
+            "name": "Q4 Pentest Pack",
+            "finding_ids": [manual_fid],
+            "created_at_ms": 0
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(col_code, 200, "col_body={col_body}");
+    let cid = serde_json::from_str::<serde_json::Value>(&col_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (p1, _) = http_call(
+        node.api_addr,
+        "PATCH",
+        &format!("/api/projects/{pid}/findings/{manual_fid}"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"status":"fixed"}"#),
+    )
+    .await;
+    assert_eq!(p1, 200);
+    let (p2, _) = http_call(
+        node.api_addr,
+        "PATCH",
+        &format!("/api/projects/{pid}/findings/{manual_fid}"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"status":"open"}"#),
+    )
+    .await;
+    assert_eq!(p2, 200);
+
+    // Export redacted SARIF + HTML + CSV + JSON for the collection and verify cross-format parity & redaction
+    for fmt in ["json", "sarif", "html", "csv"] {
+        let (ec, eb) = http_call(
+            node.api_addr,
+            "POST",
+            &format!("/api/projects/{pid}/reports/export"),
+            Some(token),
+            Some("fabian"),
+            None,
+            Some(&serde_json::json!({
+                "format": fmt,
+                "collection_id": cid,
+                "redact": true
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(ec, 200, "fmt={fmt} eb={eb}");
+        let ev: serde_json::Value = serde_json::from_str(&eb).unwrap();
+        let content = ev["content"].as_str().unwrap();
+        assert_eq!(ev["findings_count"], 1);
+        assert_eq!(ev["redacted"], true);
+        assert!(ev["redactions_applied"].as_u64().unwrap() >= 1);
+        assert!(content.contains(&manual_fid), "fmt={fmt} missing finding id");
+        assert!(
+            !content.contains("LIVE-TOP-SECRET-KEY"),
+            "fmt={fmt} leaked redacted secret!"
+        );
+    }
+
+    // Stored original exchange MUST STILL retain exact unredacted bytes!
+    let (orig_c, orig_b) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/exchanges/{eid}"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(orig_c, 200);
+    assert!(orig_b.contains("LIVE-TOP-SECRET-KEY"), "redacted export must never mutate stored original");
+
+    srv.abort();
+    node.shutdown();
+}

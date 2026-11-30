@@ -190,6 +190,19 @@ enum Commands {
         #[command(subcommand)]
         cmd: FuzzCmd,
     },
+    /// Export project findings & evidence snapshots as HTML, SARIF 2.1.0, JSON, or CSV (PAR-22)
+    Report {
+        /// Output format: html, sarif, json, csv
+        #[arg(long, default_value = "sarif")]
+        format: String,
+        /// Redact auth headers, cookies, and JWTs in exported evidence without modifying originals
+        #[arg(long, default_value_t = false)]
+        redact: bool,
+        #[arg(long)]
+        collection_id: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// List and triage passive/active scanner findings
     Findings {
         #[command(subcommand)]
@@ -615,6 +628,22 @@ enum FuzzCmd {
 #[derive(Subcommand, Debug, Clone)]
 enum FindingCmd {
     List,
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "medium")]
+        severity: String,
+        #[arg(long, default_value = "manual")]
+        category: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        evidence: String,
+        #[arg(long, default_value = "")]
+        remediation: String,
+        #[arg(long)]
+        exchange_id: Option<String>,
+    },
     SetStatus {
         finding_id: String,
         /// open, confirmed, false_positive, fixed
@@ -1665,12 +1694,76 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Report {
+            format,
+            redact,
+            collection_id,
+            out,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let val = client
+                .request_json(
+                    "POST",
+                    &format!("/api/projects/{pid}/reports/export"),
+                    Some(json!({
+                        "format": format,
+                        "redact": redact,
+                        "collection_id": collection_id,
+                    })),
+                )
+                .await?;
+            if let Some(path) = out {
+                let content = val["content"].as_str().unwrap_or("");
+                std::fs::write(&path, content)?;
+                if cli.json {
+                    print_output(true, &val);
+                } else {
+                    println!(
+                        "Wrote {} report ({} finding(s), redacted={}) -> {}",
+                        format,
+                        val["findings_count"],
+                        val["redacted"],
+                        path.display()
+                    );
+                }
+            } else if cli.json {
+                print_output(true, &val);
+            } else {
+                println!("{}", val["content"].as_str().unwrap_or(""));
+            }
+        }
         Commands::Findings { cmd } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             match cmd {
                 FindingCmd::List => {
                     let val = client
                         .request_json("GET", &format!("/api/projects/{pid}/findings"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                FindingCmd::Create {
+                    title,
+                    severity,
+                    category,
+                    description,
+                    evidence,
+                    remediation,
+                    exchange_id,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/findings"),
+                            Some(json!({
+                                "title": title,
+                                "severity": severity,
+                                "category": category,
+                                "description": description,
+                                "evidence": evidence,
+                                "remediation": remediation,
+                                "exchange_id": exchange_id,
+                            })),
+                        )
                         .await?;
                     print_output(cli.json, &val);
                 }

@@ -190,6 +190,7 @@ pub fn authorize_request(
         ApiTokenRole::ReadOnly => {
             let is_stateless_query = path == "/api/query/validate"
                 || path.ends_with("/query/eval")
+                || path.ends_with("/reports/export")
                 || path.starts_with("/api/tools/sequencer/analyze")
                 || path.starts_with("/api/tools/jwt/")
                 || path.starts_with("/api/tools/saml/");
@@ -227,7 +228,8 @@ pub fn authorize_request(
                 || path.ends_with("/query/eval")
                 || path.ends_with("/ws-inject")
                 || (path.contains("/exchanges/") && method_upper == "PATCH")
-                || (path.contains("/findings/") && method_upper == "PATCH")
+                || path.contains("/findings")
+                || path.contains("/reports/")
                 || path.contains("/tasks");
 
             if allowed_mutation {

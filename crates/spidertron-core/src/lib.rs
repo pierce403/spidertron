@@ -11,6 +11,7 @@ pub mod httpql;
 pub mod inspector;
 pub mod payloads;
 pub mod replay_groups;
+pub mod reporting;
 pub mod rewrite;
 pub mod routing;
 pub mod scope;
