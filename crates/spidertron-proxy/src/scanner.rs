@@ -440,6 +440,9 @@ pub async fn run_active_scan_with_limits(
         .get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("exchange {} not found", req.exchange_id))?;
+    if base.req_raw.is_empty() || parse_raw_response(&base.resp_raw).is_err() {
+        return Err("active scan requires a recorded request and valid baseline response".into());
+    }
 
     let scope_rules = store
         .list_scope_rules(&req.project_id)
@@ -462,6 +465,9 @@ pub async fn run_active_scan_with_limits(
     let use_tls = base.summary.scheme == "https";
     let mut probes_sent = 0usize;
     let mut findings = Vec::new();
+    let baseline_body = response_body_text(&base.resp_raw);
+    let baseline_sql_error = sql_error_signature(&baseline_body);
+    let baseline_probe_header = has_probe_header(&base.resp_raw);
 
     // Parse query parameters to probe (or inject a synthetic test parameter if none present)
     let mut param_names: Vec<String> = if base.summary.query.is_empty() {
@@ -605,27 +611,25 @@ pub async fn run_active_scan_with_limits(
             if outcome.raw_response.is_empty() {
                 continue;
             }
-            let resp_text = String::from_utf8_lossy(&outcome.raw_response);
-            let matched = match rule_id {
-                "active.reflected_html_marker" => resp_text.contains(indicator),
-                "active.sql_error_anomaly" => {
-                    let lower = resp_text.to_ascii_lowercase();
-                    lower.contains("sqlstate")
-                        || lower.contains("syntax error")
-                        || lower.contains("sqlite_error")
-                        || lower.contains("you have an error in your sql")
+            let response_body = response_body_text(&outcome.raw_response);
+            let observed_signal = match rule_id {
+                "active.reflected_html_marker" => {
+                    (is_html_response(&outcome.raw_response)
+                        && response_body.contains(indicator)
+                        && !baseline_body.contains(indicator))
+                        .then_some(indicator)
                 }
-                "active.header_injection_check" => parse_raw_response(&outcome.raw_response)
-                    .map(|p| {
-                        p.headers
-                            .iter()
-                            .any(|h| h.name.eq_ignore_ascii_case("x-spidertron-probe"))
-                    })
-                    .unwrap_or(false),
-                _ => false,
+                "active.sql_error_anomaly" => {
+                    sql_error_signature(&response_body).filter(|_| baseline_sql_error.is_none())
+                }
+                "active.header_injection_check" => {
+                    (has_probe_header(&outcome.raw_response) && !baseline_probe_header)
+                        .then_some("X-Spidertron-Probe response header")
+                }
+                _ => None,
             };
 
-            if matched {
+            if let Some(observed_signal) = observed_signal {
                 let rec = FindingRecord {
                     id: new_id(),
                     project_id: req.project_id.clone(),
@@ -634,14 +638,15 @@ pub async fn run_active_scan_with_limits(
                     title: title.into(),
                     severity: severity.into(),
                     category: category.into(),
-                    confidence: "high".into(),
+                    confidence: "medium".into(),
                     description: format!(
-                        "Active verification probe on parameter `{param}` triggered `{rule_id}` against {}:{}{}.",
+                        "A probe on parameter `{param}` produced a new `{rule_id}` response signal against {}:{}{}. This is a lead requiring manual confirmation.",
                         base.summary.host, base.summary.port, base.summary.path
                     ),
                     evidence: format!(
-                        "Exchange #{} ({}) reflected indicator `{indicator}`",
-                        outcome.exchange.sequence_num, outcome.exchange.id
+                        "Probe exchange #{} ({}) showed `{observed_signal}`; baseline exchange #{} ({}) did not show the same signal",
+                        outcome.exchange.sequence_num, outcome.exchange.id,
+                        base.summary.sequence_num, base.summary.id
                     ),
                     remediation: "Validate, contextually encode, or parameterize untrusted input before rendering or executing queries.".into(),
                     status: "open".into(),
@@ -662,6 +667,56 @@ pub async fn run_active_scan_with_limits(
         probes_sent,
         findings,
     })
+}
+
+fn response_body_text(raw: &[u8]) -> String {
+    let Ok(parsed) = parse_raw_response(raw) else {
+        return String::new();
+    };
+    let Some((_, body_offset, _)) = find_header_end(raw) else {
+        return String::new();
+    };
+    let body = decoded_body_view(raw, &parsed.headers, body_offset);
+    String::from_utf8_lossy(&body[..body.len().min(512 * 1024)]).into_owned()
+}
+
+fn sql_error_signature(body: &str) -> Option<&'static str> {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("sqlstate") {
+        Some("SQLSTATE")
+    } else if lower.contains("sqlite_error") {
+        Some("SQLITE_ERROR")
+    } else if lower.contains("you have an error in your sql") {
+        Some("MySQL syntax error")
+    } else if lower.contains("sql syntax error")
+        || lower.contains("database syntax error")
+        || (lower.contains("odbc") && lower.contains("syntax error"))
+    {
+        Some("database syntax error")
+    } else {
+        None
+    }
+}
+
+fn has_probe_header(raw: &[u8]) -> bool {
+    parse_raw_response(raw)
+        .map(|response| {
+            response
+                .headers
+                .iter()
+                .any(|header| header.name.eq_ignore_ascii_case("x-spidertron-probe"))
+        })
+        .unwrap_or(false)
+}
+
+fn is_html_response(raw: &[u8]) -> bool {
+    parse_raw_response(raw)
+        .ok()
+        .and_then(|response| header_value(&response.headers, "content-type").map(str::to_string))
+        .is_some_and(|value| {
+            let content_type = value.to_ascii_lowercase();
+            content_type.contains("text/html") || content_type.contains("application/xhtml+xml")
+        })
 }
 
 fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8> {

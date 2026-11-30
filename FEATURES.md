@@ -225,16 +225,17 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 ### Passive & Active Scanner + Extensible Harness
 - **Stability**: stable
 - **Description**: Baseline vulnerability discovery harness with a compile-time passive-check trait, hardcoded built-in analyzers, and fixed scope-checked active query-parameter probes.
-- **Coverage boundary**: Current active checks report reflection, SQL-error, and CRLF response signals. These are heuristic leads; stored evidence does not itself prove exploitability. This is a baseline check harness, not comprehensive Burp Scanner coverage, browser-confirmed XSS, a user-installable plugin runtime, or a visual workflow engine. PAR-11–18 and PAR-23–24 define those separate requirements.
+- **Coverage boundary**: Current active checks report reflection, SQL-error, and CRLF response signals. These are medium-confidence heuristic leads after comparison with the recorded baseline; stored evidence does not itself prove exploitability. This is a baseline check harness, not comprehensive Burp Scanner coverage, browser-confirmed XSS, a user-installable plugin runtime, or a visual workflow engine. PAR-11–18 and PAR-23–24 define those separate requirements.
 - **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store, Raw Request Replay (Repeater), Scope & Match/Replace Engine
 - **Properties**:
   - Passive checks run without blocking traffic (missing CSP/HSTS/X-Content-Type-Options/clickjacking headers, cleartext HTTP & password forms, active mixed content, server version banners, directory listings, wildcard CORS+credentials, insecure `Set-Cookie` flags, `alg: none` JWTs, leaked secrets/keys, verbose stack/SQL errors) with per-exchange deduplication and optional origin-level deduplication for site-wide header/transport checks during crawls
-  - Active scanner requires explicit `include` project scope and emits heuristic findings with probe exchanges and source `exchange_id` lineage; PAR-13 requires baseline comparison, calibrated confidence, and independent confirmation
+  - Active scanner requires explicit `include` project scope, compares decoded response-body or header signals against the recorded baseline, and emits medium-confidence heuristic findings with probe and baseline exchange lineage. Reflection is considered only in HTML responses; SQL-error detection requires a database-specific signature. PAR-13 still requires fresh control requests, deeper context and insertion-point analysis, coverage records, and independent confirmation.
 - **Test Criteria**:
   - [x] Passive engine detects seeded insecure cookies, missing CSP, and exposed secret patterns on loopback test fixture (`spidertron-proxy::integration`)
   - [x] A v0.1.5 HTTP/1.1 proxy smoke on 2026-11-30 verified exact exchange links and matching finding event IDs. A synthetic page missing CSP, framing and MIME-sniffing headers, and `HttpOnly` yielded all four corresponding findings. A paired protected response yielded only the cleartext HTTP finding shared by both responses.
   - [x] Extended baseline checks detect cleartext password forms, server version banners, directory listings, and verbose errors with per-origin header dedup (`spidertron-node::api_integration`)
   - [x] Active scanner refuses out-of-scope target, then detects reflected HTML and SQL error anomalies once in-scope (`spidertron-proxy::integration` + live E2E)
+  - [x] Synthetic vulnerable/fixed/error fixtures verify new SQL-error, HTML-reflection, and response-header signals; suppress baseline SQL errors, generic JavaScript syntax errors, plain-text/escaped reflections, and baseline headers; refuse a missing response baseline; retain exactly three logged probes per valid target and baseline/probe lineage (`spidertron-proxy::integration::active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets`)
   - [x] Every emitted finding references a stored `exchange_id` and attribution metadata
 
 ### Quickscan (Domain Auto-Scope, Crawler & Baseline Checks)
@@ -520,7 +521,7 @@ These requirements extend the implemented baselines above. Their market evidence
   - Separate passive/light/medium/intrusive/browser/OAST checks; configure budgets, profiles, dependencies, adaptive prioritization, deduplication, and live versus selected-request auditing.
   - Record per-item/insertion-point/check coverage, skip reasons, errors, requests, baselines, confirmation, and audit traces. Keep observed signals, suspected issues, and confirmed findings distinct.
 - **Test Criteria**:
-  - [ ] Existing-error and harmless-reflection negative fixtures no longer become confirmed SQL injection/XSS findings.
+  - [x] Existing-error and plain-text/escaped-reflection negative fixtures do not produce SQL injection/XSS findings; remaining HTML reflection signals are medium-confidence leads, not confirmed XSS (`active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets`).
   - [ ] Each stable check has vulnerable and fixed fixtures, reproducible evidence, confidence rules, and a registry link; unknown or untested classes remain visibly uncovered.
   - [ ] Nested encoding, custom input positions, cancellation, dedup, and partial scans retain correct coverage/evidence rather than reporting blanket success.
 

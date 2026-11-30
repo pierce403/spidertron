@@ -440,6 +440,116 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
 }
 
 #[tokio::test]
+async fn active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets() {
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break; };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let first = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let route = path.split('?').next().unwrap_or("/");
+                let (content_type, extra_header, body) = match route {
+                    "/sql-vulnerable" if path.contains('\'') => ("text/html", "", "SQLSTATE[42000] database syntax error".to_string()),
+                    "/sql-vulnerable" => ("text/html", "", "<html>ready</html>".to_string()),
+                    "/sql-existing" => ("text/html", "", "SQLSTATE[42000] database syntax error".to_string()),
+                    "/sql-fixed" => ("text/html", "", "<html>ready</html>".to_string()),
+                    "/syntax-only" if path.contains('\'') => ("text/html", "", "JavaScript syntax error".to_string()),
+                    "/syntax-only" => ("text/html", "", "<html>ready</html>".to_string()),
+                    "/reflect-plain" => ("text/plain", "", first.clone()),
+                    "/reflect-html-escaped" => ("text/html", "", first.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")),
+                    "/reflect-html" => ("text/html", "", format!("<html>{first}</html>")),
+                    "/header-existing" => ("text/html", "X-Spidertron-Probe: 1\r\n", "<html>ready</html>".to_string()),
+                    "/header-vulnerable" if path.contains("%0d%0a") => ("text/html", "X-Spidertron-Probe: 1\r\n", "<html>ready</html>".to_string()),
+                    "/header-vulnerable" => ("text/html", "", "<html>ready</html>".to_string()),
+                    _ => ("text/plain", "", "missing".to_string()),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let failed_baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+        project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: closed_port,
+        use_tls: false,
+        raw_request: format!("GET /unavailable?item=seed HTTP/1.1\r\nHost: 127.0.0.1:{closed_port}\r\nConnection: close\r\n\r\n").into_bytes(),
+        auto_content_length: false, source: TrafficSource::Replay,
+        attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+        parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+        protocol: Default::default(), raw_h2_headers: None, session_id: None,
+        protected_fields: Vec::new(),
+    }).await;
+    assert!(failed_baseline.raw_response.is_empty());
+    let rejected = run_active_scan(store.clone(), ctx.events.clone(), ActiveScanRequest {
+        project_id: project_id.clone(), exchange_id: failed_baseline.exchange.id,
+        attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+    }).await;
+    assert!(rejected.unwrap_err().contains("valid baseline response"));
+
+    let cases: &[(&str, &[&str])] = &[
+        ("/sql-vulnerable", &["active.sql_error_anomaly"]),
+        ("/sql-existing", &[]),
+        ("/sql-fixed", &[]),
+        ("/syntax-only", &[]),
+        ("/reflect-plain", &[]),
+        ("/reflect-html-escaped", &[]),
+        ("/reflect-html", &["active.reflected_html_marker"]),
+        ("/header-existing", &[]),
+        ("/header-vulnerable", &["active.header_injection_check"]),
+    ];
+    for &(route, expected) in cases {
+        let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false,
+            raw_request: format!("GET {route}?item=seed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+            auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        assert_eq!(base.exchange.status_code, Some(200), "{route}");
+        let scan = run_active_scan(store.clone(), ctx.events.clone(), ActiveScanRequest {
+            project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+        }).await.unwrap();
+        assert_eq!(scan.probes_sent, 3, "{route}");
+        let found: Vec<&str> = scan.findings.iter().map(|finding| finding.rule_id.as_str()).collect();
+        assert_eq!(found, expected, "{route}: {found:?}");
+        for finding in &scan.findings {
+            assert_eq!(finding.confidence, "medium");
+            assert!(finding.evidence.contains(&base.exchange.id));
+            let probe_id = finding.exchange_id.as_deref().unwrap();
+            let probe = store.get_exchange(&project_id, probe_id).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+        }
+    }
+    let probes = store.list_exchanges(&project_id, &ExchangeFilter {
+        source: Some("scanner".into()), limit: 100, ..Default::default()
+    }).unwrap();
+    assert_eq!(probes.len(), cases.len() * 3);
+    target.abort();
+}
+
+#[tokio::test]
 async fn par01_byte_fidelity_and_failure_complete_capture_across_proxy_intercept_and_replay() {
     use spidertron_proxy::{send_raw_request_with_limits, WireReadLimits};
 
