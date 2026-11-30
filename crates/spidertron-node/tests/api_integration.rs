@@ -650,6 +650,133 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
 }
 
 #[tokio::test]
+async fn quickscan_follows_www_redirect_within_single_domain() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut request = [0u8; 2048];
+                let size = socket.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..size]);
+                let path = request.lines().next().and_then(|line| line.split_whitespace().nth(1));
+                let host = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Host: "))
+                    .unwrap_or("");
+                let (status, extra, body) = if host.starts_with("site.test:") {
+                    ("301 Moved Permanently", format!("Location: http://www.site.test:{target_port}/\r\n"), "")
+                } else if path == Some("/") {
+                    ("200 OK", String::new(), "<html><a href=\"/deep\">Deep</a><a href=\"http://other.test/escape\">Other</a></html>")
+                } else if path == Some("/deep") {
+                    ("200 OK", String::new(), "<html>Reached</html>")
+                } else {
+                    ("404 Not Found", String::new(), "")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "www-redirect-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "www-redirect".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let (route_code, route_body) = http_call(
+        node.api_addr,
+        "PUT",
+        &format!("/api/projects/{pid}/routing"),
+        Some(token),
+        None,
+        None,
+        Some(r#"{"dns_overrides":[{"host_pattern":"site.test","connect_ip":"127.0.0.1","enabled":true},{"host_pattern":"www.site.test","connect_ip":"127.0.0.1","enabled":true},{"host_pattern":"other.test","connect_ip":"127.0.0.1","enabled":true}]}"#),
+    )
+    .await;
+    assert_eq!(route_code, 200, "{route_body}");
+    let (scope_code, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/scope"),
+        Some(token),
+        None,
+        None,
+        Some(r#"{"rule_type":"include","host_pattern":"other.test","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(scope_code, 200);
+
+    let (start_code, start_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/quickscan"),
+        Some(token),
+        None,
+        None,
+        Some(&format!(r#"{{"target":"http://site.test:{target_port}/","max_pages":20,"max_depth":3}}"#)),
+    )
+    .await;
+    assert_eq!(start_code, 200, "{start_body}");
+    let started: serde_json::Value = serde_json::from_str(&start_body).unwrap();
+    let job_id = started["id"].as_str().unwrap().to_string();
+    let mut job = started;
+    for _ in 0..100 {
+        if job["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (code, body) = http_call(
+            node.api_addr,
+            "GET",
+            &format!("/api/projects/{pid}/quickscan/{job_id}"),
+            Some(token),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    let (code, body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert!(exchanges.iter().any(|ex| ex["host"] == "www.site.test" && ex["path"] == "/deep"), "{exchanges:?}");
+    assert!(!exchanges.iter().any(|ex| ex["host"] == "other.test"), "{exchanges:?}");
+    node.shutdown();
+    server_handle.abort();
+}
+
+#[tokio::test]
 async fn par05_inspector_span_edit_smart_decode_and_comparer_api() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;

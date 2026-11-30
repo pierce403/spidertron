@@ -232,6 +232,7 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
   - Active scanner requires explicit `include` project scope and emits heuristic findings with probe exchanges and source `exchange_id` lineage; PAR-13 requires baseline comparison, calibrated confidence, and independent confirmation
 - **Test Criteria**:
   - [x] Passive engine detects seeded insecure cookies, missing CSP, and exposed secret patterns on loopback test fixture (`spidertron-proxy::integration`)
+  - [x] A v0.1.5 HTTP/1.1 proxy smoke on 2026-11-30 verified exact exchange links and matching finding event IDs. A synthetic page missing CSP, framing and MIME-sniffing headers, and `HttpOnly` yielded all four corresponding findings. A paired protected response yielded only the cleartext HTTP finding shared by both responses.
   - [x] Extended baseline checks detect cleartext password forms, server version banners, directory listings, and verbose errors with per-origin header dedup (`spidertron-node::api_integration`)
   - [x] Active scanner refuses out-of-scope target, then detects reflected HTML and SQL error anomalies once in-scope (`spidertron-proxy::integration` + live E2E)
   - [x] Every emitted finding references a stored `exchange_id` and attribution metadata
@@ -240,21 +241,24 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 - **Stability**: stable
 - **Description**: One-step target reconnaissance workflow (`crates/spidertron-core/src/crawl.rs`, `crates/spidertron-proxy/src/quickscan.rs`) that accepts a domain or URL, automatically adds it to project scope (respecting existing `Exclude` rules), crawls in-scope links/resources over raw wire HTTP/HTTPS, populates the Site Map live, and runs baseline passive security checks.
 - **Coverage boundary**: Anonymous GET-based static extraction; it does not execute JavaScript, submit forms, retain authenticated browser state, import API schemas, or perform OAST. PAR-08, PAR-11–12, and PAR-18 cover those workflows.
+- **Desktop coverage**: Site Map launches Quickscan from host rows. A URL path selects the starting page. Subsequent requests follow project scope. Job progress shows a page count and a count of newly saved findings. Per-response analysis completion, skips, and failures remain unreported.
 - **Dependencies**: Site Map & Target Endpoint Tree, Scope & Match/Replace Engine, Passive & Active Scanner + Extensible Harness
 - **Properties**:
   - Normalizes bare domains (`example.com`, with automatic HTTPS -> HTTP fallback when no explicit scheme/port is given) and explicit URLs/ports (`http://127.0.0.1:8080`)
-  - Persists an explicit `Include` scope rule for the target host (and optional `*.domain` when `include_subdomains` is enabled), enforces live project scope rules before every crawl dispatch and link enqueue, honors shared project resource pools, persists job records across restarts (`interrupted` on crash/restart), and aborts in-flight requests immediately on cancellation
+  - Persists an explicit `Include` scope rule for the target host and its apex/`www` counterpart (plus optional `*.domain` when `include_subdomains` is enabled), respects active `Exclude` rules, and confines each job to that domain even when the project includes other hosts. Enforces live project scope rules before every crawl dispatch and link enqueue, honors shared project resource pools, persists job records across restarts (`interrupted` on crash/restart), and aborts in-flight requests immediately on cancellation
   - Performs bounded concurrent BFS crawling (`max_pages`, `max_depth`, `concurrency`, `delay_ms`, cancellable) across seed URLs, `3xx` redirects, `/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`, HTML links/forms/scripts, and same-origin JS endpoint paths, storing captured exchanges under `source = "crawler"` with actor/task attribution
   - Streams live progress over `/api/ws` (`quick_scan_updated`), exposed via `/api/projects/{pid}/quickscan*`, CLI `spidertron quickscan`, and the Quickscan bar inside `SiteMapView.vue`
 - **Test Criteria**:
   - [x] Unit tests verify target normalization, relative/root/protocol-relative URL resolution, HTML/robots.txt/sitemap.xml/JS extraction, and static asset filtering (`spidertron-core::crawl`)
   - [x] Loopback E2E integration test verifies auto-scoping, active `Exclude` rule enforcement, external link isolation, redirect/robots/sitemap/JS discovery, Site Map population, deduped baseline findings, and `quickscan.start` action audit (`spidertron-node::api_integration`)
+  - [x] Loopback DNS-override fixture follows an apex-to-`www` redirect, reaches a deeper page, and leaves an unrelated host unvisited despite its separate project Include rule (`spidertron-node::api_integration::quickscan_follows_www_redirect_within_single_domain`)
   - [x] Live CLI smoke test (`spidertron quickscan` + `spidertron sitemap --in-scope`), Vue UI (`cd ui && pnpm build` -> 0 errors, 48.96 kB gzipped), and native Tauri v2 desktop binary (`cargo build --manifest-path src-tauri/Cargo.toml`) pass cleanly
 
 ### Site Map & Target Endpoint Tree
 - **Stability**: stable
 - **Description**: Hierarchical host -> directory -> endpoint Site Map (`crates/spidertron-core/src/sitemap.rs`) derived live from project exchanges, active findings, and scope rules across Control API (`/api/projects/{pid}/sitemap`), CLI (`spidertron sitemap`), and the Vue desktop client (`SiteMapView.vue`).
 - **Coverage boundary**: The current map is built from at most 25,000 recent summaries; it is not a complete large-project attack-surface inventory or cross-role/site comparison. PAR-04, PAR-11, PAR-16, and PAR-30 define those requirements.
+- **Desktop findings coverage**: The selected branch shows findings linked to the 250 most recent exchanges loaded in the panel. Older findings can count toward the tree badge and be absent from the branch's Findings tab.
 - **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store, Scope & Match/Replace Engine, Passive & Active Scanner + Extensible Harness
 - **Properties**:
   - Builds a deterministic host/directory/endpoint tree from lightweight summary queries (`list_exchange_summaries`, without loading raw request/response blobs) on both SQLite and PostgreSQL backends

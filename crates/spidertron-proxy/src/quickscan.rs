@@ -288,6 +288,51 @@ impl QuickScanRunner {
             scope_rule_ids.push(saved.id);
         }
 
+        // Treat the apex and its www hostname as one target when a site redirects
+        // between them. An explicit Exclude always takes precedence.
+        let canonical_host = target
+            .url
+            .host
+            .strip_prefix("www.")
+            .map(str::to_string)
+            .or_else(|| {
+                (target.url.host.contains('.') && target.url.host.parse::<IpAddr>().is_err())
+                    .then(|| format!("www.{}", target.url.host))
+            });
+        if let Some(host) = canonical_host {
+            let excluded = existing_rules.iter().any(|rule| {
+                rule.enabled
+                    && rule.rule_type == ScopeRuleType::Exclude
+                    && rule.matches(&target.url.scheme, &host, target.url.port, &target.url.path)
+            });
+            let included = is_in_scope(
+                &existing_rules,
+                &target.url.scheme,
+                &host,
+                target.url.port,
+                &target.url.path,
+                false,
+            );
+            if !excluded && !included {
+                let rule = ScopeRule {
+                    id: new_id(),
+                    project_id: req.project_id.clone(),
+                    rule_type: ScopeRuleType::Include,
+                    scheme: None,
+                    host_pattern: host,
+                    port: None,
+                    path_pattern: None,
+                    is_regex: false,
+                    enabled: true,
+                    priority: 0,
+                };
+                let saved = store
+                    .upsert_scope_rule(&rule, &req.attribution.actor_name)
+                    .map_err(|e| e.to_string())?;
+                scope_rule_ids.push(saved.id);
+            }
+        }
+
         if req.include_subdomains && target.url.host.parse::<IpAddr>().is_err() {
             let sub_pat = format!("*.{}", target.url.host);
             let already_has_sub = existing_rules.iter().any(|r| {
@@ -365,6 +410,7 @@ impl QuickScanRunner {
         let attribution = req.attribution.clone();
         let session_id = req.session_id.clone();
         let pool_id = req.pool_id.clone();
+        let include_subdomains = req.include_subdomains;
         let jid = job_id.clone();
 
         tokio::spawn(async move {
@@ -377,6 +423,7 @@ impl QuickScanRunner {
                     target,
                     max_pages,
                     max_depth,
+                    include_subdomains,
                     concurrency,
                     delay_ms,
                     attribution,
@@ -401,6 +448,7 @@ impl QuickScanRunner {
         target: spidertron_core::crawl::QuickScanTarget,
         max_pages: u32,
         max_depth: u32,
+        include_subdomains: bool,
         concurrency: u32,
         delay_ms: u64,
         attribution: ActorAttribution,
@@ -578,6 +626,8 @@ impl QuickScanRunner {
                 discovered,
                 1,
                 max_depth,
+                &target.url.host,
+                include_subdomains,
                 &live_rules,
                 &mut visited,
                 &mut path_query_counts,
@@ -595,6 +645,8 @@ impl QuickScanRunner {
                     well_known.into_iter().collect(),
                     1,
                     max_depth,
+                    &target.url.host,
+                    include_subdomains,
                     &live_rules,
                     &mut visited,
                     &mut path_query_counts,
@@ -739,6 +791,8 @@ impl QuickScanRunner {
                                     discovered,
                                     depth + 1,
                                     max_depth,
+                                    &target.url.host,
+                                    include_subdomains,
                                     &live_rules,
                                     &mut visited,
                                     &mut path_query_counts,
@@ -963,6 +1017,8 @@ fn enqueue_candidates(
     candidates: Vec<CrawlUrl>,
     depth: u32,
     max_depth: u32,
+    target_host: &str,
+    include_subdomains: bool,
     scope_rules: &[ScopeRule],
     visited: &mut HashSet<CrawlUrl>,
     path_query_counts: &mut HashMap<String, usize>,
@@ -973,6 +1029,13 @@ fn enqueue_candidates(
     }
     for cand in candidates {
         if !is_crawlable_asset(&cand.path) {
+            continue;
+        }
+        let base_host = target_host.strip_prefix("www.").unwrap_or(target_host);
+        let on_target = cand.host == base_host
+            || cand.host == format!("www.{base_host}")
+            || (include_subdomains && cand.host.ends_with(&format!(".{base_host}")));
+        if !on_target {
             continue;
         }
         // Strict live scope enforcement: NEVER enqueue anything outside active project scope!
