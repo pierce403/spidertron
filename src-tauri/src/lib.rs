@@ -28,10 +28,7 @@ fn get_node_connection(state: State<'_, EmbeddedNodeState>) -> NodeConnectionInf
 }
 
 fn default_db_path() -> PathBuf {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    home.join(".spidertron").join("spidertron.db")
+    spidertron_core::build_info::default_db_path()
 }
 
 fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {

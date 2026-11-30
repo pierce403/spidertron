@@ -1,21 +1,51 @@
 # Updates and Build Identity
 
-Spidertron ships checksum-verified Linux x86_64 user-level releases (no `sudo` required) pairing the website installer (`https://spidertron.org/install.sh`) with a hardened, zero-shell built-in self-updater.
+Spidertron ships checksum-verified, user-level releases (no `sudo` or Administrator privileges required) across Linux, macOS, and Windows, pairing the website installers (`https://spidertron.org/install.sh` and `https://spidertron.org/install.ps1`) with a hardened, zero-shell built-in self-updater.
+
+## Supported Release Targets
+
+| Target ID | Rust Triple | Archive | Installer |
+|---|---|---|---|
+| `linux-x86_64` | `x86_64-unknown-linux-gnu` | `spidertron-linux-x86_64.tar.gz` | `install.sh` |
+| `linux-aarch64` | `aarch64-unknown-linux-gnu` | `spidertron-linux-aarch64.tar.gz` | `install.sh` |
+| `macos-aarch64` | `aarch64-apple-darwin` | `spidertron-macos-aarch64.tar.gz` | `install.sh` |
+| `macos-x86_64` | `x86_64-apple-darwin` | `spidertron-macos-x86_64.tar.gz` | `install.sh` |
+| `windows-x86_64` | `x86_64-pc-windows-msvc` | `spidertron-windows-x86_64.zip` | `install.ps1` |
+| `windows-aarch64` | `aarch64-pc-windows-msvc` | `spidertron-windows-aarch64.zip` | `install.ps1` |
+
+Every release asset is paired with a `.sha256` checksum file verified before extraction.
 
 ## Installing from spidertron.org
+
+### Linux (x86_64, ARM64) & macOS (Apple Silicon, Intel)
 
 ```bash
 curl -fsSL https://spidertron.org/install.sh | bash
 ```
 
 The installer:
-- Requires `Linux x86_64` and standard user tools (`curl`, `sha256sum`, `tar`, `install`, `mktemp`) — **zero `sudo`**.
-- Downloads `spidertron-linux-x86_64.tar.gz` and `.sha256` strictly over HTTPS TLS 1.2+ (`curl -fsSL --proto '=https' --tlsv1.2`) from GitHub Releases.
-- Validates the 64-hex digest and exact asset filename with `sha256sum --check --strict` before unpacking with `--no-same-owner --no-same-permissions`.
+- Detects `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, or `macos-x86_64` using standard user tools (`curl`, `sha256sum` or `shasum`, `tar`, `install`, `mktemp`) — **zero `sudo`**.
+- Downloads `spidertron-<target>.tar.gz` and `.sha256` strictly over HTTPS TLS 1.2+ (`curl -fsSL --proto '=https' --tlsv1.2`) from GitHub Releases.
+- Validates the 64-hex digest and exact asset filename before unpacking with `--no-same-owner --no-same-permissions`.
 - Verifies `--version` consistency across all three binaries (`spidertron`, `spidertrond`, `spidertron-desktop`).
-- Installs all three binaries atomically via sibling temporary files (`mktemp` + `mv -fT`) into `$HOME/.local/bin` (override with `SPIDERTRON_INSTALL_DIR`), making upgrades safe even while `spidertrond` or `spidertron-desktop` is running.
-- Installs desktop launcher (`spidertron.desktop`), SVG/PNG icons, `LICENSE`, and release `README.md` under `$XDG_DATA_HOME` (`~/.local/share`).
+- Installs all three binaries atomically via sibling temporary files (`mktemp` + `mv`) into `$HOME/.local/bin` (override with `SPIDERTRON_INSTALL_DIR`), making upgrades safe even while `spidertrond` or `spidertron-desktop` is running.
+- On **Linux**: installs `org.spidertron.Spidertron.desktop`, SVG/PNG icons, `LICENSE`, and release `README.md` under `$XDG_DATA_HOME` (`~/.local/share`).
+- On **macOS**: creates `~/Applications/Spidertron.app` (`Info.plist`, `Spidertron.icns`, and launcher pointing at `$install_dir/spidertron-desktop`).
 - Enables automatic update checks by creating `$install_dir/.spidertron-auto-update` unless `SPIDERTRON_NO_AUTO_UPDATE=1` is set.
+
+### Windows (x86_64, ARM64)
+
+```powershell
+irm https://spidertron.org/install.ps1 | iex
+```
+
+The PowerShell installer:
+- Detects `windows-x86_64` or `windows-aarch64` without Administrator privileges.
+- Enforces TLS 1.2+ when downloading `spidertron-<target>.zip` and `.sha256` from GitHub Releases.
+- Verifies the exact SHA-256 digest and `--version` output across `spidertron.exe`, `spidertrond.exe`, and `spidertron-desktop.exe`.
+- Installs into `%LOCALAPPDATA%\Spidertron\bin` (override with `SPIDERTRON_INSTALL_DIR`) using Windows-safe rename-aside replacement so active daemons or desktop windows can be upgraded cleanly.
+- Adds the install directory to the user `PATH` (skip with `SPIDERTRON_SKIP_PATH_UPDATE=1`), installs `icon.ico`, `LICENSE`, `README.md`, and creates a per-user Start Menu shortcut (`Spidertron.lnk`).
+- Enables automatic update checks via `.spidertron-auto-update` unless `SPIDERTRON_NO_AUTO_UPDATE=1` is set.
 
 ## Automatic and Manual Updates
 
@@ -23,15 +53,15 @@ When `.spidertron-auto-update` exists beside the installed executable, `spidertr
 
 - **Manual CLI check/update:**
   - `spidertron update --check` — check installed on-disk version and GitHub latest release without modifying files
-  - `spidertron update` — download, verify SHA-256, selftest all three binaries, and atomically install
+  - `spidertron update` — download, verify SHA-256, selftest all three binaries, and install
 - **Manual UI / Control API:**
   - Click the sidebar version pill (`v0.1.0 · <commit>`) in the desktop workbench to open **About Spidertron & Updates** and run **Check for Updates** or **Install Update**.
   - Headless API: `GET /api/update`, `POST /api/update/check`, `POST /api/update/apply`.
 - **Opting out of automatic checks:**
   - Per launch: pass `--no-auto-update` to `spidertrond` or `spidertron-desktop`, or set `SPIDERTRON_NO_AUTO_UPDATE=1`.
-  - Persistently: delete `~/.local/bin/.spidertron-auto-update` (or install with `SPIDERTRON_NO_AUTO_UPDATE=1`).
+  - Persistently: delete `.spidertron-auto-update` beside the installed binaries (or install with `SPIDERTRON_NO_AUTO_UPDATE=1`).
   - Source builds (`target/debug/`, `target/release/`) have no marker and never perform unsolicited network checks.
-- **Explicit restarts:** Installing an update replaces binaries atomically on disk while keeping already-running inodes intact. Spidertron never force-kills an active proxy, intercept queue, or desktop session; restart `spidertrond` and `spidertron-desktop` when you are ready to run the new build.
+- **Explicit restarts:** Installing an update replaces binaries cleanly on disk without killing active proxy listeners, intercept queues, or desktop windows; restart `spidertrond` and `spidertron-desktop` when you are ready to run the new build.
 
 ## Build Identity
 
@@ -44,7 +74,10 @@ Every binary reports consistent reproducible build metadata:
 
 - **Strict TLS verification:** Update checks and downloads use a dedicated certificate-verifying `rustls` + `webpki-roots` HTTPS client — completely separate from the MITM proxy's target-inspection TLS configuration. HTTPS is enforced on the initial request and on every HTTP redirect (max 8 hops).
 - **Strict stable tag gating:** Queries only `https://api.github.com/repos/pierce403/spidertron/releases/latest`. Drafts, prereleases, non-numeric semver tags, equal versions, and downgrades are refused. Download URLs are constructed strictly from the validated `vMAJOR.MINOR.PATCH` tag, never from JSON-provided download URLs.
-- **Bounded & verified archive extraction:** Compressed downloads are capped at `32 MiB` and decompressed archives at `128 MiB`. Exact SHA-256 verification runs before decompressing. The pure-Rust POSIX ustar reader extracts only `spidertron-linux-x86_64/{spidertron,spidertrond,spidertron-desktop}` and rejects symlinks, hardlinks, devices, GNU/PAX extensions, path traversal, and duplicate/empty executables.
-- **Locking, ownership, selftest & atomic swap:** Serialized via Unix `flock` on `.spidertron-update.lock` opened with `O_NOFOLLOW`. Requires user-owned regular executables (`uid == geteuid()`). All three candidates are staged as sibling temp files and must pass `--version` matching the release tag before pre-existing `(dev, ino)` pairs are rechecked and atomically renamed into place. Any error leaves the existing installation untouched. No shell or `sudo` is ever invoked.
-- **GitHub API rate limits:** Unauthenticated checks against GitHub's public API may encounter HTTP 403 on shared IPs. Failed checks never affect proxy or desktop operation; the curl installer (`https://spidertron.org/install.sh`) uses GitHub's public release download URLs and remains available even when API quota is exhausted.
-- **Honest scope of checksums:** Release `.sha256` files guard against transport corruption and truncation; they rely on GitHub, the repository release workflow, and TLS rather than independent hardware code-signing infrastructure.
+- **Bounded & verified archive extraction:** Compressed downloads are capped at `64 MiB` and decompressed archives at `256 MiB`. Exact SHA-256 verification runs before decompressing. Pure-Rust POSIX ustar (Linux/macOS `.tar.gz`) and ZIP (Windows `.zip`) extractors extract only the three target executables and reject encryption, symlinks, hardlinks, devices, GNU/PAX extensions, path traversal, and duplicate/empty executables.
+- **Locking, selftest & safe swap:**
+  - **Linux & macOS:** Serialized via Unix `flock` on `.spidertron-update.lock` opened with `O_NOFOLLOW`; verifies user ownership (`uid == geteuid()`), stages sibling files, checks `--version` on all three candidates, rechecks `(dev, ino)`, and atomically renames into place.
+  - **Windows:** Serialized via exclusive lockfile creation (with stale lock cleanup after 10 minutes), stages `.exe`-suffixed sibling candidates, checks `--version` on all three, and performs rename-aside replacement (`current -> .spidertron-old-*`, `staged -> current`) with rollback on failure.
+  - Any error leaves the existing installation untouched. No shell, `sudo`, or UAC elevation is ever invoked.
+- **GitHub API rate limits:** Unauthenticated checks against GitHub's public API may encounter HTTP 403 on shared IPs. Failed checks never affect proxy or desktop operation; the website installers (`install.sh` / `install.ps1`) use GitHub's public release download URLs and remain available even when API quota is exhausted.
+- **Honest scope of checksums:** Release `.sha256` files guard against transport corruption and truncation; they rely on GitHub, the repository release workflow, and TLS rather than independent hardware/OS code-signing certificates (macOS Developer ID notarization / Windows Authenticode).

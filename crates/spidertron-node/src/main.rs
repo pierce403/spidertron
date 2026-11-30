@@ -57,10 +57,7 @@ struct Args {
 }
 
 fn default_db_path() -> PathBuf {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    home.join(".spidertron").join("spidertron.db")
+    spidertron_core::build_info::default_db_path()
 }
 
 #[tokio::main]

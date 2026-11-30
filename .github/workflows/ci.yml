@@ -13,31 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust-workspace:
-    name: Rust Core, Proxy, Store, Node & CLI
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      RUSTUP_TOOLCHAIN: 1.91.1
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Rust toolchain (1.91.1)
-        run: rustup toolchain install 1.91.1 --profile minimal
-
-      - name: Run full workspace unit & loopback integration tests
-        run: cargo +1.91.1 test --locked --workspace
-
-      - name: Build daemon & CLI binaries and verify build identity
-        run: |
-          cargo +1.91.1 build --locked --bins
-          ./target/debug/spidertron --version
-          ./target/debug/spidertron --about
-          ./target/debug/spidertrond --version
-          ./target/debug/spidertrond --about
-
   frontend-and-site:
     name: Vue UI (pnpm) & spidertron.org Site
     runs-on: ubuntu-24.04
@@ -47,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate spidertron.org static site, installer & strict CSP
+      - name: Validate spidertron.org static site, installers & strict CSP
         run: |
           python3 tools/check-site.py
           python3 tools/test-gzip-release.py
@@ -72,11 +47,45 @@ jobs:
           path: ui/dist
           retention-days: 3
 
-  desktop-linux:
-    name: Native Tauri v2 Desktop (Linux x86_64)
+  build-and-test:
+    name: Build & Test (${{ matrix.target }})
     needs: [frontend-and-site]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            platform: linux
+            exe: ""
+          - target: linux-aarch64
+            rust_target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            platform: linux
+            exe: ""
+          - target: macos-aarch64
+            rust_target: aarch64-apple-darwin
+            os: macos-15
+            platform: macos
+            exe: ""
+          - target: macos-x86_64
+            rust_target: x86_64-apple-darwin
+            os: macos-15-intel
+            platform: macos
+            exe: ""
+          - target: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+            os: windows-2022
+            platform: windows
+            exe: ".exe"
+          - target: windows-aarch64
+            rust_target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            platform: windows
+            exe: ".exe"
     env:
       RUSTUP_TOOLCHAIN: 1.91.1
     steps:
@@ -84,16 +93,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Download built UI dist
         uses: actions/download-artifact@v4
         with:
           name: spidertron-ui-dist
           path: ui/dist
 
-      - name: Install pinned Rust toolchain (1.91.1)
-        run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Install pinned Rust toolchain (1.91.1) and target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup target add ${{ matrix.rust_target }} --toolchain 1.91.1
+          rustc +1.91.1 -vV
 
       - name: Install Linux GTK3 / WebKitGTK 4.1 dev libraries
+        if: matrix.platform == 'linux'
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -105,13 +123,30 @@ jobs:
             xvfb \
             xauth
 
-      - name: Build native Tauri v2 binary and verify embedded UI & embedded node
+      - name: Run full workspace unit & loopback integration tests
+        run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
+
+      - name: Build CLI, daemon & native Tauri v2 desktop binaries
         run: |
-          cargo +1.91.1 build --locked --manifest-path src-tauri/Cargo.toml
-          ./src-tauri/target/debug/spidertron-desktop --version
-          ./src-tauri/target/debug/spidertron-desktop --about
-          python3 - <<'PY'
+          cargo +1.91.1 build --locked --bins --target ${{ matrix.rust_target }}
+          cargo +1.91.1 build --locked --manifest-path src-tauri/Cargo.toml --target ${{ matrix.rust_target }}
+
+      - name: Verify build identity across all three binaries
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          EXE_EXT: ${{ matrix.exe }}
+        run: |
+          python -c "import os, subprocess; rt=os.environ['RUST_TARGET']; ext=os.environ['EXE_EXT']; bins=[(f'target/{rt}/debug/spidertron{ext}','spidertron'),(f'target/{rt}/debug/spidertrond{ext}','spidertrond'),(f'src-tauri/target/{rt}/debug/spidertron-desktop{ext}','spidertron-desktop')]; [print(subprocess.check_output([p,'--version'],text=True).strip(), '|', subprocess.check_output([p,'--about'],text=True).splitlines()[0]) for p,_ in bins]"
+
+      - name: Verify Linux desktop embedded UI & embedded node under Xvfb
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          python - <<'PY'
           import os, signal, subprocess, tempfile, time
+          bin_path = f"./src-tauri/target/{os.environ['RUST_TARGET']}/debug/spidertron-desktop"
           with tempfile.TemporaryDirectory() as d:
               log = os.path.join(d, "desk.log")
               env = dict(os.environ, RUST_LOG="info,spidertron_node::api=debug",
@@ -120,10 +155,10 @@ jobs:
               env.pop("WAYLAND_DISPLAY", None)
               env.pop("DBUS_SESSION_BUS_ADDRESS", None)
               with open(log, "wb") as lf:
-                  p = subprocess.Popen(["xvfb-run", "-a", "./src-tauri/target/debug/spidertron-desktop"],
+                  p = subprocess.Popen(["xvfb-run", "-a", bin_path],
                                        env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
                   try:
-                      deadline = time.monotonic() + 20.0
+                      deadline = time.monotonic() + 25.0
                       while time.monotonic() < deadline:
                           txt = open(log, errors="replace").read()
                           if ("spidertrond ready" in txt

@@ -10,22 +10,36 @@ permissions:
   contents: read
 
 jobs:
-  package:
-    name: Build, Package & Verify Linux x86_64 Release
+  prepare:
+    name: Validate Site, Tag & Build UI
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Validate spidertron.org site, install.sh & gzip-release
+      - name: Record deterministic SOURCE_DATE_EPOCH and verify release tag metadata
+        id: meta
+        run: |
+          echo "source_date_epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="$(python3 -c 'import re; print(re.search(r"^version = \"([^\"]+)\"", open("Cargo.toml").read(), re.M).group(1))')"
+            test "$GITHUB_REF_NAME" = "v$version"
+            test -f "docs/RELEASE-$GITHUB_REF_NAME.md"
+          fi
+
+      - name: Validate spidertron.org site, installers & gzip-release
         run: |
           python3 tools/check-site.py
           python3 tools/test-gzip-release.py
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: "24"
 
       - name: Enable Corepack for mandatory pnpm
         run: |
@@ -38,9 +52,81 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - name: Install pinned Rust toolchain (1.91.1) and Linux Tauri v2 dependencies
+      - name: Upload built UI dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spidertron-ui-dist
+          path: ui/dist
+          retention-days: 3
+
+  package:
+    name: Build, Package & Smoke-Test (${{ matrix.target }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            platform: linux
+            ext: tar.gz
+          - target: linux-aarch64
+            rust_target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            platform: linux
+            ext: tar.gz
+          - target: macos-aarch64
+            rust_target: aarch64-apple-darwin
+            os: macos-15
+            platform: macos
+            ext: tar.gz
+          - target: macos-x86_64
+            rust_target: x86_64-apple-darwin
+            os: macos-15-intel
+            platform: macos
+            ext: tar.gz
+          - target: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+            os: windows-2022
+            platform: windows
+            ext: zip
+          - target: windows-aarch64
+            rust_target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            platform: windows
+            ext: zip
+    env:
+      RUSTUP_TOOLCHAIN: 1.91.1
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download built UI dist
+        uses: actions/download-artifact@v4
+        with:
+          name: spidertron-ui-dist
+          path: ui/dist
+
+      - name: Install pinned Rust toolchain (1.91.1) and target
         run: |
           rustup toolchain install 1.91.1 --profile minimal
+          rustup target add ${{ matrix.rust_target }} --toolchain 1.91.1
+          rustc +1.91.1 -vV
+
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
@@ -53,56 +139,66 @@ jobs:
             xauth
 
       - name: Run locked Rust workspace tests
-        run: cargo +1.91.1 test --locked --workspace
+        run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
 
       - name: Build locked release binaries (CLI, daemon, Tauri desktop)
         run: |
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          cargo +1.91.1 build --locked --release --bins
-          cargo +1.91.1 build --locked --release --manifest-path src-tauri/Cargo.toml
+          cargo +1.91.1 build --locked --release --bins --target ${{ matrix.rust_target }}
+          cargo +1.91.1 build --locked --release --manifest-path src-tauri/Cargo.toml --target ${{ matrix.rust_target }}
 
-      - name: Verify tag matches compiled binary version and release notes exist
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Package deterministic release archive with architecture verification
         run: |
-          version="$(./target/release/spidertron --version | cut -d ' ' -f 2)"
-          test "$GITHUB_REF_NAME" = "v$version"
-          test -f "docs/RELEASE-$GITHUB_REF_NAME.md"
-
-      - name: Package deterministic Linux x86_64 release archive
-        run: |
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          bash tools/package-release.sh tmp/release
+          python tools/package-release.py tmp/release --target ${{ matrix.target }} --rust-target ${{ matrix.rust_target }}
 
       - name: Smoke-test packaged installer and built-in self-updater on exact artifact
         env:
-          RUSTUP_TOOLCHAIN: 1.91.1
+          SPIDERTRON_TEST_RELEASE: ${{ github.workspace }}/tmp/release/spidertron-${{ matrix.target }}.${{ matrix.ext }}
         run: |
-          python3 tools/release-smoke.py tmp/release
-          SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
-            cargo +1.91.1 test --locked -p spidertron-core --lib updater::tests::packaged_update_smoke -- --ignored --nocapture
+          python tools/release-smoke.py tmp/release --target ${{ matrix.target }}
+          cargo +1.91.1 test --locked --target ${{ matrix.rust_target }} -p spidertron-core --lib updater::tests::packaged_update_smoke -- --ignored --nocapture
 
       - name: Upload verified release payload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-payload
+          name: release-${{ matrix.target }}
           path: |
-            tmp/release/spidertron-linux-x86_64.tar.gz
-            tmp/release/spidertron-linux-x86_64.tar.gz.sha256
+            tmp/release/spidertron-${{ matrix.target }}.${{ matrix.ext }}
+            tmp/release/spidertron-${{ matrix.target }}.${{ matrix.ext }}.sha256
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: package
+    needs: [package]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
-          name: release-payload
+          pattern: release-*
+          merge-multiple: true
           path: release-assets
+
+      - name: Verify all 6 target archives and checksums are present
+        run: |
+          for asset in \
+            spidertron-linux-x86_64.tar.gz \
+            spidertron-linux-aarch64.tar.gz \
+            spidertron-macos-aarch64.tar.gz \
+            spidertron-macos-x86_64.tar.gz \
+            spidertron-windows-x86_64.zip \
+            spidertron-windows-aarch64.zip
+          do
+            test -f "release-assets/$asset"
+            test -f "release-assets/$asset.sha256"
+          done
+          ls -lh release-assets/
+
       - name: Publish verified GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

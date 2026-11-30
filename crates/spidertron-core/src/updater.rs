@@ -1,4 +1,5 @@
-//! Hardened user-level Linux self-updater for Spidertron.
+//! Hardened user-level cross-platform self-updater for Spidertron
+//! (Linux x86_64/ARM64, macOS ARM64/x86_64, Windows x86_64/ARM64).
 //!
 //! Trust & safety invariants:
 //! - Queries only `pierce403/spidertron` latest stable release metadata over
@@ -6,18 +7,19 @@
 //!   every redirect hop (never using the proxy's insecure target TLS verifier).
 //! - Accepts only strict numeric `vMAJOR.MINOR.PATCH` stable tags (no drafts,
 //!   prereleases, equal versions, or downgrades) and constructs download URLs
-//!   strictly from the validated tag (never trusting JSON-supplied URLs).
+//!   strictly from the validated tag and compile-time target platform (never
+//!   trusting JSON-supplied URLs).
 //! - Verifies exact 64-hex SHA-256 before decompressing or reading the archive.
-//! - Parses strict POSIX ustar archives with bounded unpacked size and extracts
-//!   only the exact three regular executable members (`spidertron`, `spidertrond`,
-//!   `spidertron-desktop`), rejecting symlinks, links, devices, extensions, and
-//!   path traversal.
+//! - Parses strict POSIX ustar `.tar.gz` (Linux/macOS) or `.zip` (Windows) archives
+//!   with bounded unpacked size and extracts only the exact three regular executable
+//!   members (`spidertron`, `spidertrond`, `spidertron-desktop`, with `.exe` on
+//!   Windows), rejecting symlinks, links, devices, extensions, and path traversal.
 //! - Stages sibling temporary files, validates `--version` on every candidate,
-//!   rechecks device/inode under a Unix `flock` lockfile (opened with `O_NOFOLLOW`),
-//!   and atomically renames executables without shell or `sudo`.
+//!   acquires an exclusive install lock, and replaces executables cleanly without
+//!   shell or privilege elevation.
 
 use crate::build_info;
-use flate2::read::GzDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
@@ -31,21 +33,109 @@ use std::time::{Duration, Instant};
 
 pub const API_LATEST_URL: &str = "https://api.github.com/repos/pierce403/spidertron/releases/latest";
 pub const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/pierce403/spidertron/releases/download";
-pub const ASSET_NAME: &str = "spidertron-linux-x86_64.tar.gz";
-pub const PAYLOAD_DIR: &str = "spidertron-linux-x86_64";
 pub const MARKER_FILE: &str = ".spidertron-auto-update";
 pub const LOCK_FILE: &str = ".spidertron-update.lock";
 pub const NO_AUTO_UPDATE_ENV: &str = "SPIDERTRON_NO_AUTO_UPDATE";
 pub const BINARY_NAMES: [&str; 3] = ["spidertron", "spidertrond", "spidertron-desktop"];
 
 pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
-pub const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const TOTAL_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseTarget {
+    pub id: &'static str,
+    pub archive_ext: &'static str,
+    pub exe_ext: &'static str,
+}
+
+impl ReleaseTarget {
+    pub const LINUX_X86_64: Self = Self {
+        id: "linux-x86_64",
+        archive_ext: "tar.gz",
+        exe_ext: "",
+    };
+    pub const LINUX_AARCH64: Self = Self {
+        id: "linux-aarch64",
+        archive_ext: "tar.gz",
+        exe_ext: "",
+    };
+    pub const MACOS_AARCH64: Self = Self {
+        id: "macos-aarch64",
+        archive_ext: "tar.gz",
+        exe_ext: "",
+    };
+    pub const MACOS_X86_64: Self = Self {
+        id: "macos-x86_64",
+        archive_ext: "tar.gz",
+        exe_ext: "",
+    };
+    pub const WINDOWS_X86_64: Self = Self {
+        id: "windows-x86_64",
+        archive_ext: "zip",
+        exe_ext: ".exe",
+    };
+    pub const WINDOWS_AARCH64: Self = Self {
+        id: "windows-aarch64",
+        archive_ext: "zip",
+        exe_ext: ".exe",
+    };
+
+    pub fn asset_name(&self) -> String {
+        format!("spidertron-{}.{}", self.id, self.archive_ext)
+    }
+
+    pub fn payload_dir(&self) -> String {
+        format!("spidertron-{}", self.id)
+    }
+
+    pub fn binary_filename(&self, base: &str) -> String {
+        format!("{base}{}", self.exe_ext)
+    }
+
+    pub fn binary_filenames(&self) -> [String; 3] {
+        [
+            self.binary_filename(BINARY_NAMES[0]),
+            self.binary_filename(BINARY_NAMES[1]),
+            self.binary_filename(BINARY_NAMES[2]),
+        ]
+    }
+}
+
+/// Compile-time release target matching this compiled executable.
+pub const fn current_release_target() -> Option<ReleaseTarget> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return Some(ReleaseTarget::LINUX_X86_64);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return Some(ReleaseTarget::LINUX_AARCH64);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Some(ReleaseTarget::MACOS_AARCH64);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return Some(ReleaseTarget::MACOS_X86_64);
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Some(ReleaseTarget::WINDOWS_X86_64);
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        return Some(ReleaseTarget::WINDOWS_AARCH64);
+    }
+    #[allow(unreachable_code)]
+    None
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -195,21 +285,33 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub fn verify_archive_checksum(archive: &[u8], checksum_bytes: &[u8]) -> Result<(), String> {
+pub fn verify_archive_checksum_for(
+    archive: &[u8],
+    checksum_bytes: &[u8],
+    expected_asset_name: &str,
+) -> Result<(), String> {
     let text = std::str::from_utf8(checksum_bytes)
         .map_err(|_| "Invalid UTF-8 in release checksum file".to_string())?;
     let fields: Vec<&str> = text.split_whitespace().collect();
     if fields.len() != 2
-        || fields[1] != ASSET_NAME
+        || fields[1] != expected_asset_name
         || fields[0].len() != 64
         || !fields[0].bytes().all(|c| c.is_ascii_hexdigit())
     {
-        return Err("Invalid release checksum file format".into());
+        return Err(format!(
+            "Invalid release checksum file format (expected `<64-hex>  {expected_asset_name}`)"
+        ));
     }
     if !sha256_hex(archive).eq_ignore_ascii_case(fields[0]) {
         return Err("Release SHA-256 mismatch; existing installation unchanged".into());
     }
     Ok(())
+}
+
+pub fn verify_archive_checksum(archive: &[u8], checksum_bytes: &[u8]) -> Result<(), String> {
+    let target = current_release_target()
+        .ok_or_else(|| "Unsupported target architecture for release checksum verification".to_string())?;
+    verify_archive_checksum_for(archive, checksum_bytes, &target.asset_name())
 }
 
 fn parse_octal(bytes: &[u8]) -> Result<usize, String> {
@@ -224,7 +326,10 @@ fn parse_octal(bytes: &[u8]) -> Result<usize, String> {
 
 /// Extract strictly the three expected Spidertron binaries from a verified gzipped POSIX ustar archive.
 /// Rejects symlinks, hardlinks, devices, PAX/GNU extensions, duplicate/empty binaries, and gzip bombs.
-pub fn extract_release_binaries(archive: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+pub fn extract_release_binaries_targz(
+    archive: &[u8],
+    target: ReleaseTarget,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut data = Vec::new();
     GzDecoder::new(archive)
         .take(MAX_UNPACKED_BYTES + 1)
@@ -237,9 +342,13 @@ pub fn extract_release_binaries(archive: &[u8]) -> Result<BTreeMap<String, Vec<u
         ));
     }
 
-    let expected_members: BTreeMap<String, &str> = BINARY_NAMES
+    let payload_dir = target.payload_dir();
+    let expected_members: BTreeMap<String, String> = BINARY_NAMES
         .iter()
-        .map(|bin| (format!("{PAYLOAD_DIR}/{bin}"), *bin))
+        .map(|base| {
+            let bin = target.binary_filename(base);
+            (format!("{payload_dir}/{bin}"), bin)
+        })
         .collect();
 
     let mut extracted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -277,14 +386,14 @@ pub fn extract_release_binaries(archive: &[u8]) -> Result<BTreeMap<String, Vec<u
             .filter(|e| *e <= data.len())
             .ok_or_else(|| "Truncated release archive member".to_string())?;
 
-        if let Some(&bin_name) = expected_members.get(name) {
+        if let Some(bin_name) = expected_members.get(name) {
             if !header[345..500].iter().all(|b| *b == 0) {
                 return Err("Unexpected ustar prefix on executable member".into());
             }
             if typeflag == b'5' || size == 0 || extracted.contains_key(bin_name) {
                 return Err(format!("Invalid, empty, or duplicate executable: {bin_name}"));
             }
-            extracted.insert(bin_name.to_string(), data[start..end].to_vec());
+            extracted.insert(bin_name.clone(), data[start..end].to_vec());
         }
 
         let padded = size
@@ -299,12 +408,194 @@ pub fn extract_release_binaries(archive: &[u8]) -> Result<BTreeMap<String, Vec<u
     if !saw_end_marker {
         return Err("Missing tar end-of-archive marker".into());
     }
-    for bin in BINARY_NAMES {
-        if !extracted.contains_key(bin) {
+    for base in BINARY_NAMES {
+        let bin = target.binary_filename(base);
+        if !extracted.contains_key(&bin) {
             return Err(format!("Release archive missing required executable: {bin}"));
         }
     }
     Ok(extracted)
+}
+
+fn read_le_u16(b: &[u8], off: usize) -> Result<u16, String> {
+    let slice = b
+        .get(off..off + 2)
+        .ok_or_else(|| "Truncated ZIP header".to_string())?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_le_u32(b: &[u8], off: usize) -> Result<u32, String> {
+    let slice = b
+        .get(off..off + 4)
+        .ok_or_else(|| "Truncated ZIP header".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Extract strictly the three expected Spidertron binaries from a verified ZIP archive (Windows targets).
+/// Pure-Rust implementation supporting Stored (0) and Deflate (8), rejecting encryption, symlinks,
+/// path traversal, multi-disk ZIPs, duplicates, and decompression bombs.
+pub fn extract_release_binaries_zip(
+    archive: &[u8],
+    target: ReleaseTarget,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if archive.len() < 22 {
+        return Err("Truncated ZIP archive".into());
+    }
+    // Locate End of Central Directory (EOCD: 0x06054b50)
+    let min_eocd = archive.len().saturating_sub(22 + 65535);
+    let mut eocd_pos = None;
+    for pos in (min_eocd..=archive.len() - 22).rev() {
+        if &archive[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = read_le_u16(archive, pos + 20)? as usize;
+            if pos + 22 + comment_len == archive.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "Missing ZIP End-of-Central-Directory record".to_string())?;
+    let disk_num = read_le_u16(archive, eocd + 4)?;
+    let cd_disk = read_le_u16(archive, eocd + 6)?;
+    if disk_num != 0 || cd_disk != 0 {
+        return Err("Multi-disk ZIP archives are not supported".into());
+    }
+    let entry_count = read_le_u16(archive, eocd + 10)? as usize;
+    let cd_size = read_le_u32(archive, eocd + 12)? as usize;
+    let cd_offset = read_le_u32(archive, eocd + 16)? as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd)
+        .ok_or_else(|| "Invalid ZIP central directory bounds".to_string())?;
+
+    let payload_dir = target.payload_dir();
+    let expected_members: BTreeMap<String, String> = BINARY_NAMES
+        .iter()
+        .map(|base| {
+            let bin = target.binary_filename(base);
+            (format!("{payload_dir}/{bin}"), bin)
+        })
+        .collect();
+
+    let mut extracted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_unpacked: u64 = 0;
+    let mut cur = cd_offset;
+
+    for _ in 0..entry_count {
+        if cur + 46 > cd_end || &archive[cur..cur + 4] != b"PK\x01\x02" {
+            return Err("Corrupt ZIP central directory entry".into());
+        }
+        let flags = read_le_u16(archive, cur + 8)?;
+        if flags & 0x0001 != 0 {
+            return Err("Encrypted ZIP members are not allowed".into());
+        }
+        let method = read_le_u16(archive, cur + 10)?;
+        let comp_size = read_le_u32(archive, cur + 20)? as usize;
+        let uncomp_size = read_le_u32(archive, cur + 24)? as usize;
+        let name_len = read_le_u16(archive, cur + 28)? as usize;
+        let extra_len = read_le_u16(archive, cur + 30)? as usize;
+        let comment_len = read_le_u16(archive, cur + 32)? as usize;
+        let external_attrs = read_le_u32(archive, cur + 38)?;
+        let local_off = read_le_u32(archive, cur + 42)? as usize;
+
+        let name_end = cur + 46 + name_len;
+        if name_end + extra_len + comment_len > cd_end {
+            return Err("Truncated ZIP central directory metadata".into());
+        }
+        let name = std::str::from_utf8(&archive[cur + 46..name_end])
+            .map_err(|_| "Invalid UTF-8 in ZIP member name".to_string())?;
+        cur = name_end + extra_len + comment_len;
+
+        // Reject Unix symlinks (mode 0o120000 in upper 16 bits of external attributes) and path traversal
+        let unix_mode = (external_attrs >> 16) & 0o170000;
+        if unix_mode == 0o120000 {
+            return Err(format!("ZIP symlink member rejected: {name}"));
+        }
+        if name.starts_with('/') || name.starts_with('\\') || name.contains("..") {
+            return Err(format!("ZIP path traversal member rejected: {name}"));
+        }
+
+        if let Some(bin_name) = expected_members.get(name) {
+            if uncomp_size == 0 || extracted.contains_key(bin_name) {
+                return Err(format!("Invalid, empty, or duplicate ZIP executable: {bin_name}"));
+            }
+            if total_unpacked.saturating_add(uncomp_size as u64) > MAX_UNPACKED_BYTES {
+                return Err(format!(
+                    "Release ZIP expands beyond {} MiB limit",
+                    MAX_UNPACKED_BYTES / (1024 * 1024)
+                ));
+            }
+            if local_off + 30 > cd_offset || &archive[local_off..local_off + 4] != b"PK\x03\x04" {
+                return Err(format!("Invalid ZIP local file header for {bin_name}"));
+            }
+            let l_name_len = read_le_u16(archive, local_off + 26)? as usize;
+            let l_extra_len = read_le_u16(archive, local_off + 28)? as usize;
+            let data_start = local_off + 30 + l_name_len + l_extra_len;
+            let data_end = data_start
+                .checked_add(comp_size)
+                .filter(|&e| e <= cd_offset)
+                .ok_or_else(|| format!("Truncated ZIP data for {bin_name}"))?;
+            let comp_bytes = &archive[data_start..data_end];
+
+            let payload = match method {
+                0 => {
+                    if comp_size != uncomp_size {
+                        return Err(format!("Mismatched stored ZIP size for {bin_name}"));
+                    }
+                    comp_bytes.to_vec()
+                }
+                8 => {
+                    let budget = MAX_UNPACKED_BYTES - total_unpacked;
+                    let mut dec = Vec::with_capacity(uncomp_size.min(4 * 1024 * 1024));
+                    DeflateDecoder::new(comp_bytes)
+                        .take(budget + 1)
+                        .read_to_end(&mut dec)
+                        .map_err(|e| format!("ZIP deflate error for {bin_name}: {e}"))?;
+                    if dec.len() as u64 > budget {
+                        return Err(format!(
+                            "Release ZIP expands beyond {} MiB limit",
+                            MAX_UNPACKED_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    if dec.len() != uncomp_size {
+                        return Err(format!("ZIP decompressed size mismatch for {bin_name}"));
+                    }
+                    dec
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported ZIP compression method {other} for {bin_name}"
+                    ));
+                }
+            };
+            total_unpacked += payload.len() as u64;
+            extracted.insert(bin_name.clone(), payload);
+        }
+    }
+
+    for base in BINARY_NAMES {
+        let bin = target.binary_filename(base);
+        if !extracted.contains_key(&bin) {
+            return Err(format!("Release ZIP missing required executable: {bin}"));
+        }
+    }
+    Ok(extracted)
+}
+
+pub fn extract_release_binaries_for(
+    archive: &[u8],
+    target: ReleaseTarget,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if target.archive_ext == "zip" {
+        extract_release_binaries_zip(archive, target)
+    } else {
+        extract_release_binaries_targz(archive, target)
+    }
+}
+
+pub fn extract_release_binaries(archive: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let target = current_release_target()
+        .ok_or_else(|| "Unsupported target architecture for release extraction".to_string())?;
+    extract_release_binaries_for(archive, target)
 }
 
 struct ParsedHttpsUrl {
@@ -772,6 +1063,7 @@ mod unix_install {
         archive: &[u8],
         checksum: &[u8],
         expected_version: &str,
+        target: ReleaseTarget,
     ) -> Result<(), String> {
         parse_stable_version(expected_version)?;
         // SAFETY: geteuid has no arguments or memory accesses.
@@ -800,8 +1092,8 @@ mod unix_install {
             }
         }
 
-        verify_archive_checksum(archive, checksum)?;
-        let extracted = extract_release_binaries(archive)?;
+        verify_archive_checksum_for(archive, checksum, &target.asset_name())?;
+        let extracted = extract_release_binaries_for(archive, target)?;
 
         let pid = std::process::id();
         let mut staged: Vec<(&str, PendingFile)> = Vec::with_capacity(BINARY_NAMES.len());
@@ -863,9 +1155,220 @@ mod unix_install {
         for (bin, pending) in &staged {
             fs::set_permissions(&pending.0, fs::Permissions::from_mode(0o755))
                 .map_err(|e| format!("Failed setting executable mode on {bin}: {e}"))?;
-            let target = install_dir.join(bin);
-            fs::rename(&pending.0, &target)
-                .map_err(|e| format!("Failed atomically replacing {}: {e}", target.display()))?;
+            let target_path = install_dir.join(bin);
+            fs::rename(&pending.0, &target_path)
+                .map_err(|e| format!("Failed atomically replacing {}: {e}", target_path.display()))?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows_install {
+    use super::*;
+    use std::fs::{self, File, OpenOptions};
+    use std::process::{Command, Stdio};
+    use std::thread;
+
+    pub struct LockGuard(PathBuf);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    struct PendingFile(PathBuf);
+    impl Drop for PendingFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    pub fn acquire_update_lock(install_dir: &Path) -> Result<LockGuard, String> {
+        let lock_path = install_dir.join(LOCK_FILE);
+        // Clear stale lockfiles older than 10 minutes left behind by an abrupt crash.
+        if let Ok(meta) = fs::metadata(&lock_path) {
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().unwrap_or(Duration::ZERO) > Duration::from_secs(600) {
+                    let _ = fs::remove_file(&lock_path);
+                }
+            }
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|_| {
+                "Another Spidertron process is currently updating; try again shortly".to_string()
+            })?;
+        Ok(LockGuard(lock_path))
+    }
+
+    fn cleanup_old_binaries(install_dir: &Path) {
+        if let Ok(entries) = fs::read_dir(install_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with(".spidertron-old-") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run_binary_version_check(path: &Path) -> Result<String, String> {
+        let out_path = path.with_extension(format!("check.{}.txt", std::process::id()));
+        let output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .map_err(|e| format!("Failed creating selftest capture file: {e}"))?;
+        let _cleanup = PendingFile(out_path.clone());
+
+        let mut child = Command::new(path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed executing {} --version: {e}", path.display()))?;
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Binary validation timed out or failed for {}: {result:?}",
+                        path.display()
+                    ));
+                }
+            }
+        };
+        if !status.success() {
+            return Err(format!(
+                "Candidate binary {} failed --version; existing installation unchanged",
+                path.display()
+            ));
+        }
+
+        let mut value = String::new();
+        File::open(&out_path)
+            .map_err(|e| format!("Failed reading selftest output: {e}"))?
+            .take(128)
+            .read_to_string(&mut value)
+            .map_err(|e| format!("Failed decoding selftest output: {e}"))?;
+        Ok(value.trim().to_string())
+    }
+
+    pub fn read_installed_version(target_exe: &Path) -> Result<String, String> {
+        let stem = target_exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|n| BINARY_NAMES.contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "Self-update target must be one of {:?}; got {}",
+                    BINARY_NAMES,
+                    target_exe.display()
+                )
+            })?;
+        let raw = run_binary_version_check(target_exe)?;
+        let prefix = format!("{stem} ");
+        let ver = raw.strip_prefix(&prefix).ok_or_else(|| {
+            format!("Cannot parse installed version from `{raw}` (expected `{prefix}<ver>`)")
+        })?;
+        parse_stable_version(ver)?;
+        Ok(ver.to_string())
+    }
+
+    pub fn install_archive_into_dir(
+        install_dir: &Path,
+        archive: &[u8],
+        checksum: &[u8],
+        expected_version: &str,
+        target: ReleaseTarget,
+    ) -> Result<(), String> {
+        parse_stable_version(expected_version)?;
+        cleanup_old_binaries(install_dir);
+
+        verify_archive_checksum_for(archive, checksum, &target.asset_name())?;
+        let extracted = extract_release_binaries_for(archive, target)?;
+
+        let pid = std::process::id();
+        let nonce_full = crate::attribution::new_id();
+        let nonce = &nonce_full[..8.min(nonce_full.len())];
+        let mut staged: Vec<(&str, String, PendingFile)> = Vec::with_capacity(BINARY_NAMES.len());
+
+        // Stage all three .exe binaries into sibling files (retaining .exe suffix for CreateProcess)
+        // and validate `--version` on all three BEFORE swapping any target binary.
+        for base in BINARY_NAMES {
+            let filename = target.binary_filename(base);
+            let bytes = extracted
+                .get(&filename)
+                .ok_or_else(|| format!("Missing extracted binary {filename}"))?;
+            let tmp_path = install_dir.join(format!(".spidertron-update-{pid}-{nonce}-{filename}"));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("Failed staging {}: {e}", tmp_path.display()))?;
+            let pending = PendingFile(tmp_path);
+            file.write_all(bytes)
+                .map_err(|e| format!("Failed writing staged {filename}: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("Failed syncing staged {filename}: {e}"))?;
+            drop(file);
+
+            let reported = run_binary_version_check(&pending.0)?;
+            let want = format!("{base} {expected_version}");
+            if reported != want {
+                return Err(format!(
+                    "Staged {filename} reported `{reported}` instead of `{want}`; installation unchanged"
+                ));
+            }
+            staged.push((base, filename, pending));
+        }
+
+        // Rename existing executables aside (Windows allows renaming a running .exe) and move staged ones in.
+        let mut moved_old: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut moved_new: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        for (_base, filename, pending) in &staged {
+            let dest = install_dir.join(filename);
+            if dest.exists() {
+                let old = install_dir.join(format!(".spidertron-old-{pid}-{nonce}-{filename}"));
+                if let Err(e) = fs::rename(&dest, &old) {
+                    // Roll back any already-swapped binaries
+                    for (new_dest, staged_src) in moved_new.iter().rev() {
+                        let _ = fs::rename(new_dest, staged_src);
+                    }
+                    for (orig_dest, backup) in moved_old.iter().rev() {
+                        let _ = fs::rename(backup, orig_dest);
+                    }
+                    return Err(format!("Failed moving existing {}: {e}", dest.display()));
+                }
+                moved_old.push((dest.clone(), old));
+            }
+            if let Err(e) = fs::rename(&pending.0, &dest) {
+                for (new_dest, staged_src) in moved_new.iter().rev() {
+                    let _ = fs::rename(new_dest, staged_src);
+                }
+                for (orig_dest, backup) in moved_old.iter().rev() {
+                    let _ = fs::rename(backup, orig_dest);
+                }
+                return Err(format!("Failed replacing {}: {e}", dest.display()));
+            }
+            moved_new.push((dest, pending.0.clone()));
+        }
+
+        // Best-effort cleanup of renamed previous executables (running ones are cleaned up on next update).
+        for (_, old_path) in moved_old {
+            let _ = fs::remove_file(old_path);
         }
 
         Ok(())
@@ -874,52 +1377,63 @@ mod unix_install {
 
 /// Check for a newer stable GitHub release without modifying binaries on disk.
 pub fn check_for_updates(target_exe: &Path) -> Result<CheckOutcome, String> {
-    #[cfg(not(unix))]
-    {
-        let _ = target_exe;
-        return Err("Built-in self-updater currently supports Linux x86_64 only".into());
-    }
+    let _target = current_release_target().ok_or_else(|| {
+        "Built-in self-updater is not configured for this OS/architecture".to_string()
+    })?;
+    let install_dir = target_exe
+        .parent()
+        .ok_or_else(|| "Cannot determine installation directory".to_string())?;
 
     #[cfg(unix)]
+    let (_lock, installed_version) = {
+        let lock = unix_install::acquire_update_lock(install_dir)?;
+        let ver = unix_install::read_installed_version(target_exe)?;
+        (lock, ver)
+    };
+    #[cfg(windows)]
+    let (_lock, installed_version) = {
+        let lock = windows_install::acquire_update_lock(install_dir)?;
+        let ver = windows_install::read_installed_version(target_exe)?;
+        (lock, ver)
+    };
+    #[cfg(not(any(unix, windows)))]
     {
-        let install_dir = target_exe
-            .parent()
-            .ok_or_else(|| "Cannot determine installation directory".to_string())?;
-        let _lock = unix_install::acquire_update_lock(install_dir)?;
-        let installed_version = unix_install::read_installed_version(target_exe)?;
-        if parse_stable_version(&installed_version)? > parse_stable_version(build_info::VERSION)? {
-            return Ok(CheckOutcome::AlreadyInstalledPendingRestart {
-                running_version: build_info::VERSION.to_string(),
-                installed_version,
-            });
-        }
+        let _ = install_dir;
+        return Err("Built-in self-updater requires Unix or Windows".into());
+    }
 
-        let resp = fetch_https_with_progress(
-            API_LATEST_URL,
-            "application/vnd.github+json",
-            MAX_METADATA_BYTES,
-            &mut |_, _| {},
-        )?;
-        if resp.status != 200 {
-            return Err(format!(
-                "GitHub releases API returned HTTP {} (shared-IP rate limit or network error)",
-                resp.status
-            ));
-        }
+    if parse_stable_version(&installed_version)? > parse_stable_version(build_info::VERSION)? {
+        return Ok(CheckOutcome::AlreadyInstalledPendingRestart {
+            running_version: build_info::VERSION.to_string(),
+            installed_version,
+        });
+    }
 
-        match parse_release_tag(&resp.body, &installed_version)? {
-            Some(tag) => {
-                let latest_version = tag.trim_start_matches('v').to_string();
-                Ok(CheckOutcome::UpdateAvailable {
-                    current_version: installed_version,
-                    latest_version,
-                    tag,
-                })
-            }
-            None => Ok(CheckOutcome::UpToDate {
+    let resp = fetch_https_with_progress(
+        API_LATEST_URL,
+        "application/vnd.github+json",
+        MAX_METADATA_BYTES,
+        &mut |_, _| {},
+    )?;
+    if resp.status != 200 {
+        return Err(format!(
+            "GitHub releases API returned HTTP {} (shared-IP rate limit or network error)",
+            resp.status
+        ));
+    }
+
+    match parse_release_tag(&resp.body, &installed_version)? {
+        Some(tag) => {
+            let latest_version = tag.trim_start_matches('v').to_string();
+            Ok(CheckOutcome::UpdateAvailable {
                 current_version: installed_version,
-            }),
+                latest_version,
+                tag,
+            })
         }
+        None => Ok(CheckOutcome::UpToDate {
+            current_version: installed_version,
+        }),
     }
 }
 
@@ -928,103 +1442,124 @@ pub fn apply_update_with_progress(
     target_exe: &Path,
     report: &mut dyn FnMut(UpdateEvent),
 ) -> Result<ApplyOutcome, String> {
-    #[cfg(not(unix))]
-    {
-        let _ = (target_exe, report);
-        return Err("Built-in self-updater currently supports Linux x86_64 only".into());
-    }
+    let target = current_release_target().ok_or_else(|| {
+        "Built-in self-updater is not configured for this OS/architecture".to_string()
+    })?;
+    let install_dir = target_exe
+        .parent()
+        .ok_or_else(|| "Cannot determine installation directory".to_string())?;
 
     #[cfg(unix)]
+    let (_lock, installed_version) = {
+        let lock = unix_install::acquire_update_lock(install_dir)?;
+        let ver = unix_install::read_installed_version(target_exe)?;
+        (lock, ver)
+    };
+    #[cfg(windows)]
+    let (_lock, installed_version) = {
+        let lock = windows_install::acquire_update_lock(install_dir)?;
+        let ver = windows_install::read_installed_version(target_exe)?;
+        (lock, ver)
+    };
+    #[cfg(not(any(unix, windows)))]
     {
-        let install_dir = target_exe
-            .parent()
-            .ok_or_else(|| "Cannot determine installation directory".to_string())?;
-        let _lock = unix_install::acquire_update_lock(install_dir)?;
-        let installed_version = unix_install::read_installed_version(target_exe)?;
-        if parse_stable_version(&installed_version)? > parse_stable_version(build_info::VERSION)? {
-            return Ok(ApplyOutcome::AlreadyInstalledPendingRestart {
-                running_version: build_info::VERSION.to_string(),
-                installed_version,
-            });
-        }
-
-        report(UpdateEvent::Status("Checking GitHub releases..."));
-        let meta = fetch_https_with_progress(
-            API_LATEST_URL,
-            "application/vnd.github+json",
-            MAX_METADATA_BYTES,
-            &mut |_, _| {},
-        )?;
-        if meta.status != 200 {
-            return Err(format!(
-                "GitHub releases API returned HTTP {} (shared-IP rate limit or network error)",
-                meta.status
-            ));
-        }
-
-        let Some(tag) = parse_release_tag(&meta.body, &installed_version)? else {
-            return Ok(ApplyOutcome::UpToDate {
-                current_version: installed_version,
-            });
-        };
-        let expected_version = tag.trim_start_matches('v').to_string();
-        let asset_url = format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_NAME}");
-        let checksum_url = format!("{asset_url}.sha256");
-
-        report(UpdateEvent::Status("Fetching release checksum..."));
-        let checksum_resp = fetch_https_with_progress(
-            &checksum_url,
-            "application/octet-stream",
-            MAX_METADATA_BYTES,
-            &mut |_, _| {},
-        )?;
-        if checksum_resp.status != 200 {
-            return Err(format!(
-                "Release checksum server returned HTTP {}",
-                checksum_resp.status
-            ));
-        }
-
-        report(UpdateEvent::Status("Downloading release archive..."));
-        let mut last_tick: Option<Instant> = None;
-        let archive_resp = fetch_https_with_progress(
-            &asset_url,
-            "application/octet-stream",
-            MAX_ARCHIVE_BYTES,
-            &mut |received, total| {
-                let now = Instant::now();
-                if last_tick
-                    .map(|t| now.duration_since(t) >= Duration::from_millis(100))
-                    .unwrap_or(true)
-                    || total == Some(received)
-                {
-                    report(UpdateEvent::Download { received, total });
-                    last_tick = Some(now);
-                }
-            },
-        )?;
-        if archive_resp.status != 200 {
-            return Err(format!(
-                "Release download server returned HTTP {}",
-                archive_resp.status
-            ));
-        }
-
-        report(UpdateEvent::Status(
-            "Verifying SHA-256, selftesting binaries, and installing...",
-        ));
-        unix_install::install_archive_into_dir(
-            install_dir,
-            &archive_resp.body,
-            &checksum_resp.body,
-            &expected_version,
-        )?;
-
-        Ok(ApplyOutcome::Installed {
-            previous_version: installed_version,
-            installed_version: expected_version,
-        })
+        let _ = (install_dir, report);
+        return Err("Built-in self-updater requires Unix or Windows".into());
     }
+
+    if parse_stable_version(&installed_version)? > parse_stable_version(build_info::VERSION)? {
+        return Ok(ApplyOutcome::AlreadyInstalledPendingRestart {
+            running_version: build_info::VERSION.to_string(),
+            installed_version,
+        });
+    }
+
+    report(UpdateEvent::Status("Checking GitHub releases..."));
+    let meta = fetch_https_with_progress(
+        API_LATEST_URL,
+        "application/vnd.github+json",
+        MAX_METADATA_BYTES,
+        &mut |_, _| {},
+    )?;
+    if meta.status != 200 {
+        return Err(format!(
+            "GitHub releases API returned HTTP {} (shared-IP rate limit or network error)",
+            meta.status
+        ));
+    }
+
+    let Some(tag) = parse_release_tag(&meta.body, &installed_version)? else {
+        return Ok(ApplyOutcome::UpToDate {
+            current_version: installed_version,
+        });
+    };
+    let expected_version = tag.trim_start_matches('v').to_string();
+    let asset_url = format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{}", target.asset_name());
+    let checksum_url = format!("{asset_url}.sha256");
+
+    report(UpdateEvent::Status("Fetching release checksum..."));
+    let checksum_resp = fetch_https_with_progress(
+        &checksum_url,
+        "application/octet-stream",
+        MAX_METADATA_BYTES,
+        &mut |_, _| {},
+    )?;
+    if checksum_resp.status != 200 {
+        return Err(format!(
+            "Release checksum server returned HTTP {}",
+            checksum_resp.status
+        ));
+    }
+
+    report(UpdateEvent::Status("Downloading release archive..."));
+    let mut last_tick: Option<Instant> = None;
+    let archive_resp = fetch_https_with_progress(
+        &asset_url,
+        "application/octet-stream",
+        MAX_ARCHIVE_BYTES,
+        &mut |received, total| {
+            let now = Instant::now();
+            if last_tick
+                .map(|t| now.duration_since(t) >= Duration::from_millis(100))
+                .unwrap_or(true)
+                || total == Some(received)
+            {
+                report(UpdateEvent::Download { received, total });
+                last_tick = Some(now);
+            }
+        },
+    )?;
+    if archive_resp.status != 200 {
+        return Err(format!(
+            "Release download server returned HTTP {}",
+            archive_resp.status
+        ));
+    }
+
+    report(UpdateEvent::Status(
+        "Verifying SHA-256, selftesting binaries, and installing...",
+    ));
+    #[cfg(unix)]
+    unix_install::install_archive_into_dir(
+        install_dir,
+        &archive_resp.body,
+        &checksum_resp.body,
+        &expected_version,
+        target,
+    )?;
+    #[cfg(windows)]
+    windows_install::install_archive_into_dir(
+        install_dir,
+        &archive_resp.body,
+        &checksum_resp.body,
+        &expected_version,
+        target,
+    )?;
+
+    Ok(ApplyOutcome::Installed {
+        previous_version: installed_version,
+        installed_version: expected_version,
+    })
 }
 
 pub fn apply_update(target_exe: &Path) -> Result<ApplyOutcome, String> {
@@ -1115,29 +1650,103 @@ mod tests {
         assert!(resolve_redirect_url(&p, "http://evil.example/file").is_err());
     }
 
+    fn build_synthetic_zip(entries: &[(&str, u16, u32, &[u8])]) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, method, ext_attrs, raw_content) in entries {
+            let local_off = out.len() as u32;
+            let comp: Vec<u8> = if method == 8 {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(raw_content).unwrap();
+                enc.finish().unwrap()
+            } else {
+                raw_content.to_vec()
+            };
+            let name_bytes = name.as_bytes();
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(raw_content.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&comp);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // version made by (Unix)
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(raw_content.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+            cd.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+            cd.extend_from_slice(&ext_attrs.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // EOCD
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
     #[test]
     fn checksum_and_ustar_hardening() {
-        let archive = build_synthetic_targz(&[
-            ("spidertron-linux-x86_64/", b'5', b""),
-            ("spidertron-linux-x86_64/spidertron", b'0', b"#!/bin/sh\necho spidertron 0.2.0\n"),
-            ("spidertron-linux-x86_64/spidertrond", b'0', b"#!/bin/sh\necho spidertrond 0.2.0\n"),
-            (
-                "spidertron-linux-x86_64/spidertron-desktop",
-                b'0',
-                b"#!/bin/sh\necho spidertron-desktop 0.2.0\n",
-            ),
-        ]);
-        let good_sha = format!("{}  {ASSET_NAME}\n", sha256_hex(&archive));
-        verify_archive_checksum(&archive, good_sha.as_bytes()).unwrap();
+        for target in [
+            ReleaseTarget::LINUX_X86_64,
+            ReleaseTarget::LINUX_AARCH64,
+            ReleaseTarget::MACOS_AARCH64,
+            ReleaseTarget::MACOS_X86_64,
+        ] {
+            let dir = target.payload_dir();
+            let asset = target.asset_name();
+            let d_entry = format!("{dir}/");
+            let b1 = format!("{dir}/spidertron");
+            let b2 = format!("{dir}/spidertrond");
+            let b3 = format!("{dir}/spidertron-desktop");
+            let archive = build_synthetic_targz(&[
+                (&d_entry, b'5', b""),
+                (&b1, b'0', b"#!/bin/sh\necho spidertron 0.2.0\n"),
+                (&b2, b'0', b"#!/bin/sh\necho spidertrond 0.2.0\n"),
+                (&b3, b'0', b"#!/bin/sh\necho spidertron-desktop 0.2.0\n"),
+            ]);
+            let good_sha = format!("{}  {asset}\n", sha256_hex(&archive));
+            verify_archive_checksum_for(&archive, good_sha.as_bytes(), &asset).unwrap();
 
-        let bad_sha = format!("{}  {ASSET_NAME}\n", "0".repeat(64));
-        assert!(verify_archive_checksum(&archive, bad_sha.as_bytes()).is_err());
+            let bad_sha = format!("{}  {asset}\n", "0".repeat(64));
+            assert!(verify_archive_checksum_for(&archive, bad_sha.as_bytes(), &asset).is_err());
 
-        let wrong_name = format!("{}  other.tar.gz\n", sha256_hex(&archive));
-        assert!(verify_archive_checksum(&archive, wrong_name.as_bytes()).is_err());
+            let wrong_name = format!("{}  other.tar.gz\n", sha256_hex(&archive));
+            assert!(verify_archive_checksum_for(&archive, wrong_name.as_bytes(), &asset).is_err());
 
-        let bins = extract_release_binaries(&archive).unwrap();
-        assert_eq!(bins.len(), 3);
+            let bins = extract_release_binaries_for(&archive, target).unwrap();
+            assert_eq!(bins.len(), 3);
+        }
 
         // Symlink member must be rejected!
         let symlink_archive = build_synthetic_targz(&[
@@ -1146,7 +1755,7 @@ mod tests {
             ("spidertron-linux-x86_64/spidertrond", b'0', b"x"),
             ("spidertron-linux-x86_64/spidertron-desktop", b'0', b"x"),
         ]);
-        assert!(extract_release_binaries(&symlink_archive).is_err());
+        assert!(extract_release_binaries_for(&symlink_archive, ReleaseTarget::LINUX_X86_64).is_err());
 
         // Duplicate binary must be rejected!
         let dup_archive = build_synthetic_targz(&[
@@ -1155,13 +1764,64 @@ mod tests {
             ("spidertron-linux-x86_64/spidertrond", b'0', b"c"),
             ("spidertron-linux-x86_64/spidertron-desktop", b'0', b"d"),
         ]);
-        assert!(extract_release_binaries(&dup_archive).is_err());
+        assert!(extract_release_binaries_for(&dup_archive, ReleaseTarget::LINUX_X86_64).is_err());
+    }
+
+    #[test]
+    fn windows_zip_hardening_stored_deflate_symlink_and_traversal() {
+        for target in [ReleaseTarget::WINDOWS_X86_64, ReleaseTarget::WINDOWS_AARCH64] {
+            let dir = target.payload_dir();
+            let asset = target.asset_name();
+            let b1 = format!("{dir}/spidertron.exe");
+            let b2 = format!("{dir}/spidertrond.exe");
+            let b3 = format!("{dir}/spidertron-desktop.exe");
+            let reg_attr = 0o100755u32 << 16;
+
+            // Mix Stored (0) and Deflate (8) entries
+            let zip = build_synthetic_zip(&[
+                (&b1, 0, reg_attr, b"MZ-cli-payload"),
+                (&b2, 8, reg_attr, b"MZ-daemon-payload-repeated-repeated-repeated"),
+                (&b3, 8, reg_attr, b"MZ-desktop-payload-repeated-repeated"),
+            ]);
+            let sha = format!("{}  {asset}\n", sha256_hex(&zip));
+            verify_archive_checksum_for(&zip, sha.as_bytes(), &asset).unwrap();
+
+            let extracted = extract_release_binaries_for(&zip, target).unwrap();
+            assert_eq!(extracted.len(), 3);
+            assert_eq!(extracted["spidertron.exe"], b"MZ-cli-payload");
+            assert_eq!(
+                extracted["spidertrond.exe"],
+                b"MZ-daemon-payload-repeated-repeated-repeated"
+            );
+
+            // Symlink rejected
+            let sym = build_synthetic_zip(&[
+                (&format!("{dir}/evil.lnk"), 0, 0o120777u32 << 16, b"target"),
+                (&b1, 0, reg_attr, b"a"),
+                (&b2, 0, reg_attr, b"b"),
+                (&b3, 0, reg_attr, b"c"),
+            ]);
+            assert!(extract_release_binaries_for(&sym, target).is_err());
+
+            // Traversal rejected
+            let trav = build_synthetic_zip(&[
+                ("../escape.exe", 0, reg_attr, b"x"),
+                (&b1, 0, reg_attr, b"a"),
+                (&b2, 0, reg_attr, b"b"),
+                (&b3, 0, reg_attr, b"c"),
+            ]);
+            assert!(extract_release_binaries_for(&trav, target).is_err());
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn atomic_trio_install_and_fail_closed_on_version_mismatch() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let target = current_release_target().expect("unix test host must be a supported target");
+        let payload_dir = target.payload_dir();
+        let asset_name = target.asset_name();
 
         let dir = std::env::temp_dir().join(format!(
             "spidertron-updater-test-{}",
@@ -1178,21 +1838,26 @@ mod tests {
             old_inos.insert(bin, fs::metadata(&p).unwrap().ino());
         }
 
+        let b1 = format!("{payload_dir}/spidertron");
+        let b2 = format!("{payload_dir}/spidertrond");
+        let b3 = format!("{payload_dir}/spidertron-desktop");
+        let d_entry = format!("{payload_dir}/");
+
         // First: mismatched version in one candidate must fail closed leaving ALL 3 untouched.
         let bad_archive = build_synthetic_targz(&[
-            ("spidertron-linux-x86_64/spidertron", b'0', b"#!/bin/sh\necho 'spidertron 0.2.0'\n"),
-            ("spidertron-linux-x86_64/spidertrond", b'0', b"#!/bin/sh\necho 'spidertrond 9.9.9'\n"),
-            (
-                "spidertron-linux-x86_64/spidertron-desktop",
-                b'0',
-                b"#!/bin/sh\necho 'spidertron-desktop 0.2.0'\n",
-            ),
+            (&b1, b'0', b"#!/bin/sh\necho 'spidertron 0.2.0'\n"),
+            (&b2, b'0', b"#!/bin/sh\necho 'spidertrond 9.9.9'\n"),
+            (&b3, b'0', b"#!/bin/sh\necho 'spidertron-desktop 0.2.0'\n"),
         ]);
-        let bad_sha = format!("{}  {ASSET_NAME}\n", sha256_hex(&bad_archive));
-        assert!(
-            unix_install::install_archive_into_dir(&dir, &bad_archive, bad_sha.as_bytes(), "0.2.0")
-                .is_err()
-        );
+        let bad_sha = format!("{}  {asset_name}\n", sha256_hex(&bad_archive));
+        assert!(unix_install::install_archive_into_dir(
+            &dir,
+            &bad_archive,
+            bad_sha.as_bytes(),
+            "0.2.0",
+            target,
+        )
+        .is_err());
         for bin in BINARY_NAMES {
             assert_eq!(fs::metadata(dir.join(bin)).unwrap().ino(), old_inos[bin]);
             assert_eq!(
@@ -1203,18 +1868,20 @@ mod tests {
 
         // Second: valid matching v0.2.0 trio replaces all 3 atomically.
         let good_archive = build_synthetic_targz(&[
-            ("spidertron-linux-x86_64/", b'5', b""),
-            ("spidertron-linux-x86_64/spidertron", b'0', b"#!/bin/sh\necho 'spidertron 0.2.0'\n"),
-            ("spidertron-linux-x86_64/spidertrond", b'0', b"#!/bin/sh\necho 'spidertrond 0.2.0'\n"),
-            (
-                "spidertron-linux-x86_64/spidertron-desktop",
-                b'0',
-                b"#!/bin/sh\necho 'spidertron-desktop 0.2.0'\n",
-            ),
+            (&d_entry, b'5', b""),
+            (&b1, b'0', b"#!/bin/sh\necho 'spidertron 0.2.0'\n"),
+            (&b2, b'0', b"#!/bin/sh\necho 'spidertrond 0.2.0'\n"),
+            (&b3, b'0', b"#!/bin/sh\necho 'spidertron-desktop 0.2.0'\n"),
         ]);
-        let good_sha = format!("{}  {ASSET_NAME}\n", sha256_hex(&good_archive));
-        unix_install::install_archive_into_dir(&dir, &good_archive, good_sha.as_bytes(), "0.2.0")
-            .unwrap();
+        let good_sha = format!("{}  {asset_name}\n", sha256_hex(&good_archive));
+        unix_install::install_archive_into_dir(
+            &dir,
+            &good_archive,
+            good_sha.as_bytes(),
+            "0.2.0",
+            target,
+        )
+        .unwrap();
 
         for bin in BINARY_NAMES {
             assert_ne!(fs::metadata(dir.join(bin)).unwrap().ino(), old_inos[bin]);
@@ -1233,15 +1900,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    #[ignore = "Requires SPIDERTRON_TEST_RELEASE pointing to packaged spidertron-linux-x86_64.tar.gz"]
+    #[ignore = "Requires SPIDERTRON_TEST_RELEASE pointing to packaged platform release archive"]
     fn packaged_update_smoke() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
+        let target = current_release_target().expect("current target must be supported");
         let archive_path = PathBuf::from(
             std::env::var("SPIDERTRON_TEST_RELEASE")
-                .expect("Set SPIDERTRON_TEST_RELEASE to packaged spidertron-linux-x86_64.tar.gz"),
+                .expect("Set SPIDERTRON_TEST_RELEASE to packaged release archive"),
         );
         let checksum_path = PathBuf::from(format!("{}.sha256", archive_path.display()));
         let archive = fs::read(&archive_path).expect("read packaged archive");
@@ -1253,26 +1919,59 @@ mod tests {
             crate::attribution::new_id()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let mut old_inos = BTreeMap::new();
-        for bin in BINARY_NAMES {
-            let p = dir.join(bin);
-            fs::write(&p, format!("#!/bin/sh\necho '{bin} 0.0.1'\n")).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-            old_inos.insert(bin, fs::metadata(&p).unwrap().ino());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mut old_inos = BTreeMap::new();
+            for bin in BINARY_NAMES {
+                let p = dir.join(bin);
+                fs::write(&p, format!("#!/bin/sh\necho '{bin} 0.0.1'\n")).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+                old_inos.insert(bin, fs::metadata(&p).unwrap().ino());
+            }
+
+            let _lock = unix_install::acquire_update_lock(&dir).unwrap();
+            unix_install::install_archive_into_dir(
+                &dir,
+                &archive,
+                &checksum,
+                build_info::VERSION,
+                target,
+            )
+            .expect("packaged release archive failed self-updater verification/install");
+
+            for bin in BINARY_NAMES {
+                let p = dir.join(bin);
+                assert_ne!(fs::metadata(&p).unwrap().ino(), old_inos[bin]);
+                assert_eq!(
+                    unix_install::read_installed_version(&p).unwrap(),
+                    build_info::VERSION
+                );
+            }
         }
 
-        let _lock = unix_install::acquire_update_lock(&dir).unwrap();
-        unix_install::install_archive_into_dir(&dir, &archive, &checksum, build_info::VERSION)
-            .expect("packaged release tarball failed self-updater verification/install");
+        #[cfg(windows)]
+        {
+            let _lock = windows_install::acquire_update_lock(&dir).unwrap();
+            windows_install::install_archive_into_dir(
+                &dir,
+                &archive,
+                &checksum,
+                build_info::VERSION,
+                target,
+            )
+            .expect("packaged Windows release ZIP failed self-updater verification/install");
 
-        for bin in BINARY_NAMES {
-            let p = dir.join(bin);
-            assert_ne!(fs::metadata(&p).unwrap().ino(), old_inos[bin]);
-            assert_eq!(
-                unix_install::read_installed_version(&p).unwrap(),
-                build_info::VERSION
-            );
+            for base in BINARY_NAMES {
+                let p = dir.join(target.binary_filename(base));
+                assert_eq!(
+                    windows_install::read_installed_version(&p).unwrap(),
+                    build_info::VERSION
+                );
+            }
         }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

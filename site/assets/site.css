@@ -360,6 +360,14 @@ p code {
   overflow-wrap: anywhere;
 }
 
+.command-label {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
 .command-box {
   display: flex;
   min-width: 0;

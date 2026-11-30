@@ -774,16 +774,15 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-30"></a>
 ### PAR-30 — Platforms, Installation, and Measured Performance
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1; immediate resource correctness remains P0 in PAR-01/PAR-10
 - **Dependencies**: Existing release pipeline, PAR-01, PAR-04, PAR-10
 - **Properties**:
-  - Extend the verified Linux x86_64 baseline with an explicit Linux ARM64/macOS/Windows support matrix for CLI, daemon, desktop, managed browser, packaging, updates, and containers.
-  - Publish reproducible benchmarks for latency, throughput, concurrent streams, startup, memory, capture retention, large histories, query latency, and browser/agent workloads on named hardware.
-  - Index metadata/queries and stream large results; avoid fetching every raw body for metadata filters. Validate SQLite and a real PostgreSQL deployment, backups, migrations, and pressure behavior.
-  - Document resource defaults and tunable limits, retention/spooling, diagnostics, accessibility/platform differences, offline operation, and deployment recipes without unsupported performance comparisons.
+  - Cross-platform 6-target build, packaging, installer, and self-updater matrix (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`) spanning `spidertron`, `spidertrond`, and native Tauri v2 `spidertron-desktop` (`crates/spidertron-core/src/updater.rs`, `crates/spidertron-core/src/build_info.rs`, `tools/package-release.py`, `tools/release-smoke.py`, `site/install.sh`, `site/install.ps1`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`).
+  - Deterministic POSIX ustar `.tar.gz` (Linux/macOS) and `.zip` (Windows) packaging with binary header architecture verification (ELF/Mach-O/PE), per-user Linux XDG / macOS `~/Applications/Spidertron.app` / Windows Start Menu launchers, and pure-Rust hardened `.tar.gz` + `.zip` built-in self-updater.
+  - Remaining for `stable`: reproducible performance benchmarks on named hardware, large-store query/index profiling, live PostgreSQL compliance & disk-pressure verification, container images, and managed browser packaging.
 - **Test Criteria**:
-  - [ ] Each advertised platform passes installation, launch, capture/replay, update/recovery, and uninstall checks using its produced artifacts.
+  - [ ] Each advertised platform (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`) passes CI build, installer smoke, live daemon/CLI check, and built-in self-updater smoke using its produced artifacts.
   - [ ] A checked-in benchmark recipe/dataset yields recorded resource measurements; large-store pagination/query tests prove completeness or explicit limits.
   - [ ] Live PostgreSQL compliance, migration, disk-pressure, and bounded-memory tests pass before scalability claims are marked stable.
 

@@ -59,7 +59,7 @@ def main() -> int:
     for xml_rel in ("sitemap.xml", "assets/spidertron.svg", "assets/og-card.svg"):
         ET.parse(SITE / xml_rel)
 
-    for req in ("_headers", "robots.txt", "install.sh", "assets/site.css", "assets/site.js"):
+    for req in ("_headers", "robots.txt", "install.sh", "install.ps1", "assets/site.css", "assets/site.js"):
         assert (SITE / req).is_file(), f"missing required site file: {req}"
 
     root_install = ROOT / "install.sh"
@@ -69,6 +69,18 @@ def main() -> int:
         "root install.sh and site/install.sh must remain byte-identical"
     )
     subprocess.run(["bash", "-n", str(site_install)], check=True)
+
+    root_ps1 = ROOT / "install.ps1"
+    site_ps1 = SITE / "install.ps1"
+    assert root_ps1.is_file(), "missing root install.ps1"
+    assert root_ps1.read_bytes() == site_ps1.read_bytes(), (
+        "root install.ps1 and site/install.ps1 must remain byte-identical"
+    )
+
+    ico = (ROOT / "src-tauri/icons/icon.ico").read_bytes()
+    assert ico[:4] == b"\x00\x00\x01\x00", "src-tauri/icons/icon.ico must be a valid Windows ICO"
+    icns = (ROOT / "src-tauri/icons/icon.icns").read_bytes()
+    assert icns[:4] == b"icns", "src-tauri/icons/icon.icns must be a valid macOS ICNS"
 
     # Social crawlers need the raster card, including the same robot as the site.
     card = (SITE / "assets/og-card.png").read_bytes()
