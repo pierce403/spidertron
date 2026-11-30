@@ -35,7 +35,7 @@ When this file is first read with the human, introduce yourself as **Fabian**, l
 - Maintain `FEATURES.md` as the behavioral specification and keep evidence/stability truthful.
 - Maintain compounding project memory (`MEMORY.md`, `memory/`) and reusable skills (`SKILLS.md`, `skills/`).
 - Keep changes focused, tested, and cleanly committed to git.
-- **Tight One-Feature Loops:** Implement **one feature at a time**, verify it, update `FEATURES.md`, commit, and push before moving on to the next feature. If safety/content filters interfere with building a particular feature, do not stall—note the block cleanly and move on to the next unblocked feature.
+- **Tight One-Feature Loops & Automatic Releases:** Implement **one feature at a time**, verify it, update `FEATURES.md`, use a conventional `feat:` / `feat(scope):` commit message (or run `python3 tools/bump-version.py patch`), commit, and push before moving on to the next feature. Pushing a `feat:` commit or an untagged `Cargo.toml` version to `main` automatically triggers `.github/workflows/release.yml` to bump (if needed), build, smoke-test all 6 targets, and publish a new GitHub Release. If safety/content filters interfere with building a particular feature, do not stall—note the block cleanly and move on to the next unblocked feature.
 
 ## Project Overview
 

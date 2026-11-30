@@ -2,57 +2,154 @@ name: Release — Build, Verify & Publish
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a GitHub Release after all 6 targets pass (false = dry-run)"
+        type: boolean
+        default: false
+      bump:
+        description: "Optional version bump before publishing (none, patch, minor)"
+        type: choice
+        options:
+          - none
+          - patch
+          - minor
+        default: none
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
 jobs:
   prepare:
-    name: Validate Site, Tag & Build UI
+    name: Detect Release, Validate Site & Build UI
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write
     outputs:
-      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      should_run: ${{ steps.plan.outputs.should_run }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
+      release_version: ${{ steps.plan.outputs.release_version }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      release_sha: ${{ steps.plan.outputs.release_sha }}
+      source_date_epoch: ${{ steps.plan.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
 
-      - name: Record deterministic SOURCE_DATE_EPOCH and verify release tag metadata
-        id: meta
+      - name: Determine whether to build/publish a release
+        id: plan
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_BUMP: ${{ inputs.bump }}
         run: |
-          echo "source_date_epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          read_ver() {
+            python3 -c 'import re; print(re.search(r"^version = \"([0-9]+\.[0-9]+\.[0-9]+)\"$", open("Cargo.toml").read(), re.M).group(1))'
+          }
+
+          cur_ver="$(read_ver)"
+          should_run="false"
+          should_publish="false"
+          release_version="$cur_ver"
+          release_tag="v$cur_ver"
+          release_sha="$GITHUB_SHA"
+
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="$(python3 -c 'import re; print(re.search(r"^version = \"([^\"]+)\"", open("Cargo.toml").read(), re.M).group(1))')"
-            test "$GITHUB_REF_NAME" = "v$version"
-            test -f "docs/RELEASE-$GITHUB_REF_NAME.md"
+            test "$GITHUB_REF_NAME" = "v$cur_ver"
+            should_run="true"
+            should_publish="true"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            should_run="true"
+            if [[ "${INPUT_PUBLISH:-false}" == "true" ]]; then
+              should_publish="true"
+              if [[ "${INPUT_BUMP:-none}" != "none" ]]; then
+                new_ver="$(python3 tools/bump-version.py "$INPUT_BUMP")"
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git add Cargo.toml Cargo.lock src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json ui/package.json
+                git commit -m "release: v$new_ver"
+                git push origin "HEAD:main"
+                release_version="$new_ver"
+                release_tag="v$new_ver"
+                release_sha="$(git rev-parse HEAD)"
+              fi
+            fi
+          elif [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            if ! git rev-parse -q --verify "refs/tags/v$cur_ver" >/dev/null; then
+              # Version in Cargo.toml has been bumped ahead of the last published tag -> release automatically.
+              echo "Detected unreleased version v$cur_ver in Cargo.toml; cutting automatic release."
+              should_run="true"
+              should_publish="true"
+            else
+              # Current version is already tagged; auto-bump patch and release if any feat commit landed since last tag.
+              latest_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD 2>/dev/null || true)"
+              range="${latest_tag:+${latest_tag}..HEAD}"
+              if [[ -n "$range" ]] && git log --format=%s "$range" | grep -Eq '^feat(\([^)]+\))?!?:'; then
+                new_ver="$(python3 tools/bump-version.py patch)"
+                echo "Detected new feature commit(s) since $latest_tag; auto-bumping to v$new_ver."
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git add Cargo.toml Cargo.lock src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json ui/package.json
+                git commit -m "release: v$new_ver"
+                git push origin "HEAD:main"
+                release_version="$new_ver"
+                release_tag="v$new_ver"
+                release_sha="$(git rev-parse HEAD)"
+                should_run="true"
+                should_publish="true"
+              else
+                echo "Tag v$cur_ver already exists and no feat commit landed since ${latest_tag:-start}; skipping release."
+              fi
+            fi
           fi
 
+          source_date_epoch="$(git show -s --format=%ct "$release_sha")"
+          {
+            echo "should_run=$should_run"
+            echo "should_publish=$should_publish"
+            echo "release_version=$release_version"
+            echo "release_tag=$release_tag"
+            echo "release_sha=$release_sha"
+            echo "source_date_epoch=$source_date_epoch"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Validate spidertron.org site, installers & gzip-release
+        if: steps.plan.outputs.should_run == 'true'
         run: |
           python3 tools/check-site.py
           python3 tools/test-gzip-release.py
 
       - uses: actions/setup-node@v4
+        if: steps.plan.outputs.should_run == 'true'
         with:
           node-version: "24"
 
       - name: Enable Corepack for mandatory pnpm
+        if: steps.plan.outputs.should_run == 'true'
         run: |
           corepack enable
           corepack prepare pnpm@10.34.1 --activate
 
       - name: Install and build Vue 3 + TypeScript UI (strict pnpm)
+        if: steps.plan.outputs.should_run == 'true'
         working-directory: ui
         run: |
           pnpm install --frozen-lockfile
           pnpm build
 
       - name: Upload built UI dist artifact
+        if: steps.plan.outputs.should_run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: spidertron-ui-dist
@@ -62,6 +159,7 @@ jobs:
   package:
     name: Build, Package & Smoke-Test (${{ matrix.target }})
     needs: [prepare]
+    if: needs.prepare.outputs.should_run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -104,6 +202,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -167,15 +266,17 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
-    needs: [package]
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish GitHub Release (${{ needs.prepare.outputs.release_tag }})
+    needs: [prepare, package]
+    if: needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
@@ -202,9 +303,32 @@ jobs:
       - name: Publish verified GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release-assets/* \
-            --verify-tag \
-            --latest \
-            --title "Spidertron $GITHUB_REF_NAME" \
-            --notes-file "docs/RELEASE-$GITHUB_REF_NAME.md"
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; skipping duplicate publish."
+            exit 0
+          fi
+
+          args=(
+            "$RELEASE_TAG"
+            release-assets/*
+            --latest
+            --title "Spidertron $RELEASE_TAG"
+          )
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            args+=(--verify-tag)
+          else
+            args+=(--target "$RELEASE_SHA")
+          fi
+
+          notes_file="docs/RELEASE-$RELEASE_TAG.md"
+          if [[ -f "$notes_file" ]]; then
+            args+=(--notes-file "$notes_file")
+          else
+            args+=(--generate-notes)
+          fi
+
+          gh release create "${args[@]}"

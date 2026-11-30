@@ -47,6 +47,14 @@ The PowerShell installer:
 - Adds the install directory to the user `PATH` (skip with `SPIDERTRON_SKIP_PATH_UPDATE=1`), installs `icon.ico`, `LICENSE`, `README.md`, and creates a per-user Start Menu shortcut (`Spidertron.lnk`).
 - Enables automatic update checks via `.spidertron-auto-update` unless `SPIDERTRON_NO_AUTO_UPDATE=1` is set.
 
+## Automatic Feature Releases
+
+Pushes to `main` automatically cut and publish a verified 6-target GitHub Release whenever either:
+- A new `feat:` / `feat(scope):` commit lands since the previous release tag (`.github/workflows/release.yml` automatically bumps the patch version via `tools/bump-version.py`, builds and smoke-tests all 6 targets, tags the bumped commit, and publishes with `docs/RELEASE-vX.Y.Z.md` or auto-generated notes), or
+- `Cargo.toml` is bumped to a version whose `vX.Y.Z` tag does not yet exist (e.g., via `python3 tools/bump-version.py patch|minor|X.Y.Z`).
+
+Docs, test, CI, and maintenance pushes without a version bump or `feat:` commit skip release packaging cleanly. Explicit `v*` tag pushes and manual `workflow_dispatch` dry-runs/releases are also supported.
+
 ## Automatic and Manual Updates
 
 When `.spidertron-auto-update` exists beside the installed executable, `spidertrond` and `spidertron-desktop` check GitHub's latest published stable release shortly after launch (~5 seconds) and every 24 hours while running.
