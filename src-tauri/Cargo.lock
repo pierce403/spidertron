@@ -4014,7 +4014,6 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "ed25519-dalek",
- "flate2",
  "futures-util",
  "hex",
  "rand 0.8.8",
