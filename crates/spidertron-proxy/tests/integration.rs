@@ -4059,3 +4059,230 @@ async fn par19_ws_fragment_reassembly_and_reconnectable_conversation_replay() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn par16_multi_identity_authz_matrix_distinguishes_violations_shared_access_and_unknown_policy() {
+    use spidertron_core::sessions::{CookieEntry, CookieJar, SessionProfile, SessionWorkspace};
+    use spidertron_proxy::{
+        load_authz_matrices, run_authz_matrix, save_authz_matrices, save_session_workspace_raw,
+        AuthzEndpointRow, AuthzIdentityColumn, AuthzMatrixSpec, ExpectedAccess,
+    };
+    use std::collections::BTreeMap;
+
+    // Multi-role/tenant fixture:
+    // - `/tenant/alice/secret`: BUG — accessible by BOTH alice AND bob (cross-tenant leak!), 401 for anon
+    // - `/shared/catalog`: legitimate shared resource accessible to alice, bob, and anon
+    // - `/admin/audit`: returns HTTP 200 `{"error":"forbidden"}` for bob (soft-200 denial — MUST NOT become violation!) and real audit log for admin
+    // - `/beta/status`: unknown policy endpoint
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let who = if req.contains("sid=alice") {
+                    "alice"
+                } else if req.contains("sid=bob") {
+                    "bob"
+                } else if req.contains("sid=admin") {
+                    "admin"
+                } else {
+                    "anon"
+                };
+
+                let (status, body) = match target {
+                    "/tenant/alice/secret" => {
+                        if who == "alice" || who == "bob" {
+                            (200, "{\"owner\":\"alice@tenant.local\",\"balance\":9001,\"iban\":\"DE8937040044\"}")
+                        } else {
+                            (401, "{\"error\":\"login required\"}")
+                        }
+                    }
+                    "/shared/catalog" => (200, "{\"items\":[\"widget-a\",\"widget-b\"]}"),
+                    "/admin/audit" => {
+                        if who == "admin" {
+                            (200, "{\"audit_entries\":[\"root-login\",\"key-rotate\",\"policy-edit\"],\"secret_audit\":\"AUDIT-CONFIDENTIAL\"}")
+                        } else {
+                            // Soft HTTP 200 error response!
+                            (200, "{\"ok\":false,\"message\":\"insufficient privileges\"}")
+                        }
+                    }
+                    _ => (200, "{\"beta\":true}"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let (events, _) = broadcast::channel(64);
+    let project = store.create_project("par16-authz", "authz matrix", "fabian").unwrap();
+    let pid = project.id;
+
+    let make_sess = |id: &str, name: &str, cookie_val: &str| {
+        let mut jar = CookieJar::default();
+        jar.cookies.push(CookieEntry {
+            name: "sid".into(),
+            value: cookie_val.into(),
+            domain: "127.0.0.1".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: true,
+            expires_at_ms: None,
+        });
+        SessionProfile {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            enabled: true,
+            vars: Vec::new(),
+            cookie_jar: jar,
+            auth_headers: Vec::new(),
+        }
+    };
+
+    let ws = SessionWorkspace {
+        environments: Vec::new(),
+        sessions: vec![
+            make_sess("sess-alice", "Alice", "alice"),
+            make_sess("sess-bob", "Bob", "bob"),
+            make_sess("sess-admin", "Admin", "admin"),
+        ],
+        rules: Vec::new(),
+    };
+    save_session_workspace_raw(store.as_ref(), &pid, &ws).unwrap();
+
+    let mut pol_secret = BTreeMap::new();
+    pol_secret.insert("anon".into(), ExpectedAccess::Deny);
+    pol_secret.insert("alice".into(), ExpectedAccess::Allow);
+    pol_secret.insert("bob".into(), ExpectedAccess::Deny);
+
+    let mut pol_shared = BTreeMap::new();
+    pol_shared.insert("anon".into(), ExpectedAccess::Allow);
+    pol_shared.insert("alice".into(), ExpectedAccess::Allow);
+    pol_shared.insert("bob".into(), ExpectedAccess::Allow);
+
+    let mut pol_admin = BTreeMap::new();
+    pol_admin.insert("admin".into(), ExpectedAccess::Allow);
+    pol_admin.insert("bob".into(), ExpectedAccess::Deny);
+    pol_admin.insert("anon".into(), ExpectedAccess::Deny);
+
+    let matrix = AuthzMatrixSpec {
+        id: "mtx-1".into(),
+        project_id: pid.clone(),
+        name: "Multi-Tenant Access Policy".into(),
+        identities: vec![
+            AuthzIdentityColumn { name: "anon".into(), role: "anonymous".into(), session_id: None },
+            AuthzIdentityColumn { name: "alice".into(), role: "user".into(), session_id: Some("sess-alice".into()) },
+            AuthzIdentityColumn { name: "bob".into(), role: "user".into(), session_id: Some("sess-bob".into()) },
+            AuthzIdentityColumn { name: "admin".into(), role: "admin".into(), session_id: Some("sess-admin".into()) },
+        ],
+        endpoints: vec![
+            AuthzEndpointRow {
+                id: "ep-secret".into(),
+                label: "Alice Private Record".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                // Deliberately include stale Cookie: sid=alice to prove strip_auth_headers prevents contamination!
+                raw_request_template: format!(
+                    "GET /tenant/alice/secret HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nCookie: sid=alice\r\nConnection: close\r\n\r\n"
+                ),
+                baseline_identity: Some("alice".into()),
+                expected_policy: pol_secret,
+                sensitive_markers: vec!["alice@tenant.local".into()],
+            },
+            AuthzEndpointRow {
+                id: "ep-shared".into(),
+                label: "Shared Catalog".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                raw_request_template: format!(
+                    "GET /shared/catalog HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                ),
+                baseline_identity: Some("alice".into()),
+                expected_policy: pol_shared,
+                sensitive_markers: Vec::new(),
+            },
+            AuthzEndpointRow {
+                id: "ep-admin".into(),
+                label: "Admin Audit Soft-200".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                raw_request_template: format!(
+                    "GET /admin/audit HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                ),
+                baseline_identity: Some("admin".into()),
+                expected_policy: pol_admin,
+                sensitive_markers: vec!["AUDIT-CONFIDENTIAL".into()],
+            },
+            AuthzEndpointRow {
+                id: "ep-beta".into(),
+                label: "Beta Unknown Policy".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: app_port,
+                use_tls: false,
+                raw_request_template: format!(
+                    "GET /beta/status HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+                ),
+                baseline_identity: None,
+                expected_policy: BTreeMap::new(),
+                sensitive_markers: Vec::new(),
+            },
+        ],
+        pool_id: None,
+        created_at_ms: 1_700_000_000_000,
+    };
+
+    // Persist and reload matrix to verify restart survival
+    save_authz_matrices(store.as_ref(), &pid, &[matrix]).unwrap();
+    let loaded = load_authz_matrices(store.as_ref(), &pid);
+    assert_eq!(loaded.len(), 1);
+
+    let res = run_authz_matrix(
+        Arc::clone(&store),
+        events.clone(),
+        &loaded[0],
+        ActorAttribution::new("fabian", ActorKind::Agent, None),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.total_cells, 16);
+    // 1. Bob accessing Alice's private record -> policy_violation!
+    let bob_secret = res.cells.iter().find(|c| c.endpoint_id == "ep-secret" && c.identity_name == "bob").unwrap();
+    assert_eq!(bob_secret.verdict, "policy_violation", "rationale={}", bob_secret.rationale);
+    assert!(bob_secret.matched_sensitive_markers.contains(&"alice@tenant.local".to_string()));
+    // 2. Anon accessing Alice's private record got 401 (proving stale Cookie: sid=alice was stripped!) -> compliant!
+    let anon_secret = res.cells.iter().find(|c| c.endpoint_id == "ep-secret" && c.identity_name == "anon").unwrap();
+    assert_eq!(anon_secret.status_code, Some(401));
+    assert_eq!(anon_secret.verdict, "compliant");
+    // 3. Legitimate shared access -> compliant!
+    let bob_shared = res.cells.iter().find(|c| c.endpoint_id == "ep-shared" && c.identity_name == "bob").unwrap();
+    assert_eq!(bob_shared.verdict, "compliant");
+    // 4. Soft HTTP 200 denial on /admin/audit -> review_required (NEVER false policy_violation!)
+    let bob_admin = res.cells.iter().find(|c| c.endpoint_id == "ep-admin" && c.identity_name == "bob").unwrap();
+    assert_eq!(bob_admin.status_code, Some(200));
+    assert_eq!(bob_admin.verdict, "review_required");
+    // 5. Unknown policy stays explicitly unknown_policy!
+    let alice_beta = res.cells.iter().find(|c| c.endpoint_id == "ep-beta" && c.identity_name == "alice").unwrap();
+    assert_eq!(alice_beta.verdict, "unknown_policy");
+
+    srv.abort();
+}

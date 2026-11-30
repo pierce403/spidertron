@@ -71,13 +71,15 @@ use spidertron_core::ws::{
 use spidertron_proxy::automate::load_fuzz_checkpoint;
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
-    execute_replay_group, global_pool_manager, load_project_pools, load_project_routing_config,
-    load_replay_collections, load_session_workspace, load_ws_conversations, replay_ws_conversation,
-    run_active_scan, run_content_discovery, save_project_pools, save_project_routing_config,
+    execute_replay_group, global_pool_manager, load_authz_matrices, load_project_pools,
+    load_project_routing_config, load_replay_collections, load_session_workspace,
+    load_ws_conversations, replay_ws_conversation, run_active_scan, run_authz_matrix,
+    run_content_discovery, save_authz_matrices, save_project_pools, save_project_routing_config,
     save_replay_collections, save_session_workspace_preserving_secrets, save_ws_conversations,
-    send_raw_request, ActiveScanRequest, CaInfo, ContentDiscoveryReport, ContentDiscoveryRequest,
-    FuzzCheckpoint, PoolStats, QuickScanJobRecord, ReplayRequestParams, ResourcePoolConfig,
-    StartFuzzRequest, StartQuickScanRequest, WsConversation, WsReplayResult,
+    send_raw_request, ActiveScanRequest, AuthzMatrixRunResult, AuthzMatrixSpec, CaInfo,
+    ContentDiscoveryReport, ContentDiscoveryRequest, FuzzCheckpoint, PoolStats, QuickScanJobRecord,
+    ReplayRequestParams, ResourcePoolConfig, StartFuzzRequest, StartQuickScanRequest,
+    WsConversation, WsReplayResult,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
@@ -344,6 +346,19 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         // API Definitions & Structured Protocol Import (PAR-12)
         .route("/api/specs/matrix", get(spec_matrix_handler))
         .route("/api/projects/{pid}/specs/import", post(spec_import_handler))
+        // Multi-Identity Authorization Matrices (PAR-16)
+        .route(
+            "/api/projects/{pid}/authz-matrices",
+            get(list_authz_matrices_handler).post(upsert_authz_matrix_handler),
+        )
+        .route(
+            "/api/projects/{pid}/authz-matrices/{mid}",
+            delete(delete_authz_matrix_handler),
+        )
+        .route(
+            "/api/projects/{pid}/authz-matrices/{mid}/run",
+            post(run_authz_matrix_handler),
+        )
         // Quickscan (auto-scope + crawl + basic checks)
         .route(
             "/api/projects/{pid}/quickscan",
@@ -4131,6 +4146,7 @@ const ARCHIVE_META_PREFIXES: &[&str] = &[
     "replay_groups:",
     "finding_collections:",
     "ws_conversations:",
+    "authz_matrices:",
 ];
 
 #[derive(Deserialize, Default)]
@@ -5342,6 +5358,121 @@ async fn spec_import_handler(
         "import": result,
         "created_replay_session_ids": created_replay_ids,
     })))
+}
+
+// --- PAR-16: Multi-Identity Authorization Matrix Runner ---
+
+async fn list_authz_matrices_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<AuthzMatrixSpec>> {
+    Json(load_authz_matrices(rt.store.as_ref(), &pid))
+}
+
+async fn upsert_authz_matrix_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(mut spec): Json<AuthzMatrixSpec>,
+) -> Result<Json<AuthzMatrixSpec>, ApiErr> {
+    if spec.name.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "matrix name is required"));
+    }
+    if spec.id.trim().is_empty() {
+        spec.id = new_id();
+    }
+    spec.project_id = pid.clone();
+    if spec.created_at_ms == 0 {
+        spec.created_at_ms = now_ms();
+    }
+    let mut items = load_authz_matrices(rt.store.as_ref(), &pid);
+    if let Some(pos) = items.iter().position(|m| m.id == spec.id) {
+        items[pos] = spec.clone();
+    } else {
+        items.push(spec.clone());
+    }
+    save_authz_matrices(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "authz.matrix_upsert",
+        "authz_matrix",
+        &spec.id,
+        format!(
+            "Saved authz matrix '{}' ({} identities x {} endpoints)",
+            spec.name,
+            spec.identities.len(),
+            spec.endpoints.len()
+        ),
+        serde_json::json!({
+            "identities": spec.identities.len(),
+            "endpoints": spec.endpoints.len(),
+        }),
+    );
+    Ok(Json(spec))
+}
+
+async fn delete_authz_matrix_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, mid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let mut items = load_authz_matrices(rt.store.as_ref(), &pid);
+    items.retain(|m| m.id != mid);
+    save_authz_matrices(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "authz.matrix_delete",
+        "authz_matrix",
+        &mid,
+        format!("Deleted authz matrix {mid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn run_authz_matrix_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, mid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<AuthzMatrixRunResult>, ApiErr> {
+    let items = load_authz_matrices(rt.store.as_ref(), &pid);
+    let matrix = items
+        .into_iter()
+        .find(|m| m.id == mid)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("authz matrix '{mid}' not found")))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let res = run_authz_matrix(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        &matrix,
+        attr.clone(),
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "authz.matrix_run",
+        "authz_matrix",
+        &mid,
+        format!(
+            "Ran authz matrix '{}' (cells={}, violations={}, review={}, unknown={})",
+            matrix.name, res.total_cells, res.policy_violations, res.review_required, res.unknown_policy
+        ),
+        serde_json::json!({
+            "total_cells": res.total_cells,
+            "policy_violations": res.policy_violations,
+            "review_required": res.review_required,
+            "unknown_policy": res.unknown_policy,
+        }),
+    );
+    Ok(Json(res))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

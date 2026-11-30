@@ -1,3 +1,4 @@
+pub mod authz_matrix;
 pub mod automate;
 pub mod ca;
 pub mod discovery;
@@ -15,6 +16,10 @@ pub mod transport;
 pub mod wire;
 pub mod ws_replay;
 
+pub use authz_matrix::{
+    load_authz_matrices, run_authz_matrix, save_authz_matrices, AuthzEndpointRow,
+    AuthzIdentityColumn, AuthzMatrixCell, AuthzMatrixRunResult, AuthzMatrixSpec, ExpectedAccess,
+};
 pub use automate::{AutomateRunner, FuzzCheckpoint, StartFuzzRequest};
 pub use ca::{CaInfo, CertificateAuthority};
 pub use discovery::{

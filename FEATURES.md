@@ -551,18 +551,17 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-16"></a>
 ### PAR-16 — Authentication, Authorization, and Business-Logic Testing
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-07, PAR-08, PAR-13
 - **Properties**:
-  - Compare site maps and replay request matrices across anonymous, same-role/different-user, and different-role identities with explicit expected access policy.
-  - Support object/tenant/role substitutions, BOLA/IDOR/BFLA, mass-assignment candidates, workflow/order/state invariants, and session/token invalidation tests.
-  - Provide helpers for login/reset/registration/OAuth/SSO flow analysis, rate-limit measurement, enumeration, and race-dependent business invariants under shared budgets.
-  - Compare semantic outcomes, side effects, and returned data as well as status/length; retain every identity and response pair. A difference or HTTP 200 alone is not an authorization verdict.
+  - Persists and executes multi-identity authorization matrices (`crates/spidertron-proxy/src/authz_matrix.rs`, `/api/projects/{pid}/authz-matrices*`, CLI `spidertron authz list|save-json|run|delete`) across anonymous, same-role/different-user, and different-role PAR-08 sessions while stripping template `Cookie`/`Authorization` headers before every cell to prevent cross-identity contamination.
+  - Evaluates semantic response similarity (`token_jaccard_similarity` against the owner baseline) plus optional `sensitive_markers` against explicit per-identity access policy (`allow`, `deny`, `unknown`), obeying shared PAR-10 `ResourcePoolManager` budgets and recording every cell's `exchange_id`, rationale, and verdict (`compliant`, `policy_violation`, `unexpected_denial`, `review_required`, `unknown_policy`). HTTP 200 alone with a distinct denial body produces `review_required`, never a false violation verdict; undeclared policies produce `unknown_policy`.
+  - Remaining beyond core P1: visual authorization matrix grid UI, automated site-map diff comparison across roles, and mass-assignment/reset workflow assistants.
 - **Test Criteria**:
-  - [ ] A multi-role/tenant fixture detects seeded unauthorized access and preserves legitimate shared access as a negative case.
-  - [ ] Stateful, mass-assignment, reset/session-revocation, and bounded rate-limit cases produce policy-linked evidence and identify unknown policy explicitly.
-  - [ ] Site-map comparison and saved matrices reproduce after refresh/restart without cross-identity credential contamination.
+  - [x] Multi-role/tenant loopback fixture detects seeded cross-tenant access (`bob` reading `alice`'s record -> `policy_violation`), preserves legitimate shared access (`compliant`), flags soft HTTP 200 error stubs as `review_required`, and labels undeclared policy as `unknown_policy` (`spidertron-proxy::integration::par16_multi_identity_authz_matrix_distinguishes_violations_shared_access_and_unknown_policy`).
+  - [x] Saved matrix persists across store reload and strips template auth headers so anonymous cells never leak owner credentials (`par16_*`).
+  - [ ] Automated site-map role comparison and visual matrix editor remain tracked for post-core PAR-16 expansion.
 
 <a id="par-17"></a>
 ### PAR-17 — Protocol, Cache, and Routing Vulnerability Testing

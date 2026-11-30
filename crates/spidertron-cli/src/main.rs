@@ -361,6 +361,19 @@ enum Commands {
         #[command(subcommand)]
         cmd: SpecsCmd,
     },
+    /// Manage and run multi-identity authorization matrices (PAR-16)
+    Authz {
+        #[command(subcommand)]
+        cmd: AuthzCmd,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum AuthzCmd {
+    List,
+    SaveJson { file: PathBuf },
+    Run { matrix_id: String },
+    Delete { matrix_id: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2592,6 +2605,48 @@ async fn main() -> Result<()> {
                 print_output(cli.json, &val);
             }
         },
+        Commands::Authz { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                AuthzCmd::List => {
+                    let val = client
+                        .request_json("GET", &format!("/api/projects/{pid}/authz-matrices"), None)
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                AuthzCmd::SaveJson { file } => {
+                    let body: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/authz-matrices"),
+                            Some(body),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                AuthzCmd::Run { matrix_id } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/authz-matrices/{matrix_id}/run"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                AuthzCmd::Delete { matrix_id } => {
+                    let val = client
+                        .request_json(
+                            "DELETE",
+                            &format!("/api/projects/{pid}/authz-matrices/{matrix_id}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
         Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
     }
 

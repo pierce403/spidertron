@@ -226,6 +226,7 @@ pub fn authorize_request(
                 || path.contains("/quickscan")
                 || path.contains("/discovery/")
                 || path.contains("/specs/")
+                || path.contains("/authz-matrices")
                 || path.contains("/scan/")
                 || path.contains("/intercept/")
                 || path.contains("/queries")
