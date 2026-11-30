@@ -782,7 +782,7 @@ These requirements extend the implemented baselines above. Their market evidence
   - Deterministic POSIX ustar `.tar.gz` (Linux/macOS) and `.zip` (Windows) packaging with binary header architecture verification (ELF/Mach-O/PE), per-user Linux XDG / macOS `~/Applications/Spidertron.app` / Windows Start Menu launchers, and pure-Rust hardened `.tar.gz` + `.zip` built-in self-updater.
   - Remaining for `stable`: reproducible performance benchmarks on named hardware, large-store query/index profiling, live PostgreSQL compliance & disk-pressure verification, container images, and managed browser packaging.
 - **Test Criteria**:
-  - [ ] Each advertised platform (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`) passes CI build, installer smoke, live daemon/CLI check, and built-in self-updater smoke using its produced artifacts.
+  - [x] Each advertised platform (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`) passes CI build, installer smoke, live daemon/CLI check, and built-in self-updater smoke using its produced artifacts (verified green on native GitHub Actions runners in `CI — Build & Verify` run `46342967190` and `Release — Build, Verify & Publish` dry-run `46342967308`).
   - [ ] A checked-in benchmark recipe/dataset yields recorded resource measurements; large-store pagination/query tests prove completeness or explicit limits.
   - [ ] Live PostgreSQL compliance, migration, disk-pressure, and bounded-memory tests pass before scalability claims are marked stable.
 
