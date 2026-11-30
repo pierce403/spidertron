@@ -1,4 +1,5 @@
 use crate::events::NodeEvent;
+use crate::pools::RequestRateGate;
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use spidertron_core::http::{decoded_body_view, find_header_end, header_value, pa
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -422,6 +424,18 @@ pub async fn run_active_scan(
     events: broadcast::Sender<NodeEvent>,
     req: ActiveScanRequest,
 ) -> Result<ActiveScanSummary, String> {
+    run_active_scan_with_limits(store, events, req, usize::MAX, None, None).await
+}
+
+/// Reuse the existing probe engine for a bounded crawl audit.
+pub async fn run_active_scan_with_limits(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ActiveScanSummary, String> {
     let base = store
         .get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|e| e.to_string())?
@@ -450,7 +464,7 @@ pub async fn run_active_scan(
     let mut findings = Vec::new();
 
     // Parse query parameters to probe (or inject a synthetic test parameter if none present)
-    let param_names: Vec<String> = if base.summary.query.is_empty() {
+    let mut param_names: Vec<String> = if base.summary.query.is_empty() {
         vec!["q".to_string()]
     } else {
         base.summary
@@ -460,6 +474,9 @@ pub async fn run_active_scan(
             .filter(|k| !k.is_empty())
             .collect()
     };
+    if param_names.is_empty() {
+        param_names.push("q".to_string());
+    }
 
     let probes: &[(&str, &str, &str, &str, &str, &str)] = &[
         (
@@ -490,6 +507,11 @@ pub async fn run_active_scan(
 
     'outer: for param in param_names.iter().take(6) {
         for &(rule_id, title, severity, category, payload, indicator) in probes {
+            if probes_sent >= max_probes
+                || cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                break 'outer;
+            }
             // Re-verify live project scope and acquire shared resource pool lease before EVERY probe!
             let lease = match crate::pools::global_pool_manager()
                 .acquire_lease(
@@ -507,6 +529,23 @@ pub async fn run_active_scan(
                 Ok(l) => l,
                 Err(_) => break 'outer,
             };
+            if let Some(gate) = rate_gate {
+                gate.wait().await;
+            }
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                break 'outer;
+            }
+            let live_rules = store.list_scope_rules(&req.project_id).map_err(|e| e.to_string())?;
+            if !is_in_scope(
+                &live_rules,
+                &base.summary.scheme,
+                &base.summary.host,
+                base.summary.port,
+                &base.summary.path,
+                false,
+            ) {
+                break 'outer;
+            }
 
             let mutated_raw = mutate_query_param(&base.req_raw, param, payload);
             let outcome = send_raw_request(

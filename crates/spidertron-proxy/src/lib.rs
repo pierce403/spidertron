@@ -34,7 +34,7 @@ pub use pools::{
     PoolOutcomeAction, PoolStats, ResourcePoolConfig, ResourcePoolManager,
 };
 pub use proxy::{ProxyConfig, ProxyContext, ProxyServer, WsActiveRegistry};
-pub use quickscan::{QuickScanJobRecord, QuickScanRunner, StartQuickScanRequest};
+pub use quickscan::{AuditLevel, QuickScanJobRecord, QuickScanMode, QuickScanRunner, StartQuickScanRequest};
 pub use replay::{
     send_raw_request, send_raw_request_with_limits, ReplayRequestParams, ReplaySendOutcome,
 };

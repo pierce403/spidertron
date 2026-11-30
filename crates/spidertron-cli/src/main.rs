@@ -255,10 +255,19 @@ enum Commands {
     },
     /// Run active scanner checks against an in-scope exchange
     Scan { exchange_id: String },
-    /// Quickscan a domain or URL: auto-add to scope, crawl in-scope pages, and run basic issue checks
+    /// Quickscan a domain or URL: auto-add to scope, crawl in-scope pages, and optionally audit
     Quickscan {
         /// Target domain or URL (e.g. example.com, https://app.example.com, 127.0.0.1:8080)
         target: String,
+        /// Crawl only, or crawl and run the selected audit checks
+        #[arg(long, default_value = "crawl-and-audit", value_parser = ["crawl", "crawl-and-audit"])]
+        mode: String,
+        /// Audit checks available during crawl-and-audit
+        #[arg(long, default_value = "passive", value_parser = ["passive", "basic-active"])]
+        audit_level: String,
+        /// Maximum requests per second across this job's crawl and audit requests
+        #[arg(long)]
+        requests_per_second: Option<f64>,
         /// Also add *.domain to project include scope
         #[arg(long, default_value_t = false)]
         include_subdomains: bool,
@@ -2349,6 +2358,9 @@ async fn async_main() -> Result<()> {
         }
         Commands::Quickscan {
             target,
+            mode,
+            audit_level,
+            requests_per_second,
             include_subdomains,
             max_pages,
             max_depth,
@@ -2365,6 +2377,9 @@ async fn async_main() -> Result<()> {
                     &format!("/api/projects/{pid}/quickscan"),
                     Some(json!({
                         "target": target,
+                        "mode": mode.replace('-', "_"),
+                        "audit_level": audit_level.replace('-', "_"),
+                        "requests_per_second": requests_per_second,
                         "include_subdomains": include_subdomains,
                         "max_pages": max_pages,
                         "max_depth": max_depth,

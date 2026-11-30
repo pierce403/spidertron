@@ -777,6 +777,144 @@ async fn quickscan_follows_www_redirect_within_single_domain() {
 }
 
 #[tokio::test]
+async fn quickscan_modes_and_request_rate_are_observable() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let timestamps = Arc::new(Mutex::new(Vec::new()));
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let times = Arc::clone(&timestamps);
+    let target = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = target_listener.accept().await else {
+                break;
+            };
+            let times = Arc::clone(&times);
+            tokio::spawn(async move {
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                times.lock().unwrap().push(tokio::time::Instant::now());
+                let body = "<html><body>Local fixture</body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "quickscan-modes-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "quickscan-modes".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+
+    async fn run_job(
+        addr: std::net::SocketAddr,
+        pid: &str,
+        token: &str,
+        body: &str,
+    ) -> serde_json::Value {
+        let (code, response) = http_call(
+            addr,
+            "POST",
+            &format!("/api/projects/{pid}/quickscan"),
+            Some(token),
+            None,
+            None,
+            Some(body),
+        )
+        .await;
+        assert_eq!(code, 200, "{response}");
+        let mut job: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..100 {
+            if job["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, response) = http_call(
+                addr,
+                "GET",
+                &format!("/api/projects/{pid}/quickscan/{id}"),
+                Some(token),
+                None,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(code, 200);
+            job = serde_json::from_str(&response).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        job
+    }
+
+    let (invalid_code, invalid_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/quickscan"),
+        Some(token),
+        None,
+        None,
+        Some(&format!(r#"{{"target":"http://127.0.0.1:{target_port}/","requests_per_second":0}}"#)),
+    )
+    .await;
+    assert_eq!(invalid_code, 400, "{invalid_body}");
+
+    let crawl_only = run_job(
+        node.api_addr,
+        &pid,
+        token,
+        &format!(r#"{{"target":"http://127.0.0.1:{target_port}/","max_pages":1,"max_depth":0,"mode":"crawl"}}"#),
+    ).await;
+    assert_eq!(crawl_only["findings_count"], 0);
+    assert_eq!(crawl_only["audit_requests_sent"], 0);
+    let (code, findings_body) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/findings"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&findings_body).unwrap().len(), 0);
+
+    timestamps.lock().unwrap().clear();
+    let audited = run_job(
+        node.api_addr,
+        &pid,
+        token,
+        &format!(r#"{{"target":"http://127.0.0.1:{target_port}/","max_pages":1,"max_depth":0,"mode":"crawl_and_audit","audit_level":"basic_active","requests_per_second":10}}"#),
+    ).await;
+    assert_eq!(audited["audit_requests_sent"], 3);
+    assert!(audited["findings_count"].as_u64().unwrap() > 0);
+    let times = timestamps.lock().unwrap();
+    assert_eq!(times.len(), 4);
+    for pair in times.windows(2) {
+        assert!(pair[1].duration_since(pair[0]).as_millis() >= 80, "request spacing: {times:?}");
+    }
+
+    node.shutdown();
+    target.abort();
+}
+
+#[tokio::test]
 async fn par05_inspector_span_edit_smart_decode_and_comparer_api() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;

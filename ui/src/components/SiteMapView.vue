@@ -38,6 +38,9 @@ const emit = defineEmits<{
 const quickTarget = ref("");
 const quickMaxPages = ref(40);
 const quickMaxDepth = ref(3);
+const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
+const quickAuditLevel = ref<"passive" | "basic_active">("passive");
+const quickRequestsPerSecond = ref(2);
 const quickSubdomains = ref(false);
 const quickBusy = ref(false);
 
@@ -57,6 +60,9 @@ async function startQuickscan(targetOverride?: string) {
         include_subdomains: quickSubdomains.value,
         max_pages: quickMaxPages.value,
         max_depth: quickMaxDepth.value,
+        mode: quickMode.value,
+        audit_level: quickAuditLevel.value,
+        requests_per_second: quickRequestsPerSecond.value,
       }
     );
     quickTarget.value = target;
@@ -362,6 +368,24 @@ onBeforeUnmount(() => {
         style="width: 54px"
       />
     </label>
+    <label class="check-label">
+      Mode
+      <select v-model="quickMode" class="select">
+        <option value="crawl">Crawl</option>
+        <option value="crawl_and_audit">Crawl + audit</option>
+      </select>
+    </label>
+    <label v-if="quickMode === 'crawl_and_audit'" class="check-label">
+      Audit
+      <select v-model="quickAuditLevel" class="select">
+        <option value="passive">Passive</option>
+        <option value="basic_active">Basic active</option>
+      </select>
+    </label>
+    <label class="check-label" title="Maximum requests per second across this job">
+      Req/s
+      <input v-model.number="quickRequestsPerSecond" class="input mono" type="number" min="0.1" max="100" step="0.1" required style="width: 64px" />
+    </label>
     <label class="check-label" title="Also include *.domain in project scope">
       <input v-model="quickSubdomains" type="checkbox" /> Subdomains
     </label>
@@ -397,9 +421,11 @@ onBeforeUnmount(() => {
     </span>
     <span style="font-weight: 700">{{ latestQuickscan.seed_url }}</span>
     <span class="muted">
+      {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
       pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
       urls {{ latestQuickscan.urls_discovered }} ·
-      findings {{ latestQuickscan.findings_count }}
+      findings {{ latestQuickscan.findings_count }} ·
+      audit requests {{ latestQuickscan.audit_requests_sent }}
     </span>
     <span v-if="latestQuickscan.scope_added" class="pill ok">+ Scope</span>
     <span

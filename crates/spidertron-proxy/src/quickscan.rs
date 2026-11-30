@@ -1,7 +1,7 @@
 use crate::events::NodeEvent;
-use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction};
+use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
-use crate::scanner::run_passive_checks_with_dedup;
+use crate::scanner::{run_active_scan_with_limits, run_passive_checks_with_dedup, ActiveScanRequest};
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
@@ -11,7 +11,7 @@ use spidertron_core::crawl::{
 };
 use spidertron_core::http::{decoded_body_view, find_header_end, header_value, parse_raw_response};
 use spidertron_core::scope::{is_in_scope, ScopeRule, ScopeRuleType};
-use spidertron_store::ProjectStore;
+use spidertron_store::{ExchangeSummary, ProjectStore};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,23 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 const META_QUICKSCAN_PREFIX: &str = "quickscan_jobs:";
+const MAX_QUICKSCAN_AUDIT_REQUESTS: usize = 60;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickScanMode {
+    Crawl,
+    #[default]
+    CrawlAndAudit,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditLevel {
+    #[default]
+    Passive,
+    BasicActive,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartQuickScanRequest {
@@ -35,6 +52,12 @@ pub struct StartQuickScanRequest {
     pub concurrency: u32,
     #[serde(default)]
     pub delay_ms: u64,
+    #[serde(default)]
+    pub mode: QuickScanMode,
+    #[serde(default)]
+    pub audit_level: AuditLevel,
+    #[serde(default)]
+    pub requests_per_second: Option<f64>,
     pub attribution: ActorAttribution,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -68,6 +91,14 @@ pub struct QuickScanJobRecord {
     pub phase: String,
     pub max_pages: u32,
     pub max_depth: u32,
+    #[serde(default)]
+    pub mode: QuickScanMode,
+    #[serde(default)]
+    pub audit_level: AuditLevel,
+    #[serde(default)]
+    pub requests_per_second: Option<f64>,
+    #[serde(default)]
+    pub audit_requests_sent: u32,
     pub pages_crawled: u32,
     pub urls_discovered: u32,
     pub findings_count: u32,
@@ -237,6 +268,11 @@ impl QuickScanRunner {
         let max_depth = req.max_depth.clamp(0, 8);
         let concurrency = req.concurrency.clamp(1, 16);
         let delay_ms = req.delay_ms.min(5000);
+        if let Some(rate) = req.requests_per_second {
+            if !rate.is_finite() || !(0.1..=100.0).contains(&rate) {
+                return Err("requests_per_second must be between 0.1 and 100".into());
+            }
+        }
 
         // Inspect existing scope rules: never override an explicit Exclude rule.
         let existing_rules = store
@@ -375,6 +411,10 @@ impl QuickScanRunner {
             phase: "crawling".into(),
             max_pages,
             max_depth,
+            mode: req.mode,
+            audit_level: req.audit_level,
+            requests_per_second: req.requests_per_second,
+            audit_requests_sent: 0,
             pages_crawled: 0,
             urls_discovered: 1,
             findings_count: 0,
@@ -411,6 +451,11 @@ impl QuickScanRunner {
         let session_id = req.session_id.clone();
         let pool_id = req.pool_id.clone();
         let include_subdomains = req.include_subdomains;
+        let mode = req.mode;
+        let audit_level = req.audit_level;
+        let rate_gate = req
+            .requests_per_second
+            .map(|rate| Arc::new(RequestRateGate::new(rate)));
         let jid = job_id.clone();
 
         tokio::spawn(async move {
@@ -424,6 +469,9 @@ impl QuickScanRunner {
                     max_pages,
                     max_depth,
                     include_subdomains,
+                    mode,
+                    audit_level,
+                    rate_gate,
                     concurrency,
                     delay_ms,
                     attribution,
@@ -449,6 +497,9 @@ impl QuickScanRunner {
         max_pages: u32,
         max_depth: u32,
         include_subdomains: bool,
+        mode: QuickScanMode,
+        audit_level: AuditLevel,
+        rate_gate: Option<Arc<RequestRateGate>>,
         concurrency: u32,
         delay_ms: u64,
         attribution: ActorAttribution,
@@ -461,6 +512,7 @@ impl QuickScanRunner {
         let mut path_query_counts: HashMap<String, usize> = HashMap::new();
         let mut queue: VecDeque<(CrawlUrl, u32)> = VecDeque::new();
         let mut origin_rule_seen: HashSet<(String, String)> = HashSet::new();
+        let mut audit_candidates: Vec<String> = Vec::new();
 
         let mut pages_crawled: u32 = 0;
         let mut findings_count: u32 = 0;
@@ -481,6 +533,7 @@ impl QuickScanRunner {
                 &attribution,
                 session_id.clone(),
                 pool_id.clone(),
+                rate_gate.as_deref(),
             ) => Some(res),
         };
 
@@ -565,6 +618,7 @@ impl QuickScanRunner {
                         &attribution,
                         session_id.clone(),
                         pool_id.clone(),
+                        rate_gate.as_deref(),
                     ) => Some(res),
                 };
                 match fb_res {
@@ -610,15 +664,22 @@ impl QuickScanRunner {
 
         // Analyze seed response + enqueue discovered links and well-known discovery endpoints
         if !first_outcome.raw_response.is_empty() {
-            let found = run_passive_checks_with_dedup(
-                Arc::clone(&store),
-                events.clone(),
-                &project_id,
-                &first_outcome.exchange.id,
-                attribution.task_id.clone(),
-                Some(&mut origin_rule_seen),
-            );
-            findings_count += found.len() as u32;
+            if mode == QuickScanMode::CrawlAndAudit {
+                let found = run_passive_checks_with_dedup(
+                    Arc::clone(&store),
+                    events.clone(),
+                    &project_id,
+                    &first_outcome.exchange.id,
+                    attribution.task_id.clone(),
+                    Some(&mut origin_rule_seen),
+                );
+                findings_count += found.len() as u32;
+                if audit_level == AuditLevel::BasicActive
+                    && is_active_audit_candidate(&first_outcome.exchange)
+                {
+                    audit_candidates.push(first_outcome.exchange.id.clone());
+                }
+            }
 
             let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
             let discovered = extract_links_from_outcome(&active_seed, &first_outcome);
@@ -719,6 +780,7 @@ impl QuickScanRunner {
                 let attr_c = attribution.clone();
                 let sess_c = session_id.clone();
                 let pool_c = pool_id.clone();
+                let rate_gate_c = rate_gate.clone();
                 let ctrl_c = Arc::clone(&ctrl);
                 set.spawn(async move {
                     if ctrl_c.cancelled.load(Ordering::SeqCst) {
@@ -732,6 +794,7 @@ impl QuickScanRunner {
                     }
                     let res = fetch_crawl_url_pooled(
                         store_c, events_c, &pid_c, &url, &attr_c, sess_c, pool_c,
+                        rate_gate_c.as_deref(),
                     )
                     .await;
                     Some((url, depth, res))
@@ -772,15 +835,22 @@ impl QuickScanRunner {
                         }
 
                         if !outcome.raw_response.is_empty() {
-                            let found = run_passive_checks_with_dedup(
-                                Arc::clone(&store),
-                                events.clone(),
-                                &project_id,
-                                &outcome.exchange.id,
-                                attribution.task_id.clone(),
-                                Some(&mut origin_rule_seen),
-                            );
-                            findings_count += found.len() as u32;
+                            if mode == QuickScanMode::CrawlAndAudit {
+                                let found = run_passive_checks_with_dedup(
+                                    Arc::clone(&store),
+                                    events.clone(),
+                                    &project_id,
+                                    &outcome.exchange.id,
+                                    attribution.task_id.clone(),
+                                    Some(&mut origin_rule_seen),
+                                );
+                                findings_count += found.len() as u32;
+                                if audit_level == AuditLevel::BasicActive
+                                    && is_active_audit_candidate(&outcome.exchange)
+                                {
+                                    audit_candidates.push(outcome.exchange.id.clone());
+                                }
+                            }
 
                             if depth < max_depth && pause_reason.is_none() {
                                 // Re-read LIVE project scope before enqueueing any newly discovered URLs!
@@ -811,6 +881,61 @@ impl QuickScanRunner {
             });
         }
 
+        let mut audit_limit_reached = false;
+        if mode == QuickScanMode::CrawlAndAudit
+            && audit_level == AuditLevel::BasicActive
+            && !ctrl.cancelled.load(Ordering::SeqCst)
+            && pause_reason.is_none()
+        {
+            self.update_job(store.as_ref(), &events, &job_id, |job| {
+                job.phase = "auditing".into();
+            });
+            let mut audit_requests_sent = 0usize;
+            let candidate_count = audit_candidates.len();
+            let mut audited_candidates = 0usize;
+            for exchange_id in audit_candidates {
+                if ctrl.cancelled.load(Ordering::SeqCst)
+                    || audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
+                {
+                    break;
+                }
+                let result = run_active_scan_with_limits(
+                    Arc::clone(&store),
+                    events.clone(),
+                    ActiveScanRequest {
+                        project_id: project_id.clone(),
+                        exchange_id,
+                        attribution: attribution.clone(),
+                    },
+                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(3),
+                    rate_gate.as_deref(),
+                    Some(&ctrl.cancelled),
+                )
+                .await;
+                match result {
+                    Ok(summary) if summary.probes_sent > 0 => {
+                        audit_requests_sent += summary.probes_sent;
+                        audited_candidates += 1;
+                        findings_count += summary.findings.len() as u32;
+                        self.update_job(store.as_ref(), &events, &job_id, |job| {
+                            job.audit_requests_sent = audit_requests_sent as u32;
+                            job.findings_count = findings_count;
+                        });
+                    }
+                    Ok(_) => {
+                        pause_reason = Some("audit stopped by live scope or resource budget".into());
+                        break;
+                    }
+                    Err(error) => {
+                        pause_reason = Some(error);
+                        break;
+                    }
+                }
+            }
+            audit_limit_reached = audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
+                && audited_candidates < candidate_count;
+        }
+
         if ctrl.cancelled.load(Ordering::SeqCst) {
             self.finish_job(
                 store.as_ref(),
@@ -834,6 +959,18 @@ impl QuickScanRunner {
                 "paused",
                 reason,
                 None,
+            );
+        } else if audit_limit_reached {
+            self.finish_job(
+                store.as_ref(),
+                &events,
+                &job_id,
+                pages_crawled,
+                visited.len() as u32,
+                findings_count,
+                "incomplete",
+                format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"),
+                Some(now_ms()),
             );
         } else {
             self.finish_job(
@@ -894,6 +1031,7 @@ async fn fetch_crawl_url_pooled(
     attribution: &ActorAttribution,
     session_id: Option<String>,
     pool_id: Option<String>,
+    rate_gate: Option<&RequestRateGate>,
 ) -> CrawlFetchOutcome {
     // Re-check LIVE project scope & acquire shared pool lease before every crawl fetch!
     let lease = match global_pool_manager()
@@ -912,6 +1050,14 @@ async fn fetch_crawl_url_pooled(
         Ok(l) => l,
         Err(reason) => return CrawlFetchOutcome::Blocked(reason),
     };
+    if let Some(gate) = rate_gate {
+        gate.wait().await;
+    }
+    // A scope rule may change while the pool or per-job rate gate is waiting.
+    let live_rules = store.list_scope_rules(project_id).unwrap_or_default();
+    if !is_in_scope(&live_rules, &url.scheme, &url.host, url.port, &url.path, false) {
+        return CrawlFetchOutcome::Blocked(PoolBlockReason::ScopeRevoked(url.display_url()));
+    }
 
     let raw_request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Spidertron-QuickScan/{}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
@@ -1011,6 +1157,13 @@ fn extract_links_from_outcome(
     }
 
     out
+}
+
+fn is_active_audit_candidate(exchange: &ExchangeSummary) -> bool {
+    exchange.method.eq_ignore_ascii_case("GET")
+        && exchange.status_code.is_some_and(|code| (200..300).contains(&code))
+        && (exchange.content_type.to_ascii_lowercase().contains("text/html")
+            || !exchange.query.is_empty())
 }
 
 fn enqueue_candidates(

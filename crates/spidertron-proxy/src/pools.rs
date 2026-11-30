@@ -8,6 +8,28 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+/// Spaces requests from one job across crawl and audit workers. Shared project
+/// resource pools can impose a stricter limit independently.
+pub struct RequestRateGate {
+    interval: Duration,
+    next_request: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+impl RequestRateGate {
+    pub fn new(requests_per_second: f64) -> Self {
+        Self {
+            interval: Duration::from_secs_f64(1.0 / requests_per_second),
+            next_request: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+
+    pub async fn wait(&self) {
+        let mut next_request = self.next_request.lock().await;
+        tokio::time::sleep_until(*next_request).await;
+        *next_request = tokio::time::Instant::now() + self.interval;
+    }
+}
+
 const META_POOLS_PREFIX: &str = "resource_pools:";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
