@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
   hydrateFromTauriIfAvailable,
   loadConnectionSettings,
@@ -48,7 +48,93 @@ type NavView =
 const settings = reactive(loadConnectionSettings());
 const client = new SpidertronClient(settings);
 
-const activeView = ref<NavView>("history");
+const PREFS_KEY = "spidertron.workbench.prefs.v1";
+const VALID_VIEWS: NavView[] = [
+  "sitemap",
+  "history",
+  "intercept",
+  "replay",
+  "websockets",
+  "automate",
+  "scanner",
+  "scope",
+  "decoder",
+  "comparer",
+  "tasks",
+];
+
+function loadWorkbenchPrefs(): { view: NavView; compactSidebar: boolean } {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      const view = VALID_VIEWS.includes(p.view) ? (p.view as NavView) : "history";
+      return { view, compactSidebar: Boolean(p.compactSidebar) };
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+  return { view: "history", compactSidebar: false };
+}
+
+const initialPrefs = loadWorkbenchPrefs();
+const activeView = ref<NavView>(initialPrefs.view);
+const compactSidebar = ref(initialPrefs.compactSidebar);
+const navHistory = ref<NavView[]>([initialPrefs.view]);
+const navHistoryIdx = ref(0);
+let navigatingHistory = false;
+
+watch([activeView, compactSidebar], ([v, compact]) => {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ view: v, compactSidebar: compact }));
+  } catch {
+    // storage disabled
+  }
+});
+
+watch(activeView, (next) => {
+  if (navigatingHistory) return;
+  const cur = navHistory.value[navHistoryIdx.value];
+  if (cur !== next) {
+    navHistory.value = [...navHistory.value.slice(0, navHistoryIdx.value + 1), next].slice(-30);
+    navHistoryIdx.value = navHistory.value.length - 1;
+  }
+});
+
+function navigateBack() {
+  if (navHistoryIdx.value <= 0) return;
+  navigatingHistory = true;
+  navHistoryIdx.value -= 1;
+  activeView.value = navHistory.value[navHistoryIdx.value];
+  navigatingHistory = false;
+}
+
+function navigateForward() {
+  if (navHistoryIdx.value >= navHistory.value.length - 1) return;
+  navigatingHistory = true;
+  navHistoryIdx.value += 1;
+  activeView.value = navHistory.value[navHistoryIdx.value];
+  navigatingHistory = false;
+}
+
+// Operational context counters (PAR-27: visible scope/sessions/pools context)
+const scopeCount = ref(0);
+const sessionsCount = ref(0);
+const poolsCount = ref(0);
+
+// Command Palette state (Ctrl+K / Cmd+K)
+interface PaletteCommand {
+  id: string;
+  category: string;
+  label: string;
+  shortcut?: string;
+  run: () => unknown;
+}
+const paletteDialog = ref<HTMLDialogElement | null>(null);
+const paletteInput = ref<HTMLInputElement | null>(null);
+const paletteQuery = ref("");
+const paletteIdx = ref(0);
+
 const wsConnected = ref(false);
 const status = ref<NodeStatus | null>(null);
 const projects = ref<Project[]>([]);
@@ -174,13 +260,16 @@ function formatBytes(n: number): string {
 async function refreshProjectData() {
   const pid = activeProjectId.value;
   if (!pid) return;
-  const [exList, taskList, qList, repList, findList, qsList] = await Promise.all([
+  const [exList, taskList, qList, repList, findList, qsList, scopes, sessWs, pools] = await Promise.all([
     fetchExchanges(lastHistoryQuery),
     client.get<TaskRecord[]>(`/api/projects/${pid}/tasks`),
     client.get<PendingInterceptView[]>(`/api/projects/${pid}/intercept`),
     client.get<ReplaySession[]>(`/api/projects/${pid}/replay`),
     client.get<FindingRecord[]>(`/api/projects/${pid}/findings`),
     client.get<QuickScanJobRecord[]>(`/api/projects/${pid}/quickscan`),
+    client.get<unknown[]>(`/api/projects/${pid}/scope`).catch(() => []),
+    client.get<{ sessions?: unknown[] }>(`/api/projects/${pid}/sessions/workspace`).catch(() => ({ sessions: [] })),
+    client.get<unknown[]>(`/api/projects/${pid}/pools`).catch(() => []),
   ]);
   exchanges.value = exList;
   tasks.value = taskList;
@@ -191,6 +280,9 @@ async function refreshProjectData() {
   }
   findings.value = findList;
   quickscanJobs.value = qsList;
+  scopeCount.value = Array.isArray(scopes) ? scopes.length : 0;
+  sessionsCount.value = Array.isArray(sessWs?.sessions) ? sessWs.sessions.length : 0;
+  poolsCount.value = Array.isArray(pools) ? pools.length : 0;
 }
 
 async function fetchExchanges(query: Record<string, string>): Promise<ExchangeSummary[]> {
@@ -413,8 +505,146 @@ function saveConnection() {
   bootstrap();
 }
 
+function downloadTextFile(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function exportProjectArchive(redact: boolean) {
+  try {
+    const res = await client.post<{ archive: unknown; content_sha256: string }>(
+      `/api/projects/${activeProjectId.value}/archive/export`,
+      { redact }
+    );
+    downloadTextFile(
+      `spidertron-archive${redact ? "-redacted" : ""}.json`,
+      JSON.stringify(res.archive, null, 2),
+      "application/json"
+    );
+    notify(`Exported archive (${res.content_sha256.slice(0, 12)}…)`);
+  } catch (err) {
+    notify(`Archive export failed: ${String(err)}`);
+  }
+}
+
+async function exportInterchange(kind: "har" | "burp-xml") {
+  try {
+    const res = await client.get<{ content: string; exchanges_count: number }>(
+      `/api/projects/${activeProjectId.value}/export/${kind}`
+    );
+    const ext = kind === "har" ? "har" : "xml";
+    const mime = kind === "har" ? "application/json" : "application/xml";
+    downloadTextFile(`spidertron-traffic.${ext}`, res.content, mime);
+    notify(`Exported ${res.exchanges_count} exchange(s) as ${kind.toUpperCase()}`);
+  } catch (err) {
+    notify(`Export ${kind} failed: ${String(err)}`);
+  }
+}
+
+const paletteCommands = computed<PaletteCommand[]>(() => [
+  { id: "nav-sitemap", category: "View", label: "Go to Site Map & Quickscan", shortcut: "Alt+0", run: () => (activeView.value = "sitemap") },
+  { id: "nav-history", category: "View", label: "Go to HTTP History (HTTPQL)", shortcut: "Alt+1", run: () => (activeView.value = "history") },
+  { id: "nav-intercept", category: "View", label: "Go to Live Intercept", shortcut: "Alt+2", run: () => (activeView.value = "intercept") },
+  { id: "nav-replay", category: "View", label: "Go to Replay (Repeater)", shortcut: "Alt+3", run: () => (activeView.value = "replay") },
+  { id: "nav-ws", category: "View", label: "Go to WebSockets", shortcut: "Alt+4", run: () => (activeView.value = "websockets") },
+  { id: "nav-automate", category: "View", label: "Go to Automate / Fuzzer", shortcut: "Alt+5", run: () => (activeView.value = "automate") },
+  { id: "nav-scanner", category: "View", label: "Go to Findings & Reports", shortcut: "Alt+6", run: () => (activeView.value = "scanner") },
+  { id: "nav-scope", category: "View", label: "Go to Scope, Rewrite & Routing", shortcut: "Alt+7", run: () => (activeView.value = "scope") },
+  { id: "nav-decoder", category: "View", label: "Go to Decoder & Inspector", shortcut: "Alt+8", run: () => (activeView.value = "decoder") },
+  { id: "nav-comparer", category: "View", label: "Go to Comparer", shortcut: "Alt+C", run: () => (activeView.value = "comparer") },
+  { id: "nav-tasks", category: "View", label: "Go to Tasks & Audit Ledger", shortcut: "Alt+9", run: () => (activeView.value = "tasks") },
+  {
+    id: "act-intercept",
+    category: "Action",
+    label: status.value?.intercept_enabled ? "Turn Intercept OFF" : "Turn Intercept ON",
+    run: () => {
+      if (!status.value) return;
+      return toggleInterceptConfig({
+        enabled: !status.value.intercept_enabled,
+        intercept_responses: status.value.intercept_responses,
+        scope_only: status.value.intercept_scope_only,
+      });
+    },
+  },
+  { id: "act-refresh", category: "Action", label: "Refresh Workbench State", run: () => refreshAll() },
+  { id: "act-new-proj", category: "Project", label: "Create Isolated Project...", run: () => newProjectDialog.value?.showModal() },
+  { id: "act-export-arch", category: "Export", label: "Export Versioned Project Archive (Full)", run: () => exportProjectArchive(false) },
+  { id: "act-export-arch-red", category: "Export", label: "Export Redacted Project Archive", run: () => exportProjectArchive(true) },
+  { id: "act-export-har", category: "Export", label: "Export Traffic as HAR 1.2", run: () => exportInterchange("har") },
+  { id: "act-export-burp", category: "Export", label: "Export Traffic as Burp XML", run: () => exportInterchange("burp-xml") },
+  { id: "act-ca", category: "System", label: "Download Local Root CA (PEM)", run: () => exportCaCert() },
+  { id: "act-sidebar", category: "Layout", label: compactSidebar.value ? "Expand Sidebar Labels" : "Compact Sidebar", run: () => (compactSidebar.value = !compactSidebar.value) },
+  { id: "act-back", category: "Navigation", label: "Navigate Back", shortcut: "Alt+←", run: () => navigateBack() },
+  { id: "act-fwd", category: "Navigation", label: "Navigate Forward", shortcut: "Alt+→", run: () => navigateForward() },
+  { id: "act-node", category: "System", label: "Configure Node Connection...", run: () => connDialog.value?.showModal() },
+  { id: "act-about", category: "System", label: "About Spidertron & Updates", run: () => openAboutDialog() },
+]);
+
+const filteredPalette = computed(() => {
+  const q = paletteQuery.value.trim().toLowerCase();
+  if (!q) return paletteCommands.value;
+  return paletteCommands.value.filter(
+    (c) => c.label.toLowerCase().includes(q) || c.category.toLowerCase().includes(q)
+  );
+});
+
+watch(paletteQuery, () => {
+  paletteIdx.value = 0;
+});
+
+function openPalette() {
+  paletteQuery.value = "";
+  paletteIdx.value = 0;
+  paletteDialog.value?.showModal();
+  void nextTick(() => paletteInput.value?.focus());
+}
+
+function runPaletteCommand(cmd: PaletteCommand | undefined) {
+  if (!cmd) return;
+  paletteDialog.value?.close();
+  void cmd.run();
+}
+
+function onPaletteKeydown(e: KeyboardEvent) {
+  const list = filteredPalette.value;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (list.length) paletteIdx.value = (paletteIdx.value + 1) % list.length;
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (list.length) paletteIdx.value = (paletteIdx.value - 1 + list.length) % list.length;
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    runPaletteCommand(list[paletteIdx.value]);
+  }
+}
+
 function onGlobalKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    if (paletteDialog.value?.open) {
+      paletteDialog.value.close();
+    } else {
+      openPalette();
+    }
+    return;
+  }
   if (!e.altKey) return;
+  if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    navigateBack();
+    return;
+  }
+  if (e.key === "ArrowRight") {
+    e.preventDefault();
+    navigateForward();
+    return;
+  }
   const map: Record<string, NavView> = {
     "0": "sitemap",
     "1": "history",
@@ -450,13 +680,14 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
+    <a class="skip-link" href="#main-workspace">Skip to main workspace</a>
     <header class="topbar">
       <span class="brand-mark">
         <img class="brand-icon" src="/spidertron.svg" alt="" width="24" height="24" aria-hidden="true" />
         SPIDERTRON
       </span>
-      <span class="pill" :class="wsConnected ? 'ok' : 'err'">
-        {{ wsConnected ? "NODE LIVE" : "DISCONNECTED" }}
+      <span class="pill" :class="wsConnected ? 'ok' : 'err'" role="status">
+        {{ wsConnected ? "● NODE LIVE" : "✕ DISCONNECTED" }}
       </span>
       <span v-if="status" class="pill mono">proxy {{ status.proxy_addr }}</span>
       <span v-if="status" class="pill mono">{{ status.node_id }}</span>
@@ -507,6 +738,7 @@ onBeforeUnmount(() => {
         type="button"
         class="btn"
         :class="status.intercept_enabled ? 'btn-primary' : ''"
+        :aria-pressed="status.intercept_enabled"
         @click="
           toggleInterceptConfig({
             enabled: !status.intercept_enabled,
@@ -515,17 +747,20 @@ onBeforeUnmount(() => {
           })
         "
       >
-        Intercept: {{ status.intercept_enabled ? "ON" : "OFF" }}
+        {{ status.intercept_enabled ? "● Intercept: ON" : "○ Intercept: OFF" }}
         <span v-if="interceptQueue.length" class="badge-count hot">{{ interceptQueue.length }}</span>
+      </button>
+      <button type="button" class="btn mono" title="Command Palette (Ctrl+K)" @click="openPalette">
+        ⌘K
       </button>
       <button type="button" class="btn" @click="exportCaCert">CA PEM</button>
       <button type="button" class="btn" @click="connDialog?.showModal()">Node</button>
     </header>
 
-    <div class="workspace">
+    <div class="workspace" :class="{ 'sidebar-compact': compactSidebar }">
       <nav class="sidebar" aria-label="Workspace">
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'sitemap' }" @click="activeView = 'sitemap'">
-          <span>0. Site Map</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'sitemap' }" :aria-current="activeView === 'sitemap' ? 'page' : undefined" title="0. Site Map (Alt+0)" @click="activeView = 'sitemap'">
+          <span>0<span class="nav-label">. Site Map</span></span>
           <span
             v-if="quickscanJobs.some((j) => j.status === 'running')"
             class="badge-count hot"
@@ -533,43 +768,62 @@ onBeforeUnmount(() => {
             SCAN
           </span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'history' }" @click="activeView = 'history'">
-          <span>1. HTTP History</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'history' }" :aria-current="activeView === 'history' ? 'page' : undefined" title="1. HTTP History (Alt+1)" @click="activeView = 'history'">
+          <span>1<span class="nav-label">. HTTP History</span></span>
           <span class="badge-count">{{ exchanges.length }}</span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'intercept' }" @click="activeView = 'intercept'">
-          <span>2. Intercept</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'intercept' }" :aria-current="activeView === 'intercept' ? 'page' : undefined" title="2. Intercept (Alt+2)" @click="activeView = 'intercept'">
+          <span>2<span class="nav-label">. Intercept</span></span>
           <span class="badge-count" :class="{ hot: interceptQueue.length > 0 }">{{ interceptQueue.length }}</span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'replay' }" @click="activeView = 'replay'">
-          <span>3. Replay</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'replay' }" :aria-current="activeView === 'replay' ? 'page' : undefined" title="3. Replay (Alt+3)" @click="activeView = 'replay'">
+          <span>3<span class="nav-label">. Replay</span></span>
           <span class="badge-count">{{ replaySessions.length }}</span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'websockets' }" @click="activeView = 'websockets'">
-          <span>4. WebSockets</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'websockets' }" :aria-current="activeView === 'websockets' ? 'page' : undefined" title="4. WebSockets (Alt+4)" @click="activeView = 'websockets'">
+          <span>4<span class="nav-label">. WebSockets</span></span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'automate' }" @click="activeView = 'automate'">
-          <span>5. Automate</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'automate' }" :aria-current="activeView === 'automate' ? 'page' : undefined" title="5. Automate (Alt+5)" @click="activeView = 'automate'">
+          <span>5<span class="nav-label">. Automate</span></span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'scanner' }" @click="activeView = 'scanner'">
-          <span>6. Findings</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'scanner' }" :aria-current="activeView === 'scanner' ? 'page' : undefined" title="6. Findings (Alt+6)" @click="activeView = 'scanner'">
+          <span>6<span class="nav-label">. Findings</span></span>
           <span class="badge-count" :class="{ hot: findings.length > 0 }">{{ findings.length }}</span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'scope' }" @click="activeView = 'scope'">
-          <span>7. Scope &amp; Rewrite</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'scope' }" :aria-current="activeView === 'scope' ? 'page' : undefined" title="7. Scope & Rewrite (Alt+7)" @click="activeView = 'scope'">
+          <span>7<span class="nav-label">. Scope &amp; Rewrite</span></span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'decoder' }" @click="activeView = 'decoder'">
-          <span>8. Decoder</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'decoder' }" :aria-current="activeView === 'decoder' ? 'page' : undefined" title="8. Decoder (Alt+8)" @click="activeView = 'decoder'">
+          <span>8<span class="nav-label">. Decoder</span></span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'comparer' }" @click="activeView = 'comparer'">
-          <span>C. Comparer</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'comparer' }" :aria-current="activeView === 'comparer' ? 'page' : undefined" title="C. Comparer (Alt+C)" @click="activeView = 'comparer'">
+          <span>C<span class="nav-label">. Comparer</span></span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'tasks' }" @click="activeView = 'tasks'">
-          <span>9. Tasks &amp; Audit</span>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'tasks' }" :aria-current="activeView === 'tasks' ? 'page' : undefined" title="9. Tasks & Audit (Alt+9)" @click="activeView = 'tasks'">
+          <span>9<span class="nav-label">. Tasks &amp; Audit</span></span>
           <span class="badge-count">{{ tasks.length }}</span>
         </button>
 
         <div class="spacer"></div>
+        <div v-if="!compactSidebar" class="ops-context" aria-label="Operational Context">
+          <div class="pill mono" :class="scopeCount > 0 ? 'ok' : 'warn'" style="justify-content: space-between">
+            <span>Scope</span>
+            <span>{{ scopeCount > 0 ? `${scopeCount} rule(s)` : "OPEN" }}</span>
+          </div>
+          <div class="pill mono" style="justify-content: space-between">
+            <span>Sessions / Pools</span>
+            <span>{{ sessionsCount }} / {{ poolsCount }}</span>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn mono"
+          style="justify-content: center; font-size: 11px"
+          :title="compactSidebar ? 'Expand sidebar' : 'Compact sidebar'"
+          @click="compactSidebar = !compactSidebar"
+        >
+          {{ compactSidebar ? "»" : "« Compact" }}
+        </button>
         <button
           v-if="status"
           type="button"
@@ -599,7 +853,7 @@ onBeforeUnmount(() => {
         </div>
       </nav>
 
-      <main class="main-pane">
+      <main id="main-workspace" class="main-pane" tabindex="-1">
         <SiteMapView
           v-if="activeView === 'sitemap'"
           :client="client"
@@ -721,6 +975,43 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="toastMsg" class="toast" role="status" aria-live="polite">{{ toastMsg }}</div>
+
+    <dialog ref="paletteDialog" class="modal palette-modal" aria-label="Command Palette">
+      <div class="palette-head">
+        <span class="pill mono">⌘K</span>
+        <input
+          ref="paletteInput"
+          v-model="paletteQuery"
+          class="palette-input"
+          placeholder="Type a view, export, or workbench action..."
+          aria-label="Filter workbench commands"
+          @keydown="onPaletteKeydown"
+        />
+        <button type="button" class="btn" @click="paletteDialog?.close()">Esc</button>
+      </div>
+      <div class="palette-list" role="listbox" aria-label="Matching commands">
+        <button
+          v-for="(cmd, idx) in filteredPalette"
+          :key="cmd.id"
+          type="button"
+          class="palette-item"
+          :class="{ selected: idx === paletteIdx }"
+          role="option"
+          :aria-selected="idx === paletteIdx"
+          @mouseenter="paletteIdx = idx"
+          @click="runPaletteCommand(cmd)"
+        >
+          <span>
+            <span class="palette-cat">[{{ cmd.category }}]</span>
+            {{ cmd.label }}
+          </span>
+          <span v-if="cmd.shortcut" class="palette-kbd">{{ cmd.shortcut }}</span>
+        </button>
+        <div v-if="!filteredPalette.length" class="muted" style="padding: 12px; text-align: center">
+          No matching commands
+        </div>
+      </div>
+    </dialog>
 
     <dialog ref="newProjectDialog" class="modal">
       <form class="form-grid" @submit.prevent="createProject">

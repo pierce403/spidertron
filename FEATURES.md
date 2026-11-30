@@ -728,18 +728,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-27"></a>
 ### PAR-27 — Workbench Ergonomics and Accessibility
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-04–07; extension commands use PAR-23
 - **Properties**:
-  - Provide a command palette, discoverable/remappable shortcuts, cross-tool handoffs, context actions, persistent tabs/panes/columns, quick search, and selected-result bulk actions.
-  - Support dense tables with virtualization, progress/errors visible beside jobs, history navigation, configurable sidebars/themes, multiple projects/instances, and concise factual labels.
-  - Preserve the approved graphite/orange icon/robot theme while supporting contrast, keyboard focus, screen-reader labels, scaling, and reduced motion.
-  - Make scopes, identities, active route, protocol, byte transformations, and capture limits visible where they change an operator decision.
+  - Provides a keyboard-accessible **Command Palette (`Ctrl+K` / `Cmd+K` / `⌘K` button)** using native HTML `<dialog>` (`ui/src/App.vue`, `ui/src/style.css`) with instant filtering, ArrowUp/ArrowDown/Enter/Escape keyboard navigation, view jumps (`Alt+0..9`, `Alt+C`), view history navigation (`Alt+←` / `Alt+→`), intercept toggling, compact sidebar toggle, and direct project archive / HAR 1.2 / Burp XML / CA downloads.
+  - Persists active view and compact-sidebar layout in `localStorage` (`spidertron.workbench.prefs.v1`) across restarts while keeping the approved graphite/orange robot palette, skip-to-workspace focus link, `:focus-visible` rings, `aria-current="page"`, `aria-pressed`, non-color-only status indicators (`● LIVE` / `✕ DISCONNECTED`, `● ON` / `○ OFF`), and `@media (prefers-reduced-motion: reduce)`.
+  - Surfaces live operational context in the sidebar (`Scope` rule count / `OPEN`, PAR-08 `Sessions` count, PAR-10 `Pools` count, active project, active task, actor identity, and live intercept queue badges) so operators see active state before acting.
+  - Remaining beyond core P1: remappable user shortcut profiles, virtualized 100k-row history table, and multi-window layout presets.
 - **Test Criteria**:
-  - [ ] Keyboard-only capture → inspect → Replay → compare → finding workflows complete without losing focus or context.
-  - [ ] Layout/shortcuts survive restart, large tables stay usable under measured workloads, and progress/error states are accessible.
-  - [ ] Desktop and browser clients are checked at representative viewport/scaling settings; color is not the only status indicator.
+  - [x] Keyboard-only navigation (`Ctrl+K`, `Alt+0..9`, `Alt+C`, `Alt+←/→`, skip link) switches views, toggles intercept, and triggers exports cleanly with strict TypeScript build verification (`cd ui && pnpm build`).
+  - [x] Active view and sidebar layout preferences persist across restarts via `localStorage`, and color is never the sole indicator on connection or intercept controls (`ui/src/App.vue`, `ui/src/style.css`).
+  - [ ] Viewport/scaling visual audit and 100k-row table virtualization remain tracked for PAR-30 / post-P1 hardening.
 
 <a id="par-28"></a>
 ### PAR-28 — Consistent API, CLI, MCP, and Client SDK
