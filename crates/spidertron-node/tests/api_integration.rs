@@ -2191,3 +2191,208 @@ async fn par26_archive_roundtrip_har_burp_xml_and_corrupt_rejection() {
     srv.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par20_passive_surface_extraction_and_active_discovery_filters_soft404_wildcards() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Loopback app with:
+    // - `/`: HTML page containing comment, hidden input, script tag, JS API reference, and server banner
+    // - `/secret-metrics`: real distinct JSON endpoint
+    // - `/?debug_mode=...`: hidden query parameter returning distinct JSON body
+    // - ANY other path: wildcard catch-all HTTP 200 soft-404 reflecting the requested path!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body) = if target == "/" {
+                    (
+                        "text/html",
+                        "<html><head><script src=\"/static/bundle.js\"></script></head><body><!-- internal build v4 --><form><input type=\"hidden\" name=\"org_id\"></form><script>fetch('/api/v2/items')</script></body></html>".to_string(),
+                    )
+                } else if target.starts_with("/?debug_mode=") {
+                    (
+                        "application/json",
+                        "{\"debug\":true,\"build\":\"2026.11\",\"routes\":[\"/secret-metrics\",\"/health\"]}".to_string(),
+                    )
+                } else if target.starts_with("/?") {
+                    (
+                        "text/html",
+                        "<html><body>Standard landing page</body></html>".to_string(),
+                    )
+                } else if target == "/secret-metrics" {
+                    (
+                        "application/json",
+                        "{\"uptime\":99999,\"active_workers\":12,\"queue_depth\":3,\"region\":\"local\"}".to_string(),
+                    )
+                } else {
+                    // Wildcard HTTP 200 soft-404 catch-all!
+                    (
+                        "text/html",
+                        format!("<html><body>Sorry, route {target} does not exist in this app.</body></html>"),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nServer: DemoApp/4.2\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "par20-tok";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par20-app".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let (_, st_body) = http_call(node.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid = serde_json::from_str::<serde_json::Value>(&st_body).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Capture landing page passively
+    let (rc, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&format!(
+            r#"{{"target_host":"127.0.0.1","target_port":{target_port},"use_tls":false,"raw_request_text":"GET / HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(rc, 200);
+
+    // 1. Passive surface extraction + reference locator
+    let (sc, sb) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/discovery/summary"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sc, 200, "sb={sb}");
+    let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    assert_eq!(sv["bounded_incomplete"], false);
+    assert!(sv["html_comments"].as_array().unwrap().len() >= 1);
+    assert!(sv["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "org_id" && p["location"] == "form_hidden"));
+    assert!(sv["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["path"] == "/api/v2/items" && e["provenance"] == "passive_js_link"));
+    assert!(sv["technology_hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["name"] == "DemoApp/4.2" && h["is_hint"] == true));
+
+    let (ref_c, ref_b) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/discovery/references?q=/static/bundle.js"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ref_c, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ref_b).unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Active discovery refuses out-of-scope target before adding explicit include scope
+    let (refused_c, _) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/discovery/probe"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "target_host": "127.0.0.1",
+            "target_port": target_port,
+            "candidate_paths": ["/secret-metrics", "/nope-1"]
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(refused_c, 403);
+
+    // Add explicit Include scope and run active discovery against wildcard catch-all server!
+    let _ = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/scope"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"rule_type":"include","host_pattern":"127.0.0.1","enabled":true,"priority":1}"#),
+    )
+    .await;
+
+    let (pc, pb) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/discovery/probe"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "target_host": "127.0.0.1",
+            "target_port": target_port,
+            "base_path": "/",
+            "candidate_paths": ["/secret-metrics", "/bogus-one", "/bogus-two", "/secret-metrics"],
+            "candidate_params": ["debug_mode", "ignored_param"]
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(pc, 200, "pb={pb}");
+    let pv: serde_json::Value = serde_json::from_str(&pb).unwrap();
+    assert_eq!(pv["baseline"]["wildcard_detected"], true);
+    let found = pv["discovered"].as_array().unwrap();
+    // Seeded `/secret-metrics` AND hidden `debug_mode` param MUST be found, while wildcard `/bogus-*` and `ignored_param` MUST be filtered!
+    assert!(found.iter().any(|x| x["kind"] == "path" && x["path"] == "/secret-metrics" && x["provenance"] == "active_probe"));
+    assert!(found.iter().any(|x| x["kind"] == "query_param" && x["candidate"] == "debug_mode"));
+    assert!(!found.iter().any(|x| x["path"] == "/bogus-one" || x["path"] == "/bogus-two"));
+    assert!(!found.iter().any(|x| x["candidate"] == "ignored_param"));
+    assert!(pv["filtered_soft404_count"].as_u64().unwrap() >= 3);
+
+    srv.abort();
+    node.shutdown();
+}

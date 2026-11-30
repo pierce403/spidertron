@@ -23,6 +23,9 @@ use spidertron_core::codec::{
 };
 use spidertron_core::comparer::{compare_messages, CompareResult, DiffMode, MaskConfig};
 use spidertron_core::curl::{parse_curl_command, to_curl_command};
+use spidertron_core::discovery::{
+    extract_passive_surface, find_resource_references, DiscoveryExchangeInput,
+};
 use spidertron_core::fuzzer::AttackMode;
 use spidertron_core::http::DEFAULT_MAX_DECODED_BYTES;
 use spidertron_core::httpql::{
@@ -66,10 +69,11 @@ use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
     execute_replay_group, global_pool_manager, load_project_pools, load_project_routing_config,
     load_replay_collections, load_session_workspace, load_ws_conversations, replay_ws_conversation,
-    run_active_scan, save_project_pools, save_project_routing_config, save_replay_collections,
-    save_session_workspace_preserving_secrets, save_ws_conversations, send_raw_request,
-    ActiveScanRequest, CaInfo, FuzzCheckpoint, PoolStats, QuickScanJobRecord, ReplayRequestParams,
-    ResourcePoolConfig, StartFuzzRequest, StartQuickScanRequest, WsConversation, WsReplayResult,
+    run_active_scan, run_content_discovery, save_project_pools, save_project_routing_config,
+    save_replay_collections, save_session_workspace_preserving_secrets, save_ws_conversations,
+    send_raw_request, ActiveScanRequest, CaInfo, ContentDiscoveryReport, ContentDiscoveryRequest,
+    FuzzCheckpoint, PoolStats, QuickScanJobRecord, ReplayRequestParams, ResourcePoolConfig,
+    StartFuzzRequest, StartQuickScanRequest, WsConversation, WsReplayResult,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
@@ -326,6 +330,13 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/export/burp-xml", get(export_project_burp_xml))
         .route("/api/projects/{pid}/import/burp-xml", post(import_project_burp_xml))
         .route("/api/projects/{pid}/scan/active", post(trigger_active_scan))
+        // Attack-Surface & Content/Parameter Discovery (PAR-20)
+        .route("/api/projects/{pid}/discovery/summary", get(discovery_summary_handler))
+        .route(
+            "/api/projects/{pid}/discovery/references",
+            get(discovery_references_handler),
+        )
+        .route("/api/projects/{pid}/discovery/probe", post(discovery_probe_handler))
         // Quickscan (auto-scope + crawl + basic checks)
         .route(
             "/api/projects/{pid}/quickscan",
@@ -5059,6 +5070,170 @@ async fn replay_ws_conversation_handler(
         }),
     );
     Ok(Json(res))
+}
+
+// --- PAR-20: Passive Surface Extraction, Reference Locator & Soft-404 Content Discovery ---
+
+#[derive(Deserialize)]
+struct DiscoveryQueryParams {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+fn load_discovery_inputs(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+    limit: usize,
+) -> (Vec<DiscoveryExchangeInput>, usize) {
+    let all_summaries = store
+        .list_exchanges(
+            pid,
+            &ExchangeFilter {
+                limit: 50_000,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_default();
+    let total = all_summaries.len();
+    let inputs: Vec<DiscoveryExchangeInput> = all_summaries
+        .into_iter()
+        .take(limit)
+        .filter_map(|s| store.get_exchange(pid, &s.id).ok().flatten())
+        .map(|d| DiscoveryExchangeInput {
+            exchange_id: d.summary.id,
+            scheme: d.summary.scheme,
+            host: d.summary.host,
+            port: d.summary.port,
+            method: d.summary.method,
+            path: d.summary.path,
+            query: d.summary.query,
+            status_code: d.summary.status_code,
+            content_type: d.summary.content_type,
+            req_headers: d.req_headers,
+            resp_headers: d.resp_headers,
+            req_raw: d.req_raw,
+            resp_raw: d.resp_raw,
+            created_at_ms: d.summary.created_at_ms,
+        })
+        .collect();
+    (inputs, total)
+}
+
+async fn discovery_summary_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<DiscoveryQueryParams>,
+) -> Json<serde_json::Value> {
+    let limit = q.limit.unwrap_or(2000).clamp(1, 20_000);
+    let (inputs, total) = load_discovery_inputs(rt.store.as_ref(), &pid, limit);
+    let summary = extract_passive_surface(&inputs, total);
+    Json(serde_json::to_value(summary).unwrap_or_default())
+}
+
+async fn discovery_references_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<DiscoveryQueryParams>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let needle = q.q.unwrap_or_default();
+    if needle.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "query parameter 'q' is required",
+        ));
+    }
+    let limit = q.limit.unwrap_or(2000).clamp(1, 20_000);
+    let (inputs, total) = load_discovery_inputs(rt.store.as_ref(), &pid, limit);
+    let hits = find_resource_references(&inputs, &needle);
+    Ok(Json(serde_json::json!({
+        "query": needle,
+        "exchanges_scanned": inputs.len(),
+        "total_exchanges_in_project": total,
+        "bounded_incomplete": total > inputs.len(),
+        "hits": hits,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DiscoveryProbeApiReq {
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    use_tls: bool,
+    #[serde(default = "default_disc_base_path")]
+    base_path: String,
+    #[serde(default)]
+    candidate_paths: Vec<String>,
+    #[serde(default)]
+    candidate_params: Vec<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    pool_id: Option<String>,
+    #[serde(default = "default_disc_max_probes")]
+    max_probes: usize,
+}
+
+fn default_disc_base_path() -> String {
+    "/".into()
+}
+
+fn default_disc_max_probes() -> usize {
+    100
+}
+
+async fn discovery_probe_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<DiscoveryProbeApiReq>,
+) -> Result<Json<ContentDiscoveryReport>, ApiErr> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let report = run_content_discovery(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        ContentDiscoveryRequest {
+            project_id: pid.clone(),
+            target_host: body.target_host.clone(),
+            target_port: body.target_port,
+            use_tls: body.use_tls,
+            base_path: body.base_path,
+            candidate_paths: body.candidate_paths,
+            candidate_params: body.candidate_params,
+            session_id: body.session_id,
+            pool_id: body.pool_id,
+            max_probes: body.max_probes,
+        },
+        attr.clone(),
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::FORBIDDEN, e))?;
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "discovery.probe",
+        "project",
+        &pid,
+        format!(
+            "Active discovery against {}:{} (probed={}, discovered={}, filtered_soft404={})",
+            body.target_host,
+            body.target_port,
+            report.probed_count,
+            report.discovered.len(),
+            report.filtered_soft404_count
+        ),
+        serde_json::json!({
+            "probed_count": report.probed_count,
+            "discovered_count": report.discovered.len(),
+            "filtered_soft404_count": report.filtered_soft404_count,
+            "wildcard_detected": report.baseline.wildcard_detected,
+        }),
+    );
+
+    Ok(Json(report))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

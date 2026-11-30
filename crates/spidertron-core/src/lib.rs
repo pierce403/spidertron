@@ -5,6 +5,7 @@ pub mod codec;
 pub mod comparer;
 pub mod crawl;
 pub mod curl;
+pub mod discovery;
 pub mod fuzzer;
 pub mod http;
 pub mod httpql;

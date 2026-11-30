@@ -615,19 +615,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-20"></a>
 ### PAR-20 — Content, Parameter, and Attack-Surface Discovery
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-04, PAR-09–11, PAR-13
 - **Properties**:
-  - Discover unlinked directories/files, backup/extension variants, hidden parameters/headers/cookies, API paths, JavaScript references/source maps, and technology fingerprints from observed traffic and maintained wordlists.
-  - Extract HTML comments/scripts in bulk, locate requests/pages that reference a selected resource, and export source-linked results for inspection.
-  - Combine passive extraction with explicitly enabled active guessing; derive candidates from existing names and compare baseline responses to control wildcard/soft-404 noise.
-  - Maintain a complete project endpoint/parameter/operation graph with source, identity, first/last seen, tested coverage, notes, and cross-snapshot differences. Provide target-analysis summaries of discovered inputs and estimated testing workload with assumptions shown.
-  - Retain discovery provenance and skip/limit reasons; estimates and fingerprints are hints rather than proof of vulnerability.
+  - Passively extracts HTML comments, `<script src>` references, embedded JavaScript API paths, hidden & visible form inputs, query parameters, JSON keys, and passive technology hints (`is_hint: true`, explicitly labeled as hints rather than proof) alongside target workload estimates with explicit assumptions and bounded/incomplete scan counters (`crates/spidertron-core/src/discovery.rs`, `GET /api/projects/{pid}/discovery/summary`, CLI `spidertron discover summary`).
+  - Locates source-linked references to any selected path/resource across URLs, `Referer` headers, and decoded response bodies (`GET /api/projects/{pid}/discovery/references?q=`, CLI `spidertron discover references`).
+  - Provides explicitly-invoked bounded active path & hidden query-parameter discovery (`crates/spidertron-proxy/src/discovery.rs`, `POST /api/projects/{pid}/discovery/probe`, CLI `spidertron discover probe`) that requires explicit project Include scope, obeys shared PAR-10 `ResourcePoolManager` budgets, calibrates a 2-probe `Soft404Baseline` to filter reflected wildcard HTTP 200 catch-all responses, deduplicates candidates, logs every probe to `exchanges`, and distinguishes `passive_*` vs `active_probe` provenance.
+  - Remaining beyond core P1: bundled curated wordlists, backup-extension permutation generator presets, and dedicated Discovery GUI panel.
 - **Test Criteria**:
-  - [ ] Seeded hidden content/parameters are found in local fixtures while wildcard responses and duplicates are filtered correctly.
-  - [ ] Discovery respects shared scope/budgets and distinguishes passive facts from generated probes.
-  - [ ] Large histories and multiple identities produce complete counts or an explicit bounded/incomplete indicator, never a silent recent-only map.
+  - [x] Seeded hidden path (`/secret-metrics`) and hidden parameter (`debug_mode`) are found against a local wildcard HTTP 200 catch-all fixture while soft-404 paths, ignored parameters, and duplicate candidates are filtered accurately (`spidertron-core::discovery::tests`, `spidertron-node::api_integration::par20_passive_surface_extraction_and_active_discovery_filters_soft404_wildcards`).
+  - [x] Active discovery refuses out-of-scope targets (`HTTP 403`), enforces shared PAR-10 budgets, and tags `active_probe` provenance distinctly from `passive_traffic`/`passive_js_link` facts (`par20_*`).
+  - [x] Passive surface summaries report `total_exchanges_scanned`, `total_exchanges_in_project`, and `bounded_incomplete` explicitly rather than returning a silent recent-only map (`spidertron-core::discovery::tests`, `par20_*`).
 
 <a id="par-21"></a>
 ### PAR-21 — Token Analysis and Authentication Format Utilities

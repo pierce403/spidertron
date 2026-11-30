@@ -224,6 +224,7 @@ pub fn authorize_request(
                 || path.contains("/replay")
                 || path.contains("/fuzz")
                 || path.contains("/quickscan")
+                || path.contains("/discovery/")
                 || path.contains("/scan/")
                 || path.contains("/intercept/")
                 || path.contains("/queries")

@@ -1,5 +1,6 @@
 pub mod automate;
 pub mod ca;
+pub mod discovery;
 pub mod events;
 pub mod h2_transport;
 pub mod intercept;
@@ -16,6 +17,9 @@ pub mod ws_replay;
 
 pub use automate::{AutomateRunner, FuzzCheckpoint, StartFuzzRequest};
 pub use ca::{CaInfo, CertificateAuthority};
+pub use discovery::{
+    run_content_discovery, ContentDiscoveryReport, ContentDiscoveryRequest, DiscoveredActiveItem,
+};
 pub use events::NodeEvent;
 pub use intercept::{InterceptController, InterceptDecision, InterceptKind, PendingInterceptView};
 pub use pools::{

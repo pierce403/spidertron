@@ -351,6 +351,44 @@ enum Commands {
         #[command(subcommand)]
         cmd: InterchangeCmd,
     },
+    /// Passive attack-surface extraction, reference locator, and soft-404 active discovery (PAR-20)
+    Discover {
+        #[command(subcommand)]
+        cmd: DiscoverCmd,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum DiscoverCmd {
+    Summary {
+        #[arg(long, default_value_t = 2000)]
+        limit: usize,
+    },
+    References {
+        needle: String,
+        #[arg(long, default_value_t = 2000)]
+        limit: usize,
+    },
+    Probe {
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 80)]
+        port: u16,
+        #[arg(long, default_value_t = false)]
+        tls: bool,
+        #[arg(long, default_value = "/")]
+        base_path: String,
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long = "param")]
+        params: Vec<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        pool: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        max_probes: usize,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2442,6 +2480,64 @@ async fn main() -> Result<()> {
                             "POST",
                             &format!("/api/projects/{pid}/import/burp-xml"),
                             Some(json!({ "content": content })),
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        }
+        Commands::Discover { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            match cmd {
+                DiscoverCmd::Summary { limit } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!("/api/projects/{pid}/discovery/summary?limit={limit}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                DiscoverCmd::References { needle, limit } => {
+                    let val = client
+                        .request_json(
+                            "GET",
+                            &format!(
+                                "/api/projects/{pid}/discovery/references?q={}&limit={limit}",
+                                urlencode(&needle)
+                            ),
+                            None,
+                        )
+                        .await?;
+                    print_output(cli.json, &val);
+                }
+                DiscoverCmd::Probe {
+                    host,
+                    port,
+                    tls,
+                    base_path,
+                    paths,
+                    params,
+                    session,
+                    pool,
+                    max_probes,
+                } => {
+                    let val = client
+                        .request_json(
+                            "POST",
+                            &format!("/api/projects/{pid}/discovery/probe"),
+                            Some(json!({
+                                "target_host": host,
+                                "target_port": port,
+                                "use_tls": tls,
+                                "base_path": base_path,
+                                "candidate_paths": paths,
+                                "candidate_params": params,
+                                "session_id": session,
+                                "pool_id": pool,
+                                "max_probes": max_probes,
+                            })),
                         )
                         .await?;
                     print_output(cli.json, &val);
