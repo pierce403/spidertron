@@ -298,6 +298,10 @@ fn decode_basic_html_entities(s: &str) -> String {
 /// pages, APIs, scripts, and config endpoints.
 pub fn is_crawlable_asset(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
+    // Compressed XML sitemaps are discovery documents, not downloadable archives.
+    if lower.ends_with(".xml.gz") {
+        return true;
+    }
     let skip_exts = [
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".bmp", ".avif", ".tif", ".tiff",
         ".woff", ".woff2", ".ttf", ".eot", ".otf",
@@ -492,6 +496,8 @@ mod tests {
         assert!(urls.contains(&"http://127.0.0.1:9000/login".to_string()));
         assert!(urls.contains(&"http://127.0.0.1:9000/static/app.js".to_string()));
         assert!(!urls.iter().any(|u| u.ends_with(".png") || u.ends_with(".css")));
+        assert!(is_crawlable_asset("/nested/sitemap.xml.gz"));
+        assert!(!is_crawlable_asset("/private/archive.gz"));
 
         let robots = "User-agent: *\nDisallow: /admin/\nAllow: /public/info\nSitemap: /sitemap.xml\n";
         let r_urls: Vec<String> = extract_robots_urls(&base, robots)

@@ -136,6 +136,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Compressed sitemap discovery (verified 2026-11-30):** Treat `.xml.gz` as a crawlable XML sitemap exception to the archive filter. HTTP `Content-Encoding: gzip` and a gzip file body are separate layers: after bounded HTTP decoding, inspect the gzip magic bytes before decompressing the sitemap file. Cap the expanded XML at 512 KiB and discard oversized documents; the loopback Quickscan fixture checks both encodings, scope exclusion, and the expansion bound.
+
 - **Multi-OS 6-target builds & Windows stack size (discovered & verified 2026-11-29):**
   - All 6 targets build, test, package, and pass installer + self-updater smoke natively on GitHub Actions: `linux-x86_64` (`ubuntu-24.04`), `linux-aarch64` (`ubuntu-24.04-arm`), `macos-aarch64` (`macos-15`), `macos-x86_64` (`macos-15-intel`), `windows-x86_64` (`windows-2022`), `windows-aarch64` (`windows-11-arm`).
   - **Windows 1 MiB default stack trap:** Windows MSVC defaults main threads to a 1 MiB stack (vs 8 MiB on Linux/macOS), causing debug builds of large async command dispatchers (`spidertron-cli`) to overflow the stack. Always keep `.cargo/config.toml` (`/STACK:8388608` for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`) plus 8 MiB thread/Tokio worker stacks in `spidertron`, `spidertrond`, and `spidertron-desktop`.

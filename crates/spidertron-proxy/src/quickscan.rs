@@ -2,6 +2,7 @@ use crate::events::NodeEvent;
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner::{run_active_scan_with_limits, run_passive_checks_with_dedup, ActiveScanRequest};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
@@ -9,11 +10,12 @@ use spidertron_core::crawl::{
     extract_html_links, extract_js_paths, extract_robots_urls, extract_sitemap_xml_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
-use spidertron_core::http::{decoded_body_view, find_header_end, header_value, parse_raw_response};
+use spidertron_core::http::{decoded_body_view_bounded, find_header_end, header_value, parse_raw_response};
 use spidertron_core::scope::{is_in_scope, ScopeRule, ScopeRuleType};
 use spidertron_core::sitemap::{path_matches_prefix, SiteMapNodeKind};
 use spidertron_store::{ExchangeSummary, ProjectStore};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1416,18 +1418,37 @@ fn extract_links_from_outcome(
     let body_offset = find_header_end(&outcome.raw_response)
         .map(|(_, off, _)| off)
         .unwrap_or(outcome.raw_response.len());
-    // Cap body parsing to 512 KiB per response so huge responses don't slow down link extraction.
-    let decoded = decoded_body_view(&outcome.raw_response, &parsed.headers, body_offset);
-    let capped = &decoded[..decoded.len().min(512 * 1024)];
-    let body_text = String::from_utf8_lossy(capped);
+    // Keep both HTTP content decoding and sitemap file decompression bounded.
+    const MAX_DISCOVERY_BODY: usize = 512 * 1024;
+    let decoded = decoded_body_view_bounded(
+        &outcome.raw_response,
+        &parsed.headers,
+        body_offset,
+        MAX_DISCOVERY_BODY,
+    );
     let ct = header_value(&parsed.headers, "content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
     let path_lower = url.path.to_ascii_lowercase();
+    let is_gzip_sitemap = path_lower.ends_with(".xml.gz");
+    if decoded.truncated && is_gzip_sitemap {
+        return out;
+    }
+    let body = if is_gzip_sitemap && decoded.bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut inflater = GzDecoder::new(decoded.bytes.as_slice()).take((MAX_DISCOVERY_BODY + 1) as u64);
+        let mut inflated = Vec::new();
+        if inflater.read_to_end(&mut inflated).is_err() || inflated.len() > MAX_DISCOVERY_BODY {
+            return out;
+        }
+        inflated
+    } else {
+        decoded.bytes
+    };
+    let body_text = String::from_utf8_lossy(&body);
 
     if path_lower == "/robots.txt" && (200..300).contains(&parsed.status_code) {
         out.extend(extract_robots_urls(url, &body_text));
-    } else if (path_lower.ends_with(".xml") || ct.contains("xml"))
+    } else if (path_lower.ends_with(".xml") || is_gzip_sitemap || ct.contains("xml"))
         && (200..300).contains(&parsed.status_code)
     {
         out.extend(extract_sitemap_xml_urls(url, &body_text));

@@ -1780,6 +1780,7 @@ dependencies = [
  "base64",
  "clap",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
  "hex",
  "rand 0.8.8",
@@ -1800,6 +1801,7 @@ version = "0.1.9"
 dependencies = [
  "base64",
  "bytes",
+ "flate2",
  "futures-util",
  "h2",
  "hex",

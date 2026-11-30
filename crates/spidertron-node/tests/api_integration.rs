@@ -355,6 +355,9 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
 
 #[tokio::test]
 async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -378,6 +381,37 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
+
+                if path == "/sitemap-extra.xml.gz"
+                    || path == "/sitemap-http-encoded.xml.gz"
+                    || path == "/large.xml.gz"
+                {
+                    let xml = if path == "/large.xml.gz" {
+                        format!(
+                            "<urlset><url><loc>/must-not-crawl</loc></url>{}</urlset>",
+                            " ".repeat(600 * 1024)
+                        )
+                    } else if path == "/sitemap-http-encoded.xml.gz" {
+                        "<urlset><url><loc>/http-encoded/</loc></url></urlset>".to_string()
+                    } else {
+                        "<urlset><url><loc>/files/</loc></url><url><loc>/excluded/secret</loc></url><url><loc>http://outofscope.invalid/escape</loc></url></urlset>".to_string()
+                    };
+                    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+                    gzip.write_all(xml.as_bytes()).unwrap();
+                    let compressed = gzip.finish().unwrap();
+                    let encoding = if path == "/sitemap-http-encoded.xml.gz" {
+                        "Content-Encoding: gzip\r\n"
+                    } else {
+                        ""
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        compressed.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&compressed).await;
+                    return;
+                }
 
                 let (status, ct, extra_hdrs, body) = match path {
                     "/" => (
@@ -439,13 +473,19 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "200 OK",
                         "application/xml",
                         "",
-                        "<?xml version=\"1.0\"?><urlset><url><loc>/files/</loc></url></urlset>",
+                        "<?xml version=\"1.0\"?><sitemapindex><sitemap><loc>/sitemap-extra.xml.gz</loc></sitemap><sitemap><loc>/sitemap-http-encoded.xml.gz</loc></sitemap><sitemap><loc>/large.xml.gz</loc></sitemap></sitemapindex>",
                     ),
                     "/files/" => (
                         "200 OK",
                         "text/html; charset=utf-8",
                         "",
                         "<html><head><title>Index of /files/</title></head><body><h1>Index of /files/</h1></body></html>",
+                    ),
+                    "/http-encoded/" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><body>From content-encoded sitemap</body></html>",
                     ),
                     "/admin/debug" => (
                         "500 Internal Server Error",
@@ -584,7 +624,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
+    assert!(paths.contains(&"/sitemap-extra.xml.gz"), "paths={paths:?}");
+    assert!(paths.contains(&"/sitemap-http-encoded.xml.gz"), "paths={paths:?}");
+    assert!(paths.contains(&"/large.xml.gz"), "paths={paths:?}");
     assert!(paths.contains(&"/files/"), "paths={paths:?}");
+    assert!(paths.contains(&"/http-encoded/"), "paths={paths:?}");
+    assert!(!paths.contains(&"/must-not-crawl"), "oversized sitemap was followed: {paths:?}");
     assert!(paths.contains(&"/admin/debug"), "paths={paths:?}");
     assert!(!paths.iter().any(|p| p.starts_with("/excluded")), "excluded path crawled: {paths:?}");
     assert!(crawled.iter().all(|e| e["host"] == "127.0.0.1" && e["actor_name"] == "fabian"));
