@@ -195,6 +195,7 @@ pub fn authorize_request(
                 || path.ends_with("/query/eval")
                 || path.ends_with("/reports/export")
                 || path.ends_with("/archive/export")
+                || path.starts_with("/api/rewrite-presets/preview")
                 || path.starts_with("/api/tools/sequencer/analyze")
                 || path.starts_with("/api/tools/jwt/")
                 || path.starts_with("/api/tools/saml/");
@@ -230,6 +231,8 @@ pub fn authorize_request(
                 || path.contains("/specs/")
                 || path.contains("/authz-matrices")
                 || path.contains("/oast/")
+                || path.contains("/workflows")
+                || path.starts_with("/api/rewrite-presets/")
                 || path.contains("/scan/")
                 || path.contains("/intercept/")
                 || path.contains("/queries")

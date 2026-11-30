@@ -64,6 +64,10 @@ use spidertron_core::specs::{
     import_graphql_introspection_json, import_openapi_json, import_postman_collection_json,
     spec_import_support_matrix, SPEC_MATRIX_VERSION,
 };
+use spidertron_core::workflows::{
+    execute_workflow, list_response_rewrite_presets, preview_response_rewrite_preset,
+    validate_workflow, WorkflowDefinition, WorkflowRunResult,
+};
 use spidertron_core::ws::{
     reassemble_ws_messages, WsDirection, WsFrameInput, DEFAULT_MAX_WS_DECOMPRESSED_BYTES,
     DEFAULT_MAX_WS_MESSAGE_BYTES,
@@ -370,6 +374,24 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route(
             "/api/projects/{pid}/oast/interactions",
             get(oast_list_interactions_handler),
+        )
+        // Declarative Workflows & Testable Response-Rewrite Presets (PAR-24)
+        .route("/api/rewrite-presets", get(list_rewrite_presets_handler))
+        .route(
+            "/api/rewrite-presets/preview",
+            post(preview_rewrite_preset_handler),
+        )
+        .route(
+            "/api/projects/{pid}/workflows",
+            get(list_workflows_handler).post(upsert_workflow_handler),
+        )
+        .route(
+            "/api/projects/{pid}/workflows/{wid}",
+            delete(delete_workflow_handler),
+        )
+        .route(
+            "/api/projects/{pid}/workflows/{wid}/run",
+            post(run_workflow_handler),
         )
         // Quickscan (auto-scope + crawl + basic checks)
         .route(
@@ -4159,6 +4181,7 @@ const ARCHIVE_META_PREFIXES: &[&str] = &[
     "finding_collections:",
     "ws_conversations:",
     "authz_matrices:",
+    "workflows:",
 ];
 
 #[derive(Deserialize, Default)]
@@ -5631,6 +5654,219 @@ async fn oast_list_interactions_handler(
         rt.oast
             .list_project_interactions(rt.store.as_ref(), &pid, q.token.as_deref()),
     )
+}
+
+// --- PAR-24: Declarative Inspectable Workflows & Testable Response-Rewrite Presets ---
+
+const META_WORKFLOWS_PREFIX: &str = "workflows:";
+
+fn load_project_workflows(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+) -> Vec<WorkflowDefinition> {
+    let key = format!("{META_WORKFLOWS_PREFIX}{pid}");
+    store
+        .get_meta(&key)
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::from_str::<Vec<WorkflowDefinition>>(&j).ok())
+        .unwrap_or_default()
+}
+
+fn save_project_workflows(
+    store: &dyn spidertron_store::ProjectStore,
+    pid: &str,
+    items: &[WorkflowDefinition],
+) -> Result<(), String> {
+    let key = format!("{META_WORKFLOWS_PREFIX}{pid}");
+    let json = serde_json::to_string(items).map_err(|e| e.to_string())?;
+    store.set_meta(&key, &json).map_err(|e| e.to_string())
+}
+
+async fn list_rewrite_presets_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "presets": list_response_rewrite_presets(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct PreviewPresetReq {
+    preset_id: String,
+    #[serde(default)]
+    project_id: String,
+    sample_html: String,
+}
+
+async fn preview_rewrite_preset_handler(
+    Json(body): Json<PreviewPresetReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let res = preview_response_rewrite_preset(&body.preset_id, &body.project_id, &body.sample_html)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+async fn list_workflows_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<WorkflowDefinition>> {
+    Json(load_project_workflows(rt.store.as_ref(), &pid))
+}
+
+async fn upsert_workflow_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(mut def): Json<WorkflowDefinition>,
+) -> Result<Json<WorkflowDefinition>, ApiErr> {
+    if def.name.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "workflow name is required"));
+    }
+    if def.id.trim().is_empty() {
+        def.id = new_id();
+    }
+    def.project_id = pid.clone();
+    validate_workflow(&def).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let mut items = load_project_workflows(rt.store.as_ref(), &pid);
+    if let Some(pos) = items.iter().position(|w| w.id == def.id) {
+        items[pos] = def.clone();
+    } else {
+        items.push(def.clone());
+    }
+    save_project_workflows(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "workflow.upsert",
+        "workflow",
+        &def.id,
+        format!("Saved {:?} workflow '{}' ({} nodes)", def.kind, def.name, def.nodes.len()),
+        serde_json::json!({ "kind": def.kind, "nodes": def.nodes.len() }),
+    );
+    Ok(Json(def))
+}
+
+async fn delete_workflow_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, wid)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let mut items = load_project_workflows(rt.store.as_ref(), &pid);
+    items.retain(|w| w.id != wid);
+    save_project_workflows(rt.store.as_ref(), &pid, &items)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "workflow.delete",
+        "workflow",
+        &wid,
+        format!("Deleted workflow {wid}"),
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct RunWorkflowReq {
+    #[serde(default)]
+    input_text: Option<String>,
+    #[serde(default)]
+    exchange_id: Option<String>,
+    #[serde(default)]
+    variables: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    persist_findings: bool,
+}
+
+async fn run_workflow_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, wid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<RunWorkflowReq>,
+) -> Result<Json<WorkflowRunResult>, ApiErr> {
+    let items = load_project_workflows(rt.store.as_ref(), &pid);
+    let def = items
+        .into_iter()
+        .find(|w| w.id == wid)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("workflow '{wid}' not found")))?;
+
+    let input_text = if let Some(ref txt) = body.input_text {
+        txt.clone()
+    } else if let Some(ref eid) = body.exchange_id {
+        let ex = rt
+            .store
+            .get_exchange(&pid, eid)
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("exchange '{eid}' not found")))?;
+        format!("{}\n\n{}", ex.req_text, ex.resp_text)
+    } else {
+        String::new()
+    };
+
+    let result = execute_workflow(&def, &input_text, body.variables, body.dry_run);
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+
+    if result.ok && !body.dry_run && body.persist_findings {
+        for f in &result.emitted_findings {
+            let dup = body
+                .exchange_id
+                .as_deref()
+                .map(|eid| rt.store.finding_exists(&pid, eid, &f.rule_id).unwrap_or(false))
+                .unwrap_or(false);
+            if dup {
+                continue;
+            }
+            let rec = spidertron_store::FindingRecord {
+                id: new_id(),
+                project_id: pid.clone(),
+                exchange_id: body.exchange_id.clone(),
+                rule_id: f.rule_id.clone(),
+                title: f.title.clone(),
+                severity: f.severity.clone(),
+                category: f.category.clone(),
+                confidence: f.confidence.clone(),
+                description: f.description.clone(),
+                evidence: f.evidence.clone(),
+                remediation: f.remediation.clone(),
+                status: "open".into(),
+                actor_name: attr.actor_name.clone(),
+                actor_kind: attr.actor_kind.clone(),
+                task_id: attr.task_id.clone(),
+                created_at_ms: now_ms(),
+            };
+            if let Ok(saved) = rt.store.insert_finding(&rec) {
+                let _ = rt.proxy_ctx.events.send(spidertron_proxy::NodeEvent::FindingRecorded(saved));
+            }
+        }
+    }
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "workflow.run",
+        "workflow",
+        &wid,
+        format!(
+            "Ran workflow '{}' (ok={}, dry_run={}, findings={})",
+            def.name,
+            result.ok,
+            body.dry_run,
+            result.emitted_findings.len()
+        ),
+        serde_json::json!({
+            "ok": result.ok,
+            "dry_run": body.dry_run,
+            "emitted_findings": result.emitted_findings.len(),
+        }),
+    );
+
+    Ok(Json(result))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

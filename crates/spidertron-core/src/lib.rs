@@ -22,4 +22,5 @@ pub mod sessions;
 pub mod sitemap;
 pub mod specs;
 pub mod updater;
+pub mod workflows;
 pub mod ws;

@@ -2692,3 +2692,151 @@ async fn par18_local_oast_callback_correlator_survives_restart_tracks_duplicates
     node2.shutdown();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn par24_declarative_workflows_cycle_guard_secret_redaction_and_rewrite_presets() {
+    let token = "par24-tok";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par24-app".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let (_, st_b) = http_call(node.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid = serde_json::from_str::<serde_json::Value>(&st_b).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Testable response-rewrite presets list & before/after preview
+    let (pc, pb) = http_call(node.api_addr, "GET", "/api/rewrite-presets", Some(token), None, None, None).await;
+    assert_eq!(pc, 200);
+    assert!(pb.contains("unhide_form_fields") && pb.contains("enable_disabled_fields"));
+
+    let (pvc, pvb) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/rewrite-presets/preview",
+        Some(token),
+        None,
+        None,
+        Some(&serde_json::json!({
+            "preset_id": "unhide_form_fields",
+            "project_id": pid,
+            "sample_html": "<input type=\"hidden\" name=\"admin\" value=\"0\">"
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(pvc, 200, "pvb={pvb}");
+    assert!(pvb.contains("data-spdr-unhidden"));
+
+    // 2. Cyclic workflow is rejected at save time (HTTP 400)
+    let (cyc_c, cyc_b) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/workflows"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "schema_version": "1",
+            "id": "",
+            "name": "Cyclic Bad",
+            "kind": "conversion",
+            "entry_node_id": "n1",
+            "nodes": [
+                { "id": "n1", "op": { "type": "set_var", "name": "a", "value": "1" }, "next": "n2" },
+                { "id": "n2", "op": { "type": "set_var", "name": "b", "value": "2" }, "next": "n1" }
+            ]
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(cyc_c, 400, "cyclic workflow must be rejected: {cyc_b}");
+
+    // 3. Valid passive workflow emits deduplicated finding with secret redacted from trace & evidence
+    let (wc, wb) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/workflows"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "schema_version": "1",
+            "id": "",
+            "name": "Detect Debug Banner",
+            "kind": "passive",
+            "entry_node_id": "check",
+            "nodes": [
+                {
+                    "id": "check",
+                    "op": {
+                        "type": "branch_regex",
+                        "pattern": "X-Internal-Debug:\\s*1",
+                        "on_match_node": "emit",
+                        "on_miss_node": null
+                    }
+                },
+                {
+                    "id": "emit",
+                    "op": {
+                        "type": "emit_finding",
+                        "rule_id": "wf.internal_debug",
+                        "title": "Internal debug header exposed",
+                        "severity": "medium",
+                        "category": "misconfiguration",
+                        "confidence": "medium",
+                        "description": "Detected X-Internal-Debug",
+                        "remediation": "Strip debug headers"
+                    }
+                }
+            ]
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(wc, 200, "wb={wb}");
+    let wid = serde_json::from_str::<serde_json::Value>(&wb).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (rc, rb) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/workflows/{wid}/run"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "input_text": "HTTP/1.1 200 OK\r\nX-Internal-Debug: 1\r\nAuthorization: Bearer WF-SECRET-TOKEN\r\n\r\nok",
+            "dry_run": false,
+            "persist_findings": true
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(rc, 200, "rb={rb}");
+    assert!(!rb.contains("WF-SECRET-TOKEN"), "workflow trace/evidence leaked secret!");
+    let rv: serde_json::Value = serde_json::from_str(&rb).unwrap();
+    assert_eq!(rv["ok"], true);
+    assert_eq!(rv["emitted_findings"].as_array().unwrap().len(), 1);
+
+    let (_, fb) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/findings"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(fb.contains("wf.internal_debug"));
+
+    node.shutdown();
+}

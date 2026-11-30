@@ -371,6 +371,34 @@ enum Commands {
         #[command(subcommand)]
         cmd: OastCmd,
     },
+    /// Manage declarative workflows and testable response-rewrite presets (PAR-24)
+    Workflows {
+        #[command(subcommand)]
+        cmd: WorkflowCmd,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum WorkflowCmd {
+    List,
+    SaveJson { file: PathBuf },
+    Run {
+        workflow_id: String,
+        #[arg(long)]
+        input: Option<String>,
+        #[arg(long)]
+        exchange_id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        persist_findings: bool,
+    },
+    Delete { workflow_id: String },
+    Presets,
+    PresetPreview {
+        preset_id: String,
+        sample_html: String,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2735,6 +2763,80 @@ async fn main() -> Result<()> {
                     path.push_str(&format!("?token={}", urlencode(&t)));
                 }
                 let val = client.request_json("GET", &path, None).await?;
+                print_output(cli.json, &val);
+            }
+        },
+        Commands::Workflows { cmd } => match cmd {
+            WorkflowCmd::List => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json("GET", &format!("/api/projects/{pid}/workflows"), None)
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            WorkflowCmd::SaveJson { file } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let body: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+                let val = client
+                    .request_json("POST", &format!("/api/projects/{pid}/workflows"), Some(body))
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            WorkflowCmd::Run {
+                workflow_id,
+                input,
+                exchange_id,
+                dry_run,
+                persist_findings,
+            } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json(
+                        "POST",
+                        &format!("/api/projects/{pid}/workflows/{workflow_id}/run"),
+                        Some(json!({
+                            "input_text": input,
+                            "exchange_id": exchange_id,
+                            "dry_run": dry_run,
+                            "persist_findings": persist_findings,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            WorkflowCmd::Delete { workflow_id } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json(
+                        "DELETE",
+                        &format!("/api/projects/{pid}/workflows/{workflow_id}"),
+                        None,
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            WorkflowCmd::Presets => {
+                let val = client
+                    .request_json("GET", "/api/rewrite-presets", None)
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            WorkflowCmd::PresetPreview {
+                preset_id,
+                sample_html,
+            } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json(
+                        "POST",
+                        "/api/rewrite-presets/preview",
+                        Some(json!({
+                            "preset_id": preset_id,
+                            "project_id": pid,
+                            "sample_html": sample_html,
+                        })),
+                    )
+                    .await?;
                 print_output(cli.json, &val);
             }
         },

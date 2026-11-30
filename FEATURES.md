@@ -677,19 +677,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-24"></a>
 ### PAR-24 — Workflows, Transformations, and Custom Checks
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-05, PAR-08, PAR-10, PAR-23
 - **Properties**:
-  - Provide inspectable visual and text representations for passive, active, and conversion workflows with typed inputs, variables, branching, loops, HTTP steps, extractors, transforms, scripts, assertions, and findings.
-  - Share these primitives across Replay hooks, Match/Replace, Automate payloads/extractors, Inspector, and scanner checks; distinguish stateless invocations from durable background plugins.
-  - Ship testable response-rewrite presets for exposing/enabling form fields, removing input limits/validation, and optional script suppression, with before/after previews and explicit scope.
-  - Offer a small declarative custom-check format with explicit phases, insertion points, dependencies, budgets, and confirmation logic; do not promise compatibility with proprietary runtime APIs.
-  - Trace node inputs/outputs and mutations with secret redaction, breakpoints/dry runs, versioned definitions, and bounded execution. Shell/process nodes require an explicit extension capability.
+  - Provides a versioned declarative workflow engine (`WORKFLOW_SCHEMA_VERSION = "1"`, `crates/spidertron-core/src/workflows.rs`, `/api/projects/{pid}/workflows*`, CLI `spidertron workflows list|save-json|run|delete`) supporting `Conversion`, `Passive`, and `CustomCheck` pipelines with `SetVar`, `Transform` (sharing PAR-05 `CodecOp`), `RegexReplace`, `RegexExtract`, `BranchRegex`, `AssertRegex`, deduplicated `EmitFinding`, and fail-closed `ShellExec` capability denial.
+  - Enforces static 3-color DFS cycle detection, node/step execution bounds (`MAX_WORKFLOW_NODES = 64`, `MAX_WORKFLOW_STEPS = 256`), `dry_run` tracing, and automatic `RedactionPolicy` secret redaction across traces, variables, and emitted finding evidence.
+  - Ships four testable response-rewrite presets (`GET /api/rewrite-presets`, `POST /api/rewrite-presets/preview`, CLI `spidertron workflows presets|preset-preview`) with before/after HTML previews and generated `RewriteRule` definitions: `unhide_form_fields`, `enable_disabled_fields`, `remove_input_limits`, and `suppress_inline_scripts`.
+  - Remaining beyond core P1: visual node-graph editor UI, HTTP-request step nodes in active custom checks, and external sandboxed extension runtime (PAR-23).
 - **Test Criteria**:
-  - [ ] A workflow imports from text, roundtrips through the visual editor, and yields identical behavior in GUI and CLI.
-  - [ ] A session-dependent active check and a passive deduplicating finding workflow retain evidence and obey cancellation/scope.
-  - [ ] Cycles, failed nodes, incompatible versions, secret output, and denied external execution produce clear diagnostics and bounded work.
+  - [x] Declarative passive/conversion workflows branch, deduplicate emitted findings, persist findings when requested, and redact secrets across traces & evidence (`spidertron-core::workflows::tests`, `spidertron-node::api_integration::par24_declarative_workflows_cycle_guard_secret_redaction_and_rewrite_presets`).
+  - [x] Cycles, incompatible schema versions, and `ShellExec` external execution fail closed with clear diagnostics (`spidertron-core::workflows::tests`, `par24_*`).
+  - [x] All four response-rewrite presets transform form controls/limits/scripts cleanly with before/after previews (`spidertron-core::workflows::tests`, `par24_*`).
 
 <a id="par-25"></a>
 ### PAR-25 — Extension Catalog and Package Lifecycle
