@@ -136,6 +136,7 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Two Cargo lockfiles in release builds (verified 2026-11-30):** Adding a dependency to a path crate, including a test-only dependency, can change both root `Cargo.lock` and `src-tauri/Cargo.lock`. A compressed-sitemap release passed all workspace tests but failed all six locked Tauri builds because the latter lockfile lacked the new `spidertron-node` `flate2` entry. Before each feature push, run `cargo metadata --locked --offline --no-deps --format-version 1` at the root and with `--manifest-path src-tauri/Cargo.toml` (redirect JSON output); repair both lockfiles before committing.
 - **Compressed sitemap discovery (verified 2026-11-30):** Treat `.xml.gz` as a crawlable XML sitemap exception to the archive filter. HTTP `Content-Encoding: gzip` and a gzip file body are separate layers: after bounded HTTP decoding, inspect the gzip magic bytes before decompressing the sitemap file. Cap the expanded XML at 512 KiB and discard oversized documents; the loopback Quickscan fixture checks both encodings, scope exclusion, and the expansion bound.
 
 - **Multi-OS 6-target builds & Windows stack size (discovered & verified 2026-11-29):**
