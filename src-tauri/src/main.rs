@@ -1,9 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::time::Duration;
+
 fn main() {
+    let launch_exe = std::env::current_exe().ok();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+
     let mut no_auto_update = false;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
+    let mut wait_pid: Option<u32> = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
             "--version" | "-V" => {
                 println!(
                     "{}",
@@ -21,8 +28,24 @@ fn main() {
             "--no-auto-update" => {
                 no_auto_update = true;
             }
+            "--wait-pid" => {
+                if let Some(val) = raw_args.get(i + 1) {
+                    wait_pid = val.parse::<u32>().ok();
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--wait-pid=") => {
+                wait_pid = arg["--wait-pid=".len()..].parse::<u32>().ok();
+            }
             _ => {}
         }
+        i += 1;
     }
-    spidertron_desktop_lib::run(no_auto_update);
+
+    if let Some(old_pid) = wait_pid {
+        spidertron_core::updater::wait_for_pid_exit(old_pid, Duration::from_secs(10));
+    }
+
+    let launch_args = spidertron_core::updater::filter_restart_args(&raw_args);
+    spidertron_desktop_lib::run(no_auto_update, launch_exe, launch_args);
 }

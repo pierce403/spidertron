@@ -1566,6 +1566,105 @@ pub fn apply_update(target_exe: &Path) -> Result<ApplyOutcome, String> {
     apply_update_with_progress(target_exe, &mut |_| {})
 }
 
+/// Remove any prior `--wait-pid <PID>` / `--wait-pid=<PID>` flags before spawning a restarted child
+/// so repeated restarts do not accumulate stale PID arguments.
+pub fn filter_restart_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--wait-pid" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--wait-pid=") {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Resolve the on-disk executable path to launch on self-restart.
+/// Prefers the path captured at startup (before an in-place upgrade could unlink or rename-aside
+/// the running binary) and falls back to `std::env::current_exe()` with Linux's ` (deleted)`
+/// suffix stripped.
+pub fn resolve_restart_executable(launch_exe: Option<&Path>) -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = launch_exe {
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        let s = cur.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            candidates.push(PathBuf::from(stripped));
+        }
+        candidates.push(cur);
+    }
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("Cannot locate installed Spidertron executable on disk for restart".into())
+}
+
+/// Wait up to `timeout` for a previous Spidertron process (`old_pid`) to exit completely
+/// before rebinding ports or registering single-instance desktop handles during restart.
+pub fn wait_for_pid_exit(old_pid: u32, timeout: Duration) {
+    if old_pid == 0 || old_pid == std::process::id() {
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+            let rc = unsafe { libc::kill(old_pid as libc::pid_t, 0) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::ESRCH) || err == Some(libc::EPERM) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn WaitForSingleObject(h_handle: *mut std::ffi::c_void, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: Standard Win32 synchronization APIs on a validated non-zero handle.
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, old_pid);
+            if !handle.is_null() {
+                let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+                let _ = WaitForSingleObject(handle, wait_ms);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = timeout;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1898,6 +1997,47 @@ mod tests {
         assert!(!automatic_enabled(&dir.join("spidertrond"), true));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_helpers_filter_args_resolve_exe_and_wait_for_exit() {
+        let filtered = filter_restart_args(&[
+            "--api-addr".into(),
+            "127.0.0.1:8443".into(),
+            "--wait-pid".into(),
+            "12345".into(),
+            "--wait-pid=99999".into(),
+            "--no-auto-update".into(),
+        ]);
+        assert_eq!(
+            filtered,
+            vec!["--api-addr", "127.0.0.1:8443", "--no-auto-update"]
+        );
+
+        let cur = std::env::current_exe().expect("current_exe");
+        let resolved = resolve_restart_executable(Some(&cur)).expect("resolve_restart_executable");
+        assert_eq!(resolved, cur);
+
+        // Waiting on PID 0 or our own PID returns immediately without hanging.
+        let started = Instant::now();
+        wait_for_pid_exit(0, Duration::from_secs(2));
+        wait_for_pid_exit(std::process::id(), Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Waiting on a finished child process returns promptly once reaped.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 0.1"])
+                .spawn()
+                .expect("spawn short-lived helper");
+            let pid = child.id();
+            let reaper = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            wait_for_pid_exit(pid, Duration::from_secs(5));
+            reaper.join().unwrap();
+        }
     }
 
     #[cfg(any(unix, windows))]

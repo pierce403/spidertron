@@ -138,6 +138,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/update", get(get_update_status))
         .route("/api/update/check", post(trigger_update_check))
         .route("/api/update/apply", post(trigger_update_apply))
+        .route("/api/update/restart", post(trigger_update_restart))
         .route("/api/ca.pem", get(get_ca_pem))
         .route("/api/ca.der", get(get_ca_der))
         .route("/api/ca/info", get(get_ca_info))
@@ -652,6 +653,36 @@ async fn trigger_update_apply(
         }),
     );
     Json(snap)
+}
+
+async fn trigger_update_restart(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let pid = rt.proxy_ctx.current_project_id();
+    match rt.trigger_restart() {
+        Ok(()) => {
+            rt.record_action(
+                &pid,
+                &attr,
+                "update_restart",
+                "node",
+                &rt.identity.node_id,
+                "Restarting Spidertron process to load updated binary",
+                serde_json::json!({ "restarting": true }),
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "restarting": true,
+                    "message": "Restarting Spidertron..."
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => typed_err(StatusCode::NOT_IMPLEMENTED, "restart_unavailable", err).into_response(),
+    }
 }
 
 async fn get_ca_pem(State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {

@@ -1,6 +1,7 @@
 use crate::intercept::PendingInterceptView;
 use crate::quickscan::QuickScanJobRecord;
 use serde::{Deserialize, Serialize};
+use spidertron_core::updater::UpdateStatusSnapshot;
 use spidertron_store::{
     ActionRecord, ExchangeSummary, FindingRecord, FuzzJobRecord, FuzzResultRecord, WsFrameRecord,
 };
@@ -23,6 +24,7 @@ pub enum NodeEvent {
     QuickScanUpdated(QuickScanJobRecord),
     FindingRecorded(FindingRecord),
     ActionRecorded(ActionRecord),
+    UpdateStatusChanged(UpdateStatusSnapshot),
     StreamChunk {
         exchange_id: String,
         project_id: String,

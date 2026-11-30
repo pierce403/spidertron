@@ -2840,3 +2840,102 @@ async fn par24_declarative_workflows_cycle_guard_secret_redaction_and_rewrite_pr
 
     node.shutdown();
 }
+
+#[tokio::test]
+async fn update_restart_endpoint_enforces_admin_role_invokes_hook_and_audits() {
+    let token = "restart-admin-tok";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "restart-test".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+
+    // 1. Without a configured restart hook, admin receives 501 restart_unavailable
+    let (c501, b501) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/update/restart",
+        Some(token),
+        Some("dean"),
+        None,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(c501, 501, "expected 501 without hook, got {c501}: {b501}");
+    assert!(b501.contains("restart_unavailable"));
+
+    // 2. Scoped non-admin token is rejected with 403 insufficient_role
+    let (tc, tb) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/tokens",
+        Some(token),
+        Some("dean"),
+        None,
+        Some(r#"{"principal":"agent","name":"ro","role":"read_only","project_ids":[]}"#),
+    )
+    .await;
+    assert_eq!(tc, 200, "tb={tb}");
+    let ro_secret = serde_json::from_str::<serde_json::Value>(&tb).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c403, b403) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/update/restart",
+        Some(&ro_secret),
+        Some("agent"),
+        None,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(c403, 403, "expected 403 for read_only token: {b403}");
+    assert!(b403.contains("insufficient_role"));
+
+    // 3. Register restart hook -> admin POST /api/update/restart invokes hook & records audit
+    let invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let invoked_c = std::sync::Arc::clone(&invoked);
+    node.runtime.set_restart_hook(move || {
+        invoked_c.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+
+    let (c200, b200) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/update/restart",
+        Some(token),
+        Some("dean"),
+        None,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(c200, 200, "b200={b200}");
+    assert!(invoked.load(std::sync::atomic::Ordering::SeqCst));
+    let v: serde_json::Value = serde_json::from_str(&b200).unwrap();
+    assert_eq!(v["restarting"], true);
+
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let (ac, ab) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/actions"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ac, 200);
+    assert!(ab.contains("update_restart"), "expected update_restart audit: {ab}");
+
+    node.shutdown();
+}

@@ -63,13 +63,14 @@ When `.spidertron-auto-update` exists beside the installed executable, `spidertr
   - `spidertron update --check` — check installed on-disk version and GitHub latest release without modifying files
   - `spidertron update` — download, verify SHA-256, selftest all three binaries, and install
 - **Manual UI / Control API:**
-  - Click the sidebar version pill (`v0.1.0 · <commit>`) in the desktop workbench to open **About Spidertron & Updates** and run **Check for Updates** or **Install Update**.
-  - Headless API: `GET /api/update`, `POST /api/update/check`, `POST /api/update/apply`.
+  - Click the sidebar version pill (`v0.1.4 · <commit>`) in the desktop workbench to open **About Spidertron & Updates** and run **Check for Updates**, **Install Update**, or **Restart Now** once an update is installed.
+  - When an update is installed and waiting for restart, clicking the sidebar `↻ RESTART · vX.Y.Z` button (or **Restart Now** in the modal) cleanly shuts down the local node, launches the updated binary, and exits the old instance without requiring manual relaunch.
+  - Headless API: `GET /api/update`, `POST /api/update/check`, `POST /api/update/apply`, `POST /api/update/restart` (Admin only).
 - **Opting out of automatic checks:**
   - Per launch: pass `--no-auto-update` to `spidertrond` or `spidertron-desktop`, or set `SPIDERTRON_NO_AUTO_UPDATE=1`.
   - Persistently: delete `.spidertron-auto-update` beside the installed binaries (or install with `SPIDERTRON_NO_AUTO_UPDATE=1`).
   - Source builds (`target/debug/`, `target/release/`) have no marker and never perform unsolicited network checks.
-- **Explicit restarts:** Installing an update replaces binaries cleanly on disk without killing active proxy listeners, intercept queues, or desktop windows; restart `spidertrond` and `spidertron-desktop` when you are ready to run the new build.
+- **Explicit restarts:** Installing an update replaces binaries cleanly on disk without killing active proxy listeners, intercept queues, or desktop windows. Spidertron never force-restarts mid-session; click `↻ RESTART` in the sidebar or **Restart Now** in the About & Updates modal (or relaunch `spidertrond` / `spidertron-desktop`) when you are ready to run the new build.
 
 ## Build Identity
 

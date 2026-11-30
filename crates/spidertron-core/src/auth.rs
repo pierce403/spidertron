@@ -168,6 +168,7 @@ pub fn authorize_request(
         || path.starts_with("/api/ca/import")
         || path.starts_with("/api/ca/rotate")
         || path.starts_with("/api/update/apply")
+        || path.starts_with("/api/update/restart")
         || path.starts_with("/api/archive/import")
         || path.starts_with("/api/oast/start")
         || path.starts_with("/api/oast/stop")

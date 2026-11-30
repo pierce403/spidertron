@@ -72,6 +72,17 @@ export async function hydrateFromTauriIfAvailable(
   return cfg;
 }
 
+export function isTauriDesktop(): boolean {
+  return Boolean(window.__TAURI_INTERNALS__?.invoke);
+}
+
+export async function triggerDesktopRestart(): Promise<void> {
+  if (!window.__TAURI_INTERNALS__?.invoke) {
+    throw new Error("Tauri desktop runtime is not available");
+  }
+  await window.__TAURI_INTERNALS__.invoke("restart_app");
+}
+
 export class SpidertronClient {
   constructor(public settings: ConnectionSettings) {}
 

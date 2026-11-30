@@ -2,9 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
   hydrateFromTauriIfAvailable,
+  isTauriDesktop,
   loadConnectionSettings,
   saveConnectionSettings,
   SpidertronClient,
+  triggerDesktopRestart,
 } from "./api";
 import AutomateView from "./components/AutomateView.vue";
 import ComparerView from "./components/ComparerView.vue";
@@ -165,6 +167,7 @@ const connDialog = ref<HTMLDialogElement | null>(null);
 const aboutDialog = ref<HTMLDialogElement | null>(null);
 const updateInfo = ref<UpdateStatusSnapshot | null>(null);
 const updateBusy = ref(false);
+const restarting = ref(false);
 let updatePollTimer: number | undefined;
 
 function notify(msg: string) {
@@ -248,6 +251,51 @@ async function runUpdateApply() {
       updatePollTimer = undefined;
     }
     updateBusy.value = false;
+  }
+}
+
+async function runRestart() {
+  if (restarting.value) return;
+  restarting.value = true;
+  try {
+    if (isTauriDesktop()) {
+      notify("Restarting Spidertron to load the updated build...");
+      await triggerDesktopRestart();
+      return;
+    }
+
+    // Standalone browser UI connected to headless spidertrond
+    notify("Restarting spidertrond...");
+    await client.post<{ restarting: boolean; message: string }>("/api/update/restart", {});
+
+    const deadline = Date.now() + 20_000;
+    await new Promise((r) => window.setTimeout(r, 700));
+    while (Date.now() < deadline) {
+      try {
+        const nextStatus = await client.get<NodeStatus>("/api/status");
+        status.value = nextStatus;
+        aboutDialog.value?.close();
+        restarting.value = false;
+        await bootstrap();
+        notify(`Spidertron restarted on v${nextStatus.version}`);
+        return;
+      } catch {
+        await new Promise((r) => window.setTimeout(r, 500));
+      }
+    }
+    restarting.value = false;
+    notify("Restart requested; reload the page once spidertrond comes back online.");
+  } catch (err) {
+    restarting.value = false;
+    notify(`Restart failed: ${String(err)}`);
+  }
+}
+
+function onSidebarVersionClick() {
+  if (updateInfo.value?.phase === "installed_restart_required") {
+    void runRestart();
+  } else {
+    openAboutDialog();
   }
 }
 
@@ -350,6 +398,8 @@ function onNodeEvent(ev: NodeEvent) {
       quickscanJobs.value = [job, ...quickscanJobs.value.filter((j) => j.id !== job.id)].slice(0, 30);
       sitemapRefreshTick.value += 1;
     }
+  } else if (ev.type === "update_status_changed") {
+    updateInfo.value = ev.data as UpdateStatusSnapshot;
   } else if (ev.type === "resync_required") {
     notify("Event stream cursor lagged — refreshing workbench state");
     void refreshAll();
@@ -829,17 +879,23 @@ onBeforeUnmount(() => {
           type="button"
           class="btn mono"
           style="justify-content: center; font-size: 11px"
+          :disabled="restarting"
           :class="
             updateInfo?.phase === 'installed_restart_required' ||
             updateInfo?.phase === 'update_available'
               ? 'btn-primary'
               : ''
           "
-          :title="`About & Updates · Commit ${status.build_revision} · Compiled ${status.build_compiled_utc}`"
-          @click="openAboutDialog"
+          :title="
+            updateInfo?.phase === 'installed_restart_required'
+              ? `Restart Spidertron now to launch v${updateInfo.installed_version}`
+              : `About & Updates · Commit ${status.build_revision} · Compiled ${status.build_compiled_utc}`
+          "
+          @click="onSidebarVersionClick"
         >
-          <span v-if="updateInfo?.phase === 'installed_restart_required'">
-            RESTART · v{{ updateInfo.installed_version }}
+          <span v-if="restarting">RESTARTING...</span>
+          <span v-else-if="updateInfo?.phase === 'installed_restart_required'">
+            ↻ RESTART · v{{ updateInfo.installed_version }}
           </span>
           <span v-else-if="updateInfo?.phase === 'update_available'">
             UPDATE · v{{ updateInfo.latest_version }}
@@ -1077,13 +1133,35 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="form-row" style="justify-content: flex-end; gap: 8px">
-          <button type="button" class="btn" :disabled="updateBusy" @click="runUpdateCheck">
+          <button
+            type="button"
+            class="btn"
+            :disabled="updateBusy || restarting"
+            @click="runUpdateCheck"
+          >
             {{ updateBusy ? "Working..." : "Check for Updates" }}
           </button>
-          <button type="button" class="btn btn-primary" :disabled="updateBusy" @click="runUpdateApply">
+          <button
+            v-if="updateInfo?.phase === 'installed_restart_required'"
+            type="button"
+            class="btn btn-primary"
+            :disabled="restarting"
+            @click="runRestart"
+          >
+            {{ restarting ? "Restarting..." : "Restart Now" }}
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn btn-primary"
+            :disabled="updateBusy || restarting"
+            @click="runUpdateApply"
+          >
             Install Update
           </button>
-          <button type="button" class="btn" @click="aboutDialog?.close()">Close</button>
+          <button type="button" class="btn" :disabled="restarting" @click="aboutDialog?.close()">
+            Close
+          </button>
         </div>
       </div>
     </dialog>

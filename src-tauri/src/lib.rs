@@ -1,8 +1,11 @@
 use serde::Serialize;
 use spidertron_node::{NodeConfig, RunningNode};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use tauri::{Manager, State};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeConnectionInfo {
@@ -11,10 +14,70 @@ pub struct NodeConnectionInfo {
     pub token: String,
 }
 
+type EmbeddedNodeCell = Arc<Mutex<Option<(RunningNode, tokio::runtime::Runtime)>>>;
+
 struct EmbeddedNodeState {
     connection: NodeConnectionInfo,
-    _runtime: Option<tokio::runtime::Runtime>,
-    node: Mutex<Option<RunningNode>>,
+    embedded: EmbeddedNodeCell,
+    launch_exe: Option<PathBuf>,
+    launch_args: Vec<String>,
+    restarting: Arc<AtomicBool>,
+}
+
+fn shutdown_embedded(cell: &EmbeddedNodeCell) {
+    let taken = cell.lock().ok().and_then(|mut g| g.take());
+    if let Some((node, rt)) = taken {
+        node.shutdown();
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
+fn schedule_desktop_restart(
+    app: AppHandle,
+    embedded: EmbeddedNodeCell,
+    launch_exe: Option<PathBuf>,
+    launch_args: Vec<String>,
+    restarting: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let exe = spidertron_core::updater::resolve_restart_executable(launch_exe.as_deref())?;
+    if restarting.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    tracing::info!("scheduling spidertron-desktop restart -> {}", exe.display());
+    let pid = std::process::id();
+    std::thread::Builder::new()
+        .name("spidertron-restart".into())
+        .spawn(move || {
+            // Allow the IPC or HTTP response to reach the webview before shutting down.
+            std::thread::sleep(Duration::from_millis(120));
+            shutdown_embedded(&embedded);
+
+            let spawn_res = Command::new(&exe)
+                .arg("--wait-pid")
+                .arg(pid.to_string())
+                .args(&launch_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+
+            match spawn_res {
+                Ok(_) => {
+                    app.exit(0);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "failed to spawn updated spidertron-desktop ({}): {err}",
+                        exe.display()
+                    );
+                    restarting.store(false, Ordering::SeqCst);
+                }
+            }
+        })
+        .map_err(|e| format!("Failed spawning restart helper thread: {e}"))?;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -27,11 +90,26 @@ fn get_node_connection(state: State<'_, EmbeddedNodeState>) -> NodeConnectionInf
     state.connection.clone()
 }
 
+#[tauri::command]
+fn restart_app(app: AppHandle, state: State<'_, EmbeddedNodeState>) -> Result<(), String> {
+    schedule_desktop_restart(
+        app,
+        Arc::clone(&state.embedded),
+        state.launch_exe.clone(),
+        state.launch_args.clone(),
+        Arc::clone(&state.restarting),
+    )
+}
+
 fn default_db_path() -> PathBuf {
     spidertron_core::build_info::default_db_path()
 }
 
-fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
+fn start_embedded_node(
+    no_auto_update: bool,
+    launch_exe: Option<PathBuf>,
+    launch_args: Vec<String>,
+) -> EmbeddedNodeState {
     // Allow attaching to an external spidertrond daemon via SPIDERTRON_API_URL
     if let Ok(external_url) = std::env::var("SPIDERTRON_API_URL") {
         let token = std::env::var("SPIDERTRON_TOKEN").unwrap_or_default();
@@ -42,8 +120,10 @@ fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
                     .unwrap_or_else(|_| "127.0.0.1:8080".into()),
                 token,
             },
-            _runtime: None,
-            node: Mutex::new(None),
+            embedded: Arc::new(Mutex::new(None)),
+            launch_exe,
+            launch_args,
+            restarting: Arc::new(AtomicBool::new(false)),
         };
     }
 
@@ -106,8 +186,10 @@ fn start_embedded_node(no_auto_update: bool) -> EmbeddedNodeState {
 
     EmbeddedNodeState {
         connection,
-        _runtime: Some(rt),
-        node: Mutex::new(Some(node)),
+        embedded: Arc::new(Mutex::new(Some((node, rt)))),
+        launch_exe,
+        launch_args,
+        restarting: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -127,7 +209,7 @@ fn set_linux_desktop_app_id() {
     }
 }
 
-pub fn run(no_auto_update: bool) {
+pub fn run(no_auto_update: bool, launch_exe: Option<PathBuf>, launch_args: Vec<String>) {
     #[cfg(target_os = "linux")]
     set_linux_desktop_app_id();
 
@@ -138,18 +220,37 @@ pub fn run(no_auto_update: bool) {
         )
         .try_init();
 
-    let node_state = start_embedded_node(no_auto_update);
+    let node_state = start_embedded_node(no_auto_update, launch_exe, launch_args);
 
     tauri::Builder::default()
         .manage(node_state)
-        .invoke_handler(tauri::generate_handler![get_node_connection])
+        .setup(|app| {
+            let state = app.state::<EmbeddedNodeState>();
+            if let Ok(guard) = state.embedded.lock() {
+                if let Some((ref node, _)) = *guard {
+                    let handle = app.handle().clone();
+                    let embedded = Arc::clone(&state.embedded);
+                    let exe = state.launch_exe.clone();
+                    let args = state.launch_args.clone();
+                    let restarting = Arc::clone(&state.restarting);
+                    node.runtime.set_restart_hook(move || {
+                        schedule_desktop_restart(
+                            handle.clone(),
+                            Arc::clone(&embedded),
+                            exe.clone(),
+                            args.clone(),
+                            Arc::clone(&restarting),
+                        )
+                    });
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![get_node_connection, restart_app])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 let state = window.state::<EmbeddedNodeState>();
-                let taken = state.node.lock().ok().and_then(|mut g| g.take());
-                if let Some(n) = taken {
-                    n.shutdown();
-                }
+                shutdown_embedded(&state.embedded);
             }
         })
         .run(tauri::generate_context!())

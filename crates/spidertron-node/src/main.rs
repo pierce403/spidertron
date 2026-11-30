@@ -2,6 +2,10 @@ use clap::Parser;
 use spidertron_node::{NodeConfig, RunningNode};
 use spidertron_store::{migrate_store, PostgresStore, SqliteStore};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -54,6 +58,10 @@ struct Args {
     /// Disable automatic background update checks even if .spidertron-auto-update exists
     #[arg(long, default_value_t = false)]
     no_auto_update: bool,
+
+    /// Internal: wait for a previous spidertrond PID to exit before binding listeners
+    #[arg(long, hide = true)]
+    wait_pid: Option<u32>,
 }
 
 fn default_db_path() -> PathBuf {
@@ -61,21 +69,27 @@ fn default_db_path() -> PathBuf {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Capture original executable path and arguments before any self-update can replace them on disk.
+    let launch_exe = std::env::current_exe().ok();
+    let launch_args = spidertron_core::updater::filter_restart_args(
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+    );
+
     std::thread::Builder::new()
         .name("spidertrond-main".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(8 * 1024 * 1024)
                 .build()?;
-            rt.block_on(async_main())
+            rt.block_on(async_main(launch_exe, launch_args))
         })?
         .join()
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
-async fn async_main() -> anyhow::Result<()> {
+async fn async_main(launch_exe: Option<PathBuf>, launch_args: Vec<String>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
@@ -85,6 +99,11 @@ async fn async_main() -> anyhow::Result<()> {
         println!("{}", spidertron_core::build_info::format_about_block("spidertrond"));
         return Ok(());
     }
+
+    if let Some(old_pid) = args.wait_pid {
+        spidertron_core::updater::wait_for_pid_exit(old_pid, Duration::from_secs(10));
+    }
+
     let db_path = args.db.unwrap_or_else(default_db_path);
 
     if let Some(ref pg_url) = args.migrate_to_postgres {
@@ -114,12 +133,27 @@ async fn async_main() -> anyhow::Result<()> {
         proxy_addr: args.proxy_addr,
         db_path: Some(db_path),
         database_url: args.database_url,
-        auth_token,
+        auth_token: auth_token.clone(),
         upstream_proxy: args.upstream_proxy,
         default_project_name: args.project,
         no_auto_update: args.no_auto_update,
     })
     .await?;
+
+    let restart_notify = Arc::new(tokio::sync::Notify::new());
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    {
+        let notify = Arc::clone(&restart_notify);
+        let flag = Arc::clone(&restart_requested);
+        let exe_check = launch_exe.clone();
+        node.runtime.set_restart_hook(move || {
+            let _ = spidertron_core::updater::resolve_restart_executable(exe_check.as_deref())?;
+            if !flag.swap(true, Ordering::SeqCst) {
+                notify.notify_one();
+            }
+            Ok(())
+        });
+    }
 
     println!(
         "spidertrond running (node_id={}, backend={}, api=http://{}, proxy=http://{})",
@@ -129,7 +163,31 @@ async fn async_main() -> anyhow::Result<()> {
         node.proxy_addr
     );
 
-    tokio::signal::ctrl_c().await?;
-    node.shutdown();
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res?;
+            node.shutdown();
+        }
+        _ = restart_notify.notified() => {
+            // Give the HTTP 200 OK response a moment to flush before shutting down listeners.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            node.shutdown();
+
+            if restart_requested.load(Ordering::SeqCst) {
+                let exe = spidertron_core::updater::resolve_restart_executable(launch_exe.as_deref())
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let mut cmd = Command::new(&exe);
+                cmd.arg("--wait-pid")
+                    .arg(std::process::id().to_string())
+                    .args(&launch_args)
+                    .stdin(Stdio::null());
+                if let Some(ref tok) = auth_token {
+                    cmd.env("SPIDERTRON_TOKEN", tok);
+                }
+                cmd.spawn()?;
+            }
+        }
+    }
+
     Ok(())
 }

@@ -65,6 +65,7 @@ pub fn event_project_id(ev: &NodeEvent) -> Option<&str> {
         NodeEvent::QuickScanUpdated(q) => Some(&q.project_id),
         NodeEvent::FindingRecorded(f) => Some(&f.project_id),
         NodeEvent::ActionRecorded(a) => Some(&a.project_id),
+        NodeEvent::UpdateStatusChanged(_) => None,
         NodeEvent::StreamChunk { project_id, .. } => Some(project_id),
     }
 }
@@ -296,6 +297,7 @@ pub struct NodeRuntime {
     pub update_status: RwLock<UpdateStatusSnapshot>,
     pub update_target_exe: Option<PathBuf>,
     update_mutex: Arc<tokio::sync::Mutex<()>>,
+    restart_hook: RwLock<Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>>,
 }
 
 impl NodeRuntime {
@@ -509,6 +511,30 @@ impl NodeRuntime {
         self.update_status.read().unwrap().clone()
     }
 
+    pub fn set_restart_hook<F>(&self, hook: F)
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.restart_hook.write() {
+            *guard = Some(Arc::new(hook));
+        }
+    }
+
+    pub fn trigger_restart(&self) -> Result<(), String> {
+        let hook = self
+            .restart_hook
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        match hook {
+            Some(h) => h(),
+            None => Err(
+                "Process restart is not configured for this node instance; restart manually."
+                    .into(),
+            ),
+        }
+    }
+
     pub async fn run_update_check(self: &Arc<Self>) -> UpdateStatusSnapshot {
         let _guard = self.update_mutex.lock().await;
         let Some(target) = self.update_target_exe.clone() else {
@@ -569,7 +595,13 @@ impl NodeRuntime {
                 st.message = format!("Update check worker failed: {join_err}");
             }
         }
-        st.clone()
+        let snap = st.clone();
+        drop(st);
+        let _ = self
+            .proxy_ctx
+            .events
+            .send(NodeEvent::UpdateStatusChanged(snap.clone()));
+        snap
     }
 
     pub async fn run_update_apply(self: &Arc<Self>) -> UpdateStatusSnapshot {
@@ -656,7 +688,13 @@ impl NodeRuntime {
                 st.message = format!("Update installer worker failed: {join_err}");
             }
         }
-        st.clone()
+        let snap = st.clone();
+        drop(st);
+        let _ = self
+            .proxy_ctx
+            .events
+            .send(NodeEvent::UpdateStatusChanged(snap.clone()));
+        snap
     }
 
     pub fn record_action(
@@ -819,6 +857,7 @@ impl RunningNode {
             update_status: RwLock::new(UpdateStatusSnapshot::initial(auto_update_enabled)),
             update_target_exe: current_exe,
             update_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            restart_hook: RwLock::new(None),
         });
 
         let updater_task = if auto_update_enabled {
