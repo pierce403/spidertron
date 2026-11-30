@@ -487,19 +487,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-12"></a>
 ### PAR-12 — API Definitions and Structured Protocol Testing
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-05, PAR-08, PAR-10; browser discovery uses PAR-11; streaming/subscription transports use PAR-03/PAR-19
 - **Properties**:
-  - Publish a versioned import/support matrix for OpenAPI/Swagger JSON/YAML, WSDL/SOAP, Postman collections/environments, GraphQL SDL/introspection, HAR/Burp XML traffic, and Bruno/Insomnia collections through native or maintained adapters.
-  - Generate editable requests from examples, constraints, optional fields, variables, authentication, and server choices; display skipped/unsupported operations and parser diagnostics.
-  - Provide GraphQL query/variables editing, introspection, operation inventory, batching/alias tests, authorization contexts, and subscriptions over supported transports.
-  - Model MCP servers as test targets with explicit supported transport/auth versions, tool/resource schemas, session state, and request lineage. This is separate from Spidertron's own MCP control server in PAR-28.
-  - Importing a collection does not silently execute embedded scripts or contact arbitrary reference URLs; executable imports require an inspectable runtime/permission contract.
+  - Publishes a versioned import/support matrix (`SPEC_MATRIX_VERSION = "1"`, `crates/spidertron-core/src/specs.rs`, `GET /api/specs/matrix`, CLI `spidertron specs matrix`) covering native OpenAPI 3.0/3.1 JSON, Swagger 2.0 JSON, Postman Collection v2.1 JSON, and GraphQL Introspection (`__schema`) JSON while marking WSDL/SOAP and Bruno/Insomnia explicitly as planned.
+  - Generates editable raw HTTP & GraphQL requests from examples/defaults/schemas/parameters/auth hints (`POST /api/projects/{pid}/specs/import`, CLI `spidertron specs import --save-to-replay`), optionally materializing them directly into project Replay sessions, and returns skipped operations and parser diagnostics.
+  - Enforces strict import safety: NEVER resolves or contacts external HTTP/file `$ref` URLs (flagged as blocked diagnostics) and NEVER executes embedded Postman pre-request/test JavaScript blocks (counted and reported in `skipped_scripts`).
+  - Remaining beyond core P1: YAML OpenAPI parsing, SOAP/WSDL adapter, GraphQL batching/alias UI editor, and MCP target testing harness.
 - **Test Criteria**:
-  - [ ] Each declared format/version has a fixture with generated requests, auth/variable handling, unsupported cases, and roundtrip/import-loss documentation.
-  - [ ] GraphQL query/mutation/subscription and SOAP fixtures retain operation-specific evidence and handle authentication renewal.
-  - [ ] A local MCP target is inventoried and tested through supported transports; unsupported legacy transports and unresolved external references yield clear diagnostics.
+  - [x] OpenAPI 3.0, Postman v2.1, and GraphQL Introspection fixtures generate accurate editable HTTP/GraphQL requests, materialize into Replay sessions, and report diagnostics (`spidertron-core::specs::tests`, `spidertron-node::api_integration::par12_openapi_postman_graphql_import_and_replay_materialization`).
+  - [x] External `$ref` URLs are blocked without network egress and embedded Postman `event` script blocks are counted in `skipped_scripts` without execution (`spidertron-core::specs::tests`, `par12_*`).
+  - [ ] Live SOAP/WSDL and MCP target fixtures remain tracked for post-core PAR-12 expansion.
 
 <a id="par-13"></a>
 ### PAR-13 — Scanner Orchestration and Check Coverage Registry

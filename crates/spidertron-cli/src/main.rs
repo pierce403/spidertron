@@ -356,6 +356,26 @@ enum Commands {
         #[command(subcommand)]
         cmd: DiscoverCmd,
     },
+    /// Import OpenAPI/Swagger, Postman v2.1, or GraphQL introspection definitions (PAR-12)
+    Specs {
+        #[command(subcommand)]
+        cmd: SpecsCmd,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum SpecsCmd {
+    Matrix,
+    Import {
+        /// openapi, postman, or graphql_introspection
+        #[arg(long)]
+        format: String,
+        file: PathBuf,
+        #[arg(long)]
+        server_url: Option<String>,
+        #[arg(long, default_value_t = false)]
+        save_to_replay: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2544,6 +2564,34 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Specs { cmd } => match cmd {
+            SpecsCmd::Matrix => {
+                let val = client.request_json("GET", "/api/specs/matrix", None).await?;
+                print_output(cli.json, &val);
+            }
+            SpecsCmd::Import {
+                format,
+                file,
+                server_url,
+                save_to_replay,
+            } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let content = std::fs::read_to_string(&file)?;
+                let val = client
+                    .request_json(
+                        "POST",
+                        &format!("/api/projects/{pid}/specs/import"),
+                        Some(json!({
+                            "format": format,
+                            "content": content,
+                            "server_url": server_url,
+                            "save_to_replay": save_to_replay,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+        },
         Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
     }
 

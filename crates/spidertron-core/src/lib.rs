@@ -20,5 +20,6 @@ pub mod scope;
 pub mod sequencer;
 pub mod sessions;
 pub mod sitemap;
+pub mod specs;
 pub mod updater;
 pub mod ws;

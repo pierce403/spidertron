@@ -2396,3 +2396,99 @@ async fn par20_passive_surface_extraction_and_active_discovery_filters_soft404_w
     srv.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par12_openapi_postman_graphql_import_and_replay_materialization() {
+    let token = "par12-tok";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par12-app".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let (_, st_body) = http_call(node.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid = serde_json::from_str::<serde_json::Value>(&st_body).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Support matrix published
+    let (mc, mb) = http_call(node.api_addr, "GET", "/api/specs/matrix", Some(token), None, None, None).await;
+    assert_eq!(mc, 200);
+    assert!(mb.contains("openapi") && mb.contains("postman") && mb.contains("graphql_introspection"));
+
+    // Import OpenAPI 3.0 with external $ref blocked and materialize directly into Replay sessions!
+    let oapi = r#"{"openapi":"3.0.3","info":{"title":"Billing"},"servers":[{"url":"https://bill.local"}],"paths":{"/invoices/{id}":{"get":{"operationId":"getInvoice","parameters":[{"name":"id","in":"path","example":"inv-7"}]}},"/bad":{"$ref":"https://evil.invalid/spec.json"}}}"#;
+    let (ic, ib) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/specs/import"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "format": "openapi",
+            "content": oapi,
+            "save_to_replay": true
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(ic, 200, "ib={ib}");
+    let iv: serde_json::Value = serde_json::from_str(&ib).unwrap();
+    assert_eq!(iv["created_replay_session_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(iv["import"]["skipped_operations"].as_array().unwrap().len(), 1);
+
+    // Import GraphQL Introspection
+    let gql = r#"{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"name":"Query","fields":[{"name":"ping","args":[]}]}]}}}"#;
+    let (gc, gb) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/specs/import"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "format": "graphql_introspection",
+            "content": gql,
+            "server_url": "http://127.0.0.1:9999/graphql",
+            "save_to_replay": true
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(gc, 200, "gb={gb}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&gb).unwrap()["created_replay_session_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Verify 2 materialized Replay sessions exist in the project
+    let (_, rep_b) = http_call(
+        node.api_addr,
+        "GET",
+        &format!("/api/projects/{pid}/replay"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rep_b)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    node.shutdown();
+}

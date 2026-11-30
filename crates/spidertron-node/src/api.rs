@@ -60,6 +60,10 @@ use spidertron_core::sessions::{extract_token_from_response, CookieJar, SessionW
 use spidertron_core::sitemap::{
     build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
 };
+use spidertron_core::specs::{
+    import_graphql_introspection_json, import_openapi_json, import_postman_collection_json,
+    spec_import_support_matrix, SPEC_MATRIX_VERSION,
+};
 use spidertron_core::ws::{
     reassemble_ws_messages, WsDirection, WsFrameInput, DEFAULT_MAX_WS_DECOMPRESSED_BYTES,
     DEFAULT_MAX_WS_MESSAGE_BYTES,
@@ -337,6 +341,9 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             get(discovery_references_handler),
         )
         .route("/api/projects/{pid}/discovery/probe", post(discovery_probe_handler))
+        // API Definitions & Structured Protocol Import (PAR-12)
+        .route("/api/specs/matrix", get(spec_matrix_handler))
+        .route("/api/projects/{pid}/specs/import", post(spec_import_handler))
         // Quickscan (auto-scope + crawl + basic checks)
         .route(
             "/api/projects/{pid}/quickscan",
@@ -5234,6 +5241,107 @@ async fn discovery_probe_handler(
     );
 
     Ok(Json(report))
+}
+
+// --- PAR-12: API Definitions (OpenAPI / Swagger / Postman / GraphQL Introspection) ---
+
+async fn spec_matrix_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "matrix_version": SPEC_MATRIX_VERSION,
+        "formats": spec_import_support_matrix(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SpecImportReq {
+    /// openapi | postman | graphql_introspection
+    format: String,
+    content: String,
+    #[serde(default)]
+    server_url: Option<String>,
+    #[serde(default)]
+    save_to_replay: bool,
+}
+
+async fn spec_import_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SpecImportReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let result = match body.format.trim().to_ascii_lowercase().as_str() {
+        "openapi" | "swagger" => import_openapi_json(&body.content, body.server_url.as_deref()),
+        "postman" => import_postman_collection_json(&body.content),
+        "graphql" | "graphql_introspection" => import_graphql_introspection_json(
+            &body.content,
+            body.server_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://example.local/graphql"),
+        ),
+        other => Err(format!(
+            "unsupported spec format '{other}'; supported: openapi, postman, graphql_introspection"
+        )),
+    }
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let mut created_replay_ids = Vec::new();
+    if body.save_to_replay {
+        let now = now_ms();
+        for req in &result.requests {
+            let sid = new_id();
+            let raw_bytes = req.raw_request_text.as_bytes().to_vec();
+            let sess = ReplaySession {
+                id: sid.clone(),
+                project_id: pid.clone(),
+                name: req.name.chars().take(64).collect(),
+                target_host: req.host.clone(),
+                target_port: req.port,
+                use_tls: req.scheme == "https",
+                raw_request_base64: req.raw_request_base64.clone(),
+                raw_request_text: req.raw_request_text.clone(),
+                raw_request: raw_bytes,
+                auto_content_length: true,
+                source_exchange_id: None,
+                actor_name: attr.actor_name.clone(),
+                actor_kind: attr.actor_kind.clone(),
+                task_id: attr.task_id.clone(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            if rt.store.create_replay_session(&sess).is_ok() {
+                created_replay_ids.push(sid);
+            }
+        }
+    }
+
+    rt.record_action(
+        &pid,
+        &attr,
+        "specs.import",
+        "project",
+        &pid,
+        format!(
+            "Imported {} spec '{}' ({} generated requests, {} skipped scripts)",
+            result.format,
+            result.title,
+            result.requests.len(),
+            result.skipped_scripts
+        ),
+        serde_json::json!({
+            "format": result.format,
+            "detected_version": result.detected_version,
+            "requests_count": result.requests.len(),
+            "skipped_scripts": result.skipped_scripts,
+            "saved_replay_sessions": created_replay_ids.len(),
+        }),
+    );
+
+    Ok(Json(serde_json::json!({
+        "import": result,
+        "created_replay_session_ids": created_replay_ids,
+    })))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {
