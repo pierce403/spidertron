@@ -695,6 +695,108 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
 }
 
 #[tokio::test]
+async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report_partial_budget() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server_hits = Arc::clone(&hits);
+    let target = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break; };
+            let hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut request = [0u8; 2048];
+                let count = socket.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..count]);
+                let path = request.lines().next()
+                    .and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/");
+                hits.lock().unwrap().push(path.to_string());
+                let (content_type, body) = match path {
+                    "/" => ("text/html", "<html><body><a href='/catalog/'>Catalog</a></body></html>"),
+                    "/robots.txt" => ("text/plain", "Sitemap: /sitemap.xml"),
+                    "/sitemap.xml" => ("application/xml", "<sitemapindex><sitemap><loc>/nested-index.xml</loc></sitemap></sitemapindex>"),
+                    "/nested-index.xml" => ("application/xml", "<sitemapindex><sitemap><loc>/deep-index.xml</loc></sitemap></sitemapindex>"),
+                    "/deep-index.xml" => ("application/xml", "<urlset><url><loc>/catalog/</loc></url><url><loc>http://outofscope.invalid/escape</loc></url></urlset>"),
+                    "/catalog/" => ("text/html", "<html><a href='/catalog/one'>One</a></html>"),
+                    "/catalog/one" => ("text/html", "<html><a href='/catalog/two'>Two</a></html>"),
+                    "/catalog/two" => ("text/html", "<html><a href='/catalog/three'>Three</a></html>"),
+                    "/catalog/three" => ("text/html", "<html>Too deep</html>"),
+                    _ => ("text/plain", "not found"),
+                };
+                let status = if body == "not found" { "404 Not Found" } else { "200 OK" };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "sitemap-depth-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "sitemap-depth".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+
+    async fn run_job(addr: std::net::SocketAddr, pid: &str, token: &str, target_port: u16, start_path: &str, max_pages: u32) -> serde_json::Value {
+        let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}{start_path}","mode":"crawl","max_depth":2,"max_pages":{max_pages},"concurrency":4}}"#);
+        let (code, response) = http_call(addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&request)).await;
+        assert_eq!(code, 200, "{response}");
+        let mut job: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..100 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, response) = http_call(addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{response}");
+            job = serde_json::from_str(&response).unwrap();
+        }
+        job
+    }
+
+    let complete = run_job(node.api_addr, &pid, token, target_port, "/", 20).await;
+    assert_eq!(complete["status"], "completed", "{complete}");
+    let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"), Some(token), None, None, None).await;
+    assert_eq!(code, 200);
+    let exchanges: Vec<serde_json::Value> = serde_json::from_str(&response).unwrap();
+    let paths: Vec<&str> = exchanges.iter().filter_map(|exchange| exchange["path"].as_str()).collect();
+    for expected in ["/sitemap.xml", "/nested-index.xml", "/deep-index.xml", "/catalog/", "/catalog/one", "/catalog/two"] {
+        assert!(paths.contains(&expected), "missing {expected}: {paths:?}");
+    }
+    assert_eq!(paths.iter().filter(|path| **path == "/catalog/").count(), 1, "duplicate fetch after sitemap depth promotion: {paths:?}");
+    assert!(!paths.contains(&"/catalog/three"), "depth limit ignored: {paths:?}");
+    assert!(exchanges.iter().all(|exchange| exchange["host"] == "127.0.0.1"));
+
+    hits.lock().unwrap().clear();
+    let direct = run_job(node.api_addr, &pid, token, target_port, "/sitemap.xml", 20).await;
+    assert_eq!(direct["status"], "completed", "{direct}");
+    let direct_paths = hits.lock().unwrap().clone();
+    assert!(direct_paths.iter().any(|path| path == "/catalog/two"), "direct sitemap seed lost crawl depth: {direct_paths:?}");
+    assert!(!direct_paths.iter().any(|path| path == "/catalog/three"), "direct sitemap seed exceeded depth: {direct_paths:?}");
+
+    hits.lock().unwrap().clear();
+    let partial = run_job(node.api_addr, &pid, token, target_port, "/", 3).await;
+    assert_eq!(partial["status"], "incomplete", "{partial}");
+    assert!(partial["error_text"].as_str().unwrap().contains("crawl page limit of 3"), "{partial}");
+    assert_eq!(partial["pages_crawled"], 3);
+
+    node.shutdown();
+    target.abort();
+}
+
+#[tokio::test]
 async fn quickscan_follows_www_redirect_within_single_domain() {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;

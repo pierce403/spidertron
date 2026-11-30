@@ -792,7 +792,9 @@ impl QuickScanRunner {
         ctrl: Arc<QuickScanControl>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        let mut visited: HashSet<CrawlUrl> = HashSet::new();
+        // Keep the shallowest known depth so a sitemap can promote a URL that
+        // was also found through a longer HTML path.
+        let mut visited: HashMap<CrawlUrl, u32> = HashMap::new();
         let mut path_query_counts: HashMap<String, usize> = HashMap::new();
         let mut queue: VecDeque<(CrawlUrl, u32)> = VecDeque::new();
         let mut origin_rule_seen: HashSet<(String, String)> = HashSet::new();
@@ -804,7 +806,7 @@ impl QuickScanRunner {
         let mut pause_reason: Option<String>;
 
         // 1. Fetch the seed URL first so bare domains can cleanly fall back from HTTPS -> HTTP if needed.
-        visited.insert(active_seed.clone());
+        visited.insert(active_seed.clone(), 0);
         *path_query_counts.entry(active_seed.path_key()).or_insert(0) += 1;
 
         let seed_res = tokio::select! {
@@ -886,7 +888,7 @@ impl QuickScanRunner {
                 false,
             ) {
                 active_seed = http_fallback;
-                visited.insert(active_seed.clone());
+                visited.insert(active_seed.clone(), 0);
                 *path_query_counts.entry(active_seed.path_key()).or_insert(0) += 1;
                 self.update_job(store.as_ref(), &events, &job_id, |j| {
                     j.seed_url = active_seed.display_url();
@@ -969,7 +971,7 @@ impl QuickScanRunner {
             let discovered = extract_links_from_outcome(&active_seed, &first_outcome);
             enqueue_candidates(
                 discovered,
-                1,
+                if is_crawl_metadata(&active_seed) { 0 } else { 1 },
                 max_depth,
                 &target.url.host,
                 include_subdomains,
@@ -988,7 +990,7 @@ impl QuickScanRunner {
                 ];
                 enqueue_candidates(
                     well_known.into_iter().collect(),
-                    1,
+                    0,
                     max_depth,
                     &target.url.host,
                     include_subdomains,
@@ -1042,11 +1044,19 @@ impl QuickScanRunner {
         {
             let remaining = (max_pages - pages_crawled) as usize;
             let batch_size = (concurrency as usize).min(remaining).min(queue.len());
+            let metadata_batch = queue.front().is_some_and(|(url, _)| is_crawl_metadata(url));
             let mut batch = Vec::with_capacity(batch_size);
-            for _ in 0..batch_size {
-                if let Some(item) = queue.pop_front() {
+            while batch.len() < batch_size {
+                if metadata_batch && queue.front().is_some_and(|(url, _)| !is_crawl_metadata(url)) {
+                    break;
+                }
+                let Some(item) = queue.pop_front() else { break; };
+                if visited.get(&item.0) == Some(&item.1) {
                     batch.push(item);
                 }
+            }
+            if batch.is_empty() {
+                continue;
             }
 
             if let Some((first_url, _)) = batch.first() {
@@ -1136,14 +1146,16 @@ impl QuickScanRunner {
                                 }
                             }
 
-                            if depth < max_depth && pause_reason.is_none() {
+                            if (is_crawl_metadata(&url) || depth < max_depth)
+                                && pause_reason.is_none()
+                            {
                                 // Re-read LIVE project scope before enqueueing any newly discovered URLs!
                                 let live_rules =
                                     store.list_scope_rules(&project_id).unwrap_or_default();
                                 let discovered = extract_links_from_outcome(&url, &outcome);
                                 enqueue_candidates(
                                     discovered,
-                                    depth + 1,
+                                    if is_crawl_metadata(&url) { depth } else { depth + 1 },
                                     max_depth,
                                     &target.url.host,
                                     include_subdomains,
@@ -1165,6 +1177,8 @@ impl QuickScanRunner {
             });
         }
 
+        let crawl_limit_reached = pages_crawled >= max_pages
+            && queue.iter().any(|(url, depth)| visited.get(url) == Some(depth));
         let mut audit_limit_reached = false;
         if mode == QuickScanMode::CrawlAndAudit
             && audit_level == AuditLevel::BasicActive
@@ -1244,7 +1258,14 @@ impl QuickScanRunner {
                 reason,
                 None,
             );
-        } else if audit_limit_reached {
+        } else if audit_limit_reached || crawl_limit_reached {
+            let mut reasons = Vec::new();
+            if crawl_limit_reached {
+                reasons.push(format!("crawl page limit of {max_pages} reached with URLs still queued"));
+            }
+            if audit_limit_reached {
+                reasons.push(format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
+            }
             self.finish_job(
                 store.as_ref(),
                 &events,
@@ -1253,7 +1274,7 @@ impl QuickScanRunner {
                 visited.len() as u32,
                 findings_count,
                 "incomplete",
-                format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"),
+                reasons.join("; "),
                 Some(now_ms()),
             );
         } else {
@@ -1493,6 +1514,11 @@ fn exchange_url(exchange: &ExchangeSummary) -> String {
     )
 }
 
+fn is_crawl_metadata(url: &CrawlUrl) -> bool {
+    let path = url.path.to_ascii_lowercase();
+    path == "/robots.txt" || path.ends_with(".xml") || path.ends_with(".xml.gz")
+}
+
 fn enqueue_candidates(
     candidates: Vec<CrawlUrl>,
     depth: u32,
@@ -1500,7 +1526,7 @@ fn enqueue_candidates(
     target_host: &str,
     include_subdomains: bool,
     scope_rules: &[ScopeRule],
-    visited: &mut HashSet<CrawlUrl>,
+    visited: &mut HashMap<CrawlUrl, u32>,
     path_query_counts: &mut HashMap<String, usize>,
     queue: &mut VecDeque<(CrawlUrl, u32)>,
 ) {
@@ -1529,16 +1555,29 @@ fn enqueue_candidates(
         ) {
             continue;
         }
-        if visited.contains(&cand) {
-            continue;
+        if let Some(previous_depth) = visited.get_mut(&cand) {
+            if depth >= *previous_depth {
+                continue;
+            }
+            *previous_depth = depth;
+        } else {
+            let pk = cand.path_key();
+            let q_count = path_query_counts.entry(pk).or_insert(0);
+            if *q_count >= 3 {
+                continue;
+            }
+            *q_count += 1;
+            visited.insert(cand.clone(), depth);
         }
-        let pk = cand.path_key();
-        let q_count = path_query_counts.entry(pk).or_insert(0);
-        if *q_count >= 3 {
-            continue;
+        // Fetch sitemap indexes before page URLs so their listed pages become
+        // starting locations before overlapping, deeper HTML links are dispatched.
+        if is_crawl_metadata(&cand) {
+            let insert_at = queue.iter()
+                .position(|(queued, _)| !is_crawl_metadata(queued))
+                .unwrap_or(queue.len());
+            queue.insert(insert_at, (cand, depth));
+        } else {
+            queue.push_back((cand, depth));
         }
-        *q_count += 1;
-        visited.insert(cand.clone());
-        queue.push_back((cand, depth));
     }
 }
