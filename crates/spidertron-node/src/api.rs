@@ -359,6 +359,18 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             "/api/projects/{pid}/authz-matrices/{mid}/run",
             post(run_authz_matrix_handler),
         )
+        // Self-Hostable Local OAST Callback Correlator (PAR-18)
+        .route("/api/oast/status", get(oast_status_handler))
+        .route("/api/oast/start", post(oast_start_handler))
+        .route("/api/oast/stop", post(oast_stop_handler))
+        .route(
+            "/api/projects/{pid}/oast/tokens",
+            get(oast_list_tokens_handler).post(oast_generate_token_handler),
+        )
+        .route(
+            "/api/projects/{pid}/oast/interactions",
+            get(oast_list_interactions_handler),
+        )
         // Quickscan (auto-scope + crawl + basic checks)
         .route(
             "/api/projects/{pid}/quickscan",
@@ -5473,6 +5485,152 @@ async fn run_authz_matrix_handler(
         }),
     );
     Ok(Json(res))
+}
+
+// --- PAR-18: Self-Hostable Local HTTP OAST Callback Receiver & Token Correlator ---
+
+async fn oast_status_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+) -> Json<spidertron_proxy::OastStatus> {
+    Json(rt.oast.status(rt.store.as_ref()))
+}
+
+#[derive(Deserialize)]
+struct OastStartReq {
+    #[serde(default = "default_oast_bind")]
+    listen_addr: String,
+    #[serde(default)]
+    public_base_url: Option<String>,
+}
+
+fn default_oast_bind() -> String {
+    "127.0.0.1:0".into()
+}
+
+async fn oast_start_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    body_opt: Option<Json<OastStartReq>>,
+) -> Result<Json<spidertron_proxy::OastStatus>, ApiErr> {
+    let body = body_opt.map(|j| j.0).unwrap_or(OastStartReq {
+        listen_addr: default_oast_bind(),
+        public_base_url: None,
+    });
+    let st = rt
+        .oast
+        .start_listener(Arc::clone(&rt.store), &body.listen_addr, body.public_base_url)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let pid = rt.proxy_ctx.active_project_id.read().unwrap().clone();
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "oast.start",
+        "oast",
+        "local_http_callback",
+        format!(
+            "Started local OAST HTTP callback listener on {}",
+            st.listen_addr.as_deref().unwrap_or("")
+        ),
+        serde_json::json!({ "listen_addr": st.listen_addr, "public_base_url": st.public_base_url }),
+    );
+    Ok(Json(st))
+}
+
+async fn oast_stop_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+) -> Json<spidertron_proxy::OastStatus> {
+    rt.oast.stop_listener();
+    let pid = rt.proxy_ctx.active_project_id.read().unwrap().clone();
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(
+        &pid,
+        &attr,
+        "oast.stop",
+        "oast",
+        "local_http_callback",
+        "Stopped local OAST HTTP callback listener",
+        serde_json::json!({}),
+    );
+    Json(rt.oast.status(rt.store.as_ref()))
+}
+
+#[derive(Deserialize, Default)]
+struct OastGenerateTokenReq {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    source_exchange_id: Option<String>,
+    #[serde(default)]
+    check_id: Option<String>,
+    #[serde(default)]
+    insertion_point: Option<String>,
+    #[serde(default = "default_oast_ttl")]
+    ttl_secs: i64,
+}
+
+fn default_oast_ttl() -> i64 {
+    3600
+}
+
+async fn oast_generate_token_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    body_opt: Option<Json<OastGenerateTokenReq>>,
+) -> Result<Json<spidertron_proxy::OastTokenRecord>, ApiErr> {
+    let body = body_opt.map(|j| j.0).unwrap_or_default();
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let rec = rt
+        .oast
+        .generate_token(
+            rt.store.as_ref(),
+            &pid,
+            &body.label,
+            &attr.actor_name,
+            attr.task_id.clone(),
+            body.source_exchange_id,
+            body.check_id,
+            body.insertion_point,
+            body.ttl_secs,
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "oast.generate_token",
+        "oast_token",
+        &rec.token,
+        format!("Generated OAST callback token '{}' ({})", rec.label, rec.token),
+        serde_json::json!({ "callback_url": rec.callback_url, "expires_at_ms": rec.expires_at_ms }),
+    );
+    Ok(Json(rec))
+}
+
+async fn oast_list_tokens_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+) -> Json<Vec<spidertron_proxy::OastTokenRecord>> {
+    Json(rt.oast.list_project_tokens(rt.store.as_ref(), &pid))
+}
+
+#[derive(Deserialize)]
+struct OastInteractionQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn oast_list_interactions_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<OastInteractionQuery>,
+) -> Json<Vec<spidertron_proxy::OastInteractionRecord>> {
+    Json(
+        rt.oast
+            .list_project_interactions(rt.store.as_ref(), &pid, q.token.as_deref()),
+    )
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

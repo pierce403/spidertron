@@ -169,6 +169,8 @@ pub fn authorize_request(
         || path.starts_with("/api/ca/rotate")
         || path.starts_with("/api/update/apply")
         || path.starts_with("/api/archive/import")
+        || path.starts_with("/api/oast/start")
+        || path.starts_with("/api/oast/stop")
         || path.starts_with("/api/projects/active")
         || (path == "/api/projects" && !is_read);
 
@@ -227,6 +229,7 @@ pub fn authorize_request(
                 || path.contains("/discovery/")
                 || path.contains("/specs/")
                 || path.contains("/authz-matrices")
+                || path.contains("/oast/")
                 || path.contains("/scan/")
                 || path.contains("/intercept/")
                 || path.contains("/queries")

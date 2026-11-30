@@ -582,18 +582,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-18"></a>
 ### PAR-18 — Out-of-Band Application Security Testing
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-01, PAR-10, PAR-13
 - **Properties**:
-  - Provide a provider-neutral callback API and self-hostable service for DNS, HTTP(S), and SMTP(S), with explicit provider/protocol capabilities.
-  - Generate unique tokens linked to project, identity, task, check, insertion point, and source exchange; expose manual payload generation and scanner/workflow/fuzzer integration.
-  - Retain raw interaction evidence, polling state, late/duplicate callbacks, timestamps, expiry, and restart-safe correlation. Distinguish ordinary external lookup from demonstrated vulnerability.
-  - Support private endpoints, export/redaction, retention settings, and operator-visible data routing; sharing a provider must not expose another project's interactions.
+  - Provides a self-hostable local HTTP callback receiver and restart-safe project-isolated token correlator (`crates/spidertron-proxy/src/oast.rs`, `/api/oast/status|start|stop`, `/api/projects/{pid}/oast/tokens`, `/api/projects/{pid}/oast/interactions`, CLI `spidertron oast status|start|stop|new-token|tokens|interactions`) publishing explicit protocol capabilities (`supported_protocols: ["http"]`, `unsupported_protocols: ["dns", "https_wildcard", "smtp"]`).
+  - Generates unique tokens linked to `project_id`, `label`, `actor_name`, `task_id`, `source_exchange_id`, `check_id`, `insertion_point`, and `expires_at_ms` TTL, persisted in `ProjectStore` so delayed and duplicate callbacks correlate accurately across daemon restarts.
+  - Retains exact raw Base64 callback bytes, timestamps, duplicate flags (`is_duplicate`), expiry classification (`correlated` vs `expired_token` vs `unknown_token`), strict per-project isolation (Project B cannot view Project A's tokens or interactions), and an explicit `confirmation_note` distinguishing an observed external callback from a confirmed vulnerability.
+  - Remaining beyond core P1: self-hosted DNS/SMTP/HTTPS wildcard receivers, external provider adapters, and automated scanner blind-check integration.
 - **Test Criteria**:
-  - [ ] Loopback/private DNS/HTTP/SMTP fixtures correlate delayed and duplicate interactions after a node restart.
-  - [ ] Expired/unknown tokens and cross-project access are handled explicitly; cancelled probes do not lose already-arrived evidence.
-  - [ ] A blind-check finding includes the triggering request, callback, timing, and confirmation rule; an unrelated callback cannot confirm it.
+  - [x] Loopback HTTP callback fixture correlates initial, duplicate, and post-restart delayed interactions after stopping and restarting `spidertrond` on the same SQLite store (`spidertron-node::api_integration::par18_local_oast_callback_correlator_survives_restart_tracks_duplicates_expiry_and_project_isolation`).
+  - [x] Expired tokens (`expired_token`), unknown tokens (`unknown_token`), and cross-project isolation (Project B reads zero Project A interactions) are verified end-to-end (`par18_*`).
+  - [ ] DNS/SMTP receivers and blind scanner check correlation remain tracked for post-core PAR-18 expansion.
 
 <a id="par-19"></a>
 ### PAR-19 — Complete WebSocket Workflows

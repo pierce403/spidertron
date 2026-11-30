@@ -366,6 +366,36 @@ enum Commands {
         #[command(subcommand)]
         cmd: AuthzCmd,
     },
+    /// Self-hostable local HTTP OAST callback receiver & token correlator (PAR-18)
+    Oast {
+        #[command(subcommand)]
+        cmd: OastCmd,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum OastCmd {
+    Status,
+    Start {
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen_addr: String,
+        #[arg(long)]
+        public_base_url: Option<String>,
+    },
+    Stop,
+    NewToken {
+        #[arg(long, default_value = "cli-callback")]
+        label: String,
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: i64,
+        #[arg(long)]
+        exchange_id: Option<String>,
+    },
+    Tokens,
+    Interactions {
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2647,6 +2677,67 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Oast { cmd } => match cmd {
+            OastCmd::Status => {
+                let val = client.request_json("GET", "/api/oast/status", None).await?;
+                print_output(cli.json, &val);
+            }
+            OastCmd::Start {
+                listen_addr,
+                public_base_url,
+            } => {
+                let val = client
+                    .request_json(
+                        "POST",
+                        "/api/oast/start",
+                        Some(json!({
+                            "listen_addr": listen_addr,
+                            "public_base_url": public_base_url,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            OastCmd::Stop => {
+                let val = client.request_json("POST", "/api/oast/stop", None).await?;
+                print_output(cli.json, &val);
+            }
+            OastCmd::NewToken {
+                label,
+                ttl_secs,
+                exchange_id,
+            } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json(
+                        "POST",
+                        &format!("/api/projects/{pid}/oast/tokens"),
+                        Some(json!({
+                            "label": label,
+                            "ttl_secs": ttl_secs,
+                            "source_exchange_id": exchange_id,
+                        })),
+                    )
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            OastCmd::Tokens => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let val = client
+                    .request_json("GET", &format!("/api/projects/{pid}/oast/tokens"), None)
+                    .await?;
+                print_output(cli.json, &val);
+            }
+            OastCmd::Interactions { token } => {
+                let pid = client.resolve_project_id(&cli.project).await?;
+                let mut path = format!("/api/projects/{pid}/oast/interactions");
+                if let Some(t) = token {
+                    path.push_str(&format!("?token={}", urlencode(&t)));
+                }
+                let val = client.request_json("GET", &path, None).await?;
+                print_output(cli.json, &val);
+            }
+        },
         Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
     }
 

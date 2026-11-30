@@ -11,8 +11,8 @@ use spidertron_core::updater::{
     self, ApplyOutcome, CheckOutcome, UpdateEvent, UpdatePhase, UpdateStatusSnapshot,
 };
 use spidertron_proxy::{
-    AutomateRunner, CertificateAuthority, InterceptController, NodeEvent, ProxyContext,
-    ProxyServer, QuickScanRunner, WireReadLimits, WsActiveRegistry,
+    AutomateRunner, CertificateAuthority, InterceptController, NodeEvent, OastManager,
+    ProxyContext, ProxyServer, QuickScanRunner, WireReadLimits, WsActiveRegistry,
 };
 use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, StorageConfig};
 use std::collections::{HashMap, VecDeque};
@@ -287,6 +287,7 @@ pub struct NodeRuntime {
     pub idempotency: Mutex<IdempotencyCache>,
     pub automate: Arc<AutomateRunner>,
     pub quickscan: Arc<QuickScanRunner>,
+    pub oast: Arc<OastManager>,
     pub identity: NodeIdentity,
     pub peer_status: PeerLayerStatus,
     pub auth_token: Option<String>,
@@ -809,6 +810,7 @@ impl RunningNode {
             idempotency: Mutex::new(IdempotencyCache::default()),
             automate,
             quickscan,
+            oast: Arc::new(OastManager::new()),
             identity,
             peer_status: PeerLayerStatus::default(),
             auth_token: config.auth_token.clone(),
@@ -870,6 +872,7 @@ impl RunningNode {
     }
 
     pub fn shutdown(mut self) {
+        self.runtime.oast.stop_listener();
         self.runtime.shutdown_extra_listeners();
         if let Some(h) = self.event_sync_task.take() {
             h.abort();

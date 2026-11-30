@@ -2492,3 +2492,203 @@ async fn par12_openapi_postman_graphql_import_and_replay_materialization() {
 
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par18_local_oast_callback_correlator_survives_restart_tracks_duplicates_expiry_and_project_isolation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp_dir = std::env::temp_dir().join(format!("spdr_par18_{}", spidertron_core::attribution::new_id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("oast.db");
+    let token = "par18-tok";
+
+    // Boot #1: start OAST HTTP callback listener, create Project A & Project B, generate active + expired tokens
+    let node1 = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: Some(db_path.clone()),
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "project-a".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+
+    let (_, st_b) = http_call(node1.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid_a = serde_json::from_str::<serde_json::Value>(&st_b).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (pb_c, pb_b) = http_call(
+        node1.api_addr,
+        "POST",
+        "/api/projects",
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"name":"project-b","description":"isolated","activate":false}"#),
+    )
+    .await;
+    assert_eq!(pb_c, 200);
+    let pid_b = serde_json::from_str::<serde_json::Value>(&pb_b).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (start_c, start_b) = http_call(
+        node1.api_addr,
+        "POST",
+        "/api/oast/start",
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"listen_addr":"127.0.0.1:0"}"#),
+    )
+    .await;
+    assert_eq!(start_c, 200, "start_b={start_b}");
+    let oast_addr: std::net::SocketAddr = serde_json::from_str::<serde_json::Value>(&start_b).unwrap()
+        ["listen_addr"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let (t1_c, t1_b) = http_call(
+        node1.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_a}/oast/tokens"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"label":"ssrf-probe","ttl_secs":3600}"#),
+    )
+    .await;
+    assert_eq!(t1_c, 200);
+    let tok1 = serde_json::from_str::<serde_json::Value>(&t1_b).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Generate an already-expired token (ttl_secs = -10)
+    let (t2_c, t2_b) = http_call(
+        node1.api_addr,
+        "POST",
+        &format!("/api/projects/{pid_a}/oast/tokens"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"label":"expired-probe","ttl_secs":-10}"#),
+    )
+    .await;
+    assert_eq!(t2_c, 200);
+    let tok_exp = serde_json::from_str::<serde_json::Value>(&t2_b).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Helper to send a raw HTTP callback to the OAST listener
+    let send_cb = |addr: std::net::SocketAddr, path: String| async move {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: oast-tester\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+    };
+
+    // Send initial callback, duplicate callback, expired token callback, and unknown token callback
+    send_cb(oast_addr, format!("/{tok1}?step=first")).await;
+    send_cb(oast_addr, format!("/{tok1}?step=dup")).await;
+    send_cb(oast_addr, format!("/{tok_exp}")).await;
+    send_cb(oast_addr, "/unknown-token-zzz".into()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    // Project A sees correlated + duplicate + expired interactions; Project B sees ZERO!
+    let (_, ia_b) = http_call(
+        node1.api_addr,
+        "GET",
+        &format!("/api/projects/{pid_a}/oast/interactions"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let ia: Vec<serde_json::Value> = serde_json::from_str(&ia_b).unwrap();
+    assert_eq!(ia.len(), 3, "ia={ia:?}");
+    assert_eq!(ia[0]["correlation_status"], "correlated");
+    assert_eq!(ia[0]["is_duplicate"], false);
+    assert_eq!(ia[1]["correlation_status"], "correlated");
+    assert_eq!(ia[1]["is_duplicate"], true);
+    assert_eq!(ia[2]["correlation_status"], "expired_token");
+    assert_eq!(ia[2]["expired"], true);
+
+    let (_, ib_b) = http_call(
+        node1.api_addr,
+        "GET",
+        &format!("/api/projects/{pid_b}/oast/interactions"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&ib_b).unwrap().len(), 0);
+
+    // Shutdown node1 and simulate a full process restart on the SAME SQLite file!
+    node1.shutdown();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let node2 = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: Some(db_path.clone()),
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "project-a".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+
+    let (st2_c, st2_b) = http_call(
+        node2.api_addr,
+        "POST",
+        "/api/oast/start",
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(r#"{"listen_addr":"127.0.0.1:0"}"#),
+    )
+    .await;
+    assert_eq!(st2_c, 200);
+    let oast_addr2: std::net::SocketAddr = serde_json::from_str::<serde_json::Value>(&st2_b).unwrap()
+        ["listen_addr"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Delayed callback arriving AFTER node restart STILL correlates against `tok1`!
+    send_cb(oast_addr2, format!("/{tok1}?step=post_restart")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let (_, ia2_b) = http_call(
+        node2.api_addr,
+        "GET",
+        &format!("/api/projects/{pid_a}/oast/interactions?token={tok1}"),
+        Some(token),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let ia2: Vec<serde_json::Value> = serde_json::from_str(&ia2_b).unwrap();
+    assert_eq!(ia2.len(), 3, "expected 2 pre-restart + 1 post-restart interaction: {ia2:?}");
+    assert!(ia2[2]["path"].as_str().unwrap().contains("post_restart"));
+
+    node2.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

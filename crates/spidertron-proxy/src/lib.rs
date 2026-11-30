@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod events;
 pub mod h2_transport;
 pub mod intercept;
+pub mod oast;
 pub mod pools;
 pub mod proxy;
 pub mod quickscan;
@@ -27,6 +28,7 @@ pub use discovery::{
 };
 pub use events::NodeEvent;
 pub use intercept::{InterceptController, InterceptDecision, InterceptKind, PendingInterceptView};
+pub use oast::{OastInteractionRecord, OastManager, OastStatus, OastTokenRecord};
 pub use pools::{
     global_pool_manager, load_project_pools, save_project_pools, DelayStrategy, PoolBlockReason,
     PoolOutcomeAction, PoolStats, ResourcePoolConfig, ResourcePoolManager,
