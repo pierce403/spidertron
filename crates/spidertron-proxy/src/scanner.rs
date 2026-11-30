@@ -530,7 +530,18 @@ pub async fn run_active_scan_with_limits(
                 Err(_) => break 'outer,
             };
             if let Some(gate) = rate_gate {
-                gate.wait().await;
+                if let Some(flag) = cancelled {
+                    tokio::select! {
+                        _ = gate.wait() => {},
+                        _ = async {
+                            while !flag.load(Ordering::SeqCst) {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                        } => break 'outer,
+                    }
+                } else {
+                    gate.wait().await;
+                }
             }
             if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                 break 'outer;

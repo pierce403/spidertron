@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
 import type {
   ExchangeDetail,
@@ -43,6 +43,9 @@ const quickAuditLevel = ref<"passive" | "basic_active">("passive");
 const quickRequestsPerSecond = ref(2);
 const quickSubdomains = ref(false);
 const quickBusy = ref(false);
+const auditBusy = ref(false);
+const nodeMenu = ref<{ node: SiteMapNode; x: number; y: number } | null>(null);
+const firstMenuAction = ref<HTMLButtonElement | null>(null);
 
 const latestQuickscan = computed<QuickScanJobRecord | null>(() => {
   return props.quickscanJobs.length > 0 ? props.quickscanJobs[0] : null;
@@ -86,6 +89,52 @@ async function cancelQuickscan(jobId: string) {
     emit("notify", "Cancelling Quickscan...");
   } catch (err) {
     emit("notify", `Cancel failed: ${String(err)}`);
+  }
+}
+
+function openNodeMenu(node: SiteMapNode, x: number, y: number) {
+  nodeMenu.value = {
+    node,
+    x: Math.max(8, Math.min(x, window.innerWidth - 250)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 170)),
+  };
+  void selectNode(node);
+  void nextTick(() => firstMenuAction.value?.focus());
+}
+
+function openNodeMenuFromKeyboard(node: SiteMapNode, event: KeyboardEvent) {
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  openNodeMenu(node, rect.left + 24, rect.bottom);
+}
+
+function closeNodeMenu(event?: Event) {
+  if (event?.target instanceof Element && event.target.closest(".sitemap-context-menu")) return;
+  nodeMenu.value = null;
+}
+
+function onMenuKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") closeNodeMenu();
+}
+
+async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "basic_active") {
+  if (!props.projectId || auditBusy.value) return;
+  nodeMenu.value = null;
+  auditBusy.value = true;
+  try {
+    const job = await props.client.post<QuickScanJobRecord>(
+      `/api/projects/${props.projectId}/sitemap/audit`,
+      {
+        node_id: node.id,
+        audit_level: auditLevel,
+        requests_per_second: quickRequestsPerSecond.value,
+      }
+    );
+    emit("notify", `Started ${auditLevel.replace("_", " ")} audit on ${node.id} (${job.audit_items_total} recorded items)`);
+    emit("refresh-all");
+  } catch (err) {
+    emit("notify", `Selected audit failed: ${String(err)}`);
+  } finally {
+    auditBusy.value = false;
   }
 }
 
@@ -333,6 +382,13 @@ watch(
 
 onBeforeUnmount(() => {
   if (refreshTimer) window.clearTimeout(refreshTimer);
+  window.removeEventListener("pointerdown", closeNodeMenu);
+  window.removeEventListener("keydown", onMenuKeydown);
+});
+
+onMounted(() => {
+  window.addEventListener("pointerdown", closeNodeMenu);
+  window.addEventListener("keydown", onMenuKeydown);
 });
 </script>
 
@@ -420,7 +476,14 @@ onBeforeUnmount(() => {
       {{ latestQuickscan.status.toUpperCase() }}
     </span>
     <span style="font-weight: 700">{{ latestQuickscan.seed_url }}</span>
-    <span class="muted">
+    <span v-if="latestQuickscan.operation === 'selected_audit'" class="muted">
+      selected {{ latestQuickscan.audit_level.replace('_', ' ') }} audit ·
+      items {{ latestQuickscan.audit_items_done }}/{{ latestQuickscan.audit_items_total }} ·
+      skipped {{ latestQuickscan.audit_items_skipped }} ·
+      findings {{ latestQuickscan.findings_count }} ·
+      audit requests {{ latestQuickscan.audit_requests_sent }}
+    </span>
+    <span v-else class="muted">
       {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
       pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
       urls {{ latestQuickscan.urls_discovered }} ·
@@ -479,7 +542,7 @@ onBeforeUnmount(() => {
     <section class="panel">
       <div class="panel-head">
         <span>Target Site Map</span>
-        <span class="muted">Host → Directory → Endpoint</span>
+        <span class="muted">Host → Directory → Endpoint · Right-click to audit</span>
       </div>
       <div class="tree-list" role="tree" aria-label="Target Site Map">
         <div
@@ -488,9 +551,12 @@ onBeforeUnmount(() => {
           class="tree-row"
           :class="{ selected: selectedNodeId === row.node.id }"
           role="treeitem"
+          tabindex="0"
           :aria-expanded="row.hasChildren ? row.isExpanded : undefined"
           :style="{ paddingLeft: `${8 + row.depth * 16}px` }"
           @click="selectNode(row.node)"
+          @contextmenu.prevent.stop="openNodeMenu(row.node, $event.clientX, $event.clientY)"
+          @keydown.shift.f10.prevent="openNodeMenuFromKeyboard(row.node, $event)"
         >
           <button
             v-if="row.hasChildren"
@@ -568,6 +634,18 @@ onBeforeUnmount(() => {
               : "Site Map is empty. Proxy traffic through spidertrond or replay requests to populate hosts and endpoints."
           }}
         </div>
+      </div>
+      <div
+        v-if="nodeMenu"
+        class="sitemap-context-menu"
+        role="menu"
+        :aria-label="`Actions for ${nodeMenu.node.label}`"
+        :style="{ left: `${nodeMenu.x}px`, top: `${nodeMenu.y}px` }"
+      >
+        <div class="sitemap-context-title mono">{{ nodeMenu.node.kind }} · {{ nodeMenu.node.label }}</div>
+        <button ref="firstMenuAction" type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'passive')">Audit passive</button>
+        <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'basic_active')">Audit basic active</button>
+        <button type="button" role="menuitem" :disabled="quickBusy" @click="startQuickscan(nodeMenu.node.id); nodeMenu = null">Quickscan from here</button>
       </div>
     </section>
 
@@ -718,3 +796,50 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.sitemap-context-menu {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  min-width: 230px;
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--bg-raised);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.sitemap-context-title {
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 7px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.sitemap-context-menu button {
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  padding: 7px;
+  text-align: left;
+  font-size: 12px;
+}
+
+.sitemap-context-menu button:hover:not(:disabled),
+.sitemap-context-menu button:focus-visible {
+  background: var(--bg-hover);
+  outline: 1px solid var(--amber);
+}
+
+.sitemap-context-menu button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+</style>

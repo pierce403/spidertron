@@ -228,6 +228,7 @@ pub fn authorize_request(
                 || path.contains("/replay")
                 || path.contains("/fuzz")
                 || path.contains("/quickscan")
+                || path.ends_with("/sitemap/audit")
                 || path.contains("/discovery/")
                 || path.contains("/specs/")
                 || path.contains("/authz-matrices")
@@ -298,6 +299,7 @@ mod tests {
         };
         assert!(authorize_request(&rg, "POST", "/api/projects/proj-a/replay/oneshot").is_ok());
         assert!(authorize_request(&rg, "POST", "/api/projects/proj-a/fuzz").is_ok());
+        assert!(authorize_request(&rg, "POST", "/api/projects/proj-a/sitemap/audit").is_ok());
         assert!(authorize_request(&rg, "POST", "/api/compare").is_ok());
         assert_eq!(
             authorize_request(&rg, "PUT", "/api/projects/proj-a/routing")

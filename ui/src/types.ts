@@ -307,6 +307,11 @@ export interface QuickScanJobRecord {
   phase: string;
   max_pages: number;
   max_depth: number;
+  operation: "crawl" | "selected_audit";
+  selected_node_id: string | null;
+  audit_items_total: number;
+  audit_items_done: number;
+  audit_items_skipped: number;
   mode: "crawl" | "crawl_and_audit";
   audit_level: "passive" | "basic_active";
   requests_per_second: number | null;

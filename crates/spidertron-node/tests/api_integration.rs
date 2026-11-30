@@ -915,6 +915,133 @@ async fn quickscan_modes_and_request_rate_are_observable() {
 }
 
 #[tokio::test]
+async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break; };
+            let server_hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { return; }
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let target = request.lines().next().unwrap().split_whitespace().nth(1).unwrap_or("/");
+                server_hits.lock().unwrap().push(target.to_string());
+                let path = target.split('?').next().unwrap_or("/");
+                let (status, body) = match path {
+                    "/" => ("200 OK", "<html><a href='/api/a?x=1'>A</a><a href='/api/b?x=2'>B</a><a href='/else/c?x=3'>C</a></html>"),
+                    "/api/a" | "/api/b" | "/else/c" => ("200 OK", "<html>fixture</html>"),
+                    _ => ("404 Not Found", "missing"),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let token = "selected-audit-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "selected-audit".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+
+    async fn wait_job(addr: std::net::SocketAddr, pid: &str, token: &str, body: &str, route: &str) -> serde_json::Value {
+        let (code, response) = http_call(addr, "POST", &format!("/api/projects/{pid}/{route}"), Some(token), None, None, Some(body)).await;
+        assert_eq!(code, 200, "{response}");
+        let mut job: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..120 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, response) = http_call(addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200);
+            job = serde_json::from_str(&response).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        job
+    }
+
+    let crawl = wait_job(
+        node.api_addr, &pid, token,
+        &format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","max_depth":1,"max_pages":20}}"#),
+        "quickscan",
+    ).await;
+    assert_eq!(crawl["findings_count"], 0);
+    let (code, tree_body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
+    assert_eq!(code, 200);
+    let tree: serde_json::Value = serde_json::from_str(&tree_body).unwrap();
+    let host = &tree["roots"][0];
+    assert_eq!(host["kind"], "host");
+    let directory = host["children"].as_array().unwrap().iter().find(|n| n["path"] == "/api").unwrap();
+    assert_eq!(directory["kind"], "directory");
+    let endpoint = directory["children"].as_array().unwrap().iter().find(|n| n["path"] == "/api/a").unwrap();
+    let make_audit_body = |id: &str, level: &str| serde_json::json!({
+        "node_id": id, "audit_level": level, "requests_per_second": 100.0,
+    }).to_string();
+
+    let hits_after_crawl = hits.lock().unwrap().len();
+    let dir_job = wait_job(node.api_addr, &pid, token,
+        &make_audit_body(directory["id"].as_str().unwrap(), "passive"), "sitemap/audit").await;
+    assert_eq!(dir_job["operation"], "selected_audit");
+    assert_eq!(dir_job["audit_items_total"], 2);
+    assert_eq!(dir_job["audit_items_done"], 2);
+    assert_eq!(dir_job["audit_requests_sent"], 0);
+    assert!(dir_job["findings_count"].as_u64().unwrap() > 0);
+    assert_eq!(hits.lock().unwrap().len(), hits_after_crawl, "passive audit sent target traffic");
+
+    let endpoint_job = wait_job(node.api_addr, &pid, token,
+        &make_audit_body(endpoint["id"].as_str().unwrap(), "basic_active"), "sitemap/audit").await;
+    assert_eq!(endpoint_job["audit_items_total"], 1);
+    assert_eq!(endpoint_job["audit_requests_sent"], 3);
+    let observed = hits.lock().unwrap();
+    assert_eq!(observed.len(), hits_after_crawl + 3);
+    assert_eq!(observed.iter().filter(|path| path.starts_with("/api/a?")).count(), 4);
+    drop(observed);
+
+    let (scope_code, scope_body) = http_call(
+        node.api_addr, "POST", &format!("/api/projects/{pid}/scope"), Some(token), None, None,
+        Some(r#"{"rule_type":"exclude","host_pattern":"127.0.0.1","path_pattern":"/else*","enabled":true}"#),
+    ).await;
+    assert_eq!(scope_code, 200, "{scope_body}");
+    let host_job = wait_job(node.api_addr, &pid, token,
+        &make_audit_body(host["id"].as_str().unwrap(), "passive"), "sitemap/audit").await;
+    assert_eq!(host_job["audit_items_total"].as_u64().unwrap(), crawl["pages_crawled"].as_u64().unwrap() - 1);
+    assert_eq!(host_job["audit_requests_sent"], 0);
+
+    let (bad_code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+        Some(token), None, None, Some(&make_audit_body("http://other.invalid:80/", "passive"))).await;
+    assert_eq!(bad_code, 404);
+    let (rate_code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "node_id": endpoint["id"], "audit_level": "basic_active", "requests_per_second": 0,
+        }).to_string())).await;
+    assert_eq!(rate_code, 400);
+
+    node.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
 async fn par05_inspector_span_edit_smart_decode_and_comparer_api() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;

@@ -11,6 +11,7 @@ use spidertron_core::crawl::{
 };
 use spidertron_core::http::{decoded_body_view, find_header_end, header_value, parse_raw_response};
 use spidertron_core::scope::{is_in_scope, ScopeRule, ScopeRuleType};
+use spidertron_core::sitemap::{path_matches_prefix, SiteMapNodeKind};
 use spidertron_store::{ExchangeSummary, ProjectStore};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -21,6 +22,34 @@ use tokio::task::JoinSet;
 
 const META_QUICKSCAN_PREFIX: &str = "quickscan_jobs:";
 const MAX_QUICKSCAN_AUDIT_REQUESTS: usize = 60;
+const MAX_SELECTED_AUDIT_ITEMS: usize = 250;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickScanOperation {
+    #[default]
+    Crawl,
+    SelectedAudit,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectedAuditTarget {
+    pub node_id: String,
+    pub kind: SiteMapNodeKind,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StartSelectedAuditRequest {
+    pub project_id: String,
+    pub target: SelectedAuditTarget,
+    pub audit_level: AuditLevel,
+    pub requests_per_second: Option<f64>,
+    pub attribution: ActorAttribution,
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +120,16 @@ pub struct QuickScanJobRecord {
     pub phase: String,
     pub max_pages: u32,
     pub max_depth: u32,
+    #[serde(default)]
+    pub operation: QuickScanOperation,
+    #[serde(default)]
+    pub selected_node_id: Option<String>,
+    #[serde(default)]
+    pub audit_items_total: u32,
+    #[serde(default)]
+    pub audit_items_done: u32,
+    #[serde(default)]
+    pub audit_items_skipped: u32,
     #[serde(default)]
     pub mode: QuickScanMode,
     #[serde(default)]
@@ -254,6 +293,244 @@ impl QuickScanRunner {
         }
     }
 
+    /// Audit a snapshot of recorded traffic under one Site Map node. This never
+    /// adds scope or crawls new URLs; active probes still require live scope.
+    pub fn start_selected_audit(
+        self: &Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        events: broadcast::Sender<NodeEvent>,
+        req: StartSelectedAuditRequest,
+    ) -> Result<QuickScanJobRecord, String> {
+        if let Some(rate) = req.requests_per_second {
+            if !rate.is_finite() || !(0.1..=100.0).contains(&rate) {
+                return Err("requests_per_second must be between 0.1 and 100".into());
+            }
+        }
+        let rules = store
+            .list_scope_rules(&req.project_id)
+            .map_err(|e| e.to_string())?;
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut truncated = false;
+        for exchange in store
+            .list_exchange_summaries(&req.project_id, 25_000)
+            .map_err(|e| e.to_string())?
+        {
+            if !matches_selected_audit_target(&exchange, &req.target)
+                || exchange.status_code.is_none()
+                || exchange.is_websocket
+                || exchange.source == TrafficSource::Scanner
+                || !is_in_scope(
+                    &rules,
+                    &exchange.scheme,
+                    &exchange.host,
+                    exchange.port,
+                    &exchange.path,
+                    false,
+                )
+            {
+                continue;
+            }
+            let key = (exchange.method.clone(), exchange.path.clone(), exchange.query.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            if candidates.len() == MAX_SELECTED_AUDIT_ITEMS {
+                truncated = true;
+                break;
+            }
+            candidates.push(exchange);
+        }
+        if candidates.is_empty() {
+            return Err("no eligible in-scope recorded exchanges under this Site Map node".into());
+        }
+
+        let job_id = new_id();
+        let initial = QuickScanJobRecord {
+            id: job_id.clone(),
+            project_id: req.project_id.clone(),
+            target_input: req.target.node_id.clone(),
+            seed_url: req.target.node_id.clone(),
+            host: req.target.host.clone(),
+            scope_rule_ids: Vec::new(),
+            scope_added: false,
+            status: "running".into(),
+            phase: "auditing".into(),
+            max_pages: 0,
+            max_depth: 0,
+            operation: QuickScanOperation::SelectedAudit,
+            selected_node_id: Some(req.target.node_id.clone()),
+            audit_items_total: candidates.len() as u32,
+            audit_items_done: 0,
+            audit_items_skipped: 0,
+            mode: QuickScanMode::CrawlAndAudit,
+            audit_level: req.audit_level,
+            requests_per_second: req.requests_per_second,
+            audit_requests_sent: 0,
+            pages_crawled: 0,
+            urls_discovered: 0,
+            findings_count: 0,
+            current_url: req.target.node_id.clone(),
+            error_text: String::new(),
+            actor_name: req.attribution.actor_name.clone(),
+            actor_kind: req.attribution.actor_kind.clone(),
+            task_id: req.attribution.task_id.clone(),
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+        };
+        self.jobs.write().unwrap().insert(job_id.clone(), initial.clone());
+        self.prune_old_jobs();
+        self.persist_project_jobs(store.as_ref(), &req.project_id);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let ctrl = Arc::new(QuickScanControl {
+            cancelled: AtomicBool::new(false),
+            cancel_tx,
+        });
+        self.controls.lock().unwrap().insert(job_id.clone(), Arc::clone(&ctrl));
+        let _ = events.send(NodeEvent::QuickScanUpdated(initial.clone()));
+
+        let runner = Arc::clone(self);
+        tokio::spawn(async move {
+            runner
+                .execute_selected_audit(store, events, job_id, req, candidates, truncated, ctrl, cancel_rx)
+                .await;
+        });
+        Ok(initial)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_selected_audit(
+        self: Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        events: broadcast::Sender<NodeEvent>,
+        job_id: String,
+        req: StartSelectedAuditRequest,
+        candidates: Vec<ExchangeSummary>,
+        truncated: bool,
+        ctrl: Arc<QuickScanControl>,
+        _cancel_rx: watch::Receiver<bool>,
+    ) {
+        let mut origin_rule_seen = HashSet::new();
+        let mut findings_count = 0u32;
+        let mut items_done = 0u32;
+        let mut items_skipped = 0u32;
+        let mut active_candidates = Vec::new();
+        for exchange in &candidates {
+            if ctrl.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            let rules = store.list_scope_rules(&req.project_id).unwrap_or_default();
+            if !is_in_scope(
+                &rules,
+                &exchange.scheme,
+                &exchange.host,
+                exchange.port,
+                &exchange.path,
+                false,
+            ) {
+                items_skipped += 1;
+                continue;
+            }
+            findings_count += run_passive_checks_with_dedup(
+                Arc::clone(&store),
+                events.clone(),
+                &req.project_id,
+                &exchange.id,
+                req.attribution.task_id.clone(),
+                Some(&mut origin_rule_seen),
+            )
+            .len() as u32;
+            items_done += 1;
+            if req.audit_level == AuditLevel::BasicActive && is_active_audit_candidate(exchange) {
+                active_candidates.push((exchange.id.clone(), exchange_url(exchange)));
+            }
+            self.update_job(store.as_ref(), &events, &job_id, |job| {
+                job.audit_items_done = items_done;
+                job.audit_items_skipped = items_skipped;
+                job.findings_count = findings_count;
+                job.current_url = exchange_url(exchange);
+            });
+            tokio::task::yield_now().await;
+        }
+        self.update_job(store.as_ref(), &events, &job_id, |job| {
+            job.audit_items_done = items_done;
+            job.audit_items_skipped = items_skipped;
+        });
+
+        let rate_gate = req
+            .requests_per_second
+            .map(|rate| RequestRateGate::new(rate));
+        let mut audit_requests_sent = 0usize;
+        let active_count = active_candidates.len();
+        let mut active_done = 0usize;
+        let mut pause_reason = None;
+        for (exchange_id, url) in active_candidates {
+            if ctrl.cancelled.load(Ordering::SeqCst)
+                || audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
+            {
+                break;
+            }
+            self.update_job(store.as_ref(), &events, &job_id, |job| {
+                job.current_url = url;
+            });
+            let result = run_active_scan_with_limits(
+                Arc::clone(&store),
+                events.clone(),
+                ActiveScanRequest {
+                    project_id: req.project_id.clone(),
+                    exchange_id,
+                    attribution: req.attribution.clone(),
+                },
+                (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(3),
+                rate_gate.as_ref(),
+                Some(&ctrl.cancelled),
+            )
+            .await;
+            match result {
+                Ok(summary) if summary.probes_sent > 0 => {
+                    audit_requests_sent += summary.probes_sent;
+                    active_done += 1;
+                    findings_count += summary.findings.len() as u32;
+                    self.update_job(store.as_ref(), &events, &job_id, |job| {
+                        job.audit_requests_sent = audit_requests_sent as u32;
+                        job.findings_count = findings_count;
+                    });
+                }
+                Ok(_) => {
+                    pause_reason = Some("audit stopped by live scope or resource budget".into());
+                    break;
+                }
+                Err(error) => {
+                    pause_reason = Some(error);
+                    break;
+                }
+            }
+        }
+        let mut incomplete_reasons = Vec::new();
+        if truncated {
+            incomplete_reasons.push(format!("selected audit limited to {MAX_SELECTED_AUDIT_ITEMS} recorded exchanges"));
+        }
+        if audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS && active_done < active_count {
+            incomplete_reasons.push(format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
+        }
+        if items_skipped > 0 {
+            incomplete_reasons.push(format!("{items_skipped} exchange(s) skipped after scope changed"));
+        }
+        let (status, error_text, finished_at_ms) = if ctrl.cancelled.load(Ordering::SeqCst) {
+            ("cancelled", String::new(), Some(now_ms()))
+        } else if let Some(reason) = pause_reason {
+            ("paused", reason, None)
+        } else if !incomplete_reasons.is_empty() {
+            ("incomplete", incomplete_reasons.join("; "), Some(now_ms()))
+        } else {
+            ("completed", String::new(), Some(now_ms()))
+        };
+        self.finish_job(
+            store.as_ref(), &events, &job_id, 0, 0, findings_count,
+            status, error_text, finished_at_ms,
+        );
+    }
+
     /// Parse domain/URL, ensure explicit project Include scope (respecting existing Excludes),
     /// and launch a bounded raw-wire crawl + basic passive security check job honoring live scope
     /// rules and shared resource pools.
@@ -411,6 +688,11 @@ impl QuickScanRunner {
             phase: "crawling".into(),
             max_pages,
             max_depth,
+            operation: QuickScanOperation::Crawl,
+            selected_node_id: None,
+            audit_items_total: 0,
+            audit_items_done: 0,
+            audit_items_skipped: 0,
             mode: req.mode,
             audit_level: req.audit_level,
             requests_per_second: req.requests_per_second,
@@ -1164,6 +1446,30 @@ fn is_active_audit_candidate(exchange: &ExchangeSummary) -> bool {
         && exchange.status_code.is_some_and(|code| (200..300).contains(&code))
         && (exchange.content_type.to_ascii_lowercase().contains("text/html")
             || !exchange.query.is_empty())
+}
+
+fn matches_selected_audit_target(exchange: &ExchangeSummary, target: &SelectedAuditTarget) -> bool {
+    exchange.scheme.eq_ignore_ascii_case(&target.scheme)
+        && exchange.host.eq_ignore_ascii_case(&target.host)
+        && exchange.port == target.port
+        && match target.kind {
+            SiteMapNodeKind::Endpoint => exchange.path == target.path,
+            SiteMapNodeKind::Host | SiteMapNodeKind::Directory => {
+                path_matches_prefix(&exchange.path, &target.path)
+            }
+        }
+}
+
+fn exchange_url(exchange: &ExchangeSummary) -> String {
+    let query = if exchange.query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", exchange.query)
+    };
+    format!(
+        "{}://{}:{}{}{}",
+        exchange.scheme, exchange.host, exchange.port, exchange.path, query
+    )
 }
 
 fn enqueue_candidates(

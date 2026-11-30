@@ -58,7 +58,7 @@ use spidertron_core::sequencer::{
 };
 use spidertron_core::sessions::{extract_token_from_response, CookieJar, SessionWorkspace, TokenExtractor};
 use spidertron_core::sitemap::{
-    build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
+    build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapNode, SiteMapOptions, SiteMapTree,
 };
 use spidertron_core::specs::{
     import_graphql_introspection_json, import_openapi_json, import_postman_collection_json,
@@ -82,7 +82,8 @@ use spidertron_proxy::{
     save_replay_collections, save_session_workspace_preserving_secrets, save_ws_conversations,
     send_raw_request, ActiveScanRequest, AuditLevel, AuthzMatrixRunResult, AuthzMatrixSpec, CaInfo,
     ContentDiscoveryReport, ContentDiscoveryRequest, FuzzCheckpoint, PoolStats, QuickScanJobRecord,
-    QuickScanMode, ReplayRequestParams, ResourcePoolConfig, StartFuzzRequest, StartQuickScanRequest,
+    QuickScanMode, ReplayRequestParams, ResourcePoolConfig, SelectedAuditTarget, StartFuzzRequest,
+    StartQuickScanRequest, StartSelectedAuditRequest,
     WsConversation, WsReplayResult,
 };
 use spidertron_store::{
@@ -164,6 +165,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         // Exchanges / History
         .route("/api/projects/{pid}/exchanges", get(list_exchanges))
         .route("/api/projects/{pid}/sitemap", get(get_site_map))
+        .route("/api/projects/{pid}/sitemap/audit", post(start_site_map_audit))
         .route(
             "/api/projects/{pid}/sitemap/artifact",
             get(export_site_map_artifact),
@@ -1706,6 +1708,75 @@ async fn get_site_map(
         },
     )?;
     Ok(Json(tree))
+}
+
+#[derive(Deserialize)]
+struct StartSiteMapAuditReq {
+    node_id: String,
+    #[serde(default)]
+    audit_level: AuditLevel,
+    #[serde(default)]
+    requests_per_second: Option<f64>,
+}
+
+fn find_site_map_node<'a>(nodes: &'a [SiteMapNode], id: &str) -> Option<&'a SiteMapNode> {
+    for node in nodes {
+        if node.id == id {
+            return Some(node);
+        }
+        if let Some(found) = find_site_map_node(&node.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+async fn start_site_map_audit(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<StartSiteMapAuditReq>,
+) -> Result<Json<QuickScanJobRecord>, ApiErr> {
+    let tree = compute_site_map(&rt, &pid, &SiteMapOptions::default())?;
+    let node = find_site_map_node(&tree.roots, &body.node_id)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Site Map node not found"))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let job = rt
+        .quickscan
+        .start_selected_audit(
+            Arc::clone(&rt.store),
+            rt.proxy_ctx.events.clone(),
+            StartSelectedAuditRequest {
+                project_id: pid.clone(),
+                target: SelectedAuditTarget {
+                    node_id: node.id.clone(),
+                    kind: node.kind,
+                    scheme: node.scheme.clone(),
+                    host: node.host.clone(),
+                    port: node.port,
+                    path: node.path.clone(),
+                },
+                audit_level: body.audit_level,
+                requests_per_second: body.requests_per_second,
+                attribution: attr.clone(),
+            },
+        )
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "sitemap.audit.start",
+        "quickscan",
+        &job.id,
+        format!("Started selected {:?} audit on {}", job.audit_level, node.id),
+        serde_json::json!({
+            "node_id": node.id,
+            "audit_level": job.audit_level,
+            "requests_per_second": job.requests_per_second,
+            "audit_items_total": job.audit_items_total,
+        }),
+    );
+    Ok(Json(job))
 }
 
 async fn export_site_map_artifact(
