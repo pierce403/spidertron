@@ -633,17 +633,18 @@ These requirements extend the implemented baselines above. Their market evidence
 <a id="par-21"></a>
 ### PAR-21 — Token Analysis and Authentication Format Utilities
 
-- **Stability**: planned
+- **Stability**: in-progress
 - **Priority**: P1
 - **Dependencies**: PAR-05, PAR-08–10; active confirmation uses PAR-13/PAR-16
 - **Properties**:
-  - Add Sequencer-style live/imported token sampling, configurable extraction, padding/decoding, statistical tests, sample-quality diagnostics, and export.
-  - Extend JWT inspection to JWS/JWE/key/claim/signature tooling and controlled acceptance tests; provide SAML/XML signature inspection and auth-flow helpers through a maintained adapter if appropriate.
-  - Reuse secret handling, evidence lineage, comparison, and session contexts; keep statistical observations, format validity, cryptographic verification, and server acceptance separate.
+  - Provides Sequencer-style live and imported token sampling & statistical diagnostics (`crates/spidertron-core/src/sequencer.rs`, `/api/tools/sequencer/analyze`, `/api/projects/{pid}/tools/sequencer/collect`, CLI `spidertron sequencer analyze`): pre-decoding (`Raw`, `Hex`, `Base64`, `Base64Url`, `UrlDecode`), per-position Shannon entropy, effective entropy estimate, bit-level monobit chi-squared & runs transitions, duplicate/truncation/constant-position/monotonic-progression diagnostics, and explicit non-proof statistical caveats while honoring shared PAR-10 pools and logging every live sample exchange.
+  - Extends JWT inspection to JWS (3-part) and JWE (5-part) parsing, pure-Rust RFC 2104 `HS256` mathematical verification, expiry/key-parameter checks, and `alg=none` draft generation (`/api/tools/jwt/inspect`, `spidertron sequencer jwt`), plus SAML XML structural inspection across raw XML, HTTP-POST Base64, and bounded HTTP-Redirect DEFLATE+Base64 (`/api/tools/saml/inspect`, `spidertron sequencer saml`).
+  - Explicitly separates format validity, mathematical signature verification, and server-side acceptance on every report.
+  - Remaining beyond core P1: dedicated Sequencer/JWT GUI panel and asymmetric RSA/ECDSA/XML-DSig certificate signature verification.
 - **Test Criteria**:
-  - [ ] Known biased and pseudorandom sample fixtures exercise statistical output with documented sample limits and no claim of proving cryptographic security.
-  - [ ] Token extraction preserves exact values and labels duplicates, truncation, encoding failures, and collection bias.
-  - [ ] JWT/SAML fixtures distinguish a decoded field or modified signature from successful server-side acceptance.
+  - [x] Biased sequential and pseudorandom token fixtures exercise statistical output, duplicate/monotonic warnings, and non-proof caveats (`spidertron-core::sequencer::tests`, `spidertron-node::api_integration::par21_sequencer_live_collection_and_jwt_saml_inspection`).
+  - [x] Live Sequencer collection extracts tokens via `TokenExtractor`, logs every probe to `exchanges`, and detects predictable cookies cleanly (`par21_*`).
+  - [x] JWS (`HS256` valid vs wrong secret, `alg: none`), 5-part JWE, and SAML Base64 fixtures strictly separate format validity, cryptographic verification, and server acceptance (`spidertron-core::sequencer::tests`).
 
 <a id="par-22"></a>
 ### PAR-22 — Findings, Evidence Collections, Proofs, and Reports

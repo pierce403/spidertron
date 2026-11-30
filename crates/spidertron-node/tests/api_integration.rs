@@ -1632,3 +1632,103 @@ async fn par04_httpql_saved_presets_live_parity_and_capture_policy() {
     target_task.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn par21_sequencer_live_collection_and_jwt_saml_inspection() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Loopback target issuing predictable sequential session cookies!
+    let counter = Arc::new(AtomicU64::new(1000));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = listener.local_addr().unwrap().port();
+    let srv = {
+        let c = Arc::clone(&counter);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = Arc::clone(&c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: sid=tok-{n}; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        })
+    };
+
+    let token = "par21-tok";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: None,
+        database_url: None,
+        auth_token: Some(token.into()),
+        upstream_proxy: None,
+        default_project_name: "par21".into(),
+        no_auto_update: true,
+    })
+    .await
+    .unwrap();
+    let (_, st_body) = http_call(node.api_addr, "GET", "/api/status", Some(token), None, None, None).await;
+    let pid = serde_json::from_str::<serde_json::Value>(&st_body).unwrap()["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Live Sequencer collection extracts 20 sequential cookies and classifies them as `critically_biased`
+    let (sc_code, sc_body) = http_call(
+        node.api_addr,
+        "POST",
+        &format!("/api/projects/{pid}/tools/sequencer/collect"),
+        Some(token),
+        Some("fabian"),
+        None,
+        Some(&serde_json::json!({
+            "target_host": "127.0.0.1",
+            "target_port": app_port,
+            "use_tls": false,
+            "raw_request_text": format!("GET /token HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"),
+            "count": 20,
+            "extractor": {
+                "var_name": "sid",
+                "source": { "kind": "cookie", "name": "sid" },
+                "is_secret": true
+            },
+            "decode_mode": "raw"
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(sc_code, 200, "sc_body={sc_body}");
+    let sc: serde_json::Value = serde_json::from_str(&sc_body).unwrap();
+    assert_eq!(sc["samples_collected"], 20);
+    assert_eq!(sc["report"]["classification"], "critically_biased");
+    assert_eq!(sc["report"]["sequential_numeric_detected"], true);
+
+    // JWT inspection endpoint
+    let (jwt_code, jwt_body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/tools/jwt/inspect",
+        Some(token),
+        None,
+        None,
+        Some(r#"{"token":"eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJib2IifQ."}"#),
+    )
+    .await;
+    assert_eq!(jwt_code, 200);
+    let jwt_v: serde_json::Value = serde_json::from_str(&jwt_body).unwrap();
+    assert_eq!(jwt_v["format_valid"], true);
+    assert_eq!(jwt_v["alg"], "none");
+
+    srv.abort();
+    node.shutdown();
+}

@@ -308,6 +308,11 @@ enum Commands {
         #[arg(long = "mask-regex")]
         mask_regexes: Vec<String>,
     },
+    /// Analyze token randomness (Sequencer) and inspect JWT / SAML auth artifacts offline (PAR-21)
+    Sequencer {
+        #[command(subcommand)]
+        cmd: SequencerCmd,
+    },
     /// Run Decoder/Codec transformations locally (offline-capable)
     Decode {
         #[arg(long)]
@@ -520,6 +525,26 @@ enum ReplayGroupCmd {
         session: Option<String>,
     },
     Delete { group_id: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum SequencerCmd {
+    Analyze {
+        /// Newline-delimited file of token samples
+        #[arg(long)]
+        file: PathBuf,
+        /// raw, hex, base64, base64_url, url_decode
+        #[arg(long, default_value = "raw")]
+        decode_mode: String,
+    },
+    Jwt {
+        token: String,
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    Saml {
+        input: String,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1463,6 +1488,31 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Sequencer { cmd } => match cmd {
+            SequencerCmd::Analyze { file, decode_mode } => {
+                let txt = std::fs::read_to_string(file)?;
+                let samples: Vec<String> = txt.lines().map(str::to_string).collect();
+                let mode = match decode_mode.to_ascii_lowercase().as_str() {
+                    "hex" => spidertron_core::sequencer::TokenDecodeMode::Hex,
+                    "base64" => spidertron_core::sequencer::TokenDecodeMode::Base64,
+                    "base64_url" | "base64url" => {
+                        spidertron_core::sequencer::TokenDecodeMode::Base64Url
+                    }
+                    "url_decode" | "url" => spidertron_core::sequencer::TokenDecodeMode::UrlDecode,
+                    _ => spidertron_core::sequencer::TokenDecodeMode::Raw,
+                };
+                let rep = spidertron_core::sequencer::analyze_tokens(&samples, mode);
+                print_output(cli.json, &serde_json::to_value(rep)?);
+            }
+            SequencerCmd::Jwt { token, secret } => {
+                let rep = spidertron_core::sequencer::inspect_jwt(&token, secret.as_deref());
+                print_output(cli.json, &serde_json::to_value(rep)?);
+            }
+            SequencerCmd::Saml { input } => {
+                let rep = spidertron_core::sequencer::inspect_saml(&input);
+                print_output(cli.json, &serde_json::to_value(rep)?);
+            }
+        },
         Commands::Curl { cmd } => match cmd {
             CurlCmd::Import { command } => {
                 let parsed = spidertron_core::curl::parse_curl_command(&command)

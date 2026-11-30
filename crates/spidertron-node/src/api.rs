@@ -39,7 +39,11 @@ use spidertron_core::replay_groups::{ReplayCollection, ReplayGroupRunResult};
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
 use spidertron_core::scope::{ScopeRule, ScopeRuleType};
-use spidertron_core::sessions::SessionWorkspace;
+use spidertron_core::sequencer::{
+    analyze_tokens, inspect_jwt, inspect_saml, JwtInspection, SamlInspection, SequencerReport,
+    TokenDecodeMode,
+};
+use spidertron_core::sessions::{extract_token_from_response, CookieJar, SessionWorkspace, TokenExtractor};
 use spidertron_core::sitemap::{
     build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapOptions, SiteMapTree,
 };
@@ -244,6 +248,14 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/inspector/parse", post(inspector_parse_handler))
         .route("/api/inspector/edit", post(inspector_edit_handler))
         .route("/api/compare", post(compare_handler))
+        // Token Sequencer & JWT/SAML Inspectors (PAR-21)
+        .route("/api/tools/sequencer/analyze", post(sequencer_analyze_handler))
+        .route(
+            "/api/projects/{pid}/tools/sequencer/collect",
+            post(sequencer_collect_handler),
+        )
+        .route("/api/tools/jwt/inspect", post(jwt_inspect_handler))
+        .route("/api/tools/saml/inspect", post(saml_inspect_handler))
         // Automate / Fuzzer
         .route("/api/fuzz/preview", post(fuzz_preview_handler))
         .route("/api/projects/{pid}/fuzz", get(list_fuzz_jobs).post(start_fuzz_job))
@@ -3531,6 +3543,168 @@ async fn get_fuzz_analysis(
     spidertron_proxy::automate::build_fuzz_analysis(rt.store.as_ref(), &pid, &jid)
         .map(Json)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+// --- PAR-21: Token Sequencer & JWT/SAML Inspection ---
+
+#[derive(Deserialize)]
+struct SequencerAnalyzeReq {
+    samples: Vec<String>,
+    #[serde(default)]
+    decode_mode: TokenDecodeMode,
+}
+
+async fn sequencer_analyze_handler(Json(body): Json<SequencerAnalyzeReq>) -> Json<SequencerReport> {
+    Json(analyze_tokens(&body.samples, body.decode_mode))
+}
+
+#[derive(Deserialize)]
+struct SequencerCollectReq {
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    use_tls: bool,
+    raw_request_text: Option<String>,
+    raw_request_base64: Option<String>,
+    #[serde(default = "default_seq_count")]
+    count: usize,
+    extractor: TokenExtractor,
+    #[serde(default)]
+    decode_mode: TokenDecodeMode,
+    #[serde(default)]
+    pool_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+fn default_seq_count() -> usize {
+    50
+}
+
+async fn sequencer_collect_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SequencerCollectReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let raw_req = decode_raw_input(body.raw_request_base64, body.raw_request_text)?;
+    let count = body.count.clamp(1, 500);
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let scheme = if body.use_tls { "https" } else { "http" };
+    let req_path = spidertron_core::http::parse_raw_request(&raw_req)
+        .map(|r| r.path)
+        .unwrap_or_else(|_| "/".into());
+
+    let mut samples = Vec::with_capacity(count);
+    let mut exchange_ids = Vec::with_capacity(count);
+    let mut stopped_reason: Option<String> = None;
+
+    for _ in 0..count {
+        let _lease = match global_pool_manager()
+            .acquire_lease(
+                rt.store.as_ref(),
+                &pid,
+                body.pool_id.as_deref(),
+                scheme,
+                &body.target_host,
+                body.target_port,
+                &req_path,
+                false,
+            )
+            .await
+        {
+            Ok(l) => l,
+            Err(reason) => {
+                stopped_reason = Some(reason.to_string());
+                break;
+            }
+        };
+
+        let out = send_raw_request(
+            Arc::clone(&rt.store),
+            rt.proxy_ctx.events.clone(),
+            ReplayRequestParams {
+                project_id: pid.clone(),
+                target_host: body.target_host.clone(),
+                target_port: body.target_port,
+                use_tls: body.use_tls,
+                raw_request: raw_req.clone(),
+                auto_content_length: true,
+                source: TrafficSource::Automate,
+                attribution: attr.clone(),
+                parent_exchange_id: None,
+                run_passive: false,
+                connect_ip: None,
+                sni_override: None,
+                protocol: Default::default(),
+                raw_h2_headers: None,
+                session_id: body.session_id.clone(),
+                protected_fields: Vec::new(),
+            },
+        )
+        .await;
+        exchange_ids.push(out.exchange.id.clone());
+
+        let mut jar = CookieJar::default();
+        if let Ok(parsed) = spidertron_core::http::parse_raw_response(&out.raw_response) {
+            for h in &parsed.headers {
+                if h.name.eq_ignore_ascii_case("set-cookie") {
+                    jar.ingest_set_cookie(&h.value, &body.target_host, &req_path, now_ms());
+                }
+            }
+        }
+        if let Some(tok) = extract_token_from_response(&out.raw_response, &jar, &body.extractor) {
+            samples.push(tok);
+        }
+    }
+
+    let report = analyze_tokens(&samples, body.decode_mode);
+    rt.record_action(
+        &pid,
+        &attr,
+        "sequencer.collect",
+        "project",
+        &pid,
+        format!(
+            "Collected {} token samples from {}:{} ({})",
+            samples.len(),
+            body.target_host,
+            body.target_port,
+            report.classification
+        ),
+        serde_json::json!({
+            "collected": samples.len(),
+            "classification": report.classification,
+            "stopped_reason": stopped_reason,
+        }),
+    );
+
+    Ok(Json(serde_json::json!({
+        "samples_collected": samples.len(),
+        "exchange_ids": exchange_ids,
+        "stopped_reason": stopped_reason,
+        "report": report,
+    })))
+}
+
+#[derive(Deserialize)]
+struct JwtInspectReq {
+    token: String,
+    #[serde(default)]
+    hmac_secret: Option<String>,
+}
+
+async fn jwt_inspect_handler(Json(body): Json<JwtInspectReq>) -> Json<JwtInspection> {
+    Json(inspect_jwt(&body.token, body.hmac_secret.as_deref()))
+}
+
+#[derive(Deserialize)]
+struct SamlInspectReq {
+    input: String,
+}
+
+async fn saml_inspect_handler(Json(body): Json<SamlInspectReq>) -> Json<SamlInspection> {
+    Json(inspect_saml(&body.input))
 }
 
 fn decode_raw_input(b64: Option<String>, text: Option<String>) -> Result<Vec<u8>, ApiErr> {

@@ -14,6 +14,7 @@ pub mod replay_groups;
 pub mod rewrite;
 pub mod routing;
 pub mod scope;
+pub mod sequencer;
 pub mod sessions;
 pub mod sitemap;
 pub mod updater;

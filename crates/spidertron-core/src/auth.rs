@@ -189,7 +189,10 @@ pub fn authorize_request(
         ApiTokenRole::Admin => Ok(()),
         ApiTokenRole::ReadOnly => {
             let is_stateless_query = path == "/api/query/validate"
-                || path.ends_with("/query/eval");
+                || path.ends_with("/query/eval")
+                || path.starts_with("/api/tools/sequencer/analyze")
+                || path.starts_with("/api/tools/jwt/")
+                || path.starts_with("/api/tools/saml/");
             if is_read || is_stateless_query {
                 Ok(())
             } else {
@@ -211,6 +214,8 @@ pub fn authorize_request(
             let allowed_mutation = path.starts_with("/api/decoder/")
                 || path.starts_with("/api/inspector/")
                 || path.starts_with("/api/query/")
+                || path.starts_with("/api/tools/")
+                || path.contains("/tools/")
                 || path == "/api/compare"
                 || path.starts_with("/api/intercept/")
                 || path.contains("/replay")
