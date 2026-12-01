@@ -1053,6 +1053,11 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
                       <input type="checkbox" name="tag" value="blue">
                       <input type="radio" name="sort" value="recent" checked>
                       <input type="radio" name="sort" value="old">
+                    </form>
+                    <form method="GET" action="/select-filter">
+                      <input name="q" value="red">
+                      <select name="category"><option value="all">All</option>
+                        <option value="books" selected>Books</option></select>
                     </form>"#
                 } else { "<html>ok</html>" };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1071,7 +1076,7 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
         Some(token), None, None, Some(&serde_json::json!({
             "target": format!("http://127.0.0.1:{port}/start"),
-            "mode": "crawl", "engine": "static", "max_depth": 1, "max_pages": 25,
+            "mode": "crawl", "engine": "static", "max_depth": 1, "max_pages": 40,
         }).to_string())).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1091,7 +1096,7 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
         "/read?view=summary", "/image-read?view=summary&x=0&y=0",
         "/search?q=red+%26+blue", "/alternate?q=red+%26+blue",
         "/actions?view=summary&mode=one", "/actions?view=summary&mode=two",
-        "/filters?tag=red&sort=recent"] {
+        "/filters?tag=red&sort=recent", "/select-filter?q=red&category=books"] {
         assert!(paths.contains(&("GET".into(), path.into())), "{path}: {paths:?}");
     }
     for path in ["/write", "/write-other", "/mutate", "/disabled"] {

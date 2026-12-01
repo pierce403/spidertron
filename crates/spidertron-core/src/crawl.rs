@@ -324,7 +324,7 @@ fn encode_form_component(value: &str) -> String {
     out
 }
 
-fn html_has_boolean_attribute(attributes: &str, wanted: &str) -> bool {
+fn html_attribute<'a>(attributes: &'a str, wanted: &str) -> Option<Option<&'a str>> {
     let bytes = attributes.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -339,42 +339,136 @@ fn html_has_boolean_attribute(attributes: &str, wanted: &str) -> bool {
         if index == start { index += 1; continue; }
         let name = &attributes[start..index];
         while index < bytes.len() && bytes[index].is_ascii_whitespace() { index += 1; }
+        let mut value = None;
         if index < bytes.len() && bytes[index] == b'=' {
             index += 1;
             while index < bytes.len() && bytes[index].is_ascii_whitespace() { index += 1; }
             if index < bytes.len() && matches!(bytes[index], b'\'' | b'"') {
                 let quote = bytes[index];
                 index += 1;
+                let value_start = index;
                 while index < bytes.len() && bytes[index] != quote { index += 1; }
+                value = attributes.get(value_start..index);
                 if index < bytes.len() { index += 1; }
             } else {
+                let value_start = index;
                 while index < bytes.len() && !bytes[index].is_ascii_whitespace()
                     && bytes[index] != b'>' { index += 1; }
+                value = attributes.get(value_start..index);
             }
         }
-        if name.eq_ignore_ascii_case(wanted) { return true; }
+        if name.eq_ignore_ascii_case(wanted) { return Some(value); }
     }
-    false
+    None
+}
+
+fn html_has_boolean_attribute(attributes: &str, wanted: &str) -> bool {
+    html_attribute(attributes, wanted).is_some()
+}
+
+fn push_static_form_pair(pairs: &mut Vec<String>, name: &str, value: &str) -> Option<()> {
+    if pairs.len() == 16 || name.len() > 64 || value.len() > 256
+        || name.chars().any(char::is_control) || value.chars().any(char::is_control) {
+        return None;
+    }
+    pairs.push(format!("{}={}", encode_form_component(&decode_basic_html_entities(name)),
+        encode_form_component(&decode_basic_html_entities(value))));
+    Some(())
+}
+
+fn static_select_values(attrs: &str, body: &str) -> Option<Vec<(String, String)>> {
+    static OPTION_RE: OnceLock<Regex> = OnceLock::new();
+    static OPTGROUP_RE: OnceLock<Regex> = OnceLock::new();
+    let option_re = OPTION_RE.get_or_init(|| Regex::new(r"(?is)<option\b([^>]*)>")
+        .expect("valid option regex"));
+    let optgroup_re = OPTGROUP_RE.get_or_init(|| Regex::new(r"(?is)<optgroup\b")
+        .expect("valid optgroup regex"));
+    if html_has_boolean_attribute(attrs, "disabled") { return Some(Vec::new()); }
+    let Some(name) = html_attribute(attrs, "name").flatten().filter(|name| !name.is_empty())
+        else { return Some(Vec::new()); };
+    if optgroup_re.is_match(body) { return None; }
+    if html_attribute(attrs, "size").flatten().is_some_and(|size| size != "1") {
+        return None;
+    }
+    let options: Vec<_> = option_re.captures_iter(body).collect();
+    if options.len() > 32 { return None; }
+    let multiple = html_has_boolean_attribute(attrs, "multiple");
+    let mut candidates = Vec::new();
+    for (index, option) in options.iter().enumerate() {
+        let opening = option.get(0)?;
+        let content_end = options.get(index + 1).and_then(|next| next.get(0))
+            .map(|next| next.start()).unwrap_or(body.len());
+        let content = body.get(opening.end()..content_end)?;
+        let text = content.split('<').next().unwrap_or("");
+        let trailing = content.get(text.len()..)?;
+        if !trailing.is_empty() && !trailing.to_ascii_lowercase().starts_with("</option") {
+            return None;
+        }
+        let value = if let Some(value) = html_attribute(&option[1], "value").flatten() {
+            value.to_string()
+        } else {
+            text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        candidates.push((value, html_has_boolean_attribute(&option[1], "selected"),
+            html_has_boolean_attribute(&option[1], "disabled")));
+    }
+    let selected: Vec<_> = if multiple {
+        candidates.iter().filter(|(_, selected, disabled)| *selected && !*disabled)
+            .map(|(value, _, _)| value.as_str()).collect()
+    } else {
+        candidates.iter().rev().find(|(_, selected, _)| *selected)
+            .or_else(|| candidates.iter().find(|(_, _, disabled)| !*disabled))
+            .filter(|(_, _, disabled)| !*disabled)
+            .map(|(value, _, _)| vec![value.as_str()]).unwrap_or_default()
+    };
+    if html_has_boolean_attribute(attrs, "required")
+        && (selected.is_empty() || (!multiple && selected[0].is_empty())) {
+        return None;
+    }
+    Some(selected.into_iter().map(|value| (name.to_string(), value.to_string())).collect())
 }
 
 /// Build one bounded static GET query from default-valued, simple input controls.
 /// An unsupported named control suppresses the variant instead of sending an incomplete form.
 fn static_get_form_query(form_html: &str) -> Option<String> {
     static INPUT_RE: OnceLock<Regex> = OnceLock::new();
+    static SELECT_RE: OnceLock<Regex> = OnceLock::new();
+    static SELECT_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static ATTR_RE: OnceLock<Regex> = OnceLock::new();
     static UNSUPPORTED_RE: OnceLock<Regex> = OnceLock::new();
     let input_re = INPUT_RE.get_or_init(|| Regex::new(r"(?is)<input\b([^>]*)>").expect("valid input regex"));
+    let select_re = SELECT_RE.get_or_init(|| Regex::new(r"(?is)<select\b([^>]*)>(.*?)</select\s*>")
+        .expect("valid select regex"));
+    let select_tag_re = SELECT_TAG_RE.get_or_init(|| Regex::new(r"(?is)<select\b")
+        .expect("valid select tag regex"));
     let attr_re = ATTR_RE.get_or_init(|| Regex::new(
         r#"(?i)(?:^|\s)(type|name|value)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#
     ).expect("valid input attribute regex"));
     let unsupported_re = UNSUPPORTED_RE.get_or_init(|| Regex::new(
-        r"(?is)<(?:select|textarea)\b"
+        r"(?is)<textarea\b"
     ).expect("valid unsupported control regex"));
     if unsupported_re.is_match(form_html) { return None; }
+    if select_tag_re.find_iter(form_html).count() != select_re.find_iter(form_html).count() {
+        return None;
+    }
 
     let mut pairs = Vec::new();
+    let mut controls = Vec::new();
     for input in input_re.captures_iter(form_html) {
-        let attrs = &input[1];
+        controls.push((input.get(0)?.start(), false, input.get(1)?.as_str(), ""));
+    }
+    for select in select_re.captures_iter(form_html) {
+        controls.push((select.get(0)?.start(), true, select.get(1)?.as_str(),
+            select.get(2)?.as_str()));
+    }
+    controls.sort_by_key(|control| control.0);
+    for (_, is_select, attrs, body) in controls {
+        if is_select {
+            for (name, value) in static_select_values(attrs, body)? {
+                push_static_form_pair(&mut pairs, &name, &value)?;
+            }
+            continue;
+        }
         if html_has_boolean_attribute(attrs, "disabled") { continue; }
         let mut kind = "text";
         let mut name = None;
@@ -400,16 +494,10 @@ fn static_get_form_query(form_html: &str) -> Option<String> {
             "text" | "search" | "hidden" | "email" | "url" | "tel" | "number") {
             return None;
         }
-        if pairs.len() == 16 || name.len() > 64 || value.unwrap_or("").len() > 256
-            || name.chars().any(char::is_control)
-            || value.unwrap_or("").chars().any(char::is_control) {
-            return None;
-        }
         if html_has_boolean_attribute(attrs, "required") && value.unwrap_or("").is_empty() {
             return None;
         }
-        pairs.push(format!("{}={}", encode_form_component(&decode_basic_html_entities(name)),
-            encode_form_component(&decode_basic_html_entities(value.unwrap_or("")))));
+        push_static_form_pair(&mut pairs, name, value.unwrap_or(""))?;
     }
     let query = pairs.join("&");
     (query.len() <= 1024).then_some(query)
@@ -1163,7 +1251,7 @@ mod tests {
             <button formmethod="GET" formaction="/read">Read</button>
           </form>
           <form method="GET" action="/unsupported">
-            <input name="q" value="partial"><select name="sort"><option>recent</option></select>
+            <input name="q" value="partial"><textarea name="sort">recent</textarea>
           </form>
           <form method="GET" action="/invalid">
             <input name="q" required>
@@ -1235,6 +1323,48 @@ mod tests {
         assert!(urls.contains(&"https://app.local/blocked".to_string()));
         assert!(!urls.iter().any(|url| url.contains("tag=blue") || url.contains("sort=old")
             || url.contains("skip=x") || url.contains("/blocked?")), "{urls:?}");
+    }
+
+    #[test]
+    fn static_html_get_forms_serialize_selected_options_in_control_order() {
+        let base = parse_quickscan_target("https://app.local/start").unwrap().url;
+        let html = r#"<form method="GET" action="/browse">
+            <input name="q" value="red">
+            <select name="category"><option value="all">All</option>
+              <option value="books" selected>Books</option></select>
+            <input name="page" value="1">
+            <select name="tag" multiple><option value="a" selected>A</option>
+              <option value="b">B</option><option value="x" selected disabled>X</option>
+              <option value="c" selected>C</option></select>
+          </form>
+          <form method="GET" action="/defaults">
+            <select name="view"><option value="grid">Grid<option value="list">List</select>
+            <select name="label"><option>  Deep   Blue  </option></select>
+            <select name="skip" disabled><option value="x">X</option></select>
+          </form>
+          <form method="GET" action="/required">
+            <select name="category" required><option value="" selected>Choose</option>
+              <option value="ok">OK</option></select>
+          </form>
+          <form method="GET" action="/grouped">
+            <select name="category"><optgroup label="group"><option value="x">X</option></optgroup></select>
+          </form>
+          <form method="GET" action="/disabled-picked">
+            <select name="category"><option value="bad" selected disabled>Bad</option>
+              <option value="good">Good</option></select>
+          </form>
+          <form method="GET" action="/unclosed">
+            <input name="q" value="partial"><select name="category"><option value="x">X
+          </form>"#;
+        let urls: Vec<_> = extract_html_links(&base, html).into_iter()
+            .map(|url| url.display_url()).collect();
+        assert!(urls.contains(&"https://app.local/browse?q=red&category=books&page=1&tag=a&tag=c".to_string()), "{urls:?}");
+        assert!(urls.contains(&"https://app.local/defaults?view=grid&label=Deep+Blue".to_string()), "{urls:?}");
+        for path in ["/required", "/grouped", "/disabled-picked", "/unclosed"] {
+            assert!(urls.contains(&format!("https://app.local{path}")), "{urls:?}");
+            assert!(!urls.iter().any(|url| url.starts_with(&format!("https://app.local{path}?"))),
+                "{urls:?}");
+        }
     }
 
     #[test]
