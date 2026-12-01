@@ -202,7 +202,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     let (code, body) = http_call(node.api_addr, "GET", "/api/scanner/checks", Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(catalog["version"], 6);
+    assert_eq!(catalog["version"], 7);
     assert_eq!(catalog["checks"].as_array().unwrap().len(), 8);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
@@ -1835,7 +1835,16 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
                 let (_, offset, _) = find_header_end(&raw).unwrap();
                 let body = raw[offset..].to_vec();
                 seen.lock().unwrap().push(raw);
-                let response_body = if body.windows(b"spdr_ref_".len()).any(|part| part == b"spdr_ref_") {
+                let item = body.strip_prefix(b"item=").unwrap_or_default();
+                let item = String::from_utf8_lossy(item);
+                let rendered = item.split_once("%7B%7B")
+                    .and_then(|(prefix, rest)| rest.split_once("%7D%7D")
+                        .map(|(expression, suffix)| (prefix, expression, suffix)))
+                    .and_then(|(prefix, expression, suffix)| expression.split_once("%2A")
+                        .and_then(|(left, right)| Some((prefix, left.parse::<u32>().ok()? * right.parse::<u32>().ok()?, suffix))))
+                    .map(|(prefix, product, suffix)| format!("<html>{prefix}{product}{suffix}</html>"));
+                let response_body = if let Some(rendered) = rendered { rendered }
+                else if body.windows(b"spdr_ref_".len()).any(|part| part == b"spdr_ref_") {
                     format!("<html>{}</html>", String::from_utf8_lossy(&body))
                 } else { "<html>ready</html>".into() };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
@@ -1873,10 +1882,10 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     let endpoint = tree["roots"][0]["children"].as_array().unwrap().iter()
         .find(|node| node["path"] == "/submit").unwrap();
     let node_id = endpoint["id"].as_str().unwrap();
-    async fn audit(addr: std::net::SocketAddr, pid: &str, token: &str, node_id: &str, opt_in: bool) -> serde_json::Value {
+    async fn audit(addr: std::net::SocketAddr, pid: &str, token: &str, node_id: &str, level: &str, opt_in: bool) -> serde_json::Value {
         let (code, body) = http_call(addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
             Some(token), None, None, Some(&serde_json::json!({
-                "node_id": node_id, "audit_level": "basic_active", "allow_state_changing": opt_in
+                "node_id": node_id, "audit_level": level, "allow_state_changing": opt_in
             }).to_string())).await;
         assert_eq!(code, 200, "{body}");
         let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1892,12 +1901,12 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
         assert_eq!(job["status"], "completed", "{job}");
         job
     }
-    let skipped = audit(node.api_addr, &pid, token, node_id, false).await;
+    let skipped = audit(node.api_addr, &pid, token, node_id, "basic_active", false).await;
     assert_eq!(skipped["audit_requests_sent"], 0);
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert!(skipped["audit_skip_reasons"].as_array().unwrap().iter()
         .any(|reason| reason.as_str().unwrap().contains("opt-in")));
-    let scanned = audit(node.api_addr, &pid, token, node_id, true).await;
+    let scanned = audit(node.api_addr, &pid, token, node_id, "basic_active", true).await;
     assert_eq!(scanned["audit_requests_sent"], 3, "{scanned}");
     assert_eq!(requests.lock().unwrap().len(), 4);
     assert!(scanned["audit_check_coverage"].as_array().unwrap().iter().all(|check|
@@ -1909,10 +1918,22 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
         assert!(request.starts_with(b"POST /submit HTTP/1.1\r\n"));
         assert!(!request.windows(b"?item=".len()).any(|part| part == b"?item="));
     }
+    let extended_skipped = audit(node.api_addr, &pid, token, node_id, "extended_active", false).await;
+    assert_eq!(extended_skipped["audit_requests_sent"], 0);
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    let extended = audit(node.api_addr, &pid, token, node_id, "extended_active", true).await;
+    assert_eq!(extended["audit_requests_sent"], 5, "{extended}");
+    let template = extended["audit_check_coverage"].as_array().unwrap().iter()
+        .find(|check| check["check_id"] == "active.template_arithmetic_expression").unwrap();
+    assert_eq!(template["insertion_point"], "form:item");
+    assert_eq!(template["status"], "completed", "{extended}");
+    assert_eq!(template["probe_exchange_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(template["finding_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 9);
     let (direct_code, direct_body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/active"),
         Some(token), None, None, Some(&serde_json::json!({"exchange_id": baseline_id}).to_string())).await;
     assert_eq!(direct_code, 403, "{direct_body}");
-    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert_eq!(requests.lock().unwrap().len(), 9);
     let (direct_code, direct_body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/active"),
         Some(token), None, None, Some(&serde_json::json!({
             "exchange_id": baseline_id, "allow_state_changing": true
@@ -1922,7 +1943,7 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     assert_eq!(direct["probes_sent"], 3);
     assert!(direct["check_coverage"].as_array().unwrap().iter().all(|check|
         check["insertion_point"] == "form:item"));
-    assert_eq!(requests.lock().unwrap().len(), 7);
+    assert_eq!(requests.lock().unwrap().len(), 12);
     node.shutdown();
     server.abort();
 }

@@ -535,7 +535,7 @@ async fn active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targ
             allow_state_changing: false,
         }).await.unwrap();
         assert_eq!(scan.probes_sent, 3, "{route}");
-        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_registry_version, 7);
         assert_eq!(scan.check_coverage.len(), 3, "{route}");
         assert!(!scan.incomplete, "{route}");
         for coverage in &scan.check_coverage {
@@ -674,6 +674,112 @@ async fn recorded_post_forms_require_opt_in_and_probe_only_the_form_value() {
             assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap().parse::<usize>().unwrap(), probe.req_raw.len() - offset);
         }
         assert_eq!(received.lock().unwrap().len(), recorded_count + 3);
+    }
+    target.abort();
+}
+
+#[tokio::test]
+async fn extended_template_expression_probes_opted_in_recorded_post_forms() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+    use std::sync::Mutex;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let observed = Arc::clone(&received);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let observed = Arc::clone(&observed);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let route = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let body = &raw[offset..];
+                let item = body.split(|byte| *byte == b'&').find_map(|part|
+                    part.strip_prefix(b"item=")).unwrap_or_default();
+                let item = String::from_utf8_lossy(item);
+                let rendered = item.split_once("%7B%7B")
+                    .and_then(|(prefix, rest)| rest.split_once("%7D%7D")
+                        .map(|(expression, suffix)| (prefix, expression, suffix)))
+                    .and_then(|(prefix, expression, suffix)| expression.split_once("%2A")
+                        .and_then(|(left, right)| Some((prefix, left.parse::<u32>().ok()? * right.parse::<u32>().ok()?, suffix))))
+                    .map(|(prefix, product, suffix)| format!("{prefix}{product}{suffix}"));
+                let response_body = if route == "/vulnerable" {
+                    rendered.unwrap_or_else(|| "ready".into())
+                } else if route == "/echo" { item.to_string() }
+                else { "ready".into() };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
+                observed.lock().unwrap().push(raw);
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for route in ["/vulnerable", "/fixed", "/echo"] {
+        let body = b"item=seed&keep=%ff+raw";
+        let raw_request = format!("POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes()
+            .into_iter().chain(body.iter().copied()).collect();
+        let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let request = ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false };
+        let before = received.lock().unwrap().len();
+        assert!(run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
+            15, None, None).await.unwrap_err().contains("explicit allow_state_changing"));
+        assert_eq!(received.lock().unwrap().len(), before);
+        let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
+        let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in.clone(),
+            15, None, None).await.unwrap();
+        assert_eq!(scan.probes_sent, 8, "{route}: {:?}", scan.skipped_checks);
+        assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
+        let check = scan.check_coverage.iter().find(|check|
+            check.check_id == "active.template_arithmetic_expression").unwrap();
+        assert_eq!(check.insertion_point, "form:item");
+        assert_eq!(check.status, CheckCoverageStatus::Completed);
+        assert_eq!(check.probe_exchange_ids.len(), 2);
+        assert_eq!(check.finding_ids.len(), usize::from(route == "/vulnerable"));
+        for id in &check.probe_exchange_ids {
+            let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+            assert!(probe.req_raw.starts_with(format!("POST {route} HTTP/1.1\r\n").as_bytes()));
+            assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+            assert!(probe.req_raw.windows(b"&keep=%ff+raw".len())
+                .any(|part| part == b"&keep=%ff+raw"));
+            let parsed = spidertron_core::http::parse_raw_request(&probe.req_raw).unwrap();
+            let (_, offset, _) = spidertron_core::http::find_header_end(&probe.req_raw).unwrap();
+            assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+                .parse::<usize>().unwrap(), probe.req_raw.len() - offset);
+        }
+        if route == "/vulnerable" {
+            let finding = scan.findings.iter().find(|finding|
+                finding.rule_id == "active.template_arithmetic_expression").unwrap();
+            assert!(finding.description.contains("form parameter `item`"));
+            assert!(finding.evidence.contains(&base.exchange.id));
+            assert!(!finding.evidence.contains("keep=%ff+raw"));
+            let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in,
+                7, None, None).await.unwrap();
+            let skipped = partial.check_coverage.iter().find(|check|
+                check.check_id == "active.template_arithmetic_expression").unwrap();
+            assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+            assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+            assert!(partial.incomplete);
+        }
     }
     target.abort();
 }
@@ -864,7 +970,7 @@ async fn extended_unix_traversal_check_distinguishes_file_read_from_protected_an
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             13, None, None).await.unwrap();
         assert_eq!(scan.probes_sent, 13, "{route}");
-        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_registry_version, 7);
         assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let path_check = scan.check_coverage.iter()
@@ -982,7 +1088,7 @@ async fn extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             11, None, None).await.unwrap();
         assert_eq!(scan.probes_sent, 5, "{route}");
-        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_registry_version, 7);
         assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let cors = scan.check_coverage.iter().find(|check|
@@ -1107,7 +1213,7 @@ async fn extended_open_redirect_check_distinguishes_external_targets_from_safe_r
             13, None, None).await.unwrap();
         let expected_probes = if route == "/vuln200" { 9 } else { 5 };
         assert_eq!(scan.probes_sent, expected_probes, "{route}");
-        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_registry_version, 7);
         assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let redirect = scan.check_coverage.iter().find(|check|
@@ -1210,7 +1316,7 @@ async fn extended_template_expression_check_distinguishes_rendering_from_reflect
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             15, None, None).await.unwrap();
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
-        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_registry_version, 7);
         assert_eq!(scan.check_coverage.len(), 8);
         let check = scan.check_coverage.iter().find(|check|
             check.check_id == "active.template_arithmetic_expression").unwrap();

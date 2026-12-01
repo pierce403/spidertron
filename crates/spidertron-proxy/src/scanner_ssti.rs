@@ -3,7 +3,10 @@
 
 use crate::events::NodeEvent;
 use crate::pools::RequestRateGate;
-use crate::scanner::{bounded_text_body, mutate_query_param, ActiveScanRequest, ActiveScanSummary};
+use crate::scanner::{
+    bounded_text_body, form_parameter_names, mutate_form_param, mutate_query_param,
+    ActiveScanRequest, ActiveScanSummary,
+};
 use crate::scanner_dispatch::{ActiveProbeDispatcher, ProbeDispatch};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus};
 use spidertron_core::attribution::{new_id, now_ms};
@@ -62,25 +65,58 @@ pub(crate) async fn run_template_arithmetic_check(
         .get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
-    let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, "query");
-    let Some((param, _)) = base
-        .summary
-        .query
-        .split('&')
-        .take(6)
-        .filter_map(|part| part.split_once('='))
-        .find(|(name, value)| !name.is_empty() && !value.is_empty())
-    else {
+    let method = base.summary.method.as_str();
+    let is_post_form = method.eq_ignore_ascii_case("POST") && req.allow_state_changing;
+    let insertion_kind = if is_post_form { "form" } else { "query" };
+    let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, insertion_kind);
+    let param = if method.eq_ignore_ascii_case("GET") {
+        base.summary
+            .query
+            .split('&')
+            .take(6)
+            .filter_map(|part| part.split_once('='))
+            .find(|(name, value)| !name.is_empty() && !value.is_empty())
+            .map(|(name, _)| name)
+    } else if is_post_form {
+        let names = form_parameter_names(&base.req_raw);
+        spidertron_core::http::find_header_end(&base.req_raw)
+            .and_then(|(_, offset, _)| base.req_raw.get(offset..))
+            .and_then(|body| {
+                body.split(|byte| *byte == b'&')
+                    .take(6)
+                    .filter_map(|part| {
+                        let equals = part.iter().position(|byte| *byte == b'=')?;
+                        Some((
+                            std::str::from_utf8(&part[..equals]).ok()?,
+                            &part[equals + 1..],
+                        ))
+                    })
+                    .find(|(name, value)| {
+                        !value.is_empty()
+                            && names
+                                .as_ref()
+                                .is_some_and(|names| names.iter().any(|item| item == name))
+                    })
+                    .map(|(name, _)| name)
+            })
+    } else {
+        None
+    };
+    let Some(param) = param else {
         stop_check(
             &mut summary,
             coverage,
             CheckCoverageStatus::Skipped,
-            "no valued query parameter",
+            if is_post_form {
+                "no valued validated form parameter"
+            } else {
+                "no valued query parameter or opted-in POST form"
+            },
             false,
         );
         return Ok(summary);
     };
-    coverage.insertion_point = format!("query:{param}");
+    coverage.insertion_point = format!("{insertion_kind}:{param}");
     let Some(baseline_body) = bounded_text_body(&base.resp_raw) else {
         stop_check(
             &mut summary,
@@ -91,12 +127,14 @@ pub(crate) async fn run_template_arithmetic_check(
         );
         return Ok(summary);
     };
-    if !base.summary.method.eq_ignore_ascii_case("GET") || base.summary.status_code != Some(200) {
+    if !(method.eq_ignore_ascii_case("GET") || is_post_form)
+        || base.summary.status_code != Some(200)
+    {
         stop_check(
             &mut summary,
             coverage,
             CheckCoverageStatus::Skipped,
-            "baseline is not a successful GET response",
+            "baseline is not a successful GET or opted-in form POST response",
             false,
         );
         return Ok(summary);
@@ -123,8 +161,16 @@ pub(crate) async fn run_template_arithmetic_check(
     };
     let mut responses = Vec::with_capacity(2);
     for (index, probe) in probes.iter().enumerate() {
-        let raw_request = mutate_query_param(&base.req_raw, param, &probe.payload);
-        let outcome = match dispatcher.send(raw_request).await? {
+        let raw_request = if is_post_form {
+            mutate_form_param(&base.req_raw, param, &probe.payload)
+                .ok_or_else(|| "recorded POST form changed during template audit".to_string())?
+        } else {
+            mutate_query_param(&base.req_raw, param, &probe.payload)
+        };
+        let outcome = match dispatcher
+            .send_with_content_length(raw_request, is_post_form)
+            .await?
+        {
             ProbeDispatch::Sent(outcome) => outcome,
             ProbeDispatch::Stopped {
                 status,
@@ -194,7 +240,7 @@ pub(crate) async fn run_template_arithmetic_check(
             title: "Server response evaluated template-like arithmetic expressions".into(),
             severity: "high".into(), category: "template_injection".into(), confidence: "medium".into(),
             description: format!(
-                "Two distinct marked arithmetic expressions in GET query parameter `{param}` rendered their products at {}:{}{}. Review the saved responses and server template context; this is a signal, not confirmed code execution.",
+                "Two distinct marked arithmetic expressions in {insertion_kind} parameter `{param}` rendered their products at {}:{}{}. Review the saved responses and server template context; this is a signal, not confirmed code execution.",
                 base.summary.host, base.summary.port, base.summary.path,
             ),
             evidence,

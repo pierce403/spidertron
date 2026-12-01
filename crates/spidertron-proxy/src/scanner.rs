@@ -483,13 +483,21 @@ async fn run_boolean_active_scan_with_limits(
     rate_gate: Option<&RequestRateGate>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ActiveScanSummary, String> {
-    let mut summary = run_active_scan_with_limits(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(3), rate_gate, cancelled,
-    ).await?;
-    let mut coverage = ActiveCheckCoverage::new("active.boolean_sqli_string", &req.exchange_id, "query");
     let base = store.get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
+    // Extended POST audits can run the basic profile on two form values before
+    // the new two-probe template check. Other extended families still require GET.
+    let basic_cap = if base.summary.method.eq_ignore_ascii_case("POST") { 6 } else { 3 };
+    let mut summary = run_active_scan_with_limits(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(basic_cap), rate_gate, cancelled,
+    ).await?;
+    let mut coverage = ActiveCheckCoverage::new("active.boolean_sqli_string", &req.exchange_id, "query");
+    if !base.summary.method.eq_ignore_ascii_case("GET") {
+        stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
+            "baseline is not a GET response", false);
+        return Ok(summary);
+    }
     let Some((param, original_value)) = base.summary.query.split('&')
         .filter_map(|part| part.split_once('='))
         .find(|(name, value)| !name.is_empty() && !value.is_empty())

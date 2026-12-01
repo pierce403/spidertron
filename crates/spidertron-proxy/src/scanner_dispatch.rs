@@ -32,6 +32,16 @@ pub(crate) struct ActiveProbeDispatcher<'a> {
 
 impl ActiveProbeDispatcher<'_> {
     pub async fn send(&self, raw_request: Vec<u8>) -> Result<ProbeDispatch, String> {
+        self.send_with_content_length(raw_request, false).await
+    }
+
+    /// Recorded URL-encoded POST values can change length when mutated. Replay
+    /// updates the one validated Content-Length without rebuilding other bytes.
+    pub async fn send_with_content_length(
+        &self,
+        raw_request: Vec<u8>,
+        auto_content_length: bool,
+    ) -> Result<ProbeDispatch, String> {
         if self
             .cancelled
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
@@ -139,7 +149,7 @@ impl ActiveProbeDispatcher<'_> {
                 target_port: self.baseline.summary.port,
                 use_tls: self.baseline.summary.scheme == "https",
                 raw_request,
-                auto_content_length: false,
+                auto_content_length,
                 source: TrafficSource::Scanner,
                 attribution: self.request.attribution.clone(),
                 parent_exchange_id: Some(self.baseline.summary.id.clone()),

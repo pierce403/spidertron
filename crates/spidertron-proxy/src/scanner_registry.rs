@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 6;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -146,9 +146,9 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.template_arithmetic_expression",
                 status: "implemented",
                 profile: "extended_active",
-                insertion_point: "first_valued_query_parameter",
+                insertion_point: "first_valued_query_parameter_or_opted_in_post_form_value",
                 evidence_type: "two distinct marked arithmetic expressions evaluated in raw responses",
-                prerequisites: "bounded status-200 GET baseline, valued query parameter, two additional requests",
+                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded POST form baseline, valued parameter, two additional requests",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/18-Server-side_Template_Injection/",
                 synthetic_fixture: "extended_template_expression_check_distinguishes_rendering_from_reflection",
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 6);
+        assert_eq!(catalog.version, 7);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 8);
         assert!(ids.contains("active.boolean_sqli_string"));
