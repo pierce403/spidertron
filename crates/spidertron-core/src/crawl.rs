@@ -513,6 +513,38 @@ pub fn extract_next_link_header_urls(base: &CrawlUrl, value: &str) -> Vec<CrawlU
     out
 }
 
+/// Follow only URL-valued pagination keys in a bounded JSON response body.
+/// Opaque cursor tokens are deliberately ignored until an endpoint supplies a URL.
+pub fn extract_json_next_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
+    if body.len() > 512 * 1024 { return Vec::new(); }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else { return Vec::new(); };
+    let Some(object) = value.as_object() else { return Vec::new(); };
+    let candidates = [
+        object.get("next"),
+        object.get("next_url"),
+        object.get("links").and_then(|links| links.get("next")),
+        object.get("pagination").and_then(|pagination| pagination.get("next")),
+    ];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in candidates.into_iter().flatten() {
+        let raw = candidate.as_str().or_else(|| candidate.get("href").and_then(serde_json::Value::as_str));
+        let Some(raw) = raw.map(str::trim) else { continue; };
+        if raw.len() > 2048 { continue; }
+        let lower = raw.to_ascii_lowercase();
+        if !(raw.starts_with('/') || raw.starts_with('?')
+            || lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        if let Some(url) = resolve_url(base, raw) {
+            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
 fn split_link_field(value: &str, separator: u8) -> Vec<&str> {
     let bytes = value.as_bytes();
     let mut parts = Vec::new();
@@ -809,6 +841,23 @@ mod tests {
         assert!(extract_next_link_header_urls(&base, "</no>; rel=prev, </image.png>; rel=next, <javascript:alert(1)>; rel=next").is_empty());
         assert!(extract_next_link_header_urls(&base, "</no>; rel=prev; rel=next").is_empty());
         assert_eq!(extract_next_link_header_urls(&base, "</api/items?page=2>; rel=next, </api/items?page=2>; rel=next").len(), 1);
+    }
+
+    #[test]
+    fn json_next_urls_accept_only_explicit_navigation_values() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/api/items?page=1").unwrap().url;
+        let body = br#"{"next":"?page=2","next_url":"/api/items?page=2","links":{"next":{"href":"/api/items?page=3"}},"pagination":{"next":"https://other.invalid/page"},"items":[{"next":"/ignored"}]}"#;
+        let urls: Vec<_> = extract_json_next_urls(&base, body).iter().map(CrawlUrl::display_url).collect();
+        assert_eq!(urls, [
+            "http://127.0.0.1:9000/api/items?page=2",
+            "http://127.0.0.1:9000/api/items?page=3",
+            "https://other.invalid/page",
+        ]);
+        assert!(extract_json_next_urls(&base, br#"{"next":"opaque-cursor","links":{"prev":"/skip"},"metadata":{"next":"/skip"}}"#).is_empty());
+        assert!(extract_json_next_urls(&base, br#"{"next":"javascript:alert(1)"}"#).is_empty());
+        assert!(extract_json_next_urls(&base, br#"{"next":"/image.png"}"#).is_empty());
+        assert!(extract_json_next_urls(&base, b"not json").is_empty());
+        assert!(extract_json_next_urls(&base, &vec![b' '; 512 * 1024 + 1]).is_empty());
     }
 
     #[test]

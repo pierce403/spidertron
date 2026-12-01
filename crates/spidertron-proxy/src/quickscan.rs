@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_js_paths, extract_next_link_header_urls, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
+    extract_html_links, extract_js_paths, extract_json_next_urls, extract_next_link_header_urls, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -2728,6 +2728,7 @@ fn extract_links_from_outcome(
         body_offset,
         MAX_DISCOVERY_BODY,
     );
+    let discovery_truncated = decoded.truncated;
     let ct = header_value(&parsed.headers, "content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -2757,6 +2758,8 @@ fn extract_links_from_outcome(
         out.extend(extract_sitemap_xml_urls(url, &body_text));
     } else if is_text_sitemap && (200..300).contains(&parsed.status_code) {
         out.extend(extract_text_sitemap_urls(&body_text));
+    } else if ct.contains("json") && !discovery_truncated && (200..300).contains(&parsed.status_code) {
+        out.extend(extract_json_next_urls(url, &body));
     } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
     {
         out.extend(extract_html_links(url, &body_text));
