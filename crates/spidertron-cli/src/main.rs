@@ -270,7 +270,7 @@ enum Commands {
         /// Static HTTP discovery or an isolated Chrome session that renders JavaScript
         #[arg(long, default_value = "static", value_parser = ["static", "browser"])]
         engine: String,
-        /// Allow the browser to send POST/PUT/PATCH/DELETE requests initiated by the page
+        /// Allow browser state-changing traffic and bounded rendered POST form requests
         #[arg(long, default_value_t = false)]
         allow_state_changing: bool,
         /// Audit checks available during crawl-and-audit

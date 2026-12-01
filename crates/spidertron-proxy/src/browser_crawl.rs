@@ -36,6 +36,12 @@ pub struct BrowserRequest {
     pub has_post_data: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BrowserFormRequest {
+    pub url: String,
+    pub body: String,
+}
+
 pub enum BrowserEvent {
     Request(BrowserRequest),
     Load,
@@ -396,6 +402,58 @@ impl BrowserSession {
         }
         Ok(result["result"]["value"].as_array().into_iter().flatten()
             .filter_map(|url| url.as_str().map(str::to_string)).collect())
+    }
+
+    /// Extract bounded successful POST forms from the rendered state. Sending
+    /// them is a separate, opt-in step through intercepted browser fetches.
+    pub async fn post_form_requests(&self) -> Result<Vec<BrowserFormRequest>, String> {
+        let result = self.call("Runtime.evaluate", json!({
+            "expression":r#"Array.from(document.forms).slice(0, 8).flatMap(form => {
+                if (form.method.toLowerCase() !== 'post'
+                    || form.enctype.toLowerCase() !== 'application/x-www-form-urlencoded'
+                    || !form.getClientRects().length || !form.checkValidity()
+                    || form.querySelector('input[type="password"], input[type="file"], [formaction], [formmethod], [formenctype]')) return [];
+                try {
+                    const action = new URL(form.action, document.baseURI);
+                    if (action.origin !== location.origin || !['http:', 'https:'].includes(action.protocol)) return [];
+                    const body = new URLSearchParams();
+                    for (const [name, value] of new FormData(form)) {
+                        if (typeof value !== 'string') return [];
+                        body.append(name, value);
+                    }
+                    const encoded = body.toString();
+                    if (!encoded || encoded.length > 32768) return [];
+                    return [{url: action.href, body: encoded}];
+                } catch (_) { return []; }
+            })"#,
+            "returnByValue":true,
+        })).await?;
+        if result.get("exceptionDetails").is_some() {
+            return Err("Chrome could not inspect POST forms".into());
+        }
+        Ok(result["result"]["value"].as_array().into_iter().flatten()
+            .filter_map(|form| Some(BrowserFormRequest {
+                url: form["url"].as_str()?.to_string(),
+                body: form["body"].as_str()?.to_string(),
+            })).collect())
+    }
+
+    pub async fn fetch_post_form(&self, form: &BrowserFormRequest) -> Result<(), String> {
+        let url = serde_json::to_string(&form.url).map_err(|e| e.to_string())?;
+        let body = serde_json::to_string(&form.body).map_err(|e| e.to_string())?;
+        let expression = format!(r#"(() => {{
+            fetch({url}, {{method:'POST', headers:{{'Content-Type':'application/x-www-form-urlencoded'}},
+                body:{body}, credentials:'same-origin'}}).catch(() => {{}});
+            return true;
+        }})()"#);
+        let result = self.call("Runtime.evaluate", json!({
+            "expression":expression,
+            "returnByValue":true,
+        })).await?;
+        if result.get("exceptionDetails").is_some() || result["result"]["value"] != true {
+            return Err("Chrome could not dispatch POST form fetch".into());
+        }
+        Ok(())
     }
 
     pub async fn shutdown(&mut self) {

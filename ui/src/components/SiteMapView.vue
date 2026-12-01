@@ -449,8 +449,8 @@ onMounted(() => {
         <option value="browser">Browser JS</option>
       </select>
     </label>
-    <label v-if="quickEngine === 'browser'" class="check-label" title="Allow the page to send POST, PUT, PATCH, and DELETE requests during browser discovery">
-      <input v-model="quickAllowStateChanging" type="checkbox" /> State changes
+    <label v-if="quickEngine === 'browser'" class="check-label" title="Allow page-initiated state changes and send eligible rendered URL-encoded POST forms through the scoped browser request gate">
+      <input v-model="quickAllowStateChanging" type="checkbox" /> Browser state changes + POST forms
     </label>
     <label class="check-label" title="Permit active probes of recorded URL-encoded POST forms in selected Site Map audits and direct Active Scan">
       <input v-model="auditPostForms" type="checkbox" /> Audit POST forms
@@ -522,7 +522,7 @@ onMounted(() => {
       {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
       pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
       urls {{ latestQuickscan.urls_discovered }} ·
-      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs · {{ latestQuickscan.browser_coverage.states.length }} states ·</template>
+      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs · {{ latestQuickscan.browser_forms_attempted }} POST forms attempted · {{ latestQuickscan.browser_coverage.states.length }} states ·</template>
       findings {{ latestQuickscan.findings_count }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}
       <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>

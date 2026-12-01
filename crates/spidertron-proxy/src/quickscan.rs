@@ -1,5 +1,5 @@
 use crate::events::NodeEvent;
-use crate::browser_crawl::{BrowserEvent, BrowserRequest, BrowserSession};
+use crate::browser_crawl::{BrowserEvent, BrowserFormRequest, BrowserRequest, BrowserSession};
 use crate::browser_state::BrowserCoverageGraph;
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
@@ -196,6 +196,8 @@ pub struct QuickScanJobRecord {
     #[serde(default)]
     pub browser_tabs_activated: u32,
     #[serde(default)]
+    pub browser_forms_attempted: u32,
+    #[serde(default)]
     pub browser_coverage: BrowserCoverageGraph,
     #[serde(default)]
     pub operation: QuickScanOperation,
@@ -375,6 +377,80 @@ impl BrowserCrawlContext {
     }
 }
 
+struct BrowserFormDrain {
+    outcomes: Vec<(CrawlUrl, crate::replay::ReplaySendOutcome)>,
+    requests_sent: u32,
+    requests_blocked: u32,
+    forms_attempted: u32,
+    pause_reason: Option<String>,
+    limit_reached: bool,
+}
+
+async fn dispatch_rendered_post_forms(
+    browser: &mut BrowserSession,
+    context: &BrowserCrawlContext,
+    seen: &mut HashSet<BrowserFormRequest>,
+    remaining_requests: u32,
+    ctrl: &QuickScanControl,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<BrowserFormDrain, String> {
+    let forms = browser.post_form_requests().await?;
+    let mut result = BrowserFormDrain {
+        outcomes: Vec::new(), requests_sent: 0, requests_blocked: 0,
+        forms_attempted: 0,
+        pause_reason: None, limit_reached: false,
+    };
+    let mut queued = 0u32;
+    for form in forms {
+        if ctrl.cancelled.load(Ordering::SeqCst) { break; }
+        if !seen.insert(form.clone()) { continue; }
+        if queued >= remaining_requests {
+            result.limit_reached = true;
+            break;
+        }
+        browser.fetch_post_form(&form).await?;
+        queued += 1;
+        result.forms_attempted += 1;
+    }
+    if queued == 0 { return Ok(result); }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut last_activity = tokio::time::Instant::now();
+    loop {
+        if ctrl.cancelled.load(Ordering::SeqCst) { break; }
+        let until = (last_activity + std::time::Duration::from_millis(700)).min(deadline);
+        let event = tokio::select! {
+            _ = cancel_rx.changed() => { continue; }
+            value = tokio::time::timeout_at(until, browser.next_event()) => value,
+        };
+        match event {
+            Err(_) => break,
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(BrowserEvent::Load)) => {},
+            Ok(Ok(BrowserEvent::Request(request))) => {
+                if result.requests_sent >= remaining_requests {
+                    browser.fail_request(&request.id).await?;
+                    result.requests_blocked += 1;
+                    result.limit_reached = true;
+                } else {
+                    match context.dispatch(browser, request).await? {
+                        BrowserDispatch::Blocked => result.requests_blocked += 1,
+                        BrowserDispatch::Sent { url, outcome, pause_reason } => {
+                            result.requests_sent += 1;
+                            result.outcomes.push((url, outcome));
+                            if pause_reason.is_some() {
+                                result.pause_reason = pause_reason;
+                                break;
+                            }
+                        }
+                    }
+                }
+                last_activity = tokio::time::Instant::now();
+            }
+        }
+    }
+    Ok(result)
+}
+
 impl QuickScanRunner {
     #[allow(clippy::too_many_arguments)]
     async fn execute_browser_crawl(
@@ -423,6 +499,8 @@ impl QuickScanRunner {
         let mut requests_sent = 0u32;
         let mut requests_blocked = 0u32;
         let mut tabs_activated = 0u32;
+        let mut forms_attempted = 0u32;
+        let mut seen_post_forms = HashSet::new();
         let request_limit = max_pages.saturating_mul(12).max(20);
         let mut findings_count = 0u32;
         let mut origin_rule_seen = HashSet::new();
@@ -567,6 +645,48 @@ impl QuickScanRunner {
                     Err(error) => { fatal_error = Some(error); break; }
                 }
             }
+            if depth < max_depth && allow_state_changing && pause_reason.is_none() {
+                let drain = match dispatch_rendered_post_forms(
+                    &mut browser, &context, &mut seen_post_forms,
+                    request_limit.saturating_sub(requests_sent), &ctrl, &mut cancel_rx,
+                ).await {
+                    Ok(drain) => drain,
+                    Err(error) => { fatal_error = Some(error); break; }
+                };
+                requests_sent += drain.requests_sent;
+                requests_blocked += drain.requests_blocked;
+                forms_attempted += drain.forms_attempted;
+                if drain.limit_reached {
+                    incomplete_reason.get_or_insert_with(||
+                        format!("browser request limit of {request_limit} reached"));
+                }
+                if drain.pause_reason.is_some() { pause_reason = drain.pause_reason; }
+                for (response_url, outcome) in drain.outcomes {
+                    if outcome.raw_response.is_empty() { continue; }
+                    if mode == QuickScanMode::CrawlAndAudit {
+                        findings_count += run_passive_checks_with_dedup(
+                            Arc::clone(&store), events.clone(), &project_id,
+                            &outcome.exchange.id, attribution.task_id.clone(),
+                            Some(&mut origin_rule_seen),
+                        ).len() as u32;
+                        if audit_level.includes_active()
+                            && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, true) {
+                            audit_candidates.push(outcome.exchange.id.clone());
+                        }
+                    }
+                    let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                    enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                        depth + 1, max_depth, &target.url.host, include_subdomains,
+                        &live_rules, &mut visited, &mut query_counts, &mut queue);
+                }
+                self.update_job(store.as_ref(), &events, &job_id, |job| {
+                    job.browser_requests_sent = requests_sent;
+                    job.browser_requests_blocked = requests_blocked;
+                    job.browser_forms_attempted = forms_attempted;
+                    job.urls_discovered = visited.len() as u32;
+                    job.findings_count = findings_count;
+                });
+            }
             if let Some(ref state_id) = current_state_id {
                 assign_browser_queue_origins(&queue, &mut queue_origins, state_id, max_pages as usize);
             }
@@ -698,6 +818,48 @@ impl QuickScanRunner {
                                 &mut queue);
                         }
                         Err(error) => { fatal_error = Some(error); break; }
+                    }
+                    if allow_state_changing && pause_reason.is_none() {
+                        let drain = match dispatch_rendered_post_forms(
+                            &mut browser, &context, &mut seen_post_forms,
+                            request_limit.saturating_sub(requests_sent), &ctrl, &mut cancel_rx,
+                        ).await {
+                            Ok(drain) => drain,
+                            Err(error) => { fatal_error = Some(error); break; }
+                        };
+                        requests_sent += drain.requests_sent;
+                        requests_blocked += drain.requests_blocked;
+                        forms_attempted += drain.forms_attempted;
+                        if drain.limit_reached {
+                            incomplete_reason.get_or_insert_with(||
+                                format!("browser request limit of {request_limit} reached"));
+                        }
+                        if drain.pause_reason.is_some() { pause_reason = drain.pause_reason; }
+                        for (response_url, outcome) in drain.outcomes {
+                            if outcome.raw_response.is_empty() { continue; }
+                            if mode == QuickScanMode::CrawlAndAudit {
+                                findings_count += run_passive_checks_with_dedup(
+                                    Arc::clone(&store), events.clone(), &project_id,
+                                    &outcome.exchange.id, attribution.task_id.clone(),
+                                    Some(&mut origin_rule_seen),
+                                ).len() as u32;
+                                if audit_level.includes_active()
+                                    && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, true) {
+                                    audit_candidates.push(outcome.exchange.id.clone());
+                                }
+                            }
+                            let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                            enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                depth + 1, max_depth, &target.url.host, include_subdomains,
+                                &live_rules, &mut visited, &mut query_counts, &mut queue);
+                        }
+                        self.update_job(store.as_ref(), &events, &job_id, |job| {
+                            job.browser_requests_sent = requests_sent;
+                            job.browser_requests_blocked = requests_blocked;
+                            job.browser_forms_attempted = forms_attempted;
+                            job.urls_discovered = visited.len() as u32;
+                            job.findings_count = findings_count;
+                        });
                     }
                     if let Some(ref state_id) = current_state_id {
                         assign_browser_queue_origins(&queue, &mut queue_origins, state_id, max_pages as usize);
@@ -1023,6 +1185,7 @@ impl QuickScanRunner {
             browser_requests_sent: 0,
             browser_requests_blocked: 0,
             browser_tabs_activated: 0,
+            browser_forms_attempted: 0,
             browser_coverage: BrowserCoverageGraph::default(),
             operation: QuickScanOperation::SelectedAudit,
             selected_node_id: Some(req.target.node_id.clone()),
@@ -1399,6 +1562,7 @@ impl QuickScanRunner {
             browser_requests_sent: 0,
             browser_requests_blocked: 0,
             browser_tabs_activated: 0,
+            browser_forms_attempted: 0,
             browser_coverage: BrowserCoverageGraph::default(),
             operation: QuickScanOperation::Crawl,
             selected_node_id: None,

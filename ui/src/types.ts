@@ -314,6 +314,7 @@ export interface QuickScanJobRecord {
   browser_requests_sent: number;
   browser_requests_blocked: number;
   browser_tabs_activated: number;
+  browser_forms_attempted: number;
   browser_coverage: {
     states: Array<{
       id: string;

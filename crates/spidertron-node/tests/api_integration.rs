@@ -367,8 +367,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write as _;
-    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+    use tokio::io::AsyncReadExt;
 
     // Spin up a local loopback target site with HTML links, robots.txt, sitemap.xml, JS routes, redirect, and seeded hygiene issues.
     let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -938,7 +938,7 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests() {
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncReadExt;
+    use spidertron_proxy::wire::read_raw_http_request;
     use tokio::net::TcpListener;
 
     if !["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
@@ -960,10 +960,11 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         while let Ok((mut socket, _)) = target.accept().await {
             let hits = Arc::clone(&server_hits);
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 { return; }
-                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let form_body = find_header_end(&raw).map(|(_, offset, _)|
+                    String::from_utf8_lossy(&raw[offset..]).to_string()).unwrap_or_default();
                 hits.lock().unwrap().push(line.clone());
                 let path = line.split_whitespace().nth(1).unwrap_or("/");
                 let (status, kind, body) = match path {
@@ -984,6 +985,9 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                         }}
                         addForm('/search', 'GET', 'text', 'root');
                         addForm('/mutate', 'POST', 'text', 'unsafe');
+                        addForm('/secret-submit', 'POST', 'password', 'secret');
+                        addForm('/upload-form', 'POST', 'file', '');
+                        addForm('http://127.0.0.1:{outside_port}/leak-form', 'POST', 'text', 'leak');
                         addForm('/password-search', 'GET', 'password', 'secret');
                         document.getElementById('details').addEventListener('click', () => {{
                             fetch('/api/tab-items');
@@ -991,6 +995,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                             link.href = '/tab-only'; link.textContent = 'Tab route';
                             document.body.appendChild(link);
                             addForm('/search', 'GET', 'text', 'tab');
+                            addForm('/mutate-tab', 'POST', 'text', 'tab');
                         }});
                         document.getElementById('disabled').addEventListener('click', () => fetch('/never-disabled'));
                         document.getElementById('generic').addEventListener('click', () => fetch('/never-generic'));
@@ -1007,6 +1012,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
                     "/api/tab-items" => ("200 OK", "application/json", "{\"items\":[1]}".into()),
                     "/search?q=root" | "/search?q=tab" => ("200 OK", "text/html", "<html><body>search</body></html>".into()),
+                    "/mutate" | "/mutate-tab" => ("200 OK", "text/html", format!("<html>{form_body}</html>")),
                     "/volatile?nonce=one" => ("200 OK", "text/html", "<html><body>Same view 1700000000000</body></html>".into()),
                     "/volatile?nonce=two" => ("200 OK", "text/html", "<html><body>Same view 1800000000000</body></html>".into()),
                     _ => ("404 Not Found", "text/plain", "missing".into()),
@@ -1064,6 +1070,9 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=one ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=two ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/mutate ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("/mutate-tab ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("/secret-submit ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("/upload-form ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/password-search ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("GET /never-disabled ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("GET /never-generic ")), "{target_hits:?}");
@@ -1078,7 +1087,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=two"), "{exchanges:?}");
 
     hits.lock().unwrap().clear();
-    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","allow_state_changing":true,"max_depth":1,"max_pages":16}}"#);
+    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl_and_audit","engine":"browser","allow_state_changing":true,"audit_level":"basic_active","max_depth":1,"max_pages":16}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&opted_in)).await;
     assert_eq!(code, 200, "{body}");
     let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1091,7 +1100,35 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         opted_job = serde_json::from_str(&body).unwrap();
     }
     assert_eq!(opted_job["status"], "completed", "{opted_job}");
+    assert_eq!(opted_job["browser_forms_attempted"], 2, "{opted_job}");
     assert!(hits.lock().unwrap().iter().any(|line| line.contains("POST /unsafe ")), "opted-in browser POST was not sent: {opted_job}");
+    assert_eq!(hits.lock().unwrap().iter().filter(|line| line.contains("POST /mutate ")).count(), 4, "root form should be sent once then audited with three probes: {opted_job}");
+    assert_eq!(hits.lock().unwrap().iter().filter(|line| line.contains("POST /mutate-tab ")).count(), 4, "tab form should be sent once then audited with three probes: {opted_job}");
+    assert!(opted_job["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["insertion_point"] == "form:q" && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())), "{opted_job}");
+    let (crawl_code, crawl_body) = http_call(node.api_addr, "GET",
+        &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"),
+        Some(token), None, None, None).await;
+    assert_eq!(crawl_code, 200, "{crawl_body}");
+    let crawler: Vec<serde_json::Value> = serde_json::from_str(&crawl_body).unwrap();
+    let form_exchange = crawler.iter().find(|entry|
+        entry["method"] == "POST" && entry["path"] == "/mutate").unwrap();
+    let form_id = form_exchange["id"].as_str().unwrap();
+    let (detail_code, detail_body) = http_call(node.api_addr, "GET",
+        &format!("/api/projects/{pid}/exchanges/{form_id}"),
+        Some(token), None, None, None).await;
+    assert_eq!(detail_code, 200, "{detail_body}");
+    let detail: serde_json::Value = serde_json::from_str(&detail_body).unwrap();
+    use base64::Engine;
+    let form_raw = base64::engine::general_purpose::STANDARD
+        .decode(detail["req_raw_base64"].as_str().unwrap()).unwrap();
+    let (_, body_offset, _) = find_header_end(&form_raw).unwrap();
+    assert_eq!(&form_raw[body_offset..], b"q=unsafe");
+    assert!(form_raw.starts_with(b"POST /mutate HTTP/1.1\r\n"));
+    assert!(opted_job["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["baseline_exchange_id"] == form_id && check["insertion_point"] == "form:q"
+            && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())));
+    assert!(!hits.lock().unwrap().iter().any(|line| line.contains("/secret-submit ") || line.contains("/upload-form ")));
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("POST /upload ")), "opaque browser body must not be re-encoded");
     assert_eq!(outside_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -1110,6 +1147,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     }
     assert_eq!(shallow_job["status"], "completed", "{shallow_job}");
     assert_eq!(shallow_job["browser_tabs_activated"], 0, "{shallow_job}");
+    assert_eq!(shallow_job["browser_forms_attempted"], 0, "{shallow_job}");
     assert_eq!(shallow_job["browser_coverage"]["states"].as_array().unwrap().len(), 1, "{shallow_job}");
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/tab-items ")));
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /search?")));
