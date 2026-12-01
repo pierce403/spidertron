@@ -898,6 +898,50 @@ pub fn extract_json_next_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
     out
 }
 
+/// Read concrete GET paths from a bounded OpenAPI 3 JSON document. The spec's
+/// server must resolve to this origin; templated paths and overrides are left
+/// for the explicit OpenAPI importer, which can request operator input.
+pub fn extract_openapi_get_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
+    if body.len() > 512 * 1024 { return Vec::new(); }
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(body) else { return Vec::new(); };
+    if !doc.get("openapi").and_then(serde_json::Value::as_str)
+        .is_some_and(|version| version.starts_with("3.")) {
+        return Vec::new();
+    }
+    let Some(paths) = doc.get("paths").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let server = match doc.get("servers") {
+        None => Some(base.with_path("/")),
+        Some(serde_json::Value::Array(servers)) if servers.is_empty() => Some(base.with_path("/")),
+        Some(serde_json::Value::Array(servers)) => servers.iter().filter_map(|entry| {
+            let raw = entry.get("url")?.as_str()?;
+            if raw.contains(['{', '}', '?', '#']) { return None; }
+            let url = resolve_url(base, raw)?;
+            (url.origin_key() == base.origin_key() && url.query.is_empty()).then_some(url)
+        }).next(),
+        _ => None,
+    };
+    let Some(server) = server else { return Vec::new(); };
+    let mut out = Vec::new();
+    for (path, item) in paths {
+        if out.len() == 200 { break; }
+        if path.len() > 256 || !path.starts_with('/') || path.starts_with("//")
+            || path.contains("..") || !path.bytes().all(|byte|
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'~' | b'-')) {
+            continue;
+        }
+        let Some(item) = item.as_object() else { continue; };
+        if item.contains_key("$ref") || item.contains_key("servers") { continue; }
+        let Some(get) = item.get("get").and_then(serde_json::Value::as_object) else { continue; };
+        if get.contains_key("servers") { continue; }
+        let prefix = server.path.trim_end_matches('/');
+        let url = server.with_path(&format!("{prefix}{path}"));
+        if is_crawlable_asset(&url.path) { out.push(url); }
+    }
+    out
+}
+
 fn split_link_field(value: &str, separator: u8) -> Vec<&str> {
     let bytes = value.as_bytes();
     let mut parts = Vec::new();
@@ -1301,6 +1345,17 @@ mod tests {
         }
         let browser_urls: Vec<_> = extract_html_links(&base, html).into_iter().map(|url| url.display_url()).collect();
         assert!(!browser_urls.contains(&"http://127.0.0.1:9000/api/inline-one".to_string()));
+    }
+
+    #[test]
+    fn openapi_get_paths_use_same_origin_server_and_skip_templated_or_mutating_routes() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/openapi.json").unwrap().url;
+        let spec = br##"{"openapi":"3.1.0","servers":[{"url":"https://other.invalid/api"},{"url":"/api"}],"paths":{"/items":{"get":{},"post":{}},"/items/{id}":{"get":{}},"/write":{"post":{}},"/override":{"servers":[{"url":"https://other.invalid"}],"get":{}},"/operation-override":{"get":{"servers":[{"url":"https://other.invalid"}]}},"/by-ref":{"$ref":"#/paths/~1items","get":{}},"/../escape":{"get":{}}}}"##;
+        let urls: Vec<_> = extract_openapi_get_urls(&base, spec).into_iter().map(|url| url.display_url()).collect();
+        assert_eq!(urls, vec!["http://127.0.0.1:9000/api/items"]);
+        assert!(extract_openapi_get_urls(&base, br#"{"openapi":"3.0.0","servers":[{"url":"https://other.invalid"}],"paths":{"/items":{"get":{}}}}"#).is_empty());
+        assert!(extract_openapi_get_urls(&base, br#"{"paths":{"/items":{"get":{}}}}"#).is_empty());
+        assert!(extract_openapi_get_urls(&base, b"<html>not a spec</html>").is_empty());
     }
 
     #[test]

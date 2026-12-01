@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_html_links_with_inline_scripts, extract_js_paths, extract_json_next_urls, extract_next_link_header_urls, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
+    extract_html_links, extract_html_links_with_inline_scripts, extract_js_paths, extract_json_next_urls, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -774,7 +774,8 @@ impl QuickScanRunner {
                                             response_url.with_path("/.git/HEAD"),
                                             response_url.with_path("/.env"),
                                             response_url.with_path("/web.config"),
-                                            response_url.with_path("/appsettings.json")],
+                                            response_url.with_path("/appsettings.json"),
+                                            response_url.with_path("/openapi.json")],
                                             0, max_depth, &target.url.host, target.url.port, include_subdomains,
                                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                                     }
@@ -2259,6 +2260,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/.env"),
                     active_seed.with_path("/web.config"),
                     active_seed.with_path("/appsettings.json"),
+                    active_seed.with_path("/openapi.json"),
                 ];
                 enqueue_candidates(
                     well_known.into_iter().collect(),
@@ -2725,6 +2727,10 @@ fn extract_links_from_outcome(
     let Ok(parsed) = parse_raw_response(&outcome.raw_response) else {
         return Vec::new();
     };
+    let openapi_seed = url.path == "/openapi.json";
+    if openapi_seed && parsed.status_code != 200 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
 
     if (300..400).contains(&parsed.status_code) {
@@ -2790,6 +2796,11 @@ fn extract_links_from_outcome(
         decoded.bytes
     };
     let body_text = String::from_utf8_lossy(&body);
+    if openapi_seed {
+        return if !discovery_truncated && ct.contains("json") {
+            extract_openapi_get_urls(url, &body)
+        } else { Vec::new() };
+    }
 
     if path_lower == "/robots.txt" && (200..300).contains(&parsed.status_code) {
         out.extend(extract_robots_urls(url, &body_text));
@@ -2877,6 +2888,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/.env"
         || path == "/web.config"
         || path == "/appsettings.json"
+        || path == "/openapi.json"
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")
         || is_text_sitemap_path(&path)

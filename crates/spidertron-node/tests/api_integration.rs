@@ -823,6 +823,71 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
 }
 
 #[tokio::test]
+async fn quickscan_discovers_unlinked_openapi_get_paths_without_state_changing_requests() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                if n == 0 { return; }
+                let line = String::from_utf8_lossy(&request[..n]).lines().next().unwrap_or("").to_string();
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, content_type, body) = match path {
+                    "/" => ("200 OK", "text/html", "<html><body>API home</body></html>"),
+                    "/openapi.json" => ("200 OK", "application/json", r#"{"openapi":"3.1.0","servers":[{"url":"/api"}],"paths":{"/items":{"get":{},"post":{}},"/items/{id}":{"get":{}},"/write":{"post":{}}}}"#),
+                    "/api/items" => ("200 OK", "application/json", "{\"items\":[]}"),
+                    _ => ("404 Not Found", "text/plain", "missing"),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "openapi-crawl";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "openapi-crawl".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let request = serde_json::json!({
+        "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
+        "engine": "static", "max_depth": 1, "max_pages": 20,
+    });
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&request.to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..100 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/openapi.json"));
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/api/items"));
+    assert!(!exchanges.iter().any(|entry| entry["path"].as_str()
+        .is_some_and(|path| path.contains('{') || path == "/api/write")));
+    assert!(exchanges.iter().all(|entry| entry["method"] == "GET"));
+    target.abort();
+    node.shutdown();
+}
+
+#[tokio::test]
 async fn static_quickscan_reaches_inline_script_endpoint_at_navigation_depth_one() {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
@@ -960,7 +1025,7 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
         job
     }
 
-    let complete = run_job(node.api_addr, &pid, token, target_port, "/", 20).await;
+    let complete = run_job(node.api_addr, &pid, token, target_port, "/", 25).await;
     assert_eq!(complete["status"], "completed", "{complete}");
     assert_eq!(complete["depth_reached"], 2, "{complete}");
     assert_eq!(complete["pages_by_depth"], serde_json::json!([5, 1, 1]), "{complete}");
@@ -977,7 +1042,7 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     assert!(exchanges.iter().all(|exchange| exchange["host"] == "127.0.0.1"));
 
     hits.lock().unwrap().clear();
-    let direct = run_job(node.api_addr, &pid, token, target_port, "/sitemap.xml", 20).await;
+    let direct = run_job(node.api_addr, &pid, token, target_port, "/sitemap.xml", 25).await;
     assert_eq!(direct["status"], "completed", "{direct}");
     assert_eq!(direct["depth_reached"], 2, "{direct}");
     assert_eq!(direct["pages_by_depth"], serde_json::json!([4, 1, 1]), "{direct}");
@@ -989,7 +1054,7 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     assert!(!direct_paths.iter().any(|path| path == "/catalog/three"), "direct sitemap seed exceeded depth: {direct_paths:?}");
 
     hits.lock().unwrap().clear();
-    let direct_text = run_job(node.api_addr, &pid, token, target_port, "/sitemap.txt", 20).await;
+    let direct_text = run_job(node.api_addr, &pid, token, target_port, "/sitemap.txt", 25).await;
     assert_eq!(direct_text["status"], "completed", "{direct_text}");
     assert_eq!(direct_text["depth_reached"], 2, "{direct_text}");
     let text_paths = hits.lock().unwrap().clone();
