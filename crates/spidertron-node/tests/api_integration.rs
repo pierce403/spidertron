@@ -4035,6 +4035,8 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
                     "/area/one" => "<a href='/area/new'>new</a><a href='/outside'>outside</a>",
                     "/area/two" => "two",
                     "/area/new" => "new",
+                    "/area/js" => "<html><script>fetch('/' + 'area/dynamic'); fetch('/outside')</script></html>",
+                    "/area/dynamic" => "dynamic",
                     _ => "outside",
                 };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -4055,7 +4057,7 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
         assert_eq!(code, 200, "{response}");
         let mut job: serde_json::Value = serde_json::from_str(&response).unwrap();
         let id = job["id"].as_str().unwrap().to_string();
-        for _ in 0..160 {
+        for _ in 0..1000 {
             if job["status"] != "running" { break; }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
@@ -4100,6 +4102,24 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
     assert_eq!(audit_job["audit_level"], "passive");
     assert_eq!(audit_job["audit_requests_sent"], 0);
     assert!(hits.lock().unwrap().iter().all(|hit| hit.starts_with("/area")));
+
+    run_job(&node, &pid, token, "quickscan", serde_json::json!({
+        "target": format!("http://127.0.0.1:{target_port}/area/js"),
+        "mode": "crawl", "max_pages": 1, "max_depth": 0,
+    })).await;
+    hits.lock().unwrap().clear();
+    let browser_job = run_job(&node, &pid, token, "sitemap/crawl", serde_json::json!({
+        "node_id": directory_id, "mode": "crawl_and_audit", "engine": "browser",
+        "audit_level": "passive", "max_pages": 10, "max_depth": 2,
+        "requests_per_second": 100.0,
+    })).await;
+    assert_eq!(browser_job["engine"], "browser");
+    assert!(browser_job["passive_responses_submitted"].as_u64().unwrap() > 0);
+    assert!(browser_job["browser_requests_blocked"].as_u64().unwrap() > 0);
+    let browser_hits = hits.lock().unwrap().clone();
+    assert!(browser_hits.iter().any(|hit| hit == "/area/js"), "{browser_hits:?}");
+    assert!(browser_hits.iter().any(|hit| hit == "/area/dynamic"), "{browser_hits:?}");
+    assert!(browser_hits.iter().all(|hit| hit.starts_with("/area")), "{browser_hits:?}");
 
     let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/crawl"),
         Some(token), None, None, Some(&serde_json::json!({"node_id":"http://other.invalid:80/"}).to_string())).await;

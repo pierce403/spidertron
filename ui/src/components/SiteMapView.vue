@@ -99,6 +99,7 @@ async function startSelectedCrawl(node: SiteMapNode, mode: "crawl" | "crawl_and_
       `/api/projects/${props.projectId}/sitemap/crawl`,
       {
         node_id: node.id, mode,
+        engine: quickEngine.value,
         max_pages: quickMaxPages.value,
         max_depth: quickMaxDepth.value,
         max_audit_requests: quickMaxAuditRequests.value,

@@ -143,6 +143,8 @@ enum Commands {
         max_pages: u32,
         #[arg(long, default_value_t = 3)]
         max_depth: u32,
+        #[arg(long, default_value = "static", value_parser = ["static", "browser"])]
+        engine: String,
         #[arg(long, default_value_t = 5000)]
         max_audit_requests: u32,
         #[arg(long)]
@@ -1571,7 +1573,7 @@ async fn async_main() -> Result<()> {
         }
         Commands::SitemapCrawl {
             node_id, mode, audit_level, max_pages, max_depth,
-            max_audit_requests, requests_per_second, no_wait,
+            engine, max_audit_requests, requests_per_second, no_wait,
         } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             let mut job = client.request_json(
@@ -1582,6 +1584,7 @@ async fn async_main() -> Result<()> {
                     "audit_level": audit_level.replace('-', "_"),
                     "max_pages": max_pages,
                     "max_depth": max_depth,
+                    "engine": engine,
                     "max_audit_requests": max_audit_requests,
                     "requests_per_second": requests_per_second,
                 })),

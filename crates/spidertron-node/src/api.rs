@@ -1756,6 +1756,7 @@ struct StartSiteMapCrawlReq {
     #[serde(default)] mode: QuickScanMode,
     #[serde(default = "default_qs_max_pages")] max_pages: u32,
     #[serde(default = "default_qs_max_depth")] max_depth: u32,
+    #[serde(default)] engine: CrawlEngine,
     #[serde(default = "default_qs_max_audit_requests")] max_audit_requests: u32,
     #[serde(default)] audit_level: AuditLevel,
     #[serde(default)] requests_per_second: Option<f64>,
@@ -1772,7 +1773,7 @@ async fn start_site_map_crawl(
         return Err(err_resp(StatusCode::BAD_REQUEST, "max_pages must be between 1 and 5000"));
     }
     if body.allow_state_changing {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "static Site Map branch crawl supports GET seeds only; audit recorded POST inputs separately"));
+        return Err(err_resp(StatusCode::BAD_REQUEST, "Site Map branch crawl supports GET seeds only; audit recorded POST inputs separately"));
     }
     let tree = compute_site_map(&rt, &pid, &SiteMapOptions::default())?;
     let node = find_site_map_node(&tree.roots, &body.node_id)
@@ -1812,7 +1813,7 @@ async fn start_site_map_crawl(
             branch_path_prefix: Some(node.path.clone()), additional_seed_urls,
             include_subdomains: false, max_pages: body.max_pages,
             max_audit_requests: body.max_audit_requests, max_depth: body.max_depth,
-            concurrency: 4, delay_ms: 0, mode: body.mode, engine: CrawlEngine::Static,
+            concurrency: 4, delay_ms: 0, mode: body.mode, engine: body.engine,
             allow_state_changing: body.allow_state_changing,
             audit_level: body.audit_level, requests_per_second: body.requests_per_second,
             attribution: attr.clone(), session_id: None, pool_id: None,
@@ -1821,7 +1822,7 @@ async fn start_site_map_crawl(
     rt.record_action(&pid, &attr, "sitemap.crawl.start", "quickscan", &job.id,
         format!("Started Site Map branch crawl on {}", node.id),
         serde_json::json!({ "node_id": node.id, "mode": job.mode,
-            "max_pages": job.max_pages, "max_depth": job.max_depth,
+            "max_pages": job.max_pages, "max_depth": job.max_depth, "engine": job.engine,
             "audit_level": job.audit_level, "requests_per_second": job.requests_per_second,
             "allow_state_changing": job.allow_state_changing,
         }));
