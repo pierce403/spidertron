@@ -45,7 +45,22 @@ pub struct BrowserFormRequest {
 #[derive(Debug, Clone)]
 pub struct BrowserPostForm {
     pub index: usize,
+    pub submitter_index: Option<usize>,
     pub request: BrowserFormRequest,
+}
+
+impl BrowserPostForm {
+    pub fn key(&self) -> String {
+        format!("{}\0{}\0{}\0{:?}", self.request.url, self.request.body,
+            self.index, self.submitter_index)
+    }
+
+    pub fn action(&self) -> String {
+        match self.submitter_index {
+            Some(index) => format!("post-form:{}:{}", self.index, index),
+            None => format!("post-form:{}", self.index),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -340,10 +355,11 @@ impl BrowserSession {
                 links: Array.from(document.querySelectorAll('a[href], area[href]'))
                     .slice(0, 128).map(link => link.href),
                 forms: Array.from(document.forms).slice(0, 32).map(form => {
-                    const action = new URL(form.action, document.baseURI);
+                    const action = new URL(Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
                     const controls = Array.from(form.elements).slice(0, 32)
                         .map(control => (control.name || '') + ':' + (control.type || ''));
-                    return form.method + ':' + action.pathname + ':' + controls.join(',');
+                    return Reflect.get(HTMLFormElement.prototype, 'method', form)
+                        + ':' + action.pathname + ':' + controls.join(',');
                 }),
                 html: (document.documentElement?.outerHTML || '').slice(0, 512 * 1024),
             }))()"#,
@@ -417,9 +433,9 @@ impl BrowserSession {
                 return choices.flatMap(({el, submitterIndex}) => {
                     if (el && (el.disabled || !el.getClientRects().length
                         || getComputedStyle(el).visibility === 'hidden')) return [];
-                    if ((el?.hasAttribute('formmethod') ? el.formMethod : form.method).toLowerCase() !== 'get') return [];
+                    if ((el?.hasAttribute('formmethod') ? el.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'get') return [];
                     try {
-                        const url = new URL(el?.hasAttribute('formaction') ? el.formAction : form.action, document.baseURI);
+                        const url = new URL(el?.hasAttribute('formaction') ? el.formAction : Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
                         if (!['http:', 'https:'].includes(url.protocol)) return [];
                         const query = new URLSearchParams(url.search);
                         for (const [name, value] of new FormData(form, el || undefined)) {
@@ -463,9 +479,9 @@ impl BrowserSession {
             if (submitterIndex !== null && (!submitter || submitter.disabled
                 || !submitter.getClientRects().length
                 || getComputedStyle(submitter).visibility === 'hidden')) return false;
-            if ((submitter?.hasAttribute('formmethod') ? submitter.formMethod : form.method).toLowerCase() !== 'get'
+            if ((submitter?.hasAttribute('formmethod') ? submitter.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'get'
                 || (!submitter?.formNoValidate && !form.checkValidity())) return false;
-            const url = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : form.action, document.baseURI);
+            const url = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
             const query = new URLSearchParams(url.search);
             for (const [name, value] of new FormData(form, submitter || undefined)) {{
                 if (typeof value !== 'string') return false;
@@ -492,22 +508,31 @@ impl BrowserSession {
     pub async fn post_form_requests(&self) -> Result<Vec<BrowserPostForm>, String> {
         let result = self.call("Runtime.evaluate", json!({
             "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
-                if (form.method.toLowerCase() !== 'post'
-                    || form.enctype.toLowerCase() !== 'application/x-www-form-urlencoded'
-                    || !form.getClientRects().length || !form.checkValidity()
-                    || form.querySelector('input[type="password"], input[type="file"], [formaction], [formmethod], [formenctype]')) return [];
-                try {
-                    const action = new URL(form.action, document.baseURI);
-                    if (action.origin !== location.origin || !['http:', 'https:'].includes(action.protocol)) return [];
-                    const body = new URLSearchParams();
-                    for (const [name, value] of new FormData(form)) {
-                        if (typeof value !== 'string') return [];
-                        body.append(name, value);
-                    }
-                    const encoded = body.toString();
-                    if (!encoded || encoded.length > 32768) return [];
-                    return [{index, url: action.href, body: encoded}];
-                } catch (_) { return []; }
+                if (!form.getClientRects().length || !form.checkValidity()
+                    || form.querySelector('input[type="password"], input[type="file"]')) return [];
+                const buttons = Array.from(form.elements).filter(el =>
+                    el.type === 'submit' && el.form === form);
+                const choices = buttons.length ? buttons.map((el, submitterIndex) =>
+                    ({el, submitterIndex})) : [{el:null, submitterIndex:null}];
+                return choices.flatMap(({el, submitterIndex}) => {
+                    if (el && (el.disabled || !el.getClientRects().length
+                        || getComputedStyle(el).visibility === 'hidden')) return [];
+                    if ((el?.hasAttribute('formmethod') ? el.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'post'
+                        || (el?.hasAttribute('formenctype') ? el.formEnctype : Reflect.get(HTMLFormElement.prototype, 'enctype', form)).toLowerCase()
+                            !== 'application/x-www-form-urlencoded') return [];
+                    try {
+                        const action = new URL(el?.hasAttribute('formaction') ? el.formAction : Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
+                        if (action.origin !== location.origin || !['http:', 'https:'].includes(action.protocol)) return [];
+                        const body = new URLSearchParams();
+                        for (const [name, value] of new FormData(form, el || undefined)) {
+                            if (typeof value !== 'string') return [];
+                            body.append(name, value);
+                        }
+                        const encoded = body.toString();
+                        if (!encoded || encoded.length > 32768) return [];
+                        return [{index, submitterIndex, url: action.href, body: encoded}];
+                    } catch (_) { return []; }
+                });
             }).slice(0, 8)"#,
             "returnByValue":true,
         })).await?;
@@ -517,6 +542,8 @@ impl BrowserSession {
         Ok(result["result"]["value"].as_array().into_iter().flatten()
             .filter_map(|form| Some(BrowserPostForm {
                 index: usize::try_from(form["index"].as_u64()?).ok()?,
+                submitter_index: form["submitterIndex"].as_u64()
+                    .and_then(|index| usize::try_from(index).ok()),
                 request: BrowserFormRequest {
                     url: form["url"].as_str()?.to_string(),
                     body: form["body"].as_str()?.to_string(),
@@ -529,22 +556,32 @@ impl BrowserSession {
     pub async fn submit_post_form(&self, candidate: &BrowserPostForm) -> Result<bool, String> {
         let expected_url = serde_json::to_string(&candidate.request.url).map_err(|e| e.to_string())?;
         let expected_body = serde_json::to_string(&candidate.request.body).map_err(|e| e.to_string())?;
+        let submitter_index = candidate.submitter_index.map_or("null".to_string(), |index| index.to_string());
         let expression = format!(r#"(() => {{
             const form = document.forms[{index}];
-            if (!form || form.method.toLowerCase() !== 'post'
-                || form.enctype.toLowerCase() !== 'application/x-www-form-urlencoded'
-                || !form.getClientRects().length || !form.checkValidity()
-                || form.querySelector('input[type="password"], input[type="file"], [formaction], [formmethod], [formenctype]')) return false;
-            const action = new URL(form.action, document.baseURI);
+            if (!form || !form.getClientRects().length || !form.checkValidity()
+                || form.querySelector('input[type="password"], input[type="file"]')) return false;
+            const buttons = Array.from(form.elements).filter(el =>
+                el.type === 'submit' && el.form === form);
+            const submitterIndex = {submitter_index};
+            if (submitterIndex === null && buttons.length) return false;
+            const submitter = submitterIndex === null ? null : buttons[submitterIndex];
+            if (submitterIndex !== null && (!submitter || submitter.disabled
+                || !submitter.getClientRects().length
+                || getComputedStyle(submitter).visibility === 'hidden')) return false;
+            if ((submitter?.hasAttribute('formmethod') ? submitter.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'post'
+                || (submitter?.hasAttribute('formenctype') ? submitter.formEnctype : Reflect.get(HTMLFormElement.prototype, 'enctype', form)).toLowerCase()
+                    !== 'application/x-www-form-urlencoded') return false;
+            const action = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
             if (action.href !== {expected_url} || action.origin !== location.origin) return false;
             const body = new URLSearchParams();
-            for (const [name, value] of new FormData(form)) {{
+            for (const [name, value] of new FormData(form, submitter || undefined)) {{
                 if (typeof value !== 'string') return false;
                 body.append(name, value);
             }}
             if (body.toString() !== {expected_body}) return false;
             form.addEventListener('submit', event => event.preventDefault(), {{capture:true, once:true}});
-            form.requestSubmit();
+            form.requestSubmit(submitter || undefined);
             return true;
         }})()"#, index=candidate.index);
         let result = self.call("Runtime.evaluate", json!({

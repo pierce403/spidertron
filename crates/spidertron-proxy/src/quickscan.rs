@@ -1,5 +1,5 @@
 use crate::events::NodeEvent;
-use crate::browser_crawl::{BrowserEvent, BrowserFormRequest, BrowserRequest, BrowserSession};
+use crate::browser_crawl::{BrowserEvent, BrowserRequest, BrowserSession};
 use crate::browser_state::{BrowserCoverageGraph, BrowserStateObservation};
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
@@ -412,7 +412,7 @@ struct BrowserFormDrain {
 }
 
 struct BrowserFormRun {
-    index: usize,
+    action: String,
     outcomes: Vec<(CrawlUrl, crate::replay::ReplaySendOutcome)>,
     observation: BrowserStateObservation,
 }
@@ -545,7 +545,7 @@ async fn dispatch_get_form_handlers(
 async fn dispatch_rendered_post_forms(
     browser: &mut BrowserSession,
     context: &BrowserCrawlContext,
-    seen: &mut HashSet<BrowserFormRequest>,
+    seen: &mut HashSet<String>,
     remaining_requests: u32,
     ctrl: &QuickScanControl,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -558,13 +558,13 @@ async fn dispatch_rendered_post_forms(
     };
     for form in forms {
         if ctrl.cancelled.load(Ordering::SeqCst) || result.pause_reason.is_some() { break; }
-        if seen.contains(&form.request) { continue; }
+        if seen.contains(&form.key()) { continue; }
         if result.requests_sent >= remaining_requests {
             result.limit_reached = true;
             break;
         }
         if !browser.submit_post_form(&form).await? { continue; }
-        seen.insert(form.request.clone());
+        seen.insert(form.key());
         result.forms_attempted += 1;
         let mut drain = drain_browser_interaction(browser, context,
             remaining_requests.saturating_sub(result.requests_sent), ctrl, cancel_rx).await?;
@@ -590,7 +590,7 @@ async fn dispatch_rendered_post_forms(
         if drain.pause_reason.is_some() { result.pause_reason = drain.pause_reason; }
         let observation = browser.state_observation().await?;
         result.runs.push(BrowserFormRun {
-            index: form.index, outcomes: drain.outcomes, observation,
+            action: form.action(), outcomes: drain.outcomes, observation,
         });
         if result.limit_reached { break; }
     }
@@ -916,7 +916,7 @@ impl QuickScanRunner {
                     let html = run.observation.html.clone();
                     current_state_id = browser_coverage.observe(
                         run.observation, depth, current_state_id.as_deref(),
-                        &format!("post-form:{}", run.index));
+                        &run.action);
                     if let Ok(document) = parse_quickscan_target(&document_url) {
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
@@ -1176,7 +1176,7 @@ impl QuickScanRunner {
                             let html = run.observation.html.clone();
                             current_state_id = browser_coverage.observe(
                                 run.observation, depth, current_state_id.as_deref(),
-                                &format!("post-form:{}", run.index));
+                                &run.action);
                             if let Ok(document) = parse_quickscan_target(&document_url) {
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                 enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
