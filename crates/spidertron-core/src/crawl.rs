@@ -411,10 +411,12 @@ pub fn extract_robots_urls(base: &CrawlUrl, body: &str) -> Vec<CrawlUrl> {
     out
 }
 
-/// Extract unprefixed or namespace-prefixed `<loc>` URLs from an XML sitemap.
+/// Extract sitemap `<loc>` URLs and XHTML alternate page links.
 pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
     static LOC_RE: OnceLock<Regex> = OnceLock::new();
     static NAMESPACE_RE: OnceLock<Regex> = OnceLock::new();
+    static ALTERNATE_LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static LINK_ATTRIBUTE_RE: OnceLock<Regex> = OnceLock::new();
     let re = LOC_RE.get_or_init(|| {
         Regex::new(r"(?is)<(?:(?P<open>[a-z_][a-z0-9_.-]*):)?loc\s*>\s*(?P<url>[^<\s]+)\s*</(?:(?P<close>[a-z_][a-z0-9_.-]*):)?loc\s*>")
             .expect("valid sitemap loc regex")
@@ -423,13 +425,18 @@ pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
         Regex::new(r#"(?is)\bxmlns:([a-z_][a-z0-9_.-]*)\s*=\s*(?:"([^"]+)"|'([^']+)')"#)
             .expect("valid sitemap namespace regex")
     });
-    let sitemap_prefixes: HashSet<&str> = namespace_re.captures_iter(xml).filter_map(|caps| {
-        let namespace = caps.get(2).or_else(|| caps.get(3))?.as_str();
-        matches!(namespace,
+    let mut sitemap_prefixes = HashSet::new();
+    let mut xhtml_prefixes = HashSet::new();
+    for caps in namespace_re.captures_iter(xml) {
+        let Some(prefix) = caps.get(1).map(|part| part.as_str()) else { continue; };
+        let Some(namespace) = caps.get(2).or_else(|| caps.get(3)).map(|part| part.as_str()) else { continue; };
+        match namespace {
             "http://www.sitemaps.org/schemas/sitemap/0.9"
-                | "https://www.sitemaps.org/schemas/sitemap/0.9")
-            .then(|| caps.get(1).map(|prefix| prefix.as_str())).flatten()
-    }).collect();
+                | "https://www.sitemaps.org/schemas/sitemap/0.9" => { sitemap_prefixes.insert(prefix); }
+            "http://www.w3.org/1999/xhtml" => { xhtml_prefixes.insert(prefix); }
+            _ => {}
+        }
+    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for caps in re.captures_iter(xml) {
@@ -443,6 +450,39 @@ pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                     out.push(url);
                 }
+            }
+        }
+    }
+    let link_re = ALTERNATE_LINK_RE.get_or_init(|| {
+        Regex::new(r"(?is)<(?P<prefix>[a-z_][a-z0-9_.-]*):link\s+(?P<attrs>[^>]*)>")
+            .expect("valid sitemap alternate link regex")
+    });
+    let attr_re = LINK_ATTRIBUTE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)(?:^|\s)(rel|href)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+            .expect("valid sitemap link attribute regex")
+    });
+    for caps in link_re.captures_iter(xml) {
+        if !caps.name("prefix").is_some_and(|prefix| xhtml_prefixes.contains(prefix.as_str())) {
+            continue;
+        }
+        let Some(attrs) = caps.name("attrs") else { continue; };
+        let mut rel = None;
+        let mut href = None;
+        let mut duplicate = false;
+        for attr in attr_re.captures_iter(attrs.as_str()) {
+            let value = attr.get(2).or_else(|| attr.get(3)).map(|part| part.as_str()).unwrap_or("");
+            if attr[1].eq_ignore_ascii_case("rel") {
+                duplicate |= rel.replace(value).is_some();
+            } else {
+                duplicate |= href.replace(value).is_some();
+            }
+        }
+        if duplicate || !rel.is_some_and(|value: &str| value.eq_ignore_ascii_case("alternate")) {
+            continue;
+        }
+        if let Some(url) = href.and_then(|value| resolve_url(base, value)) {
+            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
             }
         }
     }
@@ -607,6 +647,28 @@ mod tests {
         assert_eq!(urls.iter().map(CrawlUrl::display_url).collect::<Vec<_>>(), vec![
             "http://127.0.0.1:9000/search?one=1&two=2",
             "http://127.0.0.1:9000/plain",
+        ]);
+    }
+
+    #[test]
+    fn sitemap_parser_discovers_xhtml_alternates_without_other_extension_links() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/sitemap.xml").unwrap().url;
+        let xml = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+            xmlns:xhtml="http://www.w3.org/1999/xhtml"
+            xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+            <url><loc>/home</loc>
+                <xhtml:link hreflang="fr" href="/fr?one=1&amp;two=2" rel="alternate"/>
+                <xhtml:link rel='alternate' href='/es' hreflang='es'/>
+                <xhtml:link rel="canonical" href="/not-alternate"/>
+                <image:link rel="alternate" href="/not-xhtml"/>
+                <xhtml:link rel="alternate" rel="alternate" href="/duplicate-rel"/>
+            </url>
+        </urlset>"#;
+        let urls = extract_sitemap_xml_urls(&base, xml);
+        assert_eq!(urls.iter().map(CrawlUrl::display_url).collect::<Vec<_>>(), vec![
+            "http://127.0.0.1:9000/home",
+            "http://127.0.0.1:9000/fr?one=1&two=2",
+            "http://127.0.0.1:9000/es",
         ]);
     }
 }
