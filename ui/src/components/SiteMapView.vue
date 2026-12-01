@@ -39,6 +39,8 @@ const quickTarget = ref("");
 const quickMaxPages = ref(40);
 const quickMaxDepth = ref(3);
 const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
+const quickEngine = ref<"static" | "browser">("static");
+const quickAllowStateChanging = ref(false);
 const quickAuditLevel = ref<"passive" | "basic_active">("passive");
 const quickRequestsPerSecond = ref(2);
 const quickSubdomains = ref(false);
@@ -64,6 +66,8 @@ async function startQuickscan(targetOverride?: string) {
         max_pages: quickMaxPages.value,
         max_depth: quickMaxDepth.value,
         mode: quickMode.value,
+        engine: quickEngine.value,
+        allow_state_changing: quickAllowStateChanging.value,
         audit_level: quickAuditLevel.value,
         requests_per_second: quickRequestsPerSecond.value,
       }
@@ -431,6 +435,16 @@ onMounted(() => {
         <option value="crawl_and_audit">Crawl + audit</option>
       </select>
     </label>
+    <label class="check-label">
+      Engine
+      <select v-model="quickEngine" class="select">
+        <option value="static">Static</option>
+        <option value="browser">Browser JS</option>
+      </select>
+    </label>
+    <label v-if="quickEngine === 'browser'" class="check-label" title="Allow the page to send POST, PUT, PATCH, and DELETE requests during browser discovery">
+      <input v-model="quickAllowStateChanging" type="checkbox" /> State changes
+    </label>
     <label v-if="quickMode === 'crawl_and_audit'" class="check-label">
       Audit
       <select v-model="quickAuditLevel" class="select">
@@ -484,9 +498,11 @@ onMounted(() => {
       audit requests {{ latestQuickscan.audit_requests_sent }}
     </span>
     <span v-else class="muted">
+      {{ latestQuickscan.engine === 'browser' ? 'browser JS' : 'static' }} ·
       {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
       pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
       urls {{ latestQuickscan.urls_discovered }} ·
+      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked ·</template>
       findings {{ latestQuickscan.findings_count }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}
     </span>

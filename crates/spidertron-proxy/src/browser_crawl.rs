@@ -1,0 +1,392 @@
+//! A disposable Chrome DevTools session for browser-powered Quickscan discovery.
+//! Every page request is paused before network dispatch. Quickscan either fulfills
+//! it from a logged Spidertron replay or fails it; a deny-all local proxy is a
+//! second boundary for requests that Chrome does not expose through Fetch.
+
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use spidertron_core::attribution::new_id;
+use spidertron_core::http::{
+    decoded_body_view_bounded, find_header_end, parse_raw_response,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+const MAX_BROWSER_BODY: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct BrowserRequest {
+    pub id: String,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub post_data: Option<String>,
+    pub has_post_data: bool,
+}
+
+pub enum BrowserEvent {
+    Request(BrowserRequest),
+    Load,
+}
+
+#[derive(Clone)]
+struct CdpClient {
+    outgoing: mpsc::Sender<Message>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl CdpClient {
+    async fn send_without_waiting(&self, session_id: &str, method: &str, params: Value) -> Result<(), String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let command = json!({"id":id,"sessionId":session_id,"method":method,"params":params});
+        self.outgoing.send(Message::Text(command.to_string().into())).await
+            .map_err(|_| format!("Chrome DevTools connection closed before {method}"))
+    }
+
+    async fn call(&self, session_id: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let mut command = json!({"id": id, "method": method, "params": params});
+        if let Some(session_id) = session_id {
+            command["sessionId"] = Value::String(session_id.to_string());
+        }
+        if self.outgoing.send(Message::Text(command.to_string().into())).await.is_err() {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(format!("Chrome DevTools connection closed before {method}"));
+        }
+        let response = match tokio::time::timeout(Duration::from_secs(15), rx).await {
+            Ok(Ok(value)) => value,
+            _ => {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(format!("Chrome DevTools timed out during {method}"));
+            }
+        };
+        if let Some(error) = response.get("error") {
+            return Err(format!("Chrome DevTools {method}: {error}"));
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+pub struct BrowserSession {
+    client: CdpClient,
+    session_id: String,
+    events: mpsc::Receiver<Value>,
+    overflow: Arc<AtomicBool>,
+    child: Child,
+    profile_dir: PathBuf,
+    gate: JoinHandle<()>,
+    writer: JoinHandle<()>,
+    reader: JoinHandle<()>,
+}
+
+impl BrowserSession {
+    pub async fn launch() -> Result<Self, String> {
+        let chrome = chrome_executable().ok_or_else(||
+            "Chrome/Chromium not found; set SPIDERTRON_CHROME to its executable path".to_string()
+        )?;
+        let profile_dir = std::env::temp_dir().join(format!("spidertron-browser-{}", new_id()));
+        std::fs::create_dir(&profile_dir).map_err(|e| format!("create browser profile: {e}"))?;
+
+        // Chrome can only reach this proxy if a request escapes CDP interception.
+        // It never forwards traffic, including CONNECT and WebSocket upgrades.
+        let gate_listener = TcpListener::bind("127.0.0.1:0").await
+            .map_err(|e| format!("start browser network gate: {e}"))?;
+        let gate_addr = gate_listener.local_addr().map_err(|e| e.to_string())?;
+        let gate = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = gate_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2048];
+                    let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut head)).await;
+                    let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                });
+            }
+        });
+
+        let mut child = match Command::new(chrome)
+            .arg("--headless=new")
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile_dir.display()))
+            .arg(format!("--proxy-server=http://{gate_addr}"))
+            .arg("--proxy-bypass-list=<-loopback>")
+            .arg("--disable-background-networking")
+            .arg("--disable-default-apps")
+            .arg("--disable-extensions")
+            .arg("--disable-sync")
+            .arg("--disable-quic")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-gpu")
+            .arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    gate.abort();
+                    let _ = std::fs::remove_dir_all(&profile_dir);
+                    return Err(format!("launch Chrome: {error}"));
+                }
+            };
+
+        let socket_url = match devtools_socket_url(&mut child, &profile_dir).await {
+            Ok(url) => url,
+            Err(error) => {
+                let _ = child.kill().await;
+                gate.abort();
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                return Err(error);
+            }
+        };
+        let (websocket, _) = match connect_async(&socket_url).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                let _ = child.kill().await;
+                gate.abort();
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                return Err(format!("connect Chrome DevTools: {error}"));
+            }
+        };
+
+        let (mut sink, mut stream) = websocket.split();
+        let (outgoing, mut send_queue) = mpsc::channel::<Message>(256);
+        let (events_tx, events) = mpsc::channel::<Value>(256);
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = Arc::clone(&pending);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let overflow_reader = Arc::clone(&overflow);
+        let writer = tokio::spawn(async move {
+            while let Some(message) = send_queue.recv().await {
+                if sink.send(message).await.is_err() { break; }
+            }
+        });
+        let reader = tokio::spawn(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                let Message::Text(text) = message else { continue; };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else { continue; };
+                if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                    if let Some(reply) = pending_reader.lock().unwrap().remove(&id) {
+                        let _ = reply.send(value);
+                    }
+                } else if matches!(value.get("method").and_then(Value::as_str),
+                    Some("Fetch.requestPaused" | "Page.loadEventFired"))
+                    && events_tx.try_send(value).is_err()
+                {
+                    overflow_reader.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+        let client = CdpClient { outgoing, pending, next_id: Arc::new(AtomicU64::new(1)) };
+        let mut browser = Self {
+            client, session_id: String::new(), events, overflow, child,
+            profile_dir, gate, writer, reader,
+        };
+        let setup = async {
+            let target = browser.client.call(None, "Target.createTarget", json!({"url":"about:blank"})).await?;
+            let target_id = target["targetId"].as_str().ok_or("Chrome did not return a target ID")?;
+            let attached = browser.client.call(None, "Target.attachToTarget",
+                json!({"targetId":target_id,"flatten":true})).await?;
+            browser.session_id = attached["sessionId"].as_str()
+                .ok_or("Chrome did not return a session ID")?.to_string();
+            browser.call("Page.enable", json!({})).await?;
+            browser.call("Runtime.enable", json!({})).await?;
+            browser.call("Network.setBypassServiceWorker", json!({"bypass":true})).await?;
+            browser.call("Network.setCacheDisabled", json!({"cacheDisabled":true})).await?;
+            browser.call("Fetch.enable", json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]})).await?;
+            Ok::<(), String>(())
+        }.await;
+        if let Err(error) = setup {
+            browser.shutdown().await;
+            return Err(error);
+        }
+        Ok(browser)
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.client.call(Some(&self.session_id), method, params).await
+    }
+
+    pub async fn navigate(&self, url: &str) -> Result<(), String> {
+        // Page.navigate waits for the first response, which Fetch has paused.
+        // Queue navigation and service Fetch events before waiting for page load.
+        self.client.send_without_waiting(&self.session_id, "Page.navigate", json!({"url":url})).await
+    }
+
+    pub async fn next_event(&mut self) -> Result<BrowserEvent, String> {
+        loop {
+            if self.overflow.load(Ordering::SeqCst) {
+                return Err("Chrome DevTools event limit exceeded".into());
+            }
+            let value = self.events.recv().await
+                .ok_or("Chrome DevTools connection closed while crawling")?;
+            if value.get("sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
+                continue;
+            }
+            match value.get("method").and_then(Value::as_str) {
+                Some("Page.loadEventFired") => return Ok(BrowserEvent::Load),
+                Some("Fetch.requestPaused") => {
+                    let params = &value["params"];
+                    let request = &params["request"];
+                    let headers = request["headers"].as_object()
+                        .map(|headers| headers.iter().filter_map(|(name, value)|
+                            value.as_str().map(|value| (name.clone(), value.to_string()))).collect())
+                        .unwrap_or_default();
+                    return Ok(BrowserEvent::Request(BrowserRequest {
+                        id: params["requestId"].as_str().unwrap_or_default().to_string(),
+                        url: request["url"].as_str().unwrap_or_default().to_string(),
+                        method: request["method"].as_str().unwrap_or_default().to_string(),
+                        headers,
+                        post_data: request["postData"].as_str().map(str::to_string),
+                        has_post_data: request["hasPostData"].as_bool().unwrap_or(false),
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn fail_request(&self, request_id: &str) -> Result<(), String> {
+        self.call("Fetch.failRequest", json!({"requestId":request_id,"errorReason":"BlockedByClient"})).await?;
+        Ok(())
+    }
+
+    pub async fn fulfill_raw(&self, request_id: &str, raw: &[u8], is_head: bool) -> Result<(), String> {
+        let response = parse_raw_response(raw).map_err(|e| format!("browser response parse: {e}"))?;
+        let body_offset = find_header_end(raw).map(|(_, offset, _)| offset)
+            .ok_or("browser response missing header boundary")?;
+        let decoded = decoded_body_view_bounded(raw, &response.headers, body_offset, MAX_BROWSER_BODY);
+        if decoded.truncated || decoded.error.is_some() {
+            return Err(format!("browser response could not be decoded within {} bytes", MAX_BROWSER_BODY));
+        }
+        let body = if is_head || response.status_code == 204 || response.status_code == 304 {
+            Vec::new()
+        } else {
+            decoded.bytes
+        };
+        let mut headers: Vec<Value> = response.headers.iter()
+            .filter(|header| !matches!(header.name.to_ascii_lowercase().as_str(),
+                "transfer-encoding" | "content-encoding" | "content-length" | "connection" |
+                "proxy-connection" | "keep-alive" | "upgrade" | "alt-svc"))
+            .map(|header| json!({"name":header.name,"value":header.value}))
+            .collect();
+        headers.push(json!({"name":"Content-Length","value":body.len().to_string()}));
+        self.call("Fetch.fulfillRequest", json!({
+            "requestId":request_id,
+            "responseCode":response.status_code,
+            "responseHeaders":headers,
+            "body":base64::engine::general_purpose::STANDARD.encode(body),
+        })).await?;
+        Ok(())
+    }
+
+    pub async fn document(&self) -> Result<(String, String), String> {
+        let result = self.call("Runtime.evaluate", json!({
+            "expression":"({url:location.href,html:document.documentElement?.outerHTML || ''})",
+            "returnByValue":true,
+        })).await?;
+        if result.get("exceptionDetails").is_some() {
+            return Err("Chrome could not read the rendered document".into());
+        }
+        let value = &result["result"]["value"];
+        let url = value["url"].as_str().unwrap_or_default().to_string();
+        let html = value["html"].as_str().unwrap_or_default();
+        Ok((url, html.chars().take(512 * 1024).collect()))
+    }
+
+    pub async fn shutdown(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.gate.abort();
+        self.writer.abort();
+        self.reader.abort();
+        let _ = std::fs::remove_dir_all(&self.profile_dir);
+    }
+}
+
+impl Drop for BrowserSession {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        self.gate.abort();
+        self.writer.abort();
+        self.reader.abort();
+    }
+}
+
+async fn devtools_socket_url(child: &mut Child, profile_dir: &Path) -> Result<String, String> {
+    let port_file = profile_dir.join("DevToolsActivePort");
+    for _ in 0..200 {
+        if let Ok(contents) = tokio::fs::read_to_string(&port_file).await {
+            let mut lines = contents.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                if port.parse::<u16>().is_ok() && path.starts_with("/devtools/browser/") {
+                    return Ok(format!("ws://127.0.0.1:{port}{path}"));
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("Chrome exited before DevTools started: {status}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err("Chrome did not open its DevTools socket within 10 seconds".into())
+}
+
+fn chrome_executable() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SPIDERTRON_CHROME") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["chrome.exe", "chromium.exe"]
+    } else {
+        &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+    };
+    if let Some(search_path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&search_path) {
+            for name in names {
+                let candidate = directory.join(name);
+                if candidate.is_file() { return Some(candidate); }
+            }
+        }
+    }
+    let known: &[&str] = if cfg!(target_os = "macos") {
+        &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+    } else if cfg!(windows) {
+        &["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+          "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"]
+    } else {
+        &[]
+    };
+    known.iter().map(PathBuf::from).find(|path| path.is_file())
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn headless_chrome_opens_a_confined_devtools_session() {
+        if chrome_executable().is_none() { return; }
+        let mut browser = BrowserSession::launch().await.unwrap();
+        let (url, html) = browser.document().await.unwrap();
+        assert_eq!(url, "about:blank");
+        assert!(html.contains("<html"));
+        browser.shutdown().await;
+    }
+}

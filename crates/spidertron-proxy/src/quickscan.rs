@@ -1,4 +1,5 @@
 use crate::events::NodeEvent;
+use crate::browser_crawl::{BrowserEvent, BrowserRequest, BrowserSession};
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner::{run_active_scan_with_limits, run_passive_checks_with_dedup, ActiveScanRequest};
@@ -63,6 +64,14 @@ pub enum QuickScanMode {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum CrawlEngine {
+    #[default]
+    Static,
+    Browser,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum AuditLevel {
     #[default]
     Passive,
@@ -85,6 +94,10 @@ pub struct StartQuickScanRequest {
     pub delay_ms: u64,
     #[serde(default)]
     pub mode: QuickScanMode,
+    #[serde(default)]
+    pub engine: CrawlEngine,
+    #[serde(default)]
+    pub allow_state_changing: bool,
     #[serde(default)]
     pub audit_level: AuditLevel,
     #[serde(default)]
@@ -122,6 +135,14 @@ pub struct QuickScanJobRecord {
     pub phase: String,
     pub max_pages: u32,
     pub max_depth: u32,
+    #[serde(default)]
+    pub engine: CrawlEngine,
+    #[serde(default)]
+    pub allow_state_changing: bool,
+    #[serde(default)]
+    pub browser_requests_sent: u32,
+    #[serde(default)]
+    pub browser_requests_blocked: u32,
     #[serde(default)]
     pub operation: QuickScanOperation,
     #[serde(default)]
@@ -163,6 +184,337 @@ enum CrawlFetchOutcome {
         pause_reason: Option<String>,
     },
     Blocked(PoolBlockReason),
+}
+
+struct BrowserCrawlContext {
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    project_id: String,
+    target_host: String,
+    target_port: u16,
+    include_subdomains: bool,
+    attribution: ActorAttribution,
+    session_id: Option<String>,
+    pool_id: Option<String>,
+    rate_gate: Option<Arc<RequestRateGate>>,
+    allow_state_changing: bool,
+    control: Arc<QuickScanControl>,
+}
+
+enum BrowserDispatch {
+    Blocked,
+    Sent {
+        url: CrawlUrl,
+        outcome: crate::replay::ReplaySendOutcome,
+        pause_reason: Option<String>,
+    },
+}
+
+impl BrowserCrawlContext {
+    async fn dispatch(&self, browser: &BrowserSession, request: BrowserRequest) -> Result<BrowserDispatch, String> {
+        let parsed = parse_quickscan_target(&request.url);
+        let method = request.method.to_ascii_uppercase();
+        let safe_method = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let opaque_body = request.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && (value.to_ascii_lowercase().contains("multipart/form-data")
+                    || value.to_ascii_lowercase().contains("application/octet-stream"))
+        }) || request.post_data.as_deref().is_some_and(|body| body.contains('\u{fffd}'));
+        let Some(url) = parsed.ok().map(|target| target.url) else {
+            browser.fail_request(&request.id).await?;
+            return Ok(BrowserDispatch::Blocked);
+        };
+        let base_host = self.target_host.strip_prefix("www.").unwrap_or(&self.target_host);
+        let on_target = url.host == base_host
+            || url.host == format!("www.{base_host}")
+            || (self.include_subdomains && url.host.ends_with(&format!(".{base_host}")));
+        let live_rules = self.store.list_scope_rules(&self.project_id).map_err(|e| e.to_string())?;
+        if !on_target || url.port != self.target_port
+            || !is_in_scope(&live_rules, &url.scheme, &url.host, url.port, &url.path, false)
+            || (!safe_method && !self.allow_state_changing)
+            || opaque_body
+            || (request.has_post_data && request.post_data.is_none())
+        {
+            browser.fail_request(&request.id).await?;
+            return Ok(BrowserDispatch::Blocked);
+        }
+        if self.control.cancelled.load(Ordering::SeqCst) {
+            browser.fail_request(&request.id).await?;
+            return Ok(BrowserDispatch::Blocked);
+        }
+
+        let lease = global_pool_manager().acquire_lease(
+            self.store.as_ref(), &self.project_id, self.pool_id.as_deref(),
+            &url.scheme, &url.host, url.port, &url.path, true,
+        ).await.map_err(|reason| reason.to_string())?;
+        if let Some(gate) = self.rate_gate.as_deref() {
+            gate.wait().await;
+        }
+        let live_rules = self.store.list_scope_rules(&self.project_id).map_err(|e| e.to_string())?;
+        if self.control.cancelled.load(Ordering::SeqCst)
+            || !is_in_scope(&live_rules, &url.scheme, &url.host, url.port, &url.path, false)
+        {
+            browser.fail_request(&request.id).await?;
+            return Ok(BrowserDispatch::Blocked);
+        }
+
+        let body = request.post_data.unwrap_or_default().into_bytes();
+        let mut raw = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", method, url.request_target(), url.host_header()).into_bytes();
+        for (name, value) in request.headers {
+            if matches!(name.to_ascii_lowercase().as_str(),
+                "host" | "content-length" | "connection" | "proxy-connection") {
+                continue;
+            }
+            if name.is_empty() || name.bytes().any(|byte| byte <= 32 || byte >= 127 || byte == b':')
+                || value.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+                browser.fail_request(&request.id).await?;
+                return Ok(BrowserDispatch::Blocked);
+            }
+            raw.extend_from_slice(name.as_bytes());
+            raw.extend_from_slice(b": ");
+            raw.extend_from_slice(value.as_bytes());
+            raw.extend_from_slice(b"\r\n");
+        }
+        if !body.is_empty() {
+            raw.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        raw.extend_from_slice(b"Connection: close\r\n\r\n");
+        raw.extend_from_slice(&body);
+
+        let outcome = send_raw_request(
+            Arc::clone(&self.store), self.events.clone(), ReplayRequestParams {
+                project_id: self.project_id.clone(),
+                target_host: url.host.clone(), target_port: url.port, use_tls: url.use_tls(),
+                raw_request: raw, auto_content_length: true, source: TrafficSource::Crawler,
+                attribution: self.attribution.clone(), parent_exchange_id: None,
+                run_passive: false, connect_ip: None, sni_override: None,
+                protocol: Default::default(), raw_h2_headers: None,
+                session_id: self.session_id.clone(), protected_fields: Vec::new(),
+            }
+        ).await;
+        let mut pause_reason = None;
+        if let Some(ref lease) = lease {
+            let timed_out = outcome.exchange.failure_stage.contains("timeout")
+                || outcome.error_text.to_ascii_lowercase().contains("timeout");
+            if let PoolOutcomeAction::PauseJob(reason) = global_pool_manager().record_outcome(
+                self.store.as_ref(), &self.project_id, &lease.pool_id,
+                outcome.exchange.status_code, timed_out,
+            ) {
+                pause_reason = Some(reason);
+            }
+        }
+        if outcome.raw_response.is_empty() {
+            browser.fail_request(&request.id).await?;
+        } else if let Err(error) = browser.fulfill_raw(&request.id, &outcome.raw_response, method == "HEAD").await {
+            let _ = browser.fail_request(&request.id).await;
+            return Err(error);
+        }
+        Ok(BrowserDispatch::Sent { url, outcome, pause_reason })
+    }
+}
+
+impl QuickScanRunner {
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_browser_crawl(
+        self: Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        events: broadcast::Sender<NodeEvent>,
+        job_id: String,
+        project_id: String,
+        target: spidertron_core::crawl::QuickScanTarget,
+        max_pages: u32,
+        max_depth: u32,
+        include_subdomains: bool,
+        mode: QuickScanMode,
+        audit_level: AuditLevel,
+        rate_gate: Option<Arc<RequestRateGate>>,
+        attribution: ActorAttribution,
+        session_id: Option<String>,
+        pool_id: Option<String>,
+        allow_state_changing: bool,
+        ctrl: Arc<QuickScanControl>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let mut browser = match BrowserSession::launch().await {
+            Ok(browser) => browser,
+            Err(error) => {
+                self.finish_job(store.as_ref(), &events, &job_id, 0, 1, 0, "failed", error, Some(now_ms()));
+                return;
+            }
+        };
+        let context = BrowserCrawlContext {
+            store: Arc::clone(&store), events: events.clone(), project_id: project_id.clone(),
+            target_host: target.url.host.clone(), target_port: target.url.port, include_subdomains,
+            attribution: attribution.clone(), session_id, pool_id,
+            rate_gate: rate_gate.clone(), allow_state_changing, control: Arc::clone(&ctrl),
+        };
+        let mut visited = HashMap::new();
+        let mut query_counts = HashMap::new();
+        let mut queue = VecDeque::new();
+        visited.insert(target.url.clone(), 0);
+        query_counts.insert(target.url.path_key(), 1);
+        queue.push_back((target.url.clone(), 0));
+        let mut pages_crawled = 0u32;
+        let mut requests_sent = 0u32;
+        let mut requests_blocked = 0u32;
+        let request_limit = max_pages.saturating_mul(12).clamp(20, 2500);
+        let mut findings_count = 0u32;
+        let mut origin_rule_seen = HashSet::new();
+        let mut audit_candidates = Vec::new();
+        let mut pause_reason = None;
+        let mut incomplete_reason = None;
+        let mut fatal_error = None;
+
+        while let Some((url, depth)) = queue.pop_front() {
+            if ctrl.cancelled.load(Ordering::SeqCst) || pause_reason.is_some() || fatal_error.is_some() {
+                break;
+            }
+            if pages_crawled >= max_pages || requests_sent >= request_limit {
+                incomplete_reason = Some(format!("browser crawl limit reached ({max_pages} pages, {request_limit} requests)"));
+                break;
+            }
+            if visited.get(&url) != Some(&depth) { continue; }
+            if url.port != target.url.port { requests_blocked += 1; continue; }
+            let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+            if !is_in_scope(&live_rules, &url.scheme, &url.host, url.port, &url.path, false) {
+                pause_reason = Some(format!("scope revoked for {}", url.display_url()));
+                break;
+            }
+            let current = url.display_url();
+            self.update_job(store.as_ref(), &events, &job_id, |job| job.current_url = current.clone());
+            if let Err(error) = browser.navigate(&current).await {
+                fatal_error = Some(error);
+                break;
+            }
+            pages_crawled += 1;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut loaded_at = None;
+            loop {
+                if ctrl.cancelled.load(Ordering::SeqCst) { break; }
+                let until = loaded_at.map(|time: tokio::time::Instant| time + std::time::Duration::from_millis(350))
+                    .unwrap_or(deadline).min(deadline);
+                let event = tokio::select! {
+                    _ = cancel_rx.changed() => { continue; }
+                    result = tokio::time::timeout_at(until, browser.next_event()) => result,
+                };
+                match event {
+                    Err(_) => {
+                        if loaded_at.is_none() {
+                            incomplete_reason = Some(format!("browser page timed out: {current}"));
+                        }
+                        break;
+                    }
+                    Ok(Err(error)) => { fatal_error = Some(error); break; }
+                    Ok(Ok(BrowserEvent::Load)) => { loaded_at = Some(tokio::time::Instant::now()); }
+                    Ok(Ok(BrowserEvent::Request(request))) => {
+                        if requests_sent >= request_limit {
+                            let _ = browser.fail_request(&request.id).await;
+                            requests_blocked += 1;
+                            incomplete_reason = Some(format!("browser request limit of {request_limit} reached"));
+                            continue;
+                        }
+                        match context.dispatch(&browser, request).await {
+                            Ok(BrowserDispatch::Blocked) => { requests_blocked += 1; }
+                            Ok(BrowserDispatch::Sent { url: response_url, outcome, pause_reason: pr }) => {
+                                requests_sent += 1;
+                                if let Some(reason) = pr { pause_reason = Some(reason); }
+                                if !outcome.raw_response.is_empty() {
+                                    if mode == QuickScanMode::CrawlAndAudit {
+                                        let found = run_passive_checks_with_dedup(
+                                            Arc::clone(&store), events.clone(), &project_id,
+                                            &outcome.exchange.id, attribution.task_id.clone(),
+                                            Some(&mut origin_rule_seen),
+                                        );
+                                        findings_count += found.len() as u32;
+                                        if audit_level == AuditLevel::BasicActive
+                                            && is_active_audit_candidate(&outcome.exchange) {
+                                            audit_candidates.push(outcome.exchange.id.clone());
+                                        }
+                                    }
+                                    let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                                    let next_depth = if is_crawl_metadata(&response_url) { depth } else { depth + 1 };
+                                    enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                        next_depth, max_depth, &target.url.host, include_subdomains,
+                                        &live_rules, &mut visited, &mut query_counts, &mut queue);
+                                    if pages_crawled == 1 && response_url == target.url && max_depth >= 1 {
+                                        enqueue_candidates(vec![
+                                            response_url.with_path("/robots.txt"),
+                                            response_url.with_path("/sitemap.xml"),
+                                            response_url.with_path("/.well-known/security.txt")],
+                                            0, max_depth, &target.url.host, include_subdomains,
+                                            &live_rules, &mut visited, &mut query_counts, &mut queue);
+                                    }
+                                }
+                            }
+                            Err(error) => { fatal_error = Some(error); break; }
+                        }
+                        self.update_job(store.as_ref(), &events, &job_id, |job| {
+                            job.browser_requests_sent = requests_sent;
+                            job.browser_requests_blocked = requests_blocked;
+                            job.urls_discovered = visited.len() as u32;
+                            job.findings_count = findings_count;
+                        });
+                    }
+                }
+            }
+            if fatal_error.is_some() || ctrl.cancelled.load(Ordering::SeqCst) { break; }
+            if let Ok((document_url, html)) = browser.document().await {
+                if let Ok(document) = parse_quickscan_target(&document_url) {
+                    let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                    enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
+                        max_depth, &target.url.host, include_subdomains, &live_rules,
+                        &mut visited, &mut query_counts, &mut queue);
+                }
+            }
+            self.update_job(store.as_ref(), &events, &job_id, |job| {
+                job.pages_crawled = pages_crawled;
+                job.urls_discovered = visited.len() as u32;
+                job.findings_count = findings_count;
+            });
+            if pause_reason.is_some() { break; }
+        }
+        browser.shutdown().await;
+
+        if mode == QuickScanMode::CrawlAndAudit && audit_level == AuditLevel::BasicActive
+            && !ctrl.cancelled.load(Ordering::SeqCst) && pause_reason.is_none() && fatal_error.is_none() {
+            self.update_job(store.as_ref(), &events, &job_id, |job| job.phase = "auditing".into());
+            let mut audit_requests = 0usize;
+            for exchange_id in audit_candidates {
+                if audit_requests >= MAX_QUICKSCAN_AUDIT_REQUESTS { break; }
+                let result = run_active_scan_with_limits(Arc::clone(&store), events.clone(),
+                    ActiveScanRequest { project_id: project_id.clone(), exchange_id,
+                        attribution: attribution.clone() },
+                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests).min(3),
+                    rate_gate.as_deref(), Some(&ctrl.cancelled)).await;
+                match result {
+                    Ok(summary) => {
+                        audit_requests += summary.probes_sent;
+                        findings_count += summary.findings.len() as u32;
+                        self.update_job(store.as_ref(), &events, &job_id, |job| {
+                            job.audit_requests_sent = audit_requests as u32;
+                            job.findings_count = findings_count;
+                        });
+                    }
+                    Err(error) => { pause_reason = Some(error); break; }
+                }
+            }
+        }
+        let (status, error, finished) = if ctrl.cancelled.load(Ordering::SeqCst) {
+            ("cancelled", String::new(), Some(now_ms()))
+        } else if let Some(error) = fatal_error {
+            ("failed", error, Some(now_ms()))
+        } else if let Some(reason) = pause_reason {
+            ("paused", reason, None)
+        } else if pages_crawled >= max_pages && !queue.is_empty() {
+            ("incomplete", format!("browser page limit of {max_pages} reached"), Some(now_ms()))
+        } else if let Some(reason) = incomplete_reason {
+            ("incomplete", reason, Some(now_ms()))
+        } else {
+            ("completed", String::new(), Some(now_ms()))
+        };
+        self.finish_job(store.as_ref(), &events, &job_id, pages_crawled,
+            visited.len() as u32, findings_count, status, error, finished);
+    }
 }
 
 pub struct QuickScanRunner {
@@ -360,6 +712,10 @@ impl QuickScanRunner {
             phase: "auditing".into(),
             max_pages: 0,
             max_depth: 0,
+            engine: CrawlEngine::Static,
+            allow_state_changing: false,
+            browser_requests_sent: 0,
+            browser_requests_blocked: 0,
             operation: QuickScanOperation::SelectedAudit,
             selected_node_id: Some(req.target.node_id.clone()),
             audit_items_total: candidates.len() as u32,
@@ -690,6 +1046,10 @@ impl QuickScanRunner {
             phase: "crawling".into(),
             max_pages,
             max_depth,
+            engine: req.engine,
+            allow_state_changing: req.allow_state_changing,
+            browser_requests_sent: 0,
+            browser_requests_blocked: 0,
             operation: QuickScanOperation::Crawl,
             selected_node_id: None,
             audit_items_total: 0,
@@ -736,6 +1096,8 @@ impl QuickScanRunner {
         let pool_id = req.pool_id.clone();
         let include_subdomains = req.include_subdomains;
         let mode = req.mode;
+        let engine = req.engine;
+        let allow_state_changing = req.allow_state_changing;
         let audit_level = req.audit_level;
         let rate_gate = req
             .requests_per_second
@@ -743,8 +1105,14 @@ impl QuickScanRunner {
         let jid = job_id.clone();
 
         tokio::spawn(async move {
-            runner
-                .execute_crawl(
+            if engine == CrawlEngine::Browser {
+                runner.execute_browser_crawl(
+                    store, events, jid, project_id, target, max_pages, max_depth,
+                    include_subdomains, mode, audit_level, rate_gate, attribution,
+                    session_id, pool_id, allow_state_changing, ctrl, cancel_rx,
+                ).await;
+            } else {
+                runner.execute_crawl(
                     store,
                     events,
                     jid,
@@ -765,6 +1133,7 @@ impl QuickScanRunner {
                     cancel_rx,
                 )
                 .await;
+            }
         });
 
         Ok(initial)

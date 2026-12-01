@@ -262,6 +262,12 @@ enum Commands {
         /// Crawl only, or crawl and run the selected audit checks
         #[arg(long, default_value = "crawl-and-audit", value_parser = ["crawl", "crawl-and-audit"])]
         mode: String,
+        /// Static HTTP discovery or an isolated Chrome session that renders JavaScript
+        #[arg(long, default_value = "static", value_parser = ["static", "browser"])]
+        engine: String,
+        /// Allow the browser to send POST/PUT/PATCH/DELETE requests initiated by the page
+        #[arg(long, default_value_t = false)]
+        allow_state_changing: bool,
         /// Audit checks available during crawl-and-audit
         #[arg(long, default_value = "passive", value_parser = ["passive", "basic-active"])]
         audit_level: String,
@@ -2359,6 +2365,8 @@ async fn async_main() -> Result<()> {
         Commands::Quickscan {
             target,
             mode,
+            engine,
+            allow_state_changing,
             audit_level,
             requests_per_second,
             include_subdomains,
@@ -2378,6 +2386,8 @@ async fn async_main() -> Result<()> {
                     Some(json!({
                         "target": target,
                         "mode": mode.replace('-', "_"),
+                        "engine": engine,
+                        "allow_state_changing": allow_state_changing,
                         "audit_level": audit_level.replace('-', "_"),
                         "requests_per_second": requests_per_second,
                         "include_subdomains": include_subdomains,

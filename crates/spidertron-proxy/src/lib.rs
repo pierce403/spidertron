@@ -1,5 +1,6 @@
 pub mod authz_matrix;
 pub mod automate;
+mod browser_crawl;
 pub mod ca;
 pub mod discovery;
 pub mod events;
@@ -34,7 +35,7 @@ pub use pools::{
     PoolOutcomeAction, PoolStats, ResourcePoolConfig, ResourcePoolManager,
 };
 pub use proxy::{ProxyConfig, ProxyContext, ProxyServer, WsActiveRegistry};
-pub use quickscan::{AuditLevel, QuickScanJobRecord, QuickScanMode, QuickScanOperation, QuickScanRunner, SelectedAuditTarget, StartQuickScanRequest, StartSelectedAuditRequest};
+pub use quickscan::{AuditLevel, CrawlEngine, QuickScanJobRecord, QuickScanMode, QuickScanOperation, QuickScanRunner, SelectedAuditTarget, StartQuickScanRequest, StartSelectedAuditRequest};
 pub use replay::{
     send_raw_request, send_raw_request_with_limits, ReplayRequestParams, ReplaySendOutcome,
 };

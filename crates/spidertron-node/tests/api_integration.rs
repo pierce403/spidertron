@@ -796,6 +796,114 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     target.abort();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    if !["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+        .iter().any(|path| std::path::Path::new(path).is_file()) { return; }
+    let outside = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let outside_port = outside.local_addr().unwrap().port();
+    let outside_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let outside_count = Arc::clone(&outside_hits);
+    let outside_task = tokio::spawn(async move {
+        while let Ok((_, _)) = outside.accept().await {
+            outside_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = target.accept().await {
+            let hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { return; }
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                hits.lock().unwrap().push(line.clone());
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, kind, body) = match path {
+                    "/" => ("200 OK", "text/html", format!(r#"<html><body><script>
+                        setTimeout(() => {{
+                            fetch('/api/items');
+                            fetch('/unsafe', {{method:'POST', body:'change=1'}});
+                            fetch('/upload', {{method:'POST', headers:{{'Content-Type':'application/octet-stream'}}, body:new Uint8Array([0,255])}});
+                            fetch('http://127.0.0.1:{outside_port}/leak');
+                            document.body.insertAdjacentHTML('beforeend', '<a href="/js-only">SPA route</a>');
+                        }}, 20);
+                    </script></body></html>"#)),
+                    "/js-only" => ("200 OK", "text/html", "<html><body>rendered route</body></html>".into()),
+                    "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
+                    _ => ("404 Not Found", "text/plain", "missing".into()),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "browser-quickscan-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "browser-quickscan".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":8}}"#);
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&request)).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..150 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["engine"], "browser");
+    assert!(job["browser_requests_sent"].as_u64().unwrap() >= 3, "{job}");
+    assert!(job["browser_requests_blocked"].as_u64().unwrap() >= 2, "{job}");
+    let target_hits = hits.lock().unwrap().clone();
+    assert!(target_hits.iter().any(|line| line.contains("GET /js-only ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /api/items ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("POST /unsafe ")), "{target_hits:?}");
+    assert_eq!(outside_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"), Some(token), None, None, None).await;
+    assert_eq!(code, 200);
+    let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/js-only"), "{exchanges:?}");
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/api/items"), "{exchanges:?}");
+
+    hits.lock().unwrap().clear();
+    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","allow_state_changing":true,"max_depth":1,"max_pages":8}}"#);
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&opted_in)).await;
+    assert_eq!(code, 200, "{body}");
+    let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let opted_id = opted_job["id"].as_str().unwrap().to_string();
+    for _ in 0..150 {
+        if opted_job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{opted_id}"), Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        opted_job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(opted_job["status"], "completed", "{opted_job}");
+    assert!(hits.lock().unwrap().iter().any(|line| line.contains("POST /unsafe ")), "opted-in browser POST was not sent: {opted_job}");
+    assert!(!hits.lock().unwrap().iter().any(|line| line.contains("POST /upload ")), "opaque browser body must not be re-encoded");
+    assert_eq!(outside_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    node.shutdown();
+    server.abort();
+    outside_task.abort();
+}
+
 #[tokio::test]
 async fn quickscan_follows_www_redirect_within_single_domain() {
     use tokio::io::AsyncReadExt;

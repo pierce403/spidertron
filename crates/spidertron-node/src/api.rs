@@ -80,7 +80,7 @@ use spidertron_proxy::{
     load_ws_conversations, replay_ws_conversation, run_active_scan, run_authz_matrix,
     run_content_discovery, save_authz_matrices, save_project_pools, save_project_routing_config,
     save_replay_collections, save_session_workspace_preserving_secrets, save_ws_conversations,
-    send_raw_request, ActiveScanRequest, AuditLevel, AuthzMatrixRunResult, AuthzMatrixSpec, CaInfo,
+    send_raw_request, ActiveScanRequest, AuditLevel, CrawlEngine, AuthzMatrixRunResult, AuthzMatrixSpec, CaInfo,
     ContentDiscoveryReport, ContentDiscoveryRequest, FuzzCheckpoint, PoolStats, QuickScanJobRecord,
     QuickScanMode, ReplayRequestParams, ResourcePoolConfig, SelectedAuditTarget, StartFuzzRequest,
     StartQuickScanRequest, StartSelectedAuditRequest,
@@ -3215,6 +3215,10 @@ struct StartQuickScanApiReq {
     #[serde(default)]
     mode: QuickScanMode,
     #[serde(default)]
+    engine: CrawlEngine,
+    #[serde(default)]
+    allow_state_changing: bool,
+    #[serde(default)]
     audit_level: AuditLevel,
     #[serde(default)]
     requests_per_second: Option<f64>,
@@ -3245,7 +3249,7 @@ async fn start_quickscan(
 ) -> Result<Json<serde_json::Value>, ApiErr> {
     let idem_key = idempotency_cache_key(&headers, &auth, &pid, "quickscan.start");
     let req_hash = hash_token_sha256(&format!(
-        "{}:{}:{}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}",
+        "{}:{}:{}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
         body.target,
         body.include_subdomains,
         body.max_pages,
@@ -3255,6 +3259,8 @@ async fn start_quickscan(
         body.session_id,
         body.pool_id,
         body.mode,
+        body.engine,
+        body.allow_state_changing,
         body.audit_level,
         body.requests_per_second
     ));
@@ -3282,6 +3288,8 @@ async fn start_quickscan(
                 concurrency: body.concurrency,
                 delay_ms: body.delay_ms,
                 mode: body.mode,
+                engine: body.engine,
+                allow_state_changing: body.allow_state_changing,
                 audit_level: body.audit_level,
                 requests_per_second: body.requests_per_second,
                 attribution: attr.clone(),
@@ -3298,8 +3306,8 @@ async fn start_quickscan(
         "quickscan",
         &job.id,
         format!(
-            "Started Quickscan on {} (mode={:?}, audit_level={:?}, max_pages={}, max_depth={}, scope_added={})",
-            job.seed_url, job.mode, job.audit_level, job.max_pages, job.max_depth, job.scope_added
+            "Started Quickscan on {} (mode={:?}, engine={:?}, audit_level={:?}, max_pages={}, max_depth={}, scope_added={})",
+            job.seed_url, job.mode, job.engine, job.audit_level, job.max_pages, job.max_depth, job.scope_added
         ),
         serde_json::json!({
             "target": job.target_input,
@@ -3310,6 +3318,8 @@ async fn start_quickscan(
             "max_pages": job.max_pages,
             "max_depth": job.max_depth,
             "mode": job.mode,
+            "engine": job.engine,
+            "allow_state_changing": job.allow_state_changing,
             "audit_level": job.audit_level,
             "requests_per_second": job.requests_per_second,
         }),
