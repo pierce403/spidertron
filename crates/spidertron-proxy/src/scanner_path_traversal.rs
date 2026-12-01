@@ -2,14 +2,13 @@
 //! The finding contains only exchange lineage, never copied file contents.
 
 use crate::events::NodeEvent;
-use crate::pools::{global_pool_manager, PoolOutcomeAction, RequestRateGate};
-use crate::replay::{send_raw_request, ReplayRequestParams};
+use crate::pools::RequestRateGate;
 use crate::scanner::{bounded_text_body, mutate_query_param, ActiveScanRequest, ActiveScanSummary};
+use crate::scanner_dispatch::{ActiveProbeDispatcher, ProbeDispatch};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus};
-use spidertron_core::attribution::{new_id, now_ms, TrafficSource};
-use spidertron_core::scope::is_in_scope;
+use spidertron_core::attribution::{new_id, now_ms};
 use spidertron_store::{FindingRecord, ProjectStore};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -126,172 +125,42 @@ pub(crate) async fn run_path_traversal_check(
         ),
         ("passwd traversal", format!("{prefix}etc%2fpasswd")),
     ];
+    let dispatcher = ActiveProbeDispatcher {
+        store: Arc::clone(&store),
+        events: events.clone(),
+        request: &req,
+        baseline: &base,
+        rate_gate,
+        cancelled,
+    };
     let mut responses = Vec::with_capacity(2);
     for (label, payload) in variants {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            stop_check(
-                &mut summary,
-                coverage,
-                CheckCoverageStatus::Incomplete,
-                "cancelled",
-                true,
-            );
-            return Ok(summary);
-        }
-        let pool_manager = global_pool_manager();
-        let acquire = pool_manager.acquire_lease(
-            store.as_ref(),
-            &req.project_id,
-            None,
-            &base.summary.scheme,
-            &base.summary.host,
-            base.summary.port,
-            &base.summary.path,
-            true,
-        );
-        let admission = if let Some(flag) = cancelled {
-            tokio::select! {
-                result = acquire => Some(result),
-                _ = async {
-                    while !flag.load(Ordering::SeqCst) {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                } => None,
-            }
-        } else {
-            Some(acquire.await)
-        };
-        let Some(admission) = admission else {
-            stop_check(
-                &mut summary,
-                coverage,
-                CheckCoverageStatus::Incomplete,
-                "cancelled",
-                true,
-            );
-            return Ok(summary);
-        };
-        let lease = match admission {
-            Ok(lease) => lease,
-            Err(reason) => {
+        let raw_request = mutate_query_param(&base.req_raw, param, &payload);
+        let outcome = match dispatcher.send(raw_request).await? {
+            ProbeDispatch::Sent(outcome) => outcome,
+            ProbeDispatch::Stopped {
+                status,
+                reason,
+                outcome,
+            } => {
+                if let Some(outcome) = outcome {
+                    summary.probes_sent += 1;
+                    coverage.probe_exchange_ids.push(outcome.exchange.id);
+                }
                 stop_check(
                     &mut summary,
                     coverage,
-                    CheckCoverageStatus::Incomplete,
-                    reason.to_string(),
+                    status,
+                    format!("{label}: {reason}"),
                     true,
                 );
                 return Ok(summary);
             }
         };
-        if let Some(gate) = rate_gate {
-            if let Some(flag) = cancelled {
-                tokio::select! {
-                    _ = gate.wait() => {},
-                    _ = async {
-                        while !flag.load(Ordering::SeqCst) {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                    } => {
-                        stop_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
-                            "cancelled during rate wait", true);
-                        return Ok(summary);
-                    },
-                }
-            } else {
-                gate.wait().await;
-            }
-        }
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            stop_check(
-                &mut summary,
-                coverage,
-                CheckCoverageStatus::Incomplete,
-                "cancelled",
-                true,
-            );
-            return Ok(summary);
-        }
-        let live_rules = store
-            .list_scope_rules(&req.project_id)
-            .map_err(|error| error.to_string())?;
-        if !is_in_scope(
-            &live_rules,
-            &base.summary.scheme,
-            &base.summary.host,
-            base.summary.port,
-            &base.summary.path,
-            false,
-        ) {
-            stop_check(
-                &mut summary,
-                coverage,
-                CheckCoverageStatus::Incomplete,
-                "scope revoked",
-                true,
-            );
-            return Ok(summary);
-        }
-        let outcome = send_raw_request(
-            Arc::clone(&store),
-            events.clone(),
-            ReplayRequestParams {
-                project_id: req.project_id.clone(),
-                target_host: base.summary.host.clone(),
-                target_port: base.summary.port,
-                use_tls: base.summary.scheme == "https",
-                raw_request: mutate_query_param(&base.req_raw, param, &payload),
-                auto_content_length: false,
-                source: TrafficSource::Scanner,
-                attribution: req.attribution.clone(),
-                parent_exchange_id: Some(base.summary.id.clone()),
-                run_passive: false,
-                connect_ip: None,
-                sni_override: None,
-                protocol: Default::default(),
-                raw_h2_headers: None,
-                session_id: None,
-                protected_fields: Vec::new(),
-            },
-        )
-        .await;
         summary.probes_sent += 1;
         coverage
             .probe_exchange_ids
             .push(outcome.exchange.id.clone());
-        if let Some(ref lease) = lease {
-            let timed_out = outcome.exchange.failure_stage.contains("timeout")
-                || outcome.error_text.to_ascii_lowercase().contains("timeout");
-            if matches!(
-                global_pool_manager().record_outcome(
-                    store.as_ref(),
-                    &req.project_id,
-                    &lease.pool_id,
-                    outcome.exchange.status_code,
-                    timed_out,
-                ),
-                PoolOutcomeAction::PauseJob(_)
-            ) {
-                stop_check(
-                    &mut summary,
-                    coverage,
-                    CheckCoverageStatus::Incomplete,
-                    "resource pool paused",
-                    true,
-                );
-                return Ok(summary);
-            }
-        }
-        if outcome.raw_response.is_empty() {
-            stop_check(
-                &mut summary,
-                coverage,
-                CheckCoverageStatus::Error,
-                format!("{label} returned no response"),
-                true,
-            );
-            return Ok(summary);
-        }
         let Some(body) = bounded_text_body(&outcome.raw_response) else {
             stop_check(
                 &mut summary,

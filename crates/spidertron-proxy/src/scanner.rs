@@ -176,13 +176,13 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         if acao.trim() == "*" && acac.eq_ignore_ascii_case("true") {
             out.push(CandidateFinding {
                 rule_id: "passive.cors_wildcard_credentials",
-                title: "Wildcard CORS combined with Allow-Credentials",
-                severity: "high",
+                title: "Wildcard CORS with an ineffective credentials flag",
+                severity: "info",
                 category: "cors",
                 confidence: "high",
-                description: "Response sets Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true.".into(),
+                description: "Response sets Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true. Browsers reject credentialed reads with this combination; review whether anonymous cross-origin access is intended.".into(),
                 evidence: "Access-Control-Allow-Origin: * / Access-Control-Allow-Credentials: true".into(),
-                remediation: "Allowlist explicit trusted origins when credentials are permitted.",
+                remediation: "Allowlist trusted origins when credentialed sharing is needed, or remove the misleading credentials flag.",
             });
         }
 
@@ -441,7 +441,7 @@ fn stop_boolean_check(
     summary.check_coverage.push(coverage);
 }
 
-/// Extended active audit runs bounded Boolean SQL and Unix file-read checks.
+/// Extended active audit runs bounded Boolean SQL, Unix file-read, and CORS checks.
 /// Basic scanning remains the unchanged three-probe profile.
 pub async fn run_extended_active_scan_with_limits(
     store: Arc<dyn ProjectStore>,
@@ -455,7 +455,11 @@ pub async fn run_extended_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(7),
         rate_gate, cancelled,
     ).await?;
-    crate::scanner_path_traversal::run_path_traversal_check(
+    let summary = crate::scanner_path_traversal::run_path_traversal_check(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(9),
+        rate_gate, cancelled, summary,
+    ).await?;
+    crate::scanner_cors::run_cors_origin_check(
         store, events, req, max_probes, rate_gate, cancelled, summary,
     ).await
 }

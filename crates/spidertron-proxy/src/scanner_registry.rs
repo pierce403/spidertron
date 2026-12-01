@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 2;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value signal checks execute. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value and Origin-header signal checks execute. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -120,6 +120,17 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/05-Authorization/01-Directory_Traversal_File_Include/",
                 synthetic_fixture: "extended_unix_traversal_check_distinguishes_file_read_from_protected_and_static_targets",
             },
+            ActiveCheckDescriptor {
+                id: "active.cors_arbitrary_origin_credentials",
+                status: "implemented",
+                profile: "extended_active",
+                insertion_point: "origin_request_header",
+                evidence_type: "two distinct synthetic origins each receive matching ACAO and exact ACAC true",
+                prerequisites: "successful GET baseline, two additional requests, explicit scope",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/11-Client-side/07-Cross_Origin_Resource_Sharing/",
+                synthetic_fixture: "extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_and_invalid_headers",
+            },
         ],
     }
 }
@@ -132,11 +143,12 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 2);
+        assert_eq!(catalog.version, 3);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 6);
         assert!(ids.contains("active.boolean_sqli_string"));
         assert!(ids.contains("active.unix_path_traversal_read"));
+        assert!(ids.contains("active.cors_arbitrary_origin_credentials"));
         assert!(catalog
             .checks
             .iter()

@@ -87,7 +87,7 @@ impl AuditLevel {
     fn includes_active(self) -> bool { self != Self::Passive }
 
     fn per_item_budget(self) -> usize {
-        if self == Self::ExtendedActive { 9 } else { 3 }
+        if self == Self::ExtendedActive { 11 } else { 3 }
     }
 }
 
