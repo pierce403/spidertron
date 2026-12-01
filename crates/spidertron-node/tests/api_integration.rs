@@ -1222,6 +1222,103 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_quickscan_image_submitters_use_zero_coordinates_with_post_opt_in() {
+    use std::sync::{Arc, Mutex};
+    use spidertron_core::http::find_header_end;
+    use spidertron_proxy::wire::read_raw_http_request;
+    use tokio::net::TcpListener;
+
+    if !["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+        .iter().any(|path| std::path::Path::new(path).is_file()) { return; }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let body = find_header_end(&raw).map(|(_, start, _)|
+                    String::from_utf8_lossy(&raw[start..]).to_string()).unwrap_or_default();
+                seen.lock().unwrap().push(format!("{line}|{body}"));
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (kind, response_body) = if path == "/" {
+                    ("text/html", r#"<html><body>
+                        <form id="image-get" action="/image-get" method="GET">
+                          <input name="q" value="map">
+                          <input type="image" name="point" alt="Go" width="12" height="12"
+                            src="data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=">
+                        </form>
+                        <form action="/image-post" method="POST">
+                          <input name="q" value="map">
+                          <input type="image" name="point" alt="Go" width="12" height="12"
+                            src="data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=">
+                        </form>
+                        <script>
+                        document.getElementById('image-get').addEventListener('submit', () => {
+                          fetch('/api/get-image');
+                        });
+                        </script></body></html>"#)
+                } else if path == "/api/get-image" {
+                    ("application/json", "{}")
+                } else { ("text/html", "<html>result</html>") };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "image-submitters-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "image-submitters-test".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    for opt_in in [false, true] {
+        hits.lock().unwrap().clear();
+        let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+            Some(token), None, None, Some(&serde_json::json!({
+                "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
+                "engine": "browser", "allow_state_changing": opt_in,
+                "max_depth": 1, "max_pages": 20,
+            }).to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..600 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+                Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{body}");
+            job = serde_json::from_str(&body).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        assert_eq!(job["browser_get_forms_submitted"], 1, "{job}");
+        assert_eq!(job["browser_forms_attempted"], u32::from(opt_in), "{job}");
+        let paths = hits.lock().unwrap().clone();
+        for request in ["GET /api/get-image HTTP/1.1|",
+            "GET /image-get?q=map&point.x=0&point.y=0 HTTP/1.1|"] {
+            assert_eq!(paths.iter().filter(|line| line == &&request.to_string()).count(), 1,
+                "{request}: {paths:?}");
+        }
+        assert_eq!(paths.iter().filter(|line|
+            *line == "POST /image-post HTTP/1.1|q=map&point.x=0&point.y=0").count(),
+            usize::from(opt_in), "{paths:?}");
+        let transitions = job["browser_coverage"]["transitions"].as_array().unwrap();
+        assert!(transitions.iter().any(|edge| edge["action"] == "get-form:0:0"), "{job}");
+        assert_eq!(transitions.iter().any(|edge| edge["action"] == "post-form:1:0"), opt_in, "{job}");
+    }
+    node.shutdown();
+    server.abort();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_values() {
     use std::sync::{Arc, Mutex};
     use spidertron_core::http::find_header_end;

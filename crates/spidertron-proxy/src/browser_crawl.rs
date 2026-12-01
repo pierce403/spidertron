@@ -426,8 +426,8 @@ impl BrowserSession {
         let result = self.call("Runtime.evaluate", json!({
             "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
                 if (Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return [];
-                const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
-                    el.type === 'submit' && el.form === form);
+                const buttons = Array.from(document.querySelectorAll('button, input')).filter(el =>
+                    el.form === form && (el.type === 'submit' || el.type === 'image'));
                 const choices = buttons.length ? buttons.map((el, submitterIndex) =>
                     ({el, submitterIndex})) : [{el:null, submitterIndex:null}];
                 return choices.flatMap(({el, submitterIndex}) => {
@@ -471,8 +471,8 @@ impl BrowserSession {
             const form = document.forms[{index}];
             if (!form || !Element.prototype.getClientRects.call(form).length
                 || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return false;
-            const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
-                el.type === 'submit' && el.form === form);
+            const buttons = Array.from(document.querySelectorAll('button, input')).filter(el =>
+                el.form === form && (el.type === 'submit' || el.type === 'image'));
             const submitterIndex = {submitter_index};
             if (submitterIndex === null && buttons.length) return false;
             const submitter = submitterIndex === null ? null : buttons[submitterIndex];
@@ -511,8 +511,8 @@ impl BrowserSession {
             "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
                 if (!Element.prototype.getClientRects.call(form).length
                     || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return [];
-                const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
-                    el.type === 'submit' && el.form === form);
+                const buttons = Array.from(document.querySelectorAll('button, input')).filter(el =>
+                    el.form === form && (el.type === 'submit' || el.type === 'image'));
                 const choices = buttons.length ? buttons.map((el, submitterIndex) =>
                     ({el, submitterIndex})) : [{el:null, submitterIndex:null}];
                 return choices.flatMap(({el, submitterIndex}) => {
@@ -564,8 +564,8 @@ impl BrowserSession {
             const form = document.forms[{index}];
             if (!form || !Element.prototype.getClientRects.call(form).length
                 || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return false;
-            const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
-                el.type === 'submit' && el.form === form);
+            const buttons = Array.from(document.querySelectorAll('button, input')).filter(el =>
+                el.form === form && (el.type === 'submit' || el.type === 'image'));
             const submitterIndex = {submitter_index};
             if (submitterIndex === null && buttons.length) return false;
             const submitter = submitterIndex === null ? null : buttons[submitterIndex];
