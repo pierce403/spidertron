@@ -1255,6 +1255,9 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
                           <button type="submit" name="action" value="disabled" disabled>Disabled</button>
                           <button type="submit" name="action" value="multipart" formenctype="multipart/form-data">Multipart</button>
                         </form>
+                        <form id="second-step" action="/step-two" method="POST" style="display:none">
+                          <input name="step" value="two">
+                        </form>
                         <form id="handlers" action="/handler-base" method="POST">
                           <input name="q" value="value">
                           <button type="submit" value="shadow-one">Shadow one</button>
@@ -1262,13 +1265,14 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
                         </form>
                         <script>
                         document.getElementById('handlers').addEventListener('submit', event => {
+                          document.getElementById('second-step').style.display = 'block';
                           fetch('/api/' + event.submitter.value);
                         });
                         </script></body></html>"#)
                 } else if path.starts_with("/api/") {
                     ("200 OK", "application/json", "{}")
                 } else if path.starts_with("/safe") || path == "/submit"
-                    || path == "/alternate" || path == "/handler-base" {
+                    || path == "/alternate" || path == "/handler-base" || path == "/step-two" {
                     ("200 OK", "text/html", "<html>result</html>")
                 } else { ("404 Not Found", "text/plain", "missing") };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
@@ -1311,9 +1315,10 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
                 || line.contains("/api/shadow-")), "{paths:?}");
             continue;
         }
-        assert_eq!(job["browser_forms_attempted"], 4, "{job}");
+        assert_eq!(job["browser_forms_attempted"], 5, "{job}");
         for request in ["POST /submit HTTP/1.1|q=term&action=one",
             "POST /alternate HTTP/1.1|q=term&action=two",
+            "POST /step-two HTTP/1.1|step=two",
             "GET /api/shadow-one HTTP/1.1|", "GET /api/shadow-two HTTP/1.1|"] {
             assert_eq!(paths.iter().filter(|line| line == &&request.to_string()).count(), 1,
                 "{request}: {paths:?}");
@@ -1321,7 +1326,7 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
         assert!(!paths.iter().any(|line| line.starts_with("POST /handler-base ")
             || line.contains("action=disabled") || line.contains("action=multipart")), "{paths:?}");
         let transitions = job["browser_coverage"]["transitions"].as_array().unwrap();
-        for action in ["post-form:0:0", "post-form:0:1", "post-form:1:0", "post-form:1:1"] {
+        for action in ["post-form:0:0", "post-form:0:1", "post-form:1", "post-form:2:0", "post-form:2:1"] {
             assert!(transitions.iter().any(|edge| edge["action"] == action), "{action}: {job}");
         }
     }

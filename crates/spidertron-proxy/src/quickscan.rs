@@ -47,6 +47,7 @@ pub const DEFAULT_SELECTED_AUDIT_ITEMS: u32 = 5_000;
 const SELECTED_AUDIT_PAGE_SIZE: usize = 256;
 const MAX_BROWSER_TAB_ACTIVATIONS: u32 = 64;
 const MAX_BROWSER_GET_FORM_SUBMISSIONS: u32 = 64;
+const MAX_BROWSER_POST_FORM_SUBMISSIONS: u32 = 64;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -409,6 +410,7 @@ struct BrowserFormDrain {
     forms_attempted: u32,
     pause_reason: Option<String>,
     limit_reached: bool,
+    form_limit_reached: bool,
 }
 
 struct BrowserFormRun {
@@ -547,23 +549,35 @@ async fn dispatch_rendered_post_forms(
     context: &BrowserCrawlContext,
     seen: &mut HashSet<String>,
     remaining_requests: u32,
+    remaining_forms: u32,
     ctrl: &QuickScanControl,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<BrowserFormDrain, String> {
-    let forms = browser.post_form_requests().await?;
     let mut result = BrowserFormDrain {
         runs: Vec::new(), requests_sent: 0, requests_blocked: 0,
         forms_attempted: 0,
-        pause_reason: None, limit_reached: false,
+        pause_reason: None, limit_reached: false, form_limit_reached: false,
     };
-    for form in forms {
+    let mut rejected = HashSet::new();
+    loop {
         if ctrl.cancelled.load(Ordering::SeqCst) || result.pause_reason.is_some() { break; }
-        if seen.contains(&form.key()) { continue; }
+        // A submit handler can reveal the next POST form without navigation.
+        let Some(form) = browser.post_form_requests().await?.into_iter()
+            .find(|form| !seen.contains(&form.key()) && !rejected.contains(&form.key()))
+        else { break; };
+        if result.forms_attempted >= remaining_forms {
+            result.form_limit_reached = true;
+            break;
+        }
         if result.requests_sent >= remaining_requests {
             result.limit_reached = true;
             break;
         }
-        if !browser.submit_post_form(&form).await? { continue; }
+        if !browser.submit_post_form(&form).await? {
+            rejected.insert(form.key());
+            continue;
+        }
+        rejected.clear();
         seen.insert(form.key());
         result.forms_attempted += 1;
         let mut drain = drain_browser_interaction(browser, context,
@@ -880,7 +894,9 @@ impl QuickScanRunner {
             if depth < max_depth && allow_state_changing && pause_reason.is_none() {
                 let drain = match dispatch_rendered_post_forms(
                     &mut browser, &context, &mut seen_post_forms,
-                    request_limit.saturating_sub(requests_sent), &ctrl, &mut cancel_rx,
+                    request_limit.saturating_sub(requests_sent),
+                    MAX_BROWSER_POST_FORM_SUBMISSIONS.saturating_sub(forms_attempted),
+                    &ctrl, &mut cancel_rx,
                 ).await {
                     Ok(drain) => drain,
                     Err(error) => { fatal_error = Some(error); break; }
@@ -891,6 +907,10 @@ impl QuickScanRunner {
                 if drain.limit_reached {
                     incomplete_reason.get_or_insert_with(||
                         format!("browser request limit of {request_limit} reached"));
+                }
+                if drain.form_limit_reached {
+                    incomplete_reason.get_or_insert_with(||
+                        format!("browser POST form submission limit of {MAX_BROWSER_POST_FORM_SUBMISSIONS} reached"));
                 }
                 if drain.pause_reason.is_some() { pause_reason = drain.pause_reason; }
                 for run in drain.runs {
@@ -1140,7 +1160,9 @@ impl QuickScanRunner {
                     if allow_state_changing && pause_reason.is_none() {
                         let drain = match dispatch_rendered_post_forms(
                             &mut browser, &context, &mut seen_post_forms,
-                            request_limit.saturating_sub(requests_sent), &ctrl, &mut cancel_rx,
+                            request_limit.saturating_sub(requests_sent),
+                            MAX_BROWSER_POST_FORM_SUBMISSIONS.saturating_sub(forms_attempted),
+                            &ctrl, &mut cancel_rx,
                         ).await {
                             Ok(drain) => drain,
                             Err(error) => { fatal_error = Some(error); break; }
@@ -1151,6 +1173,10 @@ impl QuickScanRunner {
                         if drain.limit_reached {
                             incomplete_reason.get_or_insert_with(||
                                 format!("browser request limit of {request_limit} reached"));
+                        }
+                        if drain.form_limit_reached {
+                            incomplete_reason.get_or_insert_with(||
+                                format!("browser POST form submission limit of {MAX_BROWSER_POST_FORM_SUBMISSIONS} reached"));
                         }
                         if drain.pause_reason.is_some() { pause_reason = drain.pause_reason; }
                         for run in drain.runs {
