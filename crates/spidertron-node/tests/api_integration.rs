@@ -527,6 +527,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "",
                         "<?xml version=\"1.0\"?><configuration><connectionStrings><add name=\"db\" connectionString=\"synthetic-web-config-canary\" /></connectionStrings></configuration>",
                     ),
+                    "/appsettings.json" => (
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"ConnectionStrings":{"Main":"Server=synthetic;User ID=synthetic;Password=synthetic-appsettings-canary"}}"#,
+                    ),
                     "/robots.txt" => (
                         "200 OK",
                         "text/plain",
@@ -722,6 +728,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/not-git/HEAD"), "paths={paths:?}");
     assert!(paths.contains(&"/.env"), "paths={paths:?}");
     assert!(paths.contains(&"/web.config"), "paths={paths:?}");
+    assert!(paths.contains(&"/appsettings.json"), "paths={paths:?}");
     assert!(paths.contains(&"/not-env"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
@@ -792,6 +799,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_web_config"), 1);
     let web_config = findings.iter().find(|f| f["rule_id"] == "passive.exposed_web_config").unwrap();
     assert!(!web_config["evidence"].as_str().unwrap().contains("synthetic-web-config-canary"));
+    assert_eq!(count_rule("passive.exposed_appsettings_credentials"), 1);
+    let appsettings = findings.iter().find(|f| f["rule_id"] == "passive.exposed_appsettings_credentials").unwrap();
+    assert!(!appsettings["evidence"].as_str().unwrap().contains("synthetic-appsettings-canary"));
 
     // Verify quickscan.start audit action was recorded
     let (a_code, a_body) = http_call(

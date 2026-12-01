@@ -661,6 +661,23 @@ fn exposed_web_config(body: &str) -> bool {
         .iter().any(|section| xml_open_tag(body, section))
 }
 
+fn exposed_appsettings_credentials(body: &str) -> bool {
+    if body.len() > 65_536 { return false; }
+    let Ok(serde_json::Value::Object(settings)) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(serde_json::Value::Object(connections)) = settings.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("ConnectionStrings"))
+        .map(|(_, value)| value) else { return false; };
+    connections.values().filter_map(serde_json::Value::as_str).any(|value| {
+        value.split(';').any(|part| {
+            let Some((name, secret)) = part.split_once('=') else { return false; };
+            (name.trim().eq_ignore_ascii_case("Password") || name.trim().eq_ignore_ascii_case("Pwd"))
+                && !secret.trim().is_empty()
+        })
+    })
+}
+
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
@@ -731,6 +748,23 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root web.config endpoint returned a recognizable ASP.NET configuration document.".into(),
                 evidence: "GET /web.config returned HTTP 200 with a configuration root and recognized settings section; values omitted (see linked exchange)".into(),
                 remediation: "Block web access to web.config files and review any exposed configuration values or credentials.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/appsettings.json"
+            && ex.summary.status_code == Some(200)
+            && ex.summary.content_type.to_ascii_lowercase().contains("json")
+            && exposed_appsettings_credentials(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_appsettings_credentials",
+                title: "ASP.NET appsettings connection credential exposed",
+                severity: "high",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root appsettings.json endpoint returned a ConnectionStrings entry containing a nonempty password field.".into(),
+                evidence: "GET /appsettings.json returned HTTP 200 with a credential-bearing ConnectionStrings entry; names and values omitted (see linked exchange)".into(),
+                remediation: "Block public access to appsettings.json and rotate any exposed connection credentials.".into(),
             });
         }
 
@@ -1819,7 +1853,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -1903,6 +1937,16 @@ mod tests {
         assert!(!exposed_web_config("<configuration><![CDATA[<appSettings />]]></configuration>"));
         assert!(!exposed_web_config("<!DOCTYPE x><configuration><appSettings /></configuration>"));
         assert!(!exposed_web_config("<configuration><appSettings />"));
+    }
+
+    #[test]
+    fn appsettings_requires_connection_password_not_public_json() {
+        assert!(exposed_appsettings_credentials(r#"{"ConnectionStrings":{"Main":"Server=db;User ID=synthetic;Password=synthetic-canary"}}"#));
+        assert!(exposed_appsettings_credentials(r#"{"connectionstrings":{"Main":"Server=db;Pwd=synthetic-canary;"}}"#));
+        assert!(!exposed_appsettings_credentials(r#"{"Logging":{"LogLevel":"Information"}}"#));
+        assert!(!exposed_appsettings_credentials(r#"{"ConnectionStrings":{"Main":"Server=db;Integrated Security=true"}}"#));
+        assert!(!exposed_appsettings_credentials(r#"{"ConnectionStrings":{"Main":"Server=db;Password= ;"}}"#));
+        assert!(!exposed_appsettings_credentials("<html>ConnectionStrings Password=synthetic-canary</html>"));
     }
 
     #[test]
