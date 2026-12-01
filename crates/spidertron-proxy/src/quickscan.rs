@@ -497,15 +497,19 @@ async fn dispatch_get_form_handlers(
     ctrl: &QuickScanControl,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<BrowserGetFormDrain, String> {
-    let candidates = browser.get_forms().await?;
     let mut result = BrowserGetFormDrain {
         runs: Vec::new(), requests_sent: 0, requests_blocked: 0,
         forms_submitted: 0, pause_reason: None,
         request_limit_reached: false, form_limit_reached: false,
     };
-    for candidate in candidates {
+    let mut rejected = HashSet::new();
+    loop {
         if ctrl.cancelled.load(Ordering::SeqCst) || result.pause_reason.is_some() { break; }
-        if seen.contains(&candidate.url) { continue; }
+        // Reinspect after each submission: a handler can reveal the next form
+        // without navigating, and the form indices can change with the DOM.
+        let Some(candidate) = browser.get_forms().await?.into_iter()
+            .find(|form| !seen.contains(&form.url) && !rejected.contains(&form.url))
+        else { break; };
         if result.forms_submitted >= remaining_forms {
             result.form_limit_reached = true;
             break;
@@ -514,7 +518,13 @@ async fn dispatch_get_form_handlers(
             result.request_limit_reached = true;
             break;
         }
-        if !browser.submit_get_form(&candidate).await? { continue; }
+        if !browser.submit_get_form(&candidate).await? {
+            rejected.insert(candidate.url);
+            continue;
+        }
+        // A prior candidate may have been hidden or invalid until this
+        // handler changed the DOM; it can be reconsidered in the new state.
+        rejected.clear();
         seen.insert(candidate.url.clone());
         result.forms_submitted += 1;
         let drain = drain_browser_interaction(browser, context,

@@ -1222,6 +1222,85 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_quickscan_revisits_form_after_a_handler_reveals_it() {
+    use std::sync::{Arc, Mutex};
+    use spidertron_proxy::wire::read_raw_http_request;
+    use tokio::net::TcpListener;
+
+    if !["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+        .iter().any(|path| std::path::Path::new(path).is_file()) { return; }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let path = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (status, kind, body) = if path == "/" {
+                    ("200 OK", "text/html", r#"<html><body>
+                        <form id="second" action="/step-two" method="GET" style="display:none"><input name="step" value="two"></form>
+                        <form id="first" action="/step-one" method="GET"><input name="step" value="one"></form>
+                        <script>
+                        document.getElementById('first').addEventListener('submit', () => {
+                            document.getElementById('second').style.display = 'block';
+                        });
+                        document.getElementById('second').addEventListener('submit', () => {
+                            fetch('/' + 'api/second');
+                        });
+                        </script></body></html>"#)
+                } else if path == "/api/second" {
+                    ("200 OK", "application/json", "{\"second\":true}")
+                } else if path.starts_with("/step-") {
+                    ("200 OK", "text/html", "<html>form action</html>")
+                } else { ("404 Not Found", "text/plain", "missing") };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "reveal-form-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "reveal-form-test".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
+            "engine": "browser", "max_depth": 1, "max_pages": 16,
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..600 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["browser_get_forms_submitted"], 2, "{job}");
+    let paths = hits.lock().unwrap().clone();
+    assert_eq!(paths.iter().filter(|path| *path == "/api/second").count(), 1, "{paths:?}");
+    let transitions = job["browser_coverage"]["transitions"].as_array().unwrap();
+    assert!(transitions.iter().any(|edge| edge["action"] == "get-form:1"), "{job}");
+    assert!(transitions.iter().any(|edge| edge["action"] == "get-form:0"), "{job}");
+    node.shutdown();
+    server.abort();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests() {
     use std::sync::{Arc, Mutex};
     use spidertron_proxy::wire::read_raw_http_request;
@@ -1276,6 +1355,12 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                             const link = document.createElement('a');
                             link.href = '/' + 'handler-only'; link.textContent = 'Handler route';
                             document.body.appendChild(link);
+                            addForm('/second-step', 'GET', 'text', 'second').addEventListener('submit', () => {{
+                                fetch('/api/multi-step');
+                                const stepLink = document.createElement('a');
+                                stepLink.href = '/' + 'multi-step-only'; stepLink.textContent = 'Second-step route';
+                                document.body.appendChild(stepLink);
+                            }});
                         }});
                         const postForm = addForm('/mutate', 'POST', 'text', 'unsafe');
                         postForm.addEventListener('submit', () => {{
@@ -1320,11 +1405,13 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                     "/tab-only" => ("200 OK", "text/html", "<html><body>tab route</body></html>".into()),
                     "/handler-only" | "/tab-handler-only" | "/post-handler-only" =>
                         ("200 OK", "text/html", "<html><body>submit handler route</body></html>".into()),
+                    "/multi-step-only" => ("200 OK", "text/html", "<html><body>second step</body></html>".into()),
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
                     "/api/form-handler?q=root" | "/api/tab-form-handler?q=tab" => ("200 OK", "application/json", "{\"handler\":true}".into()),
+                    "/api/multi-step" => ("200 OK", "application/json", "{\"second_step\":true}".into()),
                     "/api/post-handler" => ("200 OK", "application/json", "{\"post_handler\":true}".into()),
                     "/api/tab-items" => ("200 OK", "application/json", "{\"items\":[1]}".into()),
-                    "/search?q=root" | "/search?q=tab" => ("200 OK", "text/html", "<html><body>search</body></html>".into()),
+                    "/search?q=root" | "/search?q=tab" | "/second-step?q=second" => ("200 OK", "text/html", "<html><body>search</body></html>".into()),
                     "/mutate" | "/mutate-tab" => ("200 OK", "text/html", format!("<html>{form_body}</html>")),
                     "/handler-mutate" => ("200 OK", "text/plain", "changed".into()),
                     "/volatile?nonce=one" => ("200 OK", "text/html", "<html><body>Same view 1700000000000</body></html>".into()),
@@ -1344,7 +1431,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         no_auto_update: true,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
-    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":24}}"#);
+    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":32}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&request)).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1363,12 +1450,12 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(job["pages_by_depth"][1].as_u64().unwrap() >= 1, "{job}");
     assert!(job["browser_requests_sent"].as_u64().unwrap() >= 3, "{job}");
     assert_eq!(job["browser_tabs_activated"], 1, "{job}");
-    assert_eq!(job["browser_get_forms_submitted"], 2, "{job}");
+    assert_eq!(job["browser_get_forms_submitted"], 3, "{job}");
     let graph = &job["browser_coverage"];
     let states = graph["states"].as_array().unwrap();
     let root_url = format!("http://127.0.0.1:{target_port}/");
     assert_eq!(states.iter().filter(|state| state["url_samples"].as_array().unwrap()
-        .iter().any(|sample| sample == &root_url)).count(), 4, "{graph}");
+        .iter().any(|sample| sample == &root_url)).count(), 5, "{graph}");
     let volatile_states: Vec<_> = states.iter().filter(|state|
         state["canonical_url"].as_str().unwrap_or("").ends_with("/volatile?nonce")).collect();
     assert_eq!(volatile_states.len(), 1, "{graph}");
@@ -1385,6 +1472,8 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         edge["action"] == "navigate" && &edge["from_state_id"] == handler_state
             && edge["url_samples"].as_array().unwrap().iter().any(|sample|
                 sample.as_str().unwrap_or("").ends_with("/handler-only"))), "{graph}");
+    assert!(graph["transitions"].as_array().unwrap().iter().any(|edge|
+        edge["action"] == "get-form:7" && &edge["from_state_id"] == handler_state), "{graph}");
     assert!(job["browser_requests_blocked"].as_u64().unwrap() >= 2, "{job}");
     let target_hits = hits.lock().unwrap().clone();
     assert!(target_hits.iter().any(|line| line.contains("GET /js-only ")), "{target_hits:?}");
@@ -1392,6 +1481,10 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(target_hits.iter().any(|line| line.contains("GET /api/tab-items ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /tab-only ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /api/form-handler?q=root ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /api/multi-step ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /multi-step-only ")), "{target_hits:?}");
+    assert_eq!(target_hits.iter().filter(|line| line.contains("GET /second-step?q=second ")).count(), 1,
+        "newly revealed GET form must be crawled once: {target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /api/tab-form-handler?q=tab ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /handler-only ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /tab-handler-only ")), "{target_hits:?}");
@@ -1426,7 +1519,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=two"), "{exchanges:?}");
 
     hits.lock().unwrap().clear();
-    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl_and_audit","engine":"browser","allow_state_changing":true,"audit_level":"basic_active","max_depth":1,"max_pages":24}}"#);
+    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl_and_audit","engine":"browser","allow_state_changing":true,"audit_level":"basic_active","max_depth":1,"max_pages":32}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&opted_in)).await;
     assert_eq!(code, 200, "{body}");
     let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1507,6 +1600,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(shallow_job["browser_coverage"]["states"].as_array().unwrap().len(), 1, "{shallow_job}");
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/tab-items ")));
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/form-handler?")));
+    assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/multi-step ")));
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /search?")));
     node.shutdown();
     server.abort();
