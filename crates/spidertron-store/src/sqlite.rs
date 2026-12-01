@@ -569,6 +569,27 @@ impl ProjectStore for SqliteStore {
         Ok(rows)
     }
 
+    fn list_origin_exchange_summaries_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        let conn = self.lock()?;
+        let cap = limit.clamp(1, 1000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
+                    status_code, content_type, req_len, resp_len, duration_ms,
+                    source, actor_name, actor_kind, task_id, parent_exchange_id,
+                    in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
+                    attempt_state, failure_stage, transforms_json, truncated
+             FROM exchanges
+             WHERE project_id = ?1 AND scheme = ?2 AND host = ?3 AND port = ?4
+                   AND (?5 IS NULL OR sequence_num < ?5)
+             ORDER BY sequence_num DESC LIMIT ?6"
+        ).map_err(map_db)?;
+        let rows = stmt.query_map(params![project_id, scheme, host, port as i64, before_sequence, cap], row_to_exchange_summary)
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
     fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()> {
         let conn = self.lock()?;
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
@@ -1535,6 +1556,39 @@ fn matches_filter(
 mod tests {
     use super::*;
     use spidertron_core::attribution::ActorAttribution;
+
+    #[test]
+    fn origin_pages_reach_exchanges_older_than_sitemap_snapshot() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let project = store.create_project("deep-history", "", "fabian").unwrap();
+        {
+            let mut conn = store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut insert = tx.prepare(
+                "INSERT INTO exchanges (id, project_id, sequence_num, scheme, host, port, method, path, req_len, req_raw, resp_raw, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'https', ?4, 443, 'GET', ?5, 0, X'', X'', ?6)"
+            ).unwrap();
+            for seq in 1..=25_003i64 {
+                let host = if seq == 1 || seq == 25_003 { "target.local" } else { "noise.local" };
+                let path = if seq == 1 { "/older" } else { "/newer" };
+                insert.execute(params![format!("fixture-{seq}"), project.id, seq, host, path, now_ms()]).unwrap();
+            }
+            drop(insert);
+            tx.commit().unwrap();
+        }
+        assert!(!store.list_exchange_summaries(&project.id, 25_000).unwrap()
+            .iter().any(|exchange| exchange.id == "fixture-1"));
+        let newest = store.list_origin_exchange_summaries_page(
+            &project.id, "https", "target.local", 443, None, 1,
+        ).unwrap();
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0].id, "fixture-25003");
+        let older = store.list_origin_exchange_summaries_page(
+            &project.id, "https", "target.local", 443, Some(newest[0].sequence_num), 1,
+        ).unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].id, "fixture-1");
+    }
 
     #[test]
     fn isolates_projects_logs_raw_bytes_and_tracks_attributions_and_tasks() {

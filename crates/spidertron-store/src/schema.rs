@@ -117,6 +117,7 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
 
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_seq ON exchanges(project_id, sequence_num)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_host ON exchanges(project_id, host)".to_string(),
+        "CREATE INDEX IF NOT EXISTS idx_exchanges_origin_seq ON exchanges(project_id, scheme, host, port, sequence_num)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_actor ON exchanges(project_id, actor_name)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_task ON exchanges(project_id, task_id)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_source ON exchanges(project_id, source)".to_string(),

@@ -136,6 +136,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Selected Site Map audit coverage (2026-11-30):** The former 250-item cap and latest-25,000-project-summary snapshot left larger branches unaudited. Selected audits now page by project and exact origin through a stable sequence cursor, deduplicate method/path/query, and validate a configurable 1–5,000 distinct-item budget. Keep passive selected audits network-free and report `incomplete` only when another eligible distinct item exists beyond the cap. The Site Map tree still exposes a 25,000-summary view, so older nodes absent from that tree require a separate tree-scaling feature.
+
 - **Large sitemap Quickscan budgets (2026-11-30):** Static Quickscan previously clamped `max_pages` to 250 and stopped parsing each XML sitemap after 200 `<loc>` entries, so increasing only the UI page field did not produce a full larger crawl. Keep page-budget validation, sitemap extraction, CLI/UI bounds, and browser network budget aligned. The synthetic 260-location sitemap fixture exercises both old cutoffs; loopback tests need local socket permission.
 - **Formatting gate (2026-11-30):** `cargo fmt --all --check` currently reports broad pre-existing formatting differences across untouched files. Avoid repo-wide `cargo fmt --all` in focused feature work; keep edits locally consistent and use the workspace tests and release workflow as the functional gates until a dedicated formatting cleanup is agreed.
 

@@ -40,7 +40,9 @@ fn validate_audit_request_limit(value: u32) -> Result<usize, String> {
         Err(format!("max_audit_requests must be between 1 and {MAX_AUDIT_REQUEST_LIMIT}"))
     }
 }
-const MAX_SELECTED_AUDIT_ITEMS: usize = 250;
+pub const MAX_SELECTED_AUDIT_ITEMS: u32 = 5_000;
+pub const DEFAULT_SELECTED_AUDIT_ITEMS: u32 = 5_000;
+const SELECTED_AUDIT_PAGE_SIZE: usize = 256;
 const MAX_BROWSER_TAB_ACTIVATIONS: u32 = 64;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,6 +68,7 @@ pub struct StartSelectedAuditRequest {
     pub project_id: String,
     pub target: SelectedAuditTarget,
     pub audit_level: AuditLevel,
+    pub max_audit_items: u32,
     pub max_audit_requests: u32,
     pub requests_per_second: Option<f64>,
     pub attribution: ActorAttribution,
@@ -199,6 +202,8 @@ pub struct QuickScanJobRecord {
     pub selected_node_id: Option<String>,
     #[serde(default)]
     pub audit_items_total: u32,
+    #[serde(default)]
+    pub max_audit_items: u32,
     #[serde(default)]
     pub audit_items_done: u32,
     #[serde(default)]
@@ -942,6 +947,9 @@ impl QuickScanRunner {
         req: StartSelectedAuditRequest,
     ) -> Result<QuickScanJobRecord, String> {
         validate_audit_request_limit(req.max_audit_requests)?;
+        if !(1..=MAX_SELECTED_AUDIT_ITEMS).contains(&req.max_audit_items) {
+            return Err(format!("max_audit_items must be between 1 and {MAX_SELECTED_AUDIT_ITEMS}"));
+        }
         if let Some(rate) = req.requests_per_second {
             if !rate.is_finite() || !(0.1..=100.0).contains(&rate) {
                 return Err("requests_per_second must be between 0.1 and 100".into());
@@ -953,34 +961,43 @@ impl QuickScanRunner {
         let mut seen = HashSet::new();
         let mut candidates = Vec::new();
         let mut truncated = false;
-        for exchange in store
-            .list_exchange_summaries(&req.project_id, 25_000)
-            .map_err(|e| e.to_string())?
-        {
-            if !matches_selected_audit_target(&exchange, &req.target)
-                || exchange.status_code.is_none()
-                || exchange.is_websocket
-                || exchange.source == TrafficSource::Scanner
-                || !is_in_scope(
-                    &rules,
-                    &exchange.scheme,
-                    &exchange.host,
-                    exchange.port,
-                    &exchange.path,
-                    false,
+        let mut before_sequence = None;
+        loop {
+            let page = store
+                .list_origin_exchange_summaries_page(
+                    &req.project_id, &req.target.scheme, &req.target.host,
+                    req.target.port, before_sequence, SELECTED_AUDIT_PAGE_SIZE,
                 )
-            {
-                continue;
+                .map_err(|e| e.to_string())?;
+            let page_len = page.len();
+            for exchange in page {
+                before_sequence = Some(exchange.sequence_num);
+                if !matches_selected_audit_target(&exchange, &req.target)
+                    || exchange.status_code.is_none()
+                    || exchange.is_websocket
+                    || exchange.source == TrafficSource::Scanner
+                    || !is_in_scope(
+                        &rules,
+                        &exchange.scheme,
+                        &exchange.host,
+                        exchange.port,
+                        &exchange.path,
+                        false,
+                    )
+                {
+                    continue;
+                }
+                let key = (exchange.method.clone(), exchange.path.clone(), exchange.query.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                if candidates.len() == req.max_audit_items as usize {
+                    truncated = true;
+                    break;
+                }
+                candidates.push(exchange);
             }
-            let key = (exchange.method.clone(), exchange.path.clone(), exchange.query.clone());
-            if !seen.insert(key) {
-                continue;
-            }
-            if candidates.len() == MAX_SELECTED_AUDIT_ITEMS {
-                truncated = true;
-                break;
-            }
-            candidates.push(exchange);
+            if truncated || page_len < SELECTED_AUDIT_PAGE_SIZE { break; }
         }
         if candidates.is_empty() {
             return Err("no eligible in-scope recorded exchanges under this Site Map node".into());
@@ -1009,6 +1026,7 @@ impl QuickScanRunner {
             operation: QuickScanOperation::SelectedAudit,
             selected_node_id: Some(req.target.node_id.clone()),
             audit_items_total: candidates.len() as u32,
+            max_audit_items: req.max_audit_items,
             audit_items_done: 0,
             audit_items_skipped: 0,
             mode: QuickScanMode::CrawlAndAudit,
@@ -1168,7 +1186,7 @@ impl QuickScanRunner {
         }
         let mut incomplete_reasons = Vec::new();
         if truncated {
-            incomplete_reasons.push(format!("selected audit limited to {MAX_SELECTED_AUDIT_ITEMS} recorded exchanges"));
+            incomplete_reasons.push(format!("selected audit limited to {} recorded exchanges", req.max_audit_items));
         }
         if audit_requests_sent >= req.max_audit_requests as usize && active_done < active_count {
             incomplete_reasons.push(format!("audit request limit of {} reached", req.max_audit_requests));
@@ -1365,6 +1383,7 @@ impl QuickScanRunner {
             operation: QuickScanOperation::Crawl,
             selected_node_id: None,
             audit_items_total: 0,
+            max_audit_items: 0,
             audit_items_done: 0,
             audit_items_skipped: 0,
             mode: req.mode,

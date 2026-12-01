@@ -38,6 +38,7 @@ const emit = defineEmits<{
 const quickTarget = ref("");
 const quickMaxPages = ref(40);
 const quickMaxAuditRequests = ref(3250);
+const quickMaxAuditItems = ref(5000);
 const quickMaxDepth = ref(3);
 const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
 const quickEngine = ref<"static" | "browser">("static");
@@ -132,6 +133,7 @@ async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "ba
       {
         node_id: node.id,
         audit_level: auditLevel,
+        max_audit_items: quickMaxAuditItems.value,
         max_audit_requests: quickMaxAuditRequests.value,
         requests_per_second: quickRequestsPerSecond.value,
       }
@@ -460,6 +462,10 @@ onMounted(() => {
       Audit req max
       <input v-model.number="quickMaxAuditRequests" class="input mono" type="number" min="1" max="5000" step="1" required style="width: 76px" />
     </label>
+    <label class="check-label" title="Maximum distinct recorded exchanges to audit when selecting a Site Map branch; partial coverage is reported if reached">
+      Selected items max
+      <input v-model.number="quickMaxAuditItems" class="input mono" type="number" min="1" max="5000" step="1" required style="width: 76px" />
+    </label>
     <label class="check-label" title="Maximum requests per second across this job">
       Req/s
       <input v-model.number="quickRequestsPerSecond" class="input mono" type="number" min="0.1" max="100" step="0.1" required style="width: 64px" />
@@ -500,7 +506,7 @@ onMounted(() => {
     <span style="font-weight: 700">{{ latestQuickscan.seed_url }}</span>
     <span v-if="latestQuickscan.operation === 'selected_audit'" class="muted">
       selected {{ latestQuickscan.audit_level.replace('_', ' ') }} audit ·
-      items {{ latestQuickscan.audit_items_done }}/{{ latestQuickscan.audit_items_total }} ·
+      items {{ latestQuickscan.audit_items_done }}/{{ latestQuickscan.audit_items_total }} (cap {{ latestQuickscan.max_audit_items }}) ·
       skipped {{ latestQuickscan.audit_items_skipped }} ·
       findings {{ latestQuickscan.findings_count }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}

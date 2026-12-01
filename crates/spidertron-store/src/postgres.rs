@@ -526,6 +526,25 @@ impl ProjectStore for PostgresStore {
         Ok(rows.iter().map(pg_row_exchange_summary).collect())
     }
 
+    fn list_origin_exchange_summaries_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        let mut c = self.lock()?;
+        let cap = limit.clamp(1, 1000) as i64;
+        let port_i32 = port as i32;
+        let rows = c.query(
+            "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
+                    status_code, content_type, req_len, resp_len, duration_ms,
+                    source, actor_name, actor_kind, task_id, parent_exchange_id,
+                    in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
+                    attempt_state, failure_stage, transforms_json, truncated
+             FROM exchanges
+             WHERE project_id = $1 AND scheme = $2 AND host = $3 AND port = $4
+                   AND ($5::bigint IS NULL OR sequence_num < $5)
+             ORDER BY sequence_num DESC LIMIT $6",
+            &[&project_id, &scheme, &host, &port_i32, &before_sequence, &cap],
+        ).map_err(map_pg)?;
+        Ok(rows.iter().map(pg_row_exchange_summary).collect())
+    }
+
     fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()> {
         let mut c = self.lock()?;
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());

@@ -885,6 +885,51 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     assert!(job["pages_crawled"].as_u64().unwrap() > 250, "{job}");
     assert_eq!(hits.lock().unwrap().len(), 260);
     assert!(hits.lock().unwrap().contains("/entry/259"));
+
+    let (code, tree_body) = http_call(node.api_addr, "GET",
+        &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{tree_body}");
+    let tree: serde_json::Value = serde_json::from_str(&tree_body).unwrap();
+    let host_id = tree["roots"][0]["id"].as_str().unwrap();
+    for invalid in [0, 5001] {
+        let (code, body) = http_call(node.api_addr, "POST",
+            &format!("/api/projects/{pid}/sitemap/audit"), Some(token), None, None,
+            Some(&serde_json::json!({"node_id": host_id, "max_audit_items": invalid}).to_string())).await;
+        assert_eq!(code, 400, "{body}");
+        assert!(body.contains("max_audit_items"), "{body}");
+    }
+    async fn selected_audit(addr: std::net::SocketAddr, pid: &str, token: &str,
+        host_id: &str, max_audit_items: u32) -> serde_json::Value {
+        let request = serde_json::json!({
+            "node_id": host_id, "audit_level": "passive", "max_audit_items": max_audit_items,
+        });
+        let (code, body) = http_call(addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+            Some(token), None, None, Some(&request.to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..3000 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let (code, body) = http_call(addr, "GET",
+                &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{body}");
+            job = serde_json::from_str(&body).unwrap();
+        }
+        assert_ne!(job["status"], "running", "{}", job["error_text"]);
+        job
+    }
+    let capped = selected_audit(node.api_addr, &pid, token, host_id, 1).await;
+    assert_eq!(capped["status"], "incomplete", "{capped}");
+    assert_eq!(capped["audit_items_total"], 1);
+    assert!(capped["error_text"].as_str().unwrap().contains("limited to 1"));
+    let full = selected_audit(node.api_addr, &pid, token, host_id, 300).await;
+    assert_eq!(full["status"], "completed", "{}", full["error_text"]);
+    assert_eq!(full["max_audit_items"], 300);
+    assert_eq!(full["audit_items_total"], job["pages_crawled"]);
+    assert_eq!(full["audit_items_done"], full["audit_items_total"]);
+    assert_eq!(full["audit_requests_sent"], 0);
+    assert_eq!(hits.lock().unwrap().len(), 260, "passive selected audit sent target traffic");
     node.shutdown();
     server.abort();
 }

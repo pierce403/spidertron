@@ -3817,6 +3817,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         operation: Default::default(),
         selected_node_id: None,
         audit_items_total: 0,
+        max_audit_items: 0,
         audit_items_done: 0,
         audit_items_skipped: 0,
         mode: Default::default(),

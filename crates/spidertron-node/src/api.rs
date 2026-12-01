@@ -1716,10 +1716,16 @@ struct StartSiteMapAuditReq {
     node_id: String,
     #[serde(default)]
     audit_level: AuditLevel,
+    #[serde(default = "default_qs_max_audit_items")]
+    max_audit_items: u32,
     #[serde(default = "default_qs_max_audit_requests")]
     max_audit_requests: u32,
     #[serde(default)]
     requests_per_second: Option<f64>,
+}
+
+fn default_qs_max_audit_items() -> u32 {
+    spidertron_proxy::quickscan::DEFAULT_SELECTED_AUDIT_ITEMS
 }
 
 fn find_site_map_node<'a>(nodes: &'a [SiteMapNode], id: &str) -> Option<&'a SiteMapNode> {
@@ -1760,6 +1766,7 @@ async fn start_site_map_audit(
                     path: node.path.clone(),
                 },
                 audit_level: body.audit_level,
+                max_audit_items: body.max_audit_items,
                 max_audit_requests: body.max_audit_requests,
                 requests_per_second: body.requests_per_second,
                 attribution: attr.clone(),
@@ -1776,6 +1783,7 @@ async fn start_site_map_audit(
         serde_json::json!({
             "node_id": node.id,
             "audit_level": job.audit_level,
+            "max_audit_items": job.max_audit_items,
             "max_audit_requests": job.max_audit_requests,
             "requests_per_second": job.requests_per_second,
             "audit_items_total": job.audit_items_total,
