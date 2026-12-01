@@ -1291,8 +1291,35 @@ pub fn extract_inline_source_map_js_paths(base: &CrawlUrl, reference: &str) -> V
         if part.eq_ignore_ascii_case("base64") { is_base64 = true; }
         else if !part.eq_ignore_ascii_case("charset=utf-8") { return Vec::new(); }
     }
-    if !is_base64 { return Vec::new(); }
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else { return Vec::new(); };
+    let bytes = if is_base64 {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else { return Vec::new(); };
+        bytes
+    } else {
+        fn hex(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        }
+        let raw = encoded.as_bytes();
+        let mut bytes = Vec::with_capacity(raw.len().min(512 * 1024));
+        let mut index = 0;
+        while index < raw.len() {
+            if raw[index] == b'%' {
+                let (Some(hi), Some(lo)) = (raw.get(index + 1).and_then(|byte| hex(*byte)),
+                    raw.get(index + 2).and_then(|byte| hex(*byte))) else { return Vec::new(); };
+                bytes.push(hi << 4 | lo);
+                index += 3;
+            } else {
+                bytes.push(raw[index]);
+                index += 1;
+            }
+            if bytes.len() > 512 * 1024 { return Vec::new(); }
+        }
+        bytes
+    };
     extract_source_map_js_paths(base, &bytes)
 }
 
@@ -1906,6 +1933,20 @@ mod tests {
         assert!(extract_inline_source_map_js_paths(&script, "data:application/json;base64,not-base64!").is_empty());
         assert!(extract_inline_source_map_js_paths(&script, &format!("data:application/json;base64,{}", "A".repeat(700 * 1024 + 1))).is_empty());
         assert!(extract_js_source_map_reference(&format!("{annotation}//# sourceMappingURL=other.map\n")).is_none());
+    }
+
+    #[test]
+    fn percent_encoded_inline_source_map_reveals_paths_without_form_decoding() {
+        let script = parse_quickscan_target("http://127.0.0.1:9000/static/percent.js").unwrap().url;
+        let body = br#"{"version":3,"mappings":"","sources":["src/percent.ts"],"sourcesContent":["fetch('/api/from-percent-map')"]}"#;
+        let payload = body.iter().map(|byte| format!("%{byte:02X}")).collect::<String>();
+        let reference = format!("data:application/json;charset=utf-8,{payload}");
+        assert_eq!(extract_inline_source_map_js_paths(&script, &reference).iter()
+            .map(|url| url.path.as_str()).collect::<Vec<_>>(), vec!["/api/from-percent-map"]);
+        assert!(extract_inline_source_map_js_paths(&script, "data:application/json,%7B%ZZ").is_empty());
+        assert!(extract_inline_source_map_js_paths(&script, "data:application/json,%7B%").is_empty());
+        assert!(extract_inline_source_map_js_paths(&script, "data:application/json,%7B%22version%22%3A2%7D").is_empty());
+        assert!(extract_inline_source_map_js_paths(&script, &format!("data:application/json,{}", "%20".repeat(250_000))).is_empty());
     }
 
     #[test]
