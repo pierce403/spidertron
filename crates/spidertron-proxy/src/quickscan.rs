@@ -2991,6 +2991,15 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || is_text_sitemap_path(&path)
 }
 
+fn is_crawl_discovery_metadata(url: &CrawlUrl) -> bool {
+    let path = url.path.to_ascii_lowercase();
+    path == "/robots.txt"
+        || is_openapi_json_path(&path)
+        || path.ends_with(".xml")
+        || path.ends_with(".xml.gz")
+        || is_text_sitemap_path(&path)
+}
+
 fn assign_browser_queue_origins(
     queue: &VecDeque<(CrawlUrl, u32)>,
     origins: &mut HashMap<CrawlUrl, String>,
@@ -3107,11 +3116,17 @@ fn enqueue_candidates_with_variant_limit(
             *q_count += 1;
             visited.insert(cand.clone(), depth);
         }
-        // Fetch sitemap indexes before page URLs so their listed pages become
-        // starting locations before overlapping, deeper HTML links are dispatched.
-        if is_crawl_metadata(&cand) {
+        // Fetch discovery documents first so sitemap locations retain their
+        // starting depth. Leave terminal security probes behind application
+        // pages so a small page budget can still reach real links.
+        if is_crawl_discovery_metadata(&cand) {
             let insert_at = queue.iter()
-                .position(|(queued, _)| !is_crawl_metadata(queued))
+                .position(|(queued, _)| !is_crawl_discovery_metadata(queued))
+                .unwrap_or(queue.len());
+            queue.insert(insert_at, (cand, depth));
+        } else if !is_crawl_metadata(&cand) {
+            let insert_at = queue.iter()
+                .position(|(queued, _)| is_crawl_metadata(queued) && !is_crawl_discovery_metadata(queued))
                 .unwrap_or(queue.len());
             queue.insert(insert_at, (cand, depth));
         } else {

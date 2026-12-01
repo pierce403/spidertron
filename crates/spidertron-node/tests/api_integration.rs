@@ -363,6 +363,77 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
 }
 
 #[tokio::test]
+async fn static_quickscan_reaches_application_page_before_terminal_metadata() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break; };
+            let server_hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { return; }
+                let path = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap()
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                server_hits.lock().unwrap().push(path.clone());
+                let (status, body) = match path.as_str() {
+                    "/" => ("200 OK", "<html><a href='/app'>Application</a></html>"),
+                    "/app" => ("200 OK", "<html>application page</html>"),
+                    _ => ("404 Not Found", "missing"),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "crawl-priority-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "crawl-priority".into(), no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let body = serde_json::json!({
+        "target": format!("http://127.0.0.1:{port}/"),
+        "mode": "crawl", "max_pages": 8, "max_depth": 1, "concurrency": 1,
+    }).to_string();
+    let (code, started) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&body)).await;
+    assert_eq!(code, 200, "{started}");
+    let mut job: serde_json::Value = serde_json::from_str(&started).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..120 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (code, response) = http_call(node.api_addr, "GET",
+            &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+        assert_eq!(code, 200);
+        job = serde_json::from_str(&response).unwrap();
+    }
+    assert_eq!(job["status"], "incomplete", "{job}");
+    assert_eq!(job["pages_crawled"], 8);
+    assert_eq!(job["depth_reached"], 1);
+    let hits = hits.lock().unwrap();
+    assert!(hits.contains(&"/app".to_string()), "{hits:?}");
+    assert!(hits.contains(&"/sitemap.xml".to_string()), "{hits:?}");
+    assert!(!hits.contains(&"/.git/config".to_string()), "{hits:?}");
+    assert!(!hits.contains(&"/.env".to_string()), "{hits:?}");
+    drop(hits);
+    node.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
 async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues() {
     use flate2::write::GzEncoder;
     use flate2::Compression;
