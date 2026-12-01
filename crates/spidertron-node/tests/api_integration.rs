@@ -1881,6 +1881,26 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
         no_auto_update: true,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
+            "engine": "browser", "max_depth": 1, "max_pages": 2,
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut prioritized: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let prioritized_id = prioritized["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        if prioritized["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{prioritized_id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        prioritized = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(prioritized["status"], "incomplete", "{prioritized}");
+    assert_eq!(prioritized["pages_crawled"], 2);
+    assert!(prioritized["browser_coverage"]["states"].as_array().unwrap().iter().any(|s|
+        s["canonical_url"].as_str().unwrap_or("").ends_with("/safe")), "{prioritized}");
     for opt_in in [false, true] {
         hits.lock().unwrap().clear();
         let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),

@@ -1246,6 +1246,7 @@ impl QuickScanRunner {
                 job.urls_discovered = visited.len() as u32;
                 job.findings_count = findings_count;
             });
+            prioritize_browser_application_urls(&mut queue);
             if pause_reason.is_some() { break; }
         }
         if browser_coverage.truncated {
@@ -2970,6 +2971,17 @@ fn assign_browser_queue_origins(
     for (url, _) in queue.iter().take(limit) {
         origins.entry(url.clone()).or_insert_with(|| state_id.to_string());
     }
+}
+
+fn prioritize_browser_application_urls(queue: &mut VecDeque<(CrawlUrl, u32)>) {
+    let mut application = VecDeque::new();
+    let mut metadata = VecDeque::new();
+    while let Some(item) = queue.pop_front() {
+        if is_crawl_metadata(&item.0) { metadata.push_back(item); }
+        else { application.push_back(item); }
+    }
+    queue.extend(application);
+    queue.extend(metadata);
 }
 
 fn restrict_branch_candidates(candidates: Vec<CrawlUrl>, prefix: Option<&str>, origin: &CrawlUrl) -> Vec<CrawlUrl> {
