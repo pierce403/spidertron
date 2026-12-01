@@ -914,10 +914,48 @@ fn exposed_apache_server_status(body: &str) -> bool {
     [version, uptime, busy, idle, scoreboard].iter().all(|count| *count == 1)
 }
 
+fn exposed_source_map(body: &[u8]) -> bool {
+    if body.len() > 512 * 1024 { return false; }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    if map.get("version").and_then(serde_json::Value::as_u64) != Some(3)
+        || map.get("mappings").and_then(serde_json::Value::as_str).is_none() {
+        return false;
+    }
+    let Some(sources) = map.get("sources").and_then(serde_json::Value::as_array) else { return false; };
+    let Some(contents) = map.get("sourcesContent").and_then(serde_json::Value::as_array) else { return false; };
+    if sources.is_empty() || sources.len() > 256 || sources.len() != contents.len() { return false; }
+    sources.iter().zip(contents).any(|(source, content)| {
+        source.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 2048)
+            && content.as_str().is_some_and(|text| !text.trim().is_empty())
+    })
+}
+
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn id(&self) -> &'static str { "passive.secrets_and_disclosures" }
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str, decoded_bytes: &[u8]) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
+
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path.to_ascii_lowercase().ends_with(".map")
+            && ex.summary.status_code == Some(200)
+            && !ex.req_headers.iter().any(|header|
+                header.name.eq_ignore_ascii_case("authorization")
+                    || header.name.eq_ignore_ascii_case("cookie"))
+            && exposed_source_map(decoded_bytes)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.embedded_source_map",
+                title: "Source map exposes embedded original source",
+                severity: "low",
+                category: "disclosure",
+                confidence: "high",
+                description: "An unauthenticated GET returned a version-3 source map with nonempty original source text in sourcesContent. Sensitive contents were not inferred.".into(),
+                evidence: "GET of a .map response returned HTTP 200 with embedded original source text; source names and contents omitted (see linked exchange)".into(),
+                remediation: "Review whether original source text should be publicly served; remove secrets from source and restrict or omit unnecessary production source maps.",
+            });
+        }
 
         if ex.summary.method.eq_ignore_ascii_case("GET")
             && ex.summary.path == "/.git/config"
@@ -2248,7 +2286,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2298,6 +2336,23 @@ mod tests {
         ] {
             assert_eq!(mixed_content_tag(html), None, "{html}");
         }
+    }
+
+    #[test]
+    fn embedded_source_map_requires_valid_bounded_original_sources() {
+        assert!(exposed_source_map(br#"{"version":3,"mappings":"AAAA","sources":["src/app.ts"],"sourcesContent":["export const value = 1;"]}"#));
+        for body in [
+            br#"{"version":3,"mappings":"AAAA","sources":["src/app.ts"]}"#.as_slice(),
+            br#"{"version":3,"mappings":"AAAA","sources":["src/app.ts"],"sourcesContent":[null]}"#,
+            br#"{"version":3,"mappings":"AAAA","sources":["src/app.ts"],"sourcesContent":[""]}"#,
+            br#"{"version":3,"mappings":"AAAA","sources":["src/app.ts","src/other.ts"],"sourcesContent":["source"]}"#,
+            br#"{"version":2,"mappings":"AAAA","sources":["src/app.ts"],"sourcesContent":["source"]}"#,
+            br#"{"version":3,"sources":["src/app.ts"],"sourcesContent":["source"]}"#,
+            b"<html>source map fallback</html>",
+        ] {
+            assert!(!exposed_source_map(body), "{}", String::from_utf8_lossy(body));
+        }
+        assert!(!exposed_source_map(&vec![b' '; 512 * 1024 + 1]));
     }
 
     #[test]

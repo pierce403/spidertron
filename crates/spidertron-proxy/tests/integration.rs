@@ -3613,6 +3613,61 @@ async fn intrusive_host_and_forwarded_redirect_checks_require_two_markers_and_ke
 }
 
 #[tokio::test]
+async fn embedded_source_map_finding_requires_anonymous_valid_map_and_omits_source_text() {
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let route = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let status = if route == "/missing.js.map" { "404 Not Found" } else { "200 OK" };
+                let body = if route == "/empty.js.map" {
+                    r#"{"version":3,"mappings":"AAAA","sources":["src/app.ts"],"sourcesContent":[null]}"#
+                } else {
+                    r#"{"version":3,"mappings":"AAAA","sources":["src/app.ts"],"sourcesContent":["export const syntheticSecret = 'private-demo';"]}"#
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    for (path, extra_header, expected) in [
+        ("/app.js.map", "", true),
+        ("/empty.js.map", "", false),
+        ("/not-map.json", "", false),
+        ("/missing.js.map", "", false),
+        ("/auth.js.map", "Authorization: Bearer synthetic-token\r\n", false),
+        ("/cookie.js.map", "Cookie: sid=synthetic-cookie\r\n", false),
+    ] {
+        let raw_request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra_header}Connection: close\r\n\r\n").into_bytes();
+        let exchange = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let findings = run_passive_checks(store.clone(), ctx.events.clone(), &project_id,
+            &exchange.exchange.id, None);
+        let map: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.embedded_source_map").collect();
+        assert_eq!(!map.is_empty(), expected, "{path}: {findings:?}");
+        for finding in map {
+            assert_eq!(finding.exchange_id.as_deref(), Some(exchange.exchange.id.as_str()));
+            assert!(!finding.evidence.contains("src/app.ts"));
+            assert!(!finding.evidence.contains("private-demo"));
+            assert!(!finding.description.contains("private-demo"));
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
 async fn par01_byte_fidelity_and_failure_complete_capture_across_proxy_intercept_and_replay() {
     use spidertron_proxy::{send_raw_request_with_limits, WireReadLimits};
 

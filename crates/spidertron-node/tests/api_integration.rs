@@ -859,6 +859,17 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(job["status"], "completed", "job={job}");
     assert!(job["pages_crawled"].as_u64().unwrap() >= 10, "job={job}");
     assert!(job["findings_count"].as_u64().unwrap() >= 5, "job={job}");
+    let map_findings: Vec<_> = node.runtime.store.list_findings(&pid).unwrap().into_iter()
+        .filter(|finding| finding.rule_id == "passive.embedded_source_map").collect();
+    assert_eq!(map_findings.len(), 2, "{map_findings:?}");
+    let map_paths: Vec<_> = map_findings.iter().map(|finding| {
+        assert!(!finding.evidence.contains("src/"));
+        assert!(!finding.evidence.contains("fetch("));
+        node.runtime.store.get_exchange(&pid, finding.exchange_id.as_deref().unwrap())
+            .unwrap().unwrap().summary.path
+    }).collect();
+    assert!(map_paths.contains(&"/static/app.js.map".to_string()));
+    assert!(map_paths.contains(&"/static/header.js.map".to_string()));
     assert!(job["passive_responses_submitted"].as_u64().unwrap() >= 10, "job={job}");
     let passive_coverage = job["passive_check_coverage"].as_array().unwrap();
     assert_eq!(passive_coverage.len(), 2, "job={job}");
