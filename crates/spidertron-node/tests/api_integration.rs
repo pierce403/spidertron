@@ -1009,6 +1009,83 @@ async fn quickscan_follows_json_next_urls_without_html_or_link_headers() {
 }
 
 #[tokio::test]
+async fn static_quickscan_follows_safe_get_submitter_overrides() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut raw = [0u8; 4096];
+                let n = socket.read(&mut raw).await.unwrap_or(0);
+                if n == 0 { return; }
+                let line = String::from_utf8_lossy(&raw[..n]);
+                let mut parts = line.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                seen.lock().unwrap().push((method, path.clone()));
+                let body = if path == "/start" {
+                    r#"<form method="POST" action="/write">
+                      <button formaction="/read" formmethod="GET">Read</button>
+                      <button formaction="/write-other">Write</button>
+                      <input type="image" formaction="/image-read" formmethod="GET">
+                    </form>
+                    <form method="GET" action="/search">
+                      <button formaction="/alternate">Alternate</button>
+                      <button formaction="/mutate" formmethod="POST">Mutate</button>
+                      <button formaction="/disabled" disabled>Disabled</button>
+                    </form>"#
+                } else { "<html>ok</html>" };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "static-form-override-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "static-form-override-test".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/start"),
+            "mode": "crawl", "engine": "static", "max_depth": 1, "max_pages": 25,
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["depth_reached"], 1, "{job}");
+    let paths = hits.lock().unwrap().clone();
+    for path in ["/start", "/read", "/image-read", "/search", "/alternate"] {
+        assert!(paths.contains(&("GET".into(), path.into())), "{path}: {paths:?}");
+    }
+    for path in ["/write", "/write-other", "/mutate", "/disabled"] {
+        assert!(!paths.iter().any(|(_, seen)| seen == path), "{path}: {paths:?}");
+    }
+    assert!(paths.iter().all(|(method, _)| method == "GET"), "{paths:?}");
+    node.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
 async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};

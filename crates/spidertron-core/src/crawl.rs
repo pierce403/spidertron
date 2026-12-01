@@ -323,6 +323,9 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     });
     static FORM_RE: OnceLock<Regex> = OnceLock::new();
     static FORM_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static SUBMITTER_RE: OnceLock<Regex> = OnceLock::new();
+    static SUBMITTER_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static DISABLED_RE: OnceLock<Regex> = OnceLock::new();
     static SENSITIVE_INPUT_RE: OnceLock<Regex> = OnceLock::new();
     static META_RE: OnceLock<Regex> = OnceLock::new();
     static META_ATTR_RE: OnceLock<Regex> = OnceLock::new();
@@ -331,8 +334,15 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     let form_re = FORM_RE.get_or_init(||
         Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form\s*>").expect("valid form regex"));
     let form_attr_re = FORM_ATTR_RE.get_or_init(||
-        Regex::new(r#"(?i)\b(method|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+        Regex::new(r#"(?i)(?:^|\s)(method|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
             .expect("valid form attribute regex"));
+    let submitter_re = SUBMITTER_RE.get_or_init(||
+        Regex::new(r"(?is)<(button|input)\b([^>]*)>").expect("valid submitter tag regex"));
+    let submitter_attr_re = SUBMITTER_ATTR_RE.get_or_init(||
+        Regex::new(r#"(?i)(?:^|\s)(type|formaction|formmethod)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+            .expect("valid submitter attribute regex"));
+    let disabled_re = DISABLED_RE.get_or_init(||
+        Regex::new(r"(?i)(?:^|\s)disabled(?:\s|=|/|$)").expect("valid disabled attribute regex"));
     let sensitive_input_re = SENSITIVE_INPUT_RE.get_or_init(||
         Regex::new(r#"(?is)<input\b[^>]*\btype\s*=\s*(?:"(?:password|file)"|'(?:password|file)'|(?:password|file)(?:\s|/|>))"#)
             .expect("valid sensitive input regex"));
@@ -401,10 +411,32 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
                 action = Some(value);
             }
         }
-        if !method.eq_ignore_ascii_case("get") { continue; }
-        if let Some(url) = action.and_then(|action| resolve_url(&effective_base, action)) {
-            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
-                out.push(url);
+        if method.eq_ignore_ascii_case("get") {
+            if let Some(url) = action.and_then(|action| resolve_url(&effective_base, action)) {
+                if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                    out.push(url);
+                }
+            }
+        }
+        for submitter in submitter_re.captures_iter(&form[2]).take(32) {
+            if disabled_re.is_match(&submitter[2]) { continue; }
+            let mut kind = if submitter[1].eq_ignore_ascii_case("button") { "submit" } else { "text" };
+            let mut submitter_method = method;
+            let mut submitter_action = action;
+            for attribute in submitter_attr_re.captures_iter(&submitter[2]) {
+                let value = attribute.get(2).or_else(|| attribute.get(3))
+                    .or_else(|| attribute.get(4)).map(|value| value.as_str()).unwrap_or("");
+                if attribute[1].eq_ignore_ascii_case("type") { kind = value; }
+                else if attribute[1].eq_ignore_ascii_case("formmethod") { submitter_method = value; }
+                else { submitter_action = Some(value); }
+            }
+            if !(kind.eq_ignore_ascii_case("submit")
+                || (submitter[1].eq_ignore_ascii_case("input") && kind.eq_ignore_ascii_case("image")))
+                || !submitter_method.eq_ignore_ascii_case("get") { continue; }
+            if let Some(url) = submitter_action.and_then(|action| resolve_url(&effective_base, action)) {
+                if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                    out.push(url);
+                }
             }
         }
     }
@@ -925,6 +957,36 @@ mod tests {
             .collect();
         assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/status".to_string()));
         assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/items?limit=10".to_string()));
+    }
+
+    #[test]
+    fn static_html_discovers_only_safe_get_submitter_override_actions() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/root").unwrap().url;
+        let html = r#"<html><body>
+          <form method="POST" action="/write">
+            <button type="submit" formaction="/read" formmethod="GET">Read</button>
+            <button type="submit" formaction="/write-other">Write</button>
+            <button type="submit" formmethod="GET" formaction="/disabled" disabled>Disabled</button>
+            <input type="image" formaction="/image-read" formmethod="GET">
+          </form>
+          <form method="GET" action="/search">
+            <button type="submit" formaction="/alternate">Alternate</button>
+            <button type="submit" formaction="/mutate" formmethod="POST">Mutate</button>
+            <button type="button" formaction="/generic">Generic</button>
+          </form>
+          <form method="POST" action="/secret"><input type="password">
+            <button formmethod="GET" formaction="/skip-secret">Skip</button>
+          </form>
+        </body></html>"#;
+        let urls: Vec<_> = extract_html_links(&base, html).into_iter().map(|url| url.display_url()).collect();
+        for path in ["/read", "/image-read", "/search", "/alternate"] {
+            assert!(urls.iter().any(|url| url == &format!("http://127.0.0.1:9000{path}")),
+                "{path}: {urls:?}");
+        }
+        for path in ["/write", "/write-other", "/disabled", "/mutate", "/generic", "/secret", "/skip-secret"] {
+            assert!(!urls.iter().any(|url| url == &format!("http://127.0.0.1:9000{path}")),
+                "{path}: {urls:?}");
+        }
     }
 
     #[test]
