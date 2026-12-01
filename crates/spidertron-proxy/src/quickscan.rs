@@ -775,6 +775,7 @@ impl QuickScanRunner {
                                             response_url.with_path("/.env"),
                                             response_url.with_path("/web.config"),
                                             response_url.with_path("/appsettings.json"),
+                                            response_url.with_path("/phpinfo.php"),
                                             response_url.with_path("/openapi.json"),
                                             response_url.with_path("/swagger.json")],
                                             0, max_depth, &target.url.host, target.url.port, include_subdomains,
@@ -2261,6 +2262,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/.env"),
                     active_seed.with_path("/web.config"),
                     active_seed.with_path("/appsettings.json"),
+                    active_seed.with_path("/phpinfo.php"),
                     active_seed.with_path("/openapi.json"),
                     active_seed.with_path("/swagger.json"),
                 ];
@@ -2723,7 +2725,7 @@ fn extract_links_from_outcome(
 ) -> Vec<CrawlUrl> {
     // A configured-file probe is a terminal discovery request, even when an
     // application serves its HTML fallback or login redirect at this path.
-    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env" | "/web.config" | "/appsettings.json") {
+    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env" | "/web.config" | "/appsettings.json" | "/phpinfo.php") {
         return Vec::new();
     }
     let Ok(parsed) = parse_raw_response(&outcome.raw_response) else {
@@ -2897,6 +2899,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/.env"
         || path == "/web.config"
         || path == "/appsettings.json"
+        || path == "/phpinfo.php"
         || is_openapi_json_path(&path)
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")

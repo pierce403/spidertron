@@ -678,6 +678,16 @@ fn exposed_appsettings_credentials(body: &str) -> bool {
     })
 }
 
+fn exposed_phpinfo_html(body: &str) -> bool {
+    if body.len() > 512 * 1024 { return false; }
+    let title = Regex::new(r"(?is)<title\s*>\s*phpinfo\(\)\s*</title\s*>").expect("phpinfo title regex");
+    let version = Regex::new(r"(?is)<h1\b[^>]*>\s*PHP\s+Version\s+\d+\.\d+(?:\.\d+)?\b[^<]*</h1\s*>")
+        .expect("phpinfo version regex");
+    let configuration_row = Regex::new(r#"(?is)<td\b[^>]*\bclass\s*=\s*["']?e["']?[^>]*>\s*(?:System|Loaded Configuration File)\b"#)
+        .expect("phpinfo configuration row regex");
+    title.is_match(body) && version.is_match(body) && configuration_row.is_match(body)
+}
+
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
@@ -765,6 +775,23 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root appsettings.json endpoint returned a ConnectionStrings entry containing a nonempty password field.".into(),
                 evidence: "GET /appsettings.json returned HTTP 200 with a credential-bearing ConnectionStrings entry; names and values omitted (see linked exchange)".into(),
                 remediation: "Block public access to appsettings.json and rotate any exposed connection credentials.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/phpinfo.php"
+            && ex.summary.status_code == Some(200)
+            && ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_phpinfo_html(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_phpinfo",
+                title: "PHP configuration page exposed",
+                severity: "medium",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root phpinfo.php endpoint returned a recognizable PHP runtime configuration page.".into(),
+                evidence: "GET /phpinfo.php returned HTTP 200 with phpinfo title, version heading, and configuration table; values omitted (see linked exchange)".into(),
+                remediation: "Remove public phpinfo pages or restrict access to authorized administrators.".into(),
             });
         }
 
@@ -1853,7 +1880,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -1947,6 +1974,16 @@ mod tests {
         assert!(!exposed_appsettings_credentials(r#"{"ConnectionStrings":{"Main":"Server=db;Integrated Security=true"}}"#));
         assert!(!exposed_appsettings_credentials(r#"{"ConnectionStrings":{"Main":"Server=db;Password= ;"}}"#));
         assert!(!exposed_appsettings_credentials("<html>ConnectionStrings Password=synthetic-canary</html>"));
+    }
+
+    #[test]
+    fn phpinfo_requires_runtime_heading_and_configuration_table() {
+        let page = r#"<!DOCTYPE html><html><head><title>phpinfo()</title></head><body><h1 class="p">PHP Version 8.3.12</h1><table><tr><td class="e">System</td><td class="v">synthetic-private-host</td></tr></table></body></html>"#;
+        assert!(exposed_phpinfo_html(page));
+        assert!(!exposed_phpinfo_html("<html><title>phpinfo()</title><h1>PHP Version 8.3.12</h1></html>"));
+        assert!(!exposed_phpinfo_html("<html><body>Documentation for phpinfo() and PHP Version 8.3.12</body></html>"));
+        assert!(!exposed_phpinfo_html("<html><title>Sign in</title><h1>PHP Version 8.3.12</h1><td class='e'>System</td></html>"));
+        assert!(!exposed_phpinfo_html(&" ".repeat(512 * 1024 + 1)));
     }
 
     #[test]

@@ -533,6 +533,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "",
                         r#"{"ConnectionStrings":{"Main":"Server=synthetic;User ID=synthetic;Password=synthetic-appsettings-canary"}}"#,
                     ),
+                    "/phpinfo.php" => (
+                        "200 OK",
+                        "text/html",
+                        "",
+                        r#"<!DOCTYPE html><html><head><title>phpinfo()</title></head><body><h1 class="p">PHP Version 8.3.12</h1><table><tr><td class="e">System</td><td class="v">synthetic-private-host</td></tr></table></body></html>"#,
+                    ),
                     "/robots.txt" => (
                         "200 OK",
                         "text/plain",
@@ -641,7 +647,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
         Some("fabian"),
         None,
         Some(&format!(
-            r#"{{"target":"127.0.0.1:{target_port}","max_pages":40,"max_depth":3,"concurrency":4}}"#
+            r#"{{"target":"127.0.0.1:{target_port}","max_pages":50,"max_depth":3,"concurrency":4}}"#
         )),
     )
     .await;
@@ -729,6 +735,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/.env"), "paths={paths:?}");
     assert!(paths.contains(&"/web.config"), "paths={paths:?}");
     assert!(paths.contains(&"/appsettings.json"), "paths={paths:?}");
+    assert!(paths.contains(&"/phpinfo.php"), "paths={paths:?}");
     assert!(paths.contains(&"/not-env"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
@@ -802,6 +809,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_appsettings_credentials"), 1);
     let appsettings = findings.iter().find(|f| f["rule_id"] == "passive.exposed_appsettings_credentials").unwrap();
     assert!(!appsettings["evidence"].as_str().unwrap().contains("synthetic-appsettings-canary"));
+    assert_eq!(count_rule("passive.exposed_phpinfo"), 1);
+    let phpinfo = findings.iter().find(|f| f["rule_id"] == "passive.exposed_phpinfo").unwrap();
+    assert!(!phpinfo["evidence"].as_str().unwrap().contains("synthetic-private-host"));
 
     // Verify quickscan.start audit action was recorded
     let (a_code, a_body) = http_call(
