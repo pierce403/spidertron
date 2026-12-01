@@ -380,8 +380,44 @@ fn static_get_form_query(form_html: &str) -> Option<String> {
         pairs.push(format!("{}={}", encode_form_component(&decode_basic_html_entities(name)),
             encode_form_component(&decode_basic_html_entities(value.unwrap_or("")))));
     }
-    if pairs.is_empty() { return None; }
     let query = pairs.join("&");
+    (query.len() <= 1024).then_some(query)
+}
+
+fn static_get_submitter_query(base_query: Option<&str>, tag: &str, attrs: &str,
+    kind: &str) -> Option<String> {
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let attr_re = ATTR_RE.get_or_init(|| Regex::new(
+        r#"(?i)(?:^|\s)(name|value)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#
+    ).expect("valid submitter value regex"));
+    let base = base_query?;
+    let mut name = None;
+    let mut value = None;
+    for attribute in attr_re.captures_iter(attrs) {
+        let raw = attribute.get(2).or_else(|| attribute.get(3))
+            .or_else(|| attribute.get(4)).map(|value| value.as_str()).unwrap_or("");
+        if attribute[1].eq_ignore_ascii_case("name") { name = Some(raw); }
+        else { value = Some(raw); }
+    }
+    let name = name.filter(|name| !name.is_empty());
+    if name.is_some_and(|name| name.len() > 64 || name.chars().any(char::is_control))
+        || value.is_some_and(|value| value.len() > 256 || value.chars().any(char::is_control)) {
+        return None;
+    }
+    let suffix = if tag.eq_ignore_ascii_case("input") && kind.eq_ignore_ascii_case("image") {
+        let prefix = name.map(|name| format!("{}.",
+            encode_form_component(&decode_basic_html_entities(name)))).unwrap_or_default();
+        format!("{prefix}x=0&{prefix}y=0")
+    } else if let Some(name) = name {
+        // A button without a value submits an empty value; an input submit button
+        // without one has a user-agent default label, which static mode cannot infer.
+        if tag.eq_ignore_ascii_case("input") && value.is_none() { return None; }
+        format!("{}={}", encode_form_component(&decode_basic_html_entities(name)),
+            encode_form_component(&decode_basic_html_entities(value.unwrap_or(""))))
+    } else {
+        return (!base.is_empty()).then(|| base.to_string());
+    };
+    let query = if base.is_empty() { suffix } else { format!("{base}&{suffix}") };
     (query.len() <= 1024).then_some(query)
 }
 
@@ -488,14 +524,7 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
         if method.eq_ignore_ascii_case("get") {
             if let Some(url) = action.and_then(|action| resolve_url(&effective_base, action)) {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
-                    out.push(url.clone());
-                }
-                if let Some(query) = &form_query {
-                    let mut submitted = url;
-                    submitted.query = query.clone();
-                    if is_crawlable_asset(&submitted.path) && seen.insert(submitted.clone()) {
-                        out.push(submitted);
-                    }
+                    out.push(url);
                 }
             }
         }
@@ -518,8 +547,20 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                     out.push(url.clone());
                 }
-                if let Some(query) = &form_query {
+                if let Some(query) = static_get_submitter_query(form_query.as_deref(),
+                    &submitter[1], &submitter[2], kind) {
                     let mut submitted = url;
+                    submitted.query = query;
+                    if is_crawlable_asset(&submitted.path) && seen.insert(submitted.clone()) {
+                        out.push(submitted);
+                    }
+                }
+            }
+        }
+        if method.eq_ignore_ascii_case("get") {
+            if let (Some(action), Some(query)) = (action,
+                form_query.as_ref().filter(|query| !query.is_empty())) {
+                if let Some(mut submitted) = resolve_url(&effective_base, action) {
                     submitted.query = query.clone();
                     if is_crawlable_asset(&submitted.path) && seen.insert(submitted.clone()) {
                         out.push(submitted);
@@ -1114,6 +1155,35 @@ mod tests {
         assert!(urls.contains(&"https://app.local/invalid".to_string()));
         assert!(!urls.iter().any(|url| url.contains("ignored") || url.contains("partial")
             || url.contains("/write?") || url.contains("/invalid?")), "{urls:?}");
+    }
+
+    #[test]
+    fn static_html_serializes_named_get_submitter_values_and_image_coordinates() {
+        let base = parse_quickscan_target("https://app.local/start").unwrap().url;
+        let html = r#"<form method="GET" action="/actions">
+            <input name="view" value="summary">
+            <button name="mode" value="one">One</button>
+            <button name="mode" value="two">Two</button>
+            <input type="submit" name="mode" value="three">
+            <input type="image" name="point" formaction="/image">
+            <button name="skip" value="no" type="button">No</button>
+          </form>
+          <form method="POST" action="/write">
+            <button name="mode" value="read" formmethod="GET" formaction="/read">Read</button>
+          </form>"#;
+        let urls: Vec<_> = extract_html_links(&base, html).into_iter()
+            .map(|url| url.display_url()).collect();
+        for expected in [
+            "https://app.local/actions?view=summary&mode=one",
+            "https://app.local/actions?view=summary&mode=two",
+            "https://app.local/actions?view=summary&mode=three",
+            "https://app.local/image?view=summary&point.x=0&point.y=0",
+            "https://app.local/read?mode=read",
+        ] {
+            assert!(urls.contains(&expected.to_string()), "{expected}: {urls:?}");
+        }
+        assert!(!urls.iter().any(|url| url.contains("skip=no") || url.contains("/write?")),
+            "{urls:?}");
     }
 
     #[test]

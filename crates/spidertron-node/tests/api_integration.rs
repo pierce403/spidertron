@@ -1042,6 +1042,11 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
                       <button formaction="/alternate">Alternate</button>
                       <button formaction="/mutate" formmethod="POST">Mutate</button>
                       <button formaction="/disabled" disabled>Disabled</button>
+                    </form>
+                    <form method="GET" action="/actions">
+                      <input name="view" value="summary">
+                      <button name="mode" value="one">One</button>
+                      <button name="mode" value="two">Two</button>
                     </form>"#
                 } else { "<html>ok</html>" };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1077,8 +1082,9 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
     assert_eq!(job["depth_reached"], 1, "{job}");
     let paths = hits.lock().unwrap().clone();
     for path in ["/start", "/read", "/image-read", "/search", "/alternate",
-        "/read?view=summary", "/image-read?view=summary",
-        "/search?q=red+%26+blue", "/alternate?q=red+%26+blue"] {
+        "/read?view=summary", "/image-read?view=summary&x=0&y=0",
+        "/search?q=red+%26+blue", "/alternate?q=red+%26+blue",
+        "/actions?view=summary&mode=one", "/actions?view=summary&mode=two"] {
         assert!(paths.contains(&("GET".into(), path.into())), "{path}: {paths:?}");
     }
     for path in ["/write", "/write-other", "/mutate", "/disabled"] {
