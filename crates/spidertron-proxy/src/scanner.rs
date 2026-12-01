@@ -155,6 +155,19 @@ fn effective_nosniff(value: &str) -> bool {
         .is_some_and(|first| first.trim().eq_ignore_ascii_case("nosniff"))
 }
 
+fn unsafe_referrer_policy(values: &[&str]) -> bool {
+    let mut unsafe_url = false;
+    for token in values.iter().flat_map(|value| value.split(',')) {
+        let token = token.trim();
+        if ["no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
+            "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin",
+            "unsafe-url"].iter().any(|policy| token.eq_ignore_ascii_case(policy)) {
+            unsafe_url = token.eq_ignore_ascii_case("unsafe-url");
+        }
+    }
+    unsafe_url
+}
+
 fn effective_x_frame_options(value: &str) -> bool {
     let value = value.trim();
     value.eq_ignore_ascii_case("DENY") || value.eq_ignore_ascii_case("SAMEORIGIN")
@@ -214,6 +227,25 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 evidence: format!("{} {} returned text/html without CSP", ex.summary.method, ex.summary.path),
                 remediation: "Set a strict Content-Security-Policy header on HTML responses.",
             });
+        }
+
+        if ex.summary.scheme == "https" && is_html && (200..300).contains(&status) {
+            let policies: Vec<_> = ex.resp_headers.iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("referrer-policy"))
+                .map(|header| header.value.as_str()).collect();
+            if unsafe_referrer_policy(&policies) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.unsafe_referrer_policy",
+                    title: "Referrer-Policy permits full URL disclosure",
+                    severity: "low",
+                    category: "headers",
+                    confidence: "high",
+                    description: "The effective unsafe-url policy sends the document URL as a referrer to other origins, including HTTP destinations. The scanner has not observed a sensitive URL or outgoing Referer header.".into(),
+                    evidence: format!("{} {} returned effective Referrer-Policy: unsafe-url",
+                        ex.summary.method, ex.summary.path),
+                    remediation: "Use strict-origin-when-cross-origin, same-origin, or a more restrictive policy for HTML documents.",
+                });
+            }
         }
 
         if is_html {
@@ -1709,8 +1741,18 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn referrer_policy_uses_last_recognized_token_across_fields() {
+        assert!(unsafe_referrer_policy(&["strict-origin, unsafe-url"]));
+        assert!(unsafe_referrer_policy(&["no-referrer", "UnSaFe-UrL, future-policy"]));
+        assert!(!unsafe_referrer_policy(&["unsafe-url", "strict-origin-when-cross-origin"]));
+        assert!(!unsafe_referrer_policy(&["unsafe-urlish", "unknown"]));
+        assert!(!unsafe_referrer_policy(&["\"unsafe-url\""]));
+        assert!(!unsafe_referrer_policy(&[]));
+    }
 
     #[test]
     fn stylesheet_mixed_content_requires_real_rel_and_http_href() {

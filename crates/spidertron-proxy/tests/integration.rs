@@ -139,6 +139,13 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     "/csp-open" => "Content-Security-Policy: frame-ancestors *\r\n",
                     _ => "",
                 };
+                let referrer = match path {
+                    "/referrer-unsafe" => "Referrer-Policy: strict-origin, unsafe-url\r\n",
+                    "/referrer-safe" => "Referrer-Policy: unsafe-url, strict-origin-when-cross-origin\r\n",
+                    "/referrer-fallback" => "Referrer-Policy: no-referrer\r\nReferrer-Policy: unsafe-url, future-policy\r\n",
+                    "/referrer-unknown" => "Referrer-Policy: unsafe-urlish\r\n",
+                    _ => "",
+                };
                 let cookie = match path {
                     "/cookie-none-bad" => "Set-Cookie: sid=synthetic-cookie-value; HttpOnly; SameSite=None\r\n",
                     "/cookie-none-good" => "Set-Cookie: sid=synthetic-cookie-value; HttpOnly; SameSite=None; Secure\r\n",
@@ -148,7 +155,8 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     _ => "",
                 };
                 let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-")
-                    || path.starts_with("/csp-") || path.starts_with("/style-") {
+                    || path.starts_with("/csp-") || path.starts_with("/style-")
+                    || path.starts_with("/referrer-") {
                     "text/html"
                 } else {
                     "text/plain"
@@ -163,7 +171,7 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                 let body = if style.is_empty() { format!("TLS-OK:{}", req.len()) }
                     else { format!("<html><body>TLS-OK:{}{style}</body></html>", req.len()) };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}{csp}{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}{csp}{referrer}{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(resp.as_bytes()).await;
@@ -348,7 +356,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel", "/referrer-unsafe", "/referrer-safe", "/referrer-fallback", "/referrer-unknown"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -484,6 +492,22 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         assert_eq!(!matching.is_empty(), expected, "{path}: {findings:?}");
         for finding in matching {
             assert!(!finding.evidence.contains("synthetic-secret"), "{finding:?}");
+        }
+    }
+    for (path, expected) in [
+        ("/referrer-unsafe", true), ("/referrer-safe", false),
+        ("/referrer-fallback", true), ("/referrer-unknown", false),
+    ] {
+        let exchange = https_exchanges.iter().find(|exchange| exchange.path == path).unwrap();
+        let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
+        let findings = store.list_findings(&project_id).unwrap();
+        let matching: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.unsafe_referrer_policy"
+                && finding.exchange_id.as_deref() == Some(exchange.id.as_str())).collect();
+        assert_eq!(!matching.is_empty(), expected, "{path}: {findings:?}");
+        for finding in matching {
+            assert!(finding.evidence.contains(path), "{finding:?}");
+            assert!(!finding.evidence.contains("future-policy"), "{finding:?}");
         }
     }
 
