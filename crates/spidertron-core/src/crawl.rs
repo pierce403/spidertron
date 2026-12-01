@@ -898,37 +898,62 @@ pub fn extract_json_next_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
     out
 }
 
-/// Read concrete GET paths from a bounded OpenAPI 3 JSON document. The spec's
-/// server must resolve to this origin; templated paths and overrides are left
-/// for the explicit OpenAPI importer, which can request operator input.
+/// Read concrete GET paths from a bounded OpenAPI 3 or Swagger 2 JSON document.
+/// The declared server must resolve to this origin; templated paths and
+/// overrides are left for the explicit importer, which can request input.
 pub fn extract_openapi_get_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
     if body.len() > 512 * 1024 { return Vec::new(); }
     let Ok(doc) = serde_json::from_slice::<serde_json::Value>(body) else { return Vec::new(); };
-    if !doc.get("openapi").and_then(serde_json::Value::as_str)
-        .is_some_and(|version| version.starts_with("3.")) {
-        return Vec::new();
-    }
     let Some(paths) = doc.get("paths").and_then(serde_json::Value::as_object) else {
         return Vec::new();
     };
-    let server = match doc.get("servers") {
-        None => Some(base.with_path("/")),
-        Some(serde_json::Value::Array(servers)) if servers.is_empty() => Some(base.with_path("/")),
-        Some(serde_json::Value::Array(servers)) => servers.iter().filter_map(|entry| {
-            let raw = entry.get("url")?.as_str()?;
-            if raw.contains(['{', '}', '?', '#']) { return None; }
-            let url = resolve_url(base, raw)?;
-            (url.origin_key() == base.origin_key() && url.query.is_empty()).then_some(url)
-        }).next(),
-        _ => None,
+    let server = if doc.get("openapi").and_then(serde_json::Value::as_str)
+        .is_some_and(|version| version.starts_with("3.")) {
+        match doc.get("servers") {
+            None => Some(base.with_path("/")),
+            Some(serde_json::Value::Array(servers)) if servers.is_empty() => Some(base.with_path("/")),
+            Some(serde_json::Value::Array(servers)) => servers.iter().filter_map(|entry| {
+                let raw = entry.get("url")?.as_str()?;
+                if raw.contains(['{', '}', '?', '#']) { return None; }
+                let url = resolve_url(base, raw)?;
+                (url.origin_key() == base.origin_key() && url.query.is_empty()).then_some(url)
+            }).next(),
+            _ => None,
+        }
+    } else if doc.get("swagger").and_then(serde_json::Value::as_str) == Some("2.0") {
+        // Swagger 2 combines scheme, host, and basePath. Reject definitions
+        // that point away from the origin currently being crawled.
+        let scheme_allowed = match doc.get("schemes") {
+            None => true,
+            Some(serde_json::Value::Array(schemes)) => schemes.iter()
+                .any(|scheme| scheme.as_str() == Some(base.scheme.as_str())),
+            _ => false,
+        };
+        if !scheme_allowed { return Vec::new(); }
+        if let Some(host) = doc.get("host") {
+            let Some(host) = host.as_str() else { return Vec::new(); };
+            if host.len() > 255 || host.contains(['/', '?', '#', '@']) { return Vec::new(); }
+            let Ok(declared) = parse_quickscan_target(&format!("{}://{host}/", base.scheme)) else {
+                return Vec::new();
+            };
+            if declared.url.origin_key() != base.origin_key() { return Vec::new(); }
+        }
+        let prefix = match doc.get("basePath") {
+            None => "/",
+            Some(value) => match value.as_str() {
+                Some(path) if safe_spec_path(path) => path,
+                _ => return Vec::new(),
+            },
+        };
+        Some(base.with_path(prefix))
+    } else {
+        None
     };
     let Some(server) = server else { return Vec::new(); };
     let mut out = Vec::new();
     for (path, item) in paths {
         if out.len() == 200 { break; }
-        if path.len() > 256 || !path.starts_with('/') || path.starts_with("//")
-            || path.contains("..") || !path.bytes().all(|byte|
-                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'~' | b'-')) {
+        if !safe_spec_path(path) {
             continue;
         }
         let Some(item) = item.as_object() else { continue; };
@@ -940,6 +965,12 @@ pub fn extract_openapi_get_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
         if is_crawlable_asset(&url.path) { out.push(url); }
     }
     out
+}
+
+fn safe_spec_path(path: &str) -> bool {
+    path.len() <= 256 && path.starts_with('/') && !path.starts_with("//")
+        && !path.contains("..") && path.bytes().all(|byte|
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'~' | b'-'))
 }
 
 fn split_link_field(value: &str, separator: u8) -> Vec<&str> {
@@ -1356,6 +1387,26 @@ mod tests {
         assert!(extract_openapi_get_urls(&base, br#"{"openapi":"3.0.0","servers":[{"url":"https://other.invalid"}],"paths":{"/items":{"get":{}}}}"#).is_empty());
         assert!(extract_openapi_get_urls(&base, br#"{"paths":{"/items":{"get":{}}}}"#).is_empty());
         assert!(extract_openapi_get_urls(&base, b"<html>not a spec</html>").is_empty());
+    }
+
+    #[test]
+    fn swagger_two_get_paths_require_same_origin_and_concrete_base_path() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/swagger.json").unwrap().url;
+        let spec = br##"{"swagger":"2.0","host":"127.0.0.1:9000","schemes":["https","http"],"basePath":"/api/v2","paths":{"/items":{"get":{},"post":{}},"/items/{id}":{"get":{}},"/write":{"post":{}},"/by-ref":{"$ref":"#/paths/~1items","get":{}},"/../escape":{"get":{}}}}"##;
+        let urls: Vec<_> = extract_openapi_get_urls(&base, spec).into_iter().map(|url| url.display_url()).collect();
+        assert_eq!(urls, vec!["http://127.0.0.1:9000/api/v2/items"]);
+        for invalid in [
+            r#"{"swagger":"2.0","host":"other.invalid","paths":{"/items":{"get":{}}}}"#,
+            r#"{"swagger":"2.0","host":"127.0.0.1","paths":{"/items":{"get":{}}}}"#,
+            r#"{"swagger":"2.0","schemes":["https"],"paths":{"/items":{"get":{}}}}"#,
+            r#"{"swagger":"2.0","basePath":"/api/{version}","paths":{"/items":{"get":{}}}}"#,
+            r#"{"swagger":"2.0","basePath":"//other.invalid","paths":{"/items":{"get":{}}}}"#,
+            r#"{"swagger":"2.0","paths":{"/write":{"post":{}}}}"#,
+            r#"{"swagger":"1.2","paths":{"/items":{"get":{}}}}"#,
+        ] {
+            assert!(extract_openapi_get_urls(&base, invalid.as_bytes()).is_empty(), "{invalid}");
+        }
+        assert!(extract_openapi_get_urls(&base, b"<html>sign in</html>").is_empty());
     }
 
     #[test]

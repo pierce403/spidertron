@@ -840,7 +840,9 @@ async fn quickscan_discovers_unlinked_openapi_get_paths_without_state_changing_r
                 let (status, content_type, body) = match path {
                     "/" => ("200 OK", "text/html", "<html><body>API home</body></html>"),
                     "/openapi.json" => ("200 OK", "application/json", r#"{"openapi":"3.1.0","servers":[{"url":"/api"}],"paths":{"/items":{"get":{},"post":{}},"/items/{id}":{"get":{}},"/write":{"post":{}}}}"#),
+                    "/swagger.json" => ("200 OK", "application/json", r#"{"swagger":"2.0","basePath":"/api/v2","paths":{"/legacy":{"get":{},"post":{}},"/legacy/{id}":{"get":{}},"/write":{"post":{}}}}"#),
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}"),
+                    "/api/v2/legacy" => ("200 OK", "application/json", "{\"legacy\":[]}"),
                     _ => ("404 Not Found", "text/plain", "missing"),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -880,8 +882,10 @@ async fn quickscan_discovers_unlinked_openapi_get_paths_without_state_changing_r
     let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
     assert!(exchanges.iter().any(|entry| entry["path"] == "/openapi.json"));
     assert!(exchanges.iter().any(|entry| entry["path"] == "/api/items"));
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/swagger.json"));
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/api/v2/legacy"));
     assert!(!exchanges.iter().any(|entry| entry["path"].as_str()
-        .is_some_and(|path| path.contains('{') || path == "/api/write")));
+        .is_some_and(|path| path.contains('{') || path == "/api/write" || path == "/api/v2/write")));
     assert!(exchanges.iter().all(|entry| entry["method"] == "GET"));
     target.abort();
     node.shutdown();
@@ -1870,7 +1874,7 @@ async fn browser_quickscan_revisits_form_after_a_handler_reveals_it() {
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
         Some(token), None, None, Some(&serde_json::json!({
             "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
-            "engine": "browser", "max_depth": 1, "max_pages": 16,
+            "engine": "browser", "max_depth": 1, "max_pages": 24,
         }).to_string())).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();

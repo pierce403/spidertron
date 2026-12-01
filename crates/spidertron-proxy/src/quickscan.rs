@@ -775,7 +775,8 @@ impl QuickScanRunner {
                                             response_url.with_path("/.env"),
                                             response_url.with_path("/web.config"),
                                             response_url.with_path("/appsettings.json"),
-                                            response_url.with_path("/openapi.json")],
+                                            response_url.with_path("/openapi.json"),
+                                            response_url.with_path("/swagger.json")],
                                             0, max_depth, &target.url.host, target.url.port, include_subdomains,
                                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                                     }
@@ -2261,6 +2262,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/web.config"),
                     active_seed.with_path("/appsettings.json"),
                     active_seed.with_path("/openapi.json"),
+                    active_seed.with_path("/swagger.json"),
                 ];
                 enqueue_candidates(
                     well_known.into_iter().collect(),
@@ -2727,7 +2729,7 @@ fn extract_links_from_outcome(
     let Ok(parsed) = parse_raw_response(&outcome.raw_response) else {
         return Vec::new();
     };
-    let openapi_seed = url.path == "/openapi.json";
+    let openapi_seed = matches!(url.path.as_str(), "/openapi.json" | "/swagger.json");
     if openapi_seed && parsed.status_code != 200 {
         return Vec::new();
     }
@@ -2889,6 +2891,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/web.config"
         || path == "/appsettings.json"
         || path == "/openapi.json"
+        || path == "/swagger.json"
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")
         || is_text_sitemap_path(&path)
