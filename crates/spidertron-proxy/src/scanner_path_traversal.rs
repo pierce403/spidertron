@@ -14,7 +14,29 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-const CHECK_ID: &str = "active.unix_path_traversal_read";
+#[derive(Clone, Copy)]
+enum TraversalTarget { Unix, Windows }
+
+impl TraversalTarget {
+    fn check_id(self) -> &'static str {
+        match self {
+            Self::Unix => "active.unix_path_traversal_read",
+            Self::Windows => "active.windows_path_traversal_read",
+        }
+    }
+
+    fn file_name(self) -> &'static str {
+        match self { Self::Unix => "passwd", Self::Windows => "win.ini" }
+    }
+
+    fn path(self) -> &'static str {
+        match self { Self::Unix => "etc", Self::Windows => "Windows" }
+    }
+
+    fn signature(self, body: &str) -> bool {
+        match self { Self::Unix => passwd_signature(body), Self::Windows => win_ini_signature(body) }
+    }
+}
 
 enum PathInsertion {
     Query { name: String, occurrence: usize },
@@ -120,7 +142,19 @@ fn passwd_signature(body: &str) -> bool {
     root && other
 }
 
+fn win_ini_signature(body: &str) -> bool {
+    let mut fonts = false;
+    let mut extensions = false;
+    for line in body.lines() {
+        let line = line.trim();
+        fonts |= line.eq_ignore_ascii_case("[fonts]");
+        extensions |= line.eq_ignore_ascii_case("[extensions]");
+    }
+    fonts && extensions
+}
+
 fn stop_check(
+    check_id: &str,
     summary: &mut ActiveScanSummary,
     mut coverage: ActiveCheckCoverage,
     status: CheckCoverageStatus,
@@ -130,7 +164,7 @@ fn stop_check(
     let reason = reason.into();
     coverage.status = status;
     coverage.reason = Some(reason.clone());
-    summary.skipped_checks.push(format!("{CHECK_ID}: {reason}"));
+    summary.skipped_checks.push(format!("{check_id}: {reason}"));
     summary.incomplete |= incomplete;
     summary.check_coverage.push(coverage);
 }
@@ -142,15 +176,42 @@ pub(crate) async fn run_path_traversal_check(
     max_probes: usize,
     rate_gate: Option<&RequestRateGate>,
     cancelled: Option<&AtomicBool>,
-    mut summary: ActiveScanSummary,
+    summary: ActiveScanSummary,
 ) -> Result<ActiveScanSummary, String> {
+    run_file_read_check(store, events, req, max_probes, rate_gate, cancelled, summary, TraversalTarget::Unix).await
+}
+
+pub(crate) async fn run_windows_path_traversal_check(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+    summary: ActiveScanSummary,
+) -> Result<ActiveScanSummary, String> {
+    run_file_read_check(store, events, req, max_probes, rate_gate, cancelled, summary, TraversalTarget::Windows).await
+}
+
+async fn run_file_read_check(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+    mut summary: ActiveScanSummary,
+    target: TraversalTarget,
+) -> Result<ActiveScanSummary, String> {
+    let check_id = target.check_id();
     let base = store
         .get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
-    let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, "query_or_opted_in_post_value");
+    let mut coverage = ActiveCheckCoverage::new(check_id, &base.summary.id, "query_or_opted_in_post_value");
     let Some(input) = select_path_input(&base, req.allow_state_changing) else {
         stop_check(
+            check_id,
             &mut summary,
             coverage,
             CheckCoverageStatus::Skipped,
@@ -165,6 +226,7 @@ pub(crate) async fn run_path_traversal_check(
         || bounded_text_body(&base.resp_raw).is_none()
     {
         stop_check(
+            check_id,
             &mut summary,
             coverage,
             CheckCoverageStatus::Skipped,
@@ -175,6 +237,7 @@ pub(crate) async fn run_path_traversal_check(
     }
     if max_probes.saturating_sub(summary.probes_sent) < 2 {
         stop_check(
+            check_id,
             &mut summary,
             coverage,
             CheckCoverageStatus::Skipped,
@@ -186,16 +249,19 @@ pub(crate) async fn run_path_traversal_check(
 
     // Both probes use the same traversal prefix. The random missing-file control
     // catches static content and error pages before considering a file-read lead.
-    let encoded_prefix = "%2e%2e%2f".repeat(8);
-    let plain_prefix = "../".repeat(8);
+    let (encoded_prefix, plain_prefix, encoded_separator, plain_separator) = match target {
+        TraversalTarget::Unix => ("%2e%2e%2f".repeat(8), "../".repeat(8), "%2f", "/"),
+        TraversalTarget::Windows => ("%2e%2e%5c".repeat(8), "..\\".repeat(8), "%5c", "\\"),
+    };
     let missing_name = format!("spdr-missing-{}", new_id());
     let variants = [
         (
             "missing-file control",
-            format!("{encoded_prefix}etc%2f{missing_name}"),
-            format!("{plain_prefix}etc/{missing_name}"),
+            format!("{encoded_prefix}{}{encoded_separator}{missing_name}", target.path()),
+            format!("{plain_prefix}{}{plain_separator}{missing_name}", target.path()),
         ),
-        ("passwd traversal", format!("{encoded_prefix}etc%2fpasswd"), format!("{plain_prefix}etc/passwd")),
+        ("file-read traversal", format!("{encoded_prefix}{}{encoded_separator}{}", target.path(), target.file_name()),
+            format!("{plain_prefix}{}{plain_separator}{}", target.path(), target.file_name())),
     ];
     let dispatcher = ActiveProbeDispatcher {
         store: Arc::clone(&store),
@@ -221,6 +287,7 @@ pub(crate) async fn run_path_traversal_check(
                     coverage.probe_exchange_ids.push(outcome.exchange.id);
                 }
                 stop_check(
+                    check_id,
                     &mut summary,
                     coverage,
                     status,
@@ -236,6 +303,7 @@ pub(crate) async fn run_path_traversal_check(
             .push(outcome.exchange.id.clone());
         let Some(body) = bounded_text_body(&outcome.raw_response) else {
             stop_check(
+                check_id,
                 &mut summary,
                 coverage,
                 CheckCoverageStatus::Incomplete,
@@ -249,26 +317,28 @@ pub(crate) async fn run_path_traversal_check(
 
     let baseline_body = bounded_text_body(&base.resp_raw).expect("bounded baseline checked above");
     let observed = responses[1].0.status_code == Some(200)
-        && passwd_signature(&responses[1].1)
-        && !passwd_signature(&baseline_body)
-        && !passwd_signature(&responses[0].1);
+        && target.signature(&responses[1].1)
+        && !target.signature(&baseline_body)
+        && !target.signature(&responses[0].1);
     coverage.status = CheckCoverageStatus::Completed;
     if observed {
         let evidence = format!(
-            "Baseline exchange #{} ({}), missing-file control exchange #{} ({}), and traversal probe exchange #{} ({}). Only the traversal response contained two Unix passwd-shaped account records including root UID/GID 0; raw file content is retained only in the local exchange.",
+            "Baseline exchange #{} ({}), missing-file control exchange #{} ({}), and traversal probe exchange #{} ({}). Only the traversal response contained a {} signature; raw file content is retained only in the local exchange.",
             base.summary.sequence_num, base.summary.id,
             responses[0].0.sequence_num, responses[0].0.id,
             responses[1].0.sequence_num, responses[1].0.id,
+            match target { TraversalTarget::Unix => "two-row Unix passwd", TraversalTarget::Windows => "Windows win.ini section" },
         );
         let rec = FindingRecord {
             id: new_id(), project_id: req.project_id.clone(),
             exchange_id: Some(responses[1].0.id.clone()),
-            rule_id: CHECK_ID.into(),
-            title: "Unix file-read response consistent with path traversal".into(),
+            rule_id: check_id.into(),
+            title: format!("{} file-read response consistent with path traversal", match target { TraversalTarget::Unix => "Unix", TraversalTarget::Windows => "Windows" }),
             severity: "high".into(), category: "path_traversal".into(), confidence: "medium".into(),
             description: format!(
-                "A traversal value in {} parameter `{param}` produced a new Unix passwd-shaped response at {}:{}{}. Review the saved exchanges to confirm the file-read context.",
+                "A traversal value in {} parameter `{param}` produced a new {} response at {}:{}{}. Review the saved exchanges to confirm the file-read context.",
                 input.kind(),
+                match target { TraversalTarget::Unix => "Unix passwd-shaped", TraversalTarget::Windows => "Windows win.ini-shaped" },
                 base.summary.host, base.summary.port, base.summary.path,
             ),
             evidence,
@@ -288,7 +358,7 @@ pub(crate) async fn run_path_traversal_check(
         }
     } else {
         coverage.reason =
-            Some("no new Unix passwd-shaped response after control comparison".into());
+            Some(format!("no new {} response after control comparison", match target { TraversalTarget::Unix => "Unix passwd-shaped", TraversalTarget::Windows => "Windows win.ini-shaped" }));
     }
     summary.check_coverage.push(coverage);
     Ok(summary)
@@ -296,7 +366,7 @@ pub(crate) async fn run_path_traversal_check(
 
 #[cfg(test)]
 mod tests {
-    use super::{passwd_signature, path_like_parameter};
+    use super::{passwd_signature, path_like_parameter, win_ini_signature};
 
     #[test]
     fn limits_candidates_and_requires_two_structured_account_rows() {
@@ -312,5 +382,8 @@ mod tests {
         assert!(!passwd_signature(
             "user:x:1000:1000:User:/home/user:/bin/sh\n"
         ));
+        assert!(win_ini_signature("; for 16-bit app support\r\n[fonts]\r\n[extensions]\r\n"));
+        assert!(!win_ini_signature("<html>[fonts] [extensions]</html>"));
+        assert!(!win_ini_signature("[fonts]\n"));
     }
 }

@@ -203,7 +203,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(catalog["version"], spidertron_proxy::ACTIVE_CHECK_REGISTRY_VERSION);
-    assert_eq!(catalog["checks"].as_array().unwrap().len(), 10);
+    assert_eq!(catalog["checks"].as_array().unwrap().len(), 11);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
 
@@ -2400,7 +2400,7 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
     assert_eq!(full["status"], "completed", "{full}");
     assert_eq!(full["max_audit_requests"], 120);
     assert_eq!(full["audit_requests_sent"], 93, "{full}");
-    assert_eq!(full["audit_check_coverage"].as_array().unwrap().len(), 90);
+    assert_eq!(full["audit_check_coverage"].as_array().unwrap().len(), 99);
 
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
         Some(token), None, None, None).await;
@@ -2514,7 +2514,9 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
                     } else { String::new() };
                     ("text/html", "<html>account view</html>".to_string(), headers)
                 } else if path.starts_with("/files-") {
-                    if path.starts_with("/files-vulnerable") && path.to_ascii_lowercase().contains("etc%2fpasswd") {
+                    if path.starts_with("/files-windows-vulnerable") && path.to_ascii_lowercase().contains("windows%5cwin.ini") {
+                        ("text/plain", "; for 16-bit app support\r\n[fonts]\r\n[extensions]\r\n".to_string(), String::new())
+                    } else if path.starts_with("/files-vulnerable") && path.to_ascii_lowercase().contains("etc%2fpasswd") {
                         ("text/plain", "root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n".to_string(), String::new())
                     } else if path.contains("%2e%2e%2f") {
                         ("text/plain", "missing or denied".to_string(), String::new())
@@ -2564,12 +2566,12 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
         let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
         assert_eq!(job["audit_level"], "extended_active");
         assert_eq!(job["audit_requests_sent"], 11, "{job}");
-        assert_eq!(job["audit_check_coverage"].as_array().unwrap().len(), 10, "{job}");
+        assert_eq!(job["audit_check_coverage"].as_array().unwrap().len(), 11, "{job}");
         let boolean = job["audit_check_coverage"].as_array().unwrap().iter().find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
         assert_eq!(boolean["status"], "completed", "{job}");
         assert_eq!(boolean["probe_exchange_ids"].as_array().unwrap().len(), 4, "{job}");
         assert_eq!(boolean["finding_ids"].as_array().unwrap().len(), usize::from(path == "vulnerable"), "{job}");
-        assert_eq!(job["audit_checks_skipped"], 4, "{job}");
+        assert_eq!(job["audit_checks_skipped"], 5, "{job}");
         assert_eq!(job["findings_count"], u64::from(path == "vulnerable"), "{job}");
     }
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
@@ -2580,7 +2582,7 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
     let selected_job = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected).await;
     assert_eq!(selected_job["operation"], "selected_audit");
     assert_eq!(selected_job["audit_requests_sent"], 22, "{selected_job}");
-    assert_eq!(selected_job["audit_check_coverage"].as_array().unwrap().len(), 20, "{selected_job}");
+    assert_eq!(selected_job["audit_check_coverage"].as_array().unwrap().len(), 22, "{selected_job}");
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings"), Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let findings: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
@@ -2588,7 +2590,7 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
     let noquery = format!(r#"{{"target":"http://127.0.0.1:{target_port}/noquery","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
     let skipped = wait_job(node.api_addr, &pid, token, "quickscan", &noquery).await;
     assert_eq!(skipped["audit_requests_sent"], 5, "{skipped}");
-    assert_eq!(skipped["audit_checks_skipped"], 6, "{skipped}");
+    assert_eq!(skipped["audit_checks_skipped"], 7, "{skipped}");
     let boolean = skipped["audit_check_coverage"].as_array().unwrap().iter().find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
     assert_eq!(boolean["status"], "skipped");
     assert!(boolean["reason"].as_str().unwrap().contains("no valued query"));
@@ -2596,7 +2598,7 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
     for route in ["files-vulnerable", "files-fixed"] {
         let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/{route}?file=readme.txt","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
         let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
-        assert_eq!(job["audit_requests_sent"], 13, "{job}");
+        assert_eq!(job["audit_requests_sent"], 15, "{job}");
         let path_check = job["audit_check_coverage"].as_array().unwrap().iter()
             .find(|check| check["check_id"] == "active.unix_path_traversal_read").unwrap();
         assert_eq!(path_check["status"], "completed", "{job}");
@@ -2604,6 +2606,27 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
         assert_eq!(path_check["finding_ids"].as_array().unwrap().len(), usize::from(route == "files-vulnerable"), "{job}");
         assert_eq!(job["findings_count"], u64::from(route == "files-vulnerable"), "{job}");
     }
+    for route in ["files-windows-vulnerable", "files-windows-fixed"] {
+        let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/{route}?file=readme.txt","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
+        let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
+        assert_eq!(job["audit_requests_sent"], 15, "{job}");
+        let check = job["audit_check_coverage"].as_array().unwrap().iter()
+            .find(|check| check["check_id"] == "active.windows_path_traversal_read").unwrap();
+        assert_eq!(check["status"], "completed", "{job}");
+        assert_eq!(check["probe_exchange_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(check["finding_ids"].as_array().unwrap().len(), usize::from(route == "files-windows-vulnerable"));
+    }
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let endpoint = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "/files-windows-vulnerable").unwrap();
+    let selected = format!(r#"{{"node_id":"{}","audit_level":"extended_active"}}"#,
+        endpoint["id"].as_str().unwrap());
+    let selected_job = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected).await;
+    assert!(selected_job["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["check_id"] == "active.windows_path_traversal_read"
+            && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())), "{selected_job}");
     for route in ["cors-vulnerable", "cors-fixed"] {
         let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/{route}","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
         let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;

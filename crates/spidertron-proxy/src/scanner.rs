@@ -890,8 +890,8 @@ fn stop_boolean_check(
     summary.check_coverage.push(coverage);
 }
 
-/// Extended active audit runs bounded Boolean SQL, Unix file-read, CORS, redirect,
-/// template-expression, POSIX shell-output, and numeric Boolean SQL checks.
+/// Extended active audit runs bounded Boolean SQL, Unix and Windows file-read,
+/// CORS, redirect, template-expression, POSIX shell-output, and numeric Boolean SQL checks.
 /// Basic scanning remains the unchanged three-probe profile.
 pub async fn run_extended_active_scan_with_limits(
     store: Arc<dyn ProjectStore>,
@@ -927,7 +927,10 @@ pub async fn run_extended_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(shell_cap),
         rate_gate, cancelled, summary,
     ).await?;
-    crate::scanner_numeric_sql::run_numeric_boolean_check(
+    let summary = crate::scanner_numeric_sql::run_numeric_boolean_check(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(36), rate_gate, cancelled, summary,
+    ).await?;
+    crate::scanner_path_traversal::run_windows_path_traversal_check(
         store, events, req, max_probes, rate_gate, cancelled, summary,
     ).await
 }
