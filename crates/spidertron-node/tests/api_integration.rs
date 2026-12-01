@@ -1260,11 +1260,16 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
                         </form>
                         <form id="handlers" action="/handler-base" method="POST">
                           <input name="q" value="value">
+                          <input type="hidden" id="elements"><input type="hidden" id="querySelector">
+                          <input type="hidden" id="getClientRects"><input type="hidden" id="checkValidity">
+                          <input type="hidden" id="requestSubmit"><input type="hidden" id="addEventListener">
+                          <input type="hidden" id="method"><input type="hidden" id="action">
+                          <input type="hidden" id="enctype">
                           <button type="submit" value="shadow-one">Shadow one</button>
                           <button type="submit" value="shadow-two">Shadow two</button>
                         </form>
                         <script>
-                        document.getElementById('handlers').addEventListener('submit', event => {
+                        EventTarget.prototype.addEventListener.call(document.getElementById('handlers'), 'submit', event => {
                           document.getElementById('second-step').style.display = 'block';
                           fetch('/api/' + event.submitter.value);
                         });
@@ -1360,6 +1365,10 @@ async fn browser_quickscan_follows_distinct_get_submitters_without_post_override
                     ("200 OK", "text/html", r#"<html><body>
                         <form id="multi" action="/search" method="GET">
                           <input name="q" value="term">
+                          <input type="hidden" id="elements"><input type="hidden" id="querySelector">
+                          <input type="hidden" id="getClientRects"><input type="hidden" id="checkValidity">
+                          <input type="hidden" id="requestSubmit"><input type="hidden" id="addEventListener">
+                          <input type="hidden" id="method"><input type="hidden" id="action">
                           <button type="submit" name="mode" value="one">One</button>
                           <button type="submit" name="mode" value="two">Two</button>
                           <button type="submit" name="mode" value="alt" formaction="/alternate">Alt</button>
@@ -1373,7 +1382,7 @@ async fn browser_quickscan_follows_distinct_get_submitters_without_post_override
                           <button type="submit" name="go" value="safe" formmethod="GET" formaction="/safe">Safe</button>
                         </form>
                         <script>
-                        document.getElementById('multi').addEventListener('submit', event => {
+                        EventTarget.prototype.addEventListener.call(document.getElementById('multi'), 'submit', event => {
                           fetch('/api/' + event.submitter.value);
                         });
                         document.getElementById('override').addEventListener('submit', () => {

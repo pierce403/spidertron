@@ -356,7 +356,7 @@ impl BrowserSession {
                     .slice(0, 128).map(link => link.href),
                 forms: Array.from(document.forms).slice(0, 32).map(form => {
                     const action = new URL(Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
-                    const controls = Array.from(form.elements).slice(0, 32)
+                    const controls = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).slice(0, 32)
                         .map(control => (control.name || '') + ':' + (control.type || ''));
                     return Reflect.get(HTMLFormElement.prototype, 'method', form)
                         + ':' + action.pathname + ':' + controls.join(',');
@@ -425,8 +425,8 @@ impl BrowserSession {
     pub async fn get_forms(&self) -> Result<Vec<BrowserGetForm>, String> {
         let result = self.call("Runtime.evaluate", json!({
             "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
-                if (form.querySelector('input[type="password"], input[type="file"]')) return [];
-                const buttons = Array.from(form.elements).filter(el =>
+                if (Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return [];
+                const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
                     el.type === 'submit' && el.form === form);
                 const choices = buttons.length ? buttons.map((el, submitterIndex) =>
                     ({el, submitterIndex})) : [{el:null, submitterIndex:null}];
@@ -469,9 +469,9 @@ impl BrowserSession {
         let submitter_index = candidate.submitter_index.map_or("null".to_string(), |index| index.to_string());
         let expression = format!(r#"(() => {{
             const form = document.forms[{index}];
-            if (!form || !form.getClientRects().length
-                || form.querySelector('input[type="password"], input[type="file"]')) return false;
-            const buttons = Array.from(form.elements).filter(el =>
+            if (!form || !Element.prototype.getClientRects.call(form).length
+                || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return false;
+            const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
                 el.type === 'submit' && el.form === form);
             const submitterIndex = {submitter_index};
             if (submitterIndex === null && buttons.length) return false;
@@ -480,7 +480,7 @@ impl BrowserSession {
                 || !submitter.getClientRects().length
                 || getComputedStyle(submitter).visibility === 'hidden')) return false;
             if ((submitter?.hasAttribute('formmethod') ? submitter.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'get'
-                || (!submitter?.formNoValidate && !form.checkValidity())) return false;
+                || (!submitter?.formNoValidate && !HTMLFormElement.prototype.checkValidity.call(form))) return false;
             const url = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
             const query = new URLSearchParams(url.search);
             for (const [name, value] of new FormData(form, submitter || undefined)) {{
@@ -489,8 +489,8 @@ impl BrowserSession {
             }}
             url.search = query.toString();
             if (url.href !== {expected} || url.origin !== location.origin) return false;
-            form.addEventListener('submit', event => event.preventDefault(), {{capture:true, once:true}});
-            form.requestSubmit(submitter || undefined);
+            EventTarget.prototype.addEventListener.call(form, 'submit', event => event.preventDefault(), {{capture:true, once:true}});
+            HTMLFormElement.prototype.requestSubmit.call(form, submitter || undefined);
             return true;
         }})()"#, index=candidate.index);
         let result = self.call("Runtime.evaluate", json!({
@@ -508,9 +508,9 @@ impl BrowserSession {
     pub async fn post_form_requests(&self) -> Result<Vec<BrowserPostForm>, String> {
         let result = self.call("Runtime.evaluate", json!({
             "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
-                if (!form.getClientRects().length || !form.checkValidity()
-                    || form.querySelector('input[type="password"], input[type="file"]')) return [];
-                const buttons = Array.from(form.elements).filter(el =>
+                if (!Element.prototype.getClientRects.call(form).length || !HTMLFormElement.prototype.checkValidity.call(form)
+                    || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return [];
+                const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
                     el.type === 'submit' && el.form === form);
                 const choices = buttons.length ? buttons.map((el, submitterIndex) =>
                     ({el, submitterIndex})) : [{el:null, submitterIndex:null}];
@@ -559,9 +559,9 @@ impl BrowserSession {
         let submitter_index = candidate.submitter_index.map_or("null".to_string(), |index| index.to_string());
         let expression = format!(r#"(() => {{
             const form = document.forms[{index}];
-            if (!form || !form.getClientRects().length || !form.checkValidity()
-                || form.querySelector('input[type="password"], input[type="file"]')) return false;
-            const buttons = Array.from(form.elements).filter(el =>
+            if (!form || !Element.prototype.getClientRects.call(form).length || !HTMLFormElement.prototype.checkValidity.call(form)
+                || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return false;
+            const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
                 el.type === 'submit' && el.form === form);
             const submitterIndex = {submitter_index};
             if (submitterIndex === null && buttons.length) return false;
@@ -580,8 +580,8 @@ impl BrowserSession {
                 body.append(name, value);
             }}
             if (body.toString() !== {expected_body}) return false;
-            form.addEventListener('submit', event => event.preventDefault(), {{capture:true, once:true}});
-            form.requestSubmit(submitter || undefined);
+            EventTarget.prototype.addEventListener.call(form, 'submit', event => event.preventDefault(), {{capture:true, once:true}});
+            HTMLFormElement.prototype.requestSubmit.call(form, submitter || undefined);
             return true;
         }})()"#, index=candidate.index);
         let result = self.call("Runtime.evaluate", json!({
