@@ -685,7 +685,7 @@ pub async fn run_extended_active_scan_with_limits(
         .summary.method.eq_ignore_ascii_case("POST");
     let (boolean_cap, traversal_cap, cors_cap, redirect_cap, template_cap, shell_cap) =
         if is_post { (22, 24, 24, 26, 28, 30) }
-        else { (10, 12, 11, 14, 16, 18) };
+        else { (22, 24, 26, 28, 30, 32) };
     let summary = run_boolean_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(boolean_cap),
         rate_gate, cancelled,
@@ -726,9 +726,9 @@ async fn run_boolean_active_scan_with_limits(
     let base = store.get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
-    // Cover the same six validated POST values as basic audit before the
-    // extended families; the job budget still governs every dispatched probe.
-    let basic_cap = if base.summary.method.eq_ignore_ascii_case("POST") { 18 } else { 3 };
+    // Cover the same six validated values as basic audit before the extended
+    // families; the job budget still governs every dispatched probe.
+    let basic_cap = 18;
     let mut summary = run_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(basic_cap), rate_gate, cancelled,
     ).await?;

@@ -2638,7 +2638,7 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
                 server_hits.lock().unwrap().push(target.to_string());
                 let path = target.split('?').next().unwrap_or("/");
                 let (status, body) = match path {
-                    "/" => ("200 OK", "<html><a href='/api/a?x=1'>A</a><a href='/api/b?x=2'>B</a><a href='/else/c?x=3'>C</a></html>"),
+                    "/" => ("200 OK", "<html><a href='/api/a?x=1&a=2&b=3&c=4&d=5&last=6'>A</a><a href='/api/b?x=2'>B</a><a href='/else/c?x=3'>C</a></html>"),
                     "/api/a" | "/api/b" | "/else/c" => ("200 OK", "<html>fixture</html>"),
                     _ => ("404 Not Found", "missing"),
                 };
@@ -2713,11 +2713,21 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
     let endpoint_job = wait_job(node.api_addr, &pid, token,
         &make_audit_body(endpoint["id"].as_str().unwrap(), "basic_active"), "sitemap/audit").await;
     assert_eq!(endpoint_job["audit_items_total"], 1);
-    assert_eq!(endpoint_job["audit_requests_sent"], 3);
+    assert_eq!(endpoint_job["audit_requests_sent"], 18);
     let observed = hits.lock().unwrap();
-    assert_eq!(observed.len(), hits_after_crawl + 3);
-    assert_eq!(observed.iter().filter(|path| path.starts_with("/api/a?")).count(), 4);
+    assert_eq!(observed.len(), hits_after_crawl + 18);
+    assert_eq!(observed.iter().filter(|path| path.starts_with("/api/a?")).count(), 19);
     drop(observed);
+    let extended_job = wait_job(node.api_addr, &pid, token,
+        &make_audit_body(endpoint["id"].as_str().unwrap(), "extended_active"), "sitemap/audit").await;
+    assert_eq!(extended_job["audit_items_total"], 1);
+    assert_eq!(extended_job["audit_requests_sent"], 30, "{extended_job}");
+    let last_field = extended_job["audit_check_coverage"].as_array().unwrap().iter()
+        .find(|check| check["check_id"] == "active.reflected_html_marker"
+            && check["insertion_point"] == "query:last").unwrap();
+    assert_eq!(last_field["status"], "completed", "{extended_job}");
+    assert_eq!(last_field["probe_exchange_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(hits.lock().unwrap().len(), hits_after_crawl + 48);
 
     let (scope_code, scope_body) = http_call(
         node.api_addr, "POST", &format!("/api/projects/{pid}/scope"), Some(token), None, None,

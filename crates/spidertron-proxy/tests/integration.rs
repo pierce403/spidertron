@@ -2055,6 +2055,76 @@ async fn extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_
 }
 
 #[tokio::test]
+async fn extended_get_audits_all_six_query_fields_before_deep_checks() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let target = line.split_whitespace().nth(1).unwrap_or("");
+                let value = target.split('&').find_map(|part| part.strip_prefix("last=")).unwrap_or("");
+                let body = if target.starts_with("/vuln?") && value.starts_with("spdr_ref_") {
+                    format!("<html>{value}</html>")
+                } else { "<html>ready</html>".to_string() };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+    for route in ["vuln", "fixed"] {
+        let raw = format!("GET /{route}?a=1&b=2&c=3&d=4&e=5&last=seed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n");
+        let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request: raw.into_bytes(), auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let request = ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false };
+        let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+            request.clone(), 36, None, None).await.unwrap();
+        assert_eq!(scan.probes_sent, 30, "{route}: {:?}", scan.skipped_checks);
+        assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
+        let last = scan.check_coverage.iter().find(|check|
+            check.check_id == "active.reflected_html_marker" && check.insertion_point == "query:last").unwrap();
+        assert_eq!(last.status, CheckCoverageStatus::Completed);
+        assert_eq!(last.probe_exchange_ids.len(), 1);
+        assert_eq!(last.finding_ids.len(), usize::from(route == "vuln"));
+        let probe = store.get_exchange(&project_id, &last.probe_exchange_ids[0]).unwrap().unwrap();
+        assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+        assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+            .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+        assert!(probe.req_raw.windows(b"?a=1&b=2&c=3&d=4&e=5&last=spdr_ref_".len())
+            .any(|part| part == b"?a=1&b=2&c=3&d=4&e=5&last=spdr_ref_"));
+        if route == "vuln" {
+            let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                request, 15, None, None).await.unwrap();
+            assert_eq!(partial.probes_sent, 15);
+            assert!(partial.incomplete);
+            let last = partial.check_coverage.iter().find(|check|
+                check.check_id == "active.reflected_html_marker" && check.insertion_point == "query:last").unwrap();
+            assert_eq!(last.status, CheckCoverageStatus::Skipped);
+            assert!(last.reason.as_deref().unwrap().contains("budget"));
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
 async fn extended_open_redirect_check_distinguishes_external_targets_from_safe_redirects() {
     use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
 

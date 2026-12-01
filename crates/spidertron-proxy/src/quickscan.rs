@@ -110,7 +110,7 @@ impl AuditLevel {
         match self {
             Self::Passive => 0,
             Self::BasicActive => BASIC_ACTIVE_PER_ITEM_BUDGET,
-            Self::ExtendedActive => 34,
+            Self::ExtendedActive => 36,
         }
     }
 }
