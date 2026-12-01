@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "spidertron-desktop"
-version = "0.1.35"
+version = "0.1.36"
 edition = "2021"
 rust-version = "1.91.1"
 license = "Apache-2.0"
