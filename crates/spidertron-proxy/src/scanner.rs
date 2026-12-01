@@ -66,6 +66,11 @@ fn hsts_max_age(value: &str) -> Option<u64> {
     max_age
 }
 
+fn effective_nosniff(value: &str) -> bool {
+    value.split(',').next()
+        .is_some_and(|first| first.trim().eq_ignore_ascii_case("nosniff"))
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
@@ -109,16 +114,16 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
 
         if is_text_or_data {
             let nosniff = header_value(&ex.resp_headers, "x-content-type-options")
-                .map(|v| v.to_ascii_lowercase().contains("nosniff"))
+                .map(effective_nosniff)
                 .unwrap_or(false);
             if !nosniff {
                 out.push(CandidateFinding {
                     rule_id: "passive.missing_x_content_type_options",
-                    title: "Missing X-Content-Type-Options: nosniff header",
+                    title: "Missing or ineffective X-Content-Type-Options: nosniff header",
                     severity: "info",
                     category: "headers",
                     confidence: "high",
-                    description: "Response does not set X-Content-Type-Options: nosniff, allowing MIME sniffing in legacy contexts.".into(),
+                    description: "Response does not provide an effective X-Content-Type-Options: nosniff value.".into(),
                     evidence: format!("{} {} ({})", ex.summary.method, ex.summary.path, ex.summary.content_type),
                     remediation: "Send X-Content-Type-Options: nosniff on HTTP responses.",
                 });
@@ -1345,8 +1350,17 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, effective_nosniff, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn nosniff_requires_first_exact_case_insensitive_value() {
+        assert!(effective_nosniff("nosniff"));
+        assert!(effective_nosniff(" NoSnIfF , legacy"));
+        assert!(!effective_nosniff("not-nosniff"));
+        assert!(!effective_nosniff("legacy, nosniff"));
+        assert!(!effective_nosniff("nosniff=1"));
+    }
 
     #[test]
     fn hsts_zero_age_requires_one_valid_max_age_directive() {
