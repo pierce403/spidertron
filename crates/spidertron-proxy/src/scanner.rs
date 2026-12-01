@@ -451,6 +451,28 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             }
         }
 
+        if ex.summary.method.eq_ignore_ascii_case("GET") && (200..300).contains(&status)
+            && !decoded_body.is_empty() && (is_html || ct.contains("json"))
+            && ex.resp_headers.iter().any(|header| header.name.eq_ignore_ascii_case("set-cookie"))
+            && header_value(&ex.req_headers, "authorization").is_none()
+        {
+            let cache_values: Vec<_> = ex.resp_headers.iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("cache-control"))
+                .map(|header| header.value.as_str()).collect();
+            if let Some(directive) = authenticated_shared_cache_directive(&cache_values) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.set_cookie_shared_cache",
+                    title: "Cookie-setting response permits shared caching",
+                    severity: "low",
+                    category: "cache",
+                    confidence: "medium",
+                    description: "A successful HTML or JSON GET response sets a cookie and declares a shared-cache-enabling policy. Set-Cookie alone does not prevent caching; this is a policy lead, not proof that a shared cache stored or replayed a session value.".into(),
+                    evidence: format!("GET {}: Set-Cookie present; Cache-Control: {directive}", ex.summary.path),
+                    remediation: "Use Cache-Control: private or no-store for cookie-setting responses that must not be shared.",
+                });
+            }
+        }
+
         if ex.summary.scheme == "http" {
             if ex.resp_headers.iter().any(|header|
                 header.name.eq_ignore_ascii_case("set-cookie")) {

@@ -231,16 +231,22 @@ async fn authenticated_shared_cache_policy_marks_only_explicit_unblocked_respons
                 let path = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
                     .split_whitespace().nth(1).unwrap_or("/").to_string();
                 let cache = match path.as_str() {
-                    "/auth-public" | "/anon-public" | "/auth-401" | "/auth-text" => "Cache-Control: public, max-age=60\r\n",
-                    "/auth-smaxage" => "Cache-Control: s-maxage=60\r\n",
-                    "/auth-private" => "Cache-Control: public\r\nCache-Control: private\r\n",
-                    "/auth-nostore" => "Cache-Control: s-maxage=60, no-store\r\n",
+                    "/auth-public" | "/anon-public" | "/auth-401" | "/auth-text"
+                        | "/cookie-public" | "/cookie-text" | "/cookie-401" | "/cookie-auth" => "Cache-Control: public, max-age=60\r\n",
+                    "/auth-smaxage" | "/cookie-smaxage" => "Cache-Control: s-maxage=60\r\n",
+                    "/auth-private" | "/cookie-private" => "Cache-Control: public\r\nCache-Control: private\r\n",
+                    "/auth-nostore" | "/cookie-nostore" => "Cache-Control: s-maxage=60, no-store\r\n",
                     _ => "Cache-Control: publicity=1, s-maxage=0\r\n",
                 };
-                let status = if path == "/auth-401" { "401 Unauthorized" } else { "200 OK" };
-                let content_type = if path == "/auth-text" { "text/plain" } else { "application/json" };
+                let status = if path == "/auth-401" || path == "/cookie-401"
+                    { "401 Unauthorized" } else { "200 OK" };
+                let content_type = if path == "/auth-text" || path == "/cookie-text"
+                    { "text/plain" } else { "application/json" };
+                let cookie = if path.starts_with("/cookie-") {
+                    "Set-Cookie: sid=synthetic-private-cookie; Secure; HttpOnly\r\n"
+                } else { "" };
                 let body = "{\"account\":\"synthetic\"}";
-                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cache}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cache}{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = socket.write_all(response.as_bytes()).await;
             });
         }
@@ -271,6 +277,36 @@ async fn authenticated_shared_cache_policy_marks_only_explicit_unblocked_respons
             assert_eq!(finding.exchange_id.as_deref(), Some(outcome.exchange.id.as_str()));
             assert!(!finding.evidence.contains("synthetic-private-token"));
             assert!(finding.evidence.contains(path));
+        }
+    }
+    for (path, expected) in [
+        ("/cookie-public", true), ("/cookie-smaxage", true),
+        ("/cookie-private", false), ("/cookie-nostore", false),
+        ("/cookie-no", false), ("/cookie-text", false),
+        ("/cookie-401", false), ("/cookie-auth", false),
+    ] {
+        let authorization = if path == "/cookie-auth" {
+            "Authorization: Bearer synthetic-private-token\r\n"
+        } else { "" };
+        let raw_request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{authorization}Connection: close\r\n\r\n").into_bytes();
+        let outcome = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let findings = run_passive_checks(store.clone(), ctx.events.clone(), &project_id,
+            &outcome.exchange.id, None);
+        let matching: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.set_cookie_shared_cache").collect();
+        assert_eq!(matching.len(), usize::from(expected), "{path}: {findings:?}");
+        for finding in matching {
+            assert_eq!(finding.exchange_id.as_deref(), Some(outcome.exchange.id.as_str()));
+            assert!(finding.evidence.contains(path));
+            assert!(!finding.evidence.contains("synthetic-private-cookie"));
+            assert!(!finding.evidence.contains("synthetic-private-token"));
         }
     }
     server.abort();
