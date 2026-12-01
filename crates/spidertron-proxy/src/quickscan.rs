@@ -2729,8 +2729,8 @@ fn extract_links_from_outcome(
     let Ok(parsed) = parse_raw_response(&outcome.raw_response) else {
         return Vec::new();
     };
-    let openapi_seed = matches!(url.path.as_str(), "/openapi.json" | "/swagger.json");
-    if openapi_seed && parsed.status_code != 200 {
+    let openapi_document = is_openapi_json_path(&url.path);
+    if openapi_document && parsed.status_code != 200 {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -2798,7 +2798,7 @@ fn extract_links_from_outcome(
         decoded.bytes
     };
     let body_text = String::from_utf8_lossy(&body);
-    if openapi_seed {
+    if openapi_document {
         return if !discovery_truncated && ct.contains("json") {
             extract_openapi_get_urls(url, &body)
         } else { Vec::new() };
@@ -2881,6 +2881,11 @@ fn is_text_sitemap_path(path: &str) -> bool {
     filename.starts_with("sitemap") && filename.ends_with(".txt")
 }
 
+fn is_openapi_json_path(path: &str) -> bool {
+    matches!(path.rsplit('/').next().unwrap_or("").to_ascii_lowercase().as_str(),
+        "openapi.json" | "swagger.json")
+}
+
 fn is_crawl_metadata(url: &CrawlUrl) -> bool {
     let path = url.path.to_ascii_lowercase();
     path == "/robots.txt"
@@ -2890,8 +2895,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/.env"
         || path == "/web.config"
         || path == "/appsettings.json"
-        || path == "/openapi.json"
-        || path == "/swagger.json"
+        || is_openapi_json_path(&path)
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")
         || is_text_sitemap_path(&path)
