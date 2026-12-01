@@ -3417,6 +3417,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         browser_requests_sent: 0,
         browser_requests_blocked: 0,
         browser_tabs_activated: 0,
+        browser_coverage: Default::default(),
         operation: Default::default(),
         selected_node_id: None,
         audit_items_total: 0,

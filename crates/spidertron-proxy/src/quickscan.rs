@@ -1,5 +1,6 @@
 use crate::events::NodeEvent;
 use crate::browser_crawl::{BrowserEvent, BrowserRequest, BrowserSession};
+use crate::browser_state::BrowserCoverageGraph;
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner::{run_active_scan_with_limits, run_extended_active_scan_with_limits,
@@ -172,6 +173,8 @@ pub struct QuickScanJobRecord {
     pub browser_requests_blocked: u32,
     #[serde(default)]
     pub browser_tabs_activated: u32,
+    #[serde(default)]
+    pub browser_coverage: BrowserCoverageGraph,
     #[serde(default)]
     pub operation: QuickScanOperation,
     #[serde(default)]
@@ -384,6 +387,8 @@ impl QuickScanRunner {
         let mut visited = HashMap::new();
         let mut query_counts = HashMap::new();
         let mut queue = VecDeque::new();
+        let mut queue_origins: HashMap<CrawlUrl, String> = HashMap::new();
+        let mut browser_coverage = BrowserCoverageGraph::default();
         visited.insert(target.url.clone(), 0);
         query_counts.insert(target.url.path_key(), 1);
         queue.push_back((target.url.clone(), 0));
@@ -414,6 +419,7 @@ impl QuickScanRunner {
                 pause_reason = Some(format!("scope revoked for {}", url.display_url()));
                 break;
             }
+            let parent_state_id = queue_origins.remove(&url);
             let current = url.display_url();
             self.update_job(store.as_ref(), &events, &job_id, |job| job.current_url = current.clone());
             if let Err(error) = browser.navigate(&current).await {
@@ -505,13 +511,21 @@ impl QuickScanRunner {
                 }
             }
             if fatal_error.is_some() || ctrl.cancelled.load(Ordering::SeqCst) { break; }
-            if let Ok((document_url, html)) = browser.document().await {
-                if let Ok(document) = parse_quickscan_target(&document_url) {
-                    let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                    enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                        max_depth, &target.url.host, include_subdomains, &live_rules,
-                        &mut visited, &mut query_counts, &mut queue);
-                }
+            let observation = match browser.state_observation().await {
+                Ok(observation) => observation,
+                Err(error) => { fatal_error = Some(error); break; }
+            };
+            let document_url = observation.url.clone();
+            let html = observation.html.clone();
+            let mut current_state_id = browser_coverage.observe(
+                observation, depth, parent_state_id.as_deref(), "navigate");
+            self.update_job(store.as_ref(), &events, &job_id,
+                |job| job.browser_coverage = browser_coverage.clone());
+            if let Ok(document) = parse_quickscan_target(&document_url) {
+                let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
+                    max_depth, &target.url.host, include_subdomains, &live_rules,
+                    &mut visited, &mut query_counts, &mut queue);
             }
             if depth < max_depth && pause_reason.is_none() {
                 match browser.get_form_urls().await {
@@ -525,6 +539,9 @@ impl QuickScanRunner {
                     }
                     Err(error) => { fatal_error = Some(error); break; }
                 }
+            }
+            if let Some(ref state_id) = current_state_id {
+                assign_browser_queue_origins(&queue, &mut queue_origins, state_id, max_pages as usize);
             }
             // Tab controls can reveal same-URL views and start asynchronous
             // requests. Activate only visible, enabled tabs, never generic
@@ -627,13 +644,22 @@ impl QuickScanRunner {
                         }
                     }
                     if fatal_error.is_some() { break; }
-                    if let Ok((document_url, html)) = browser.document().await {
-                        if let Ok(document) = parse_quickscan_target(&document_url) {
-                            let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                            enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                                max_depth, &target.url.host, include_subdomains, &live_rules,
-                                &mut visited, &mut query_counts, &mut queue);
-                        }
+                    let observation = match browser.state_observation().await {
+                        Ok(observation) => observation,
+                        Err(error) => { fatal_error = Some(error); break; }
+                    };
+                    let document_url = observation.url.clone();
+                    let html = observation.html.clone();
+                    current_state_id = browser_coverage.observe(
+                        observation, depth, current_state_id.as_deref(),
+                        &format!("tab:{index}"));
+                    self.update_job(store.as_ref(), &events, &job_id,
+                        |job| job.browser_coverage = browser_coverage.clone());
+                    if let Ok(document) = parse_quickscan_target(&document_url) {
+                        let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                        enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
+                            max_depth, &target.url.host, include_subdomains, &live_rules,
+                            &mut visited, &mut query_counts, &mut queue);
                     }
                     match browser.get_form_urls().await {
                         Ok(forms) => {
@@ -646,6 +672,9 @@ impl QuickScanRunner {
                         }
                         Err(error) => { fatal_error = Some(error); break; }
                     }
+                    if let Some(ref state_id) = current_state_id {
+                        assign_browser_queue_origins(&queue, &mut queue_origins, state_id, max_pages as usize);
+                    }
                 }
             }
             self.update_job(store.as_ref(), &events, &job_id, |job| {
@@ -654,6 +683,9 @@ impl QuickScanRunner {
                 job.findings_count = findings_count;
             });
             if pause_reason.is_some() { break; }
+        }
+        if browser_coverage.truncated {
+            incomplete_reason.get_or_insert_with(|| "browser coverage graph limit reached".into());
         }
         browser.shutdown().await;
 
@@ -929,6 +961,7 @@ impl QuickScanRunner {
             browser_requests_sent: 0,
             browser_requests_blocked: 0,
             browser_tabs_activated: 0,
+            browser_coverage: BrowserCoverageGraph::default(),
             operation: QuickScanOperation::SelectedAudit,
             selected_node_id: Some(req.target.node_id.clone()),
             audit_items_total: candidates.len() as u32,
@@ -1273,6 +1306,7 @@ impl QuickScanRunner {
             browser_requests_sent: 0,
             browser_requests_blocked: 0,
             browser_tabs_activated: 0,
+            browser_coverage: BrowserCoverageGraph::default(),
             operation: QuickScanOperation::Crawl,
             selected_node_id: None,
             audit_items_total: 0,
@@ -2119,6 +2153,17 @@ fn exchange_url(exchange: &ExchangeSummary) -> String {
 fn is_crawl_metadata(url: &CrawlUrl) -> bool {
     let path = url.path.to_ascii_lowercase();
     path == "/robots.txt" || path.ends_with(".xml") || path.ends_with(".xml.gz")
+}
+
+fn assign_browser_queue_origins(
+    queue: &VecDeque<(CrawlUrl, u32)>,
+    origins: &mut HashMap<CrawlUrl, String>,
+    state_id: &str,
+    limit: usize,
+) {
+    for (url, _) in queue.iter().take(limit) {
+        origins.entry(url.clone()).or_insert_with(|| state_id.to_string());
+    }
 }
 
 fn enqueue_candidates(

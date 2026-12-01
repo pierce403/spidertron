@@ -830,6 +830,8 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                 let path = line.split_whitespace().nth(1).unwrap_or("/");
                 let (status, kind, body) = match path {
                     "/" => ("200 OK", "text/html", format!(r#"<html><body>
+                        <a href="/volatile?nonce=one">Volatile one</a>
+                        <a href="/volatile?nonce=two">Volatile two</a>
                         <button role="tab" aria-selected="true">Overview</button>
                         <button role="tab" aria-selected="false" id="details">Details</button>
                         <button role="tab" aria-selected="false" disabled id="disabled">Disabled</button>
@@ -867,6 +869,8 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
                     "/api/tab-items" => ("200 OK", "application/json", "{\"items\":[1]}".into()),
                     "/search?q=root" | "/search?q=tab" => ("200 OK", "text/html", "<html><body>search</body></html>".into()),
+                    "/volatile?nonce=one" => ("200 OK", "text/html", "<html><body>Same view 1700000000000</body></html>".into()),
+                    "/volatile?nonce=two" => ("200 OK", "text/html", "<html><body>Same view 1800000000000</body></html>".into()),
                     _ => ("404 Not Found", "text/plain", "missing".into()),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -882,7 +886,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         no_auto_update: true,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
-    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":12}}"#);
+    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":16}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&request)).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -898,6 +902,19 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(job["engine"], "browser");
     assert!(job["browser_requests_sent"].as_u64().unwrap() >= 3, "{job}");
     assert_eq!(job["browser_tabs_activated"], 1, "{job}");
+    let graph = &job["browser_coverage"];
+    let states = graph["states"].as_array().unwrap();
+    let root_url = format!("http://127.0.0.1:{target_port}/");
+    assert_eq!(states.iter().filter(|state| state["url_samples"].as_array().unwrap()
+        .iter().any(|sample| sample == &root_url)).count(), 2, "{graph}");
+    let volatile_states: Vec<_> = states.iter().filter(|state|
+        state["canonical_url"].as_str().unwrap_or("").ends_with("/volatile?nonce")).collect();
+    assert_eq!(volatile_states.len(), 1, "{graph}");
+    assert_eq!(volatile_states[0]["observations"], 2, "{graph}");
+    assert_eq!(volatile_states[0]["url_samples"].as_array().unwrap().len(), 2, "{graph}");
+    assert_eq!(volatile_states[0]["dom_sha256_samples"].as_array().unwrap().len(), 2, "{graph}");
+    assert!(graph["transitions"].as_array().unwrap().iter().any(|edge|
+        edge["action"] == "tab:1" && edge["from_state_id"] != edge["to_state_id"]), "{graph}");
     assert!(job["browser_requests_blocked"].as_u64().unwrap() >= 2, "{job}");
     let target_hits = hits.lock().unwrap().clone();
     assert!(target_hits.iter().any(|line| line.contains("GET /js-only ")), "{target_hits:?}");
@@ -906,6 +923,8 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(target_hits.iter().any(|line| line.contains("GET /tab-only ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /search?q=root ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /search?q=tab ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=one ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=two ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/mutate ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/password-search ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("GET /never-disabled ")), "{target_hits:?}");
@@ -917,9 +936,11 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
     assert!(exchanges.iter().any(|entry| entry["path"] == "/js-only"), "{exchanges:?}");
     assert!(exchanges.iter().any(|entry| entry["path"] == "/api/items"), "{exchanges:?}");
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=one"), "{exchanges:?}");
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=two"), "{exchanges:?}");
 
     hits.lock().unwrap().clear();
-    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","allow_state_changing":true,"max_depth":1,"max_pages":12}}"#);
+    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","allow_state_changing":true,"max_depth":1,"max_pages":16}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&opted_in)).await;
     assert_eq!(code, 200, "{body}");
     let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -951,6 +972,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     }
     assert_eq!(shallow_job["status"], "completed", "{shallow_job}");
     assert_eq!(shallow_job["browser_tabs_activated"], 0, "{shallow_job}");
+    assert_eq!(shallow_job["browser_coverage"]["states"].as_array().unwrap().len(), 1, "{shallow_job}");
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/tab-items ")));
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /search?")));
     node.shutdown();

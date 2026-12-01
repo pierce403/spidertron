@@ -312,6 +312,27 @@ export interface QuickScanJobRecord {
   browser_requests_sent: number;
   browser_requests_blocked: number;
   browser_tabs_activated: number;
+  browser_coverage: {
+    states: Array<{
+      id: string;
+      canonical_url: string;
+      url_samples: string[];
+      dom_sha256_samples: string[];
+      title: string;
+      selected_tabs: string[];
+      depth: number;
+      observations: number;
+      first_seen_at_ms: number;
+    }>;
+    transitions: Array<{
+      from_state_id: string;
+      to_state_id: string;
+      action: string;
+      observations: number;
+      url_samples: string[];
+    }>;
+    truncated: boolean;
+  };
   operation: "crawl" | "selected_audit";
   selected_node_id: string | null;
   audit_items_total: number;

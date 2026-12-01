@@ -4,6 +4,7 @@
 //! second boundary for requests that Chrome does not expose through Fetch.
 
 use base64::Engine;
+use crate::browser_state::BrowserStateObservation;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use spidertron_core::attribution::new_id;
@@ -296,18 +297,41 @@ impl BrowserSession {
         Ok(())
     }
 
-    pub async fn document(&self) -> Result<(String, String), String> {
+    pub async fn state_observation(&self) -> Result<BrowserStateObservation, String> {
         let result = self.call("Runtime.evaluate", json!({
-            "expression":"({url:location.href,html:document.documentElement?.outerHTML || ''})",
+            "expression":r#"(() => ({
+                url: location.href,
+                title: document.title || '',
+                visible_text: (document.body?.innerText || '').slice(0, 4096),
+                selected_tabs: Array.from(document.querySelectorAll('[role="tab"][aria-selected="true"]'))
+                    .slice(0, 8).map(tab => (tab.textContent || '').trim().slice(0, 128)),
+                links: Array.from(document.querySelectorAll('a[href], area[href]'))
+                    .slice(0, 128).map(link => link.href),
+                forms: Array.from(document.forms).slice(0, 32).map(form => {
+                    const action = new URL(form.action, document.baseURI);
+                    const controls = Array.from(form.elements).slice(0, 32)
+                        .map(control => (control.name || '') + ':' + (control.type || ''));
+                    return form.method + ':' + action.pathname + ':' + controls.join(',');
+                }),
+                html: (document.documentElement?.outerHTML || '').slice(0, 512 * 1024),
+            }))()"#,
             "returnByValue":true,
         })).await?;
         if result.get("exceptionDetails").is_some() {
-            return Err("Chrome could not read the rendered document".into());
+            return Err("Chrome could not snapshot the rendered state".into());
         }
         let value = &result["result"]["value"];
-        let url = value["url"].as_str().unwrap_or_default().to_string();
-        let html = value["html"].as_str().unwrap_or_default();
-        Ok((url, html.chars().take(512 * 1024).collect()))
+        let strings = |field: &str| value[field].as_array().into_iter().flatten()
+            .filter_map(|item| item.as_str().map(str::to_string)).collect();
+        Ok(BrowserStateObservation {
+            url: value["url"].as_str().unwrap_or_default().to_string(),
+            title: value["title"].as_str().unwrap_or_default().to_string(),
+            visible_text: value["visible_text"].as_str().unwrap_or_default().to_string(),
+            selected_tabs: strings("selected_tabs"),
+            links: strings("links"),
+            forms: strings("forms"),
+            html: value["html"].as_str().unwrap_or_default().to_string(),
+        })
     }
 
     /// Only tab controls are activated automatically. Submit buttons and
@@ -452,9 +476,9 @@ mod tests {
     async fn headless_chrome_opens_a_confined_devtools_session() {
         if chrome_executable().is_none() { return; }
         let mut browser = BrowserSession::launch().await.unwrap();
-        let (url, html) = browser.document().await.unwrap();
-        assert_eq!(url, "about:blank");
-        assert!(html.contains("<html"));
+        let state = browser.state_observation().await.unwrap();
+        assert_eq!(state.url, "about:blank");
+        assert!(state.html.contains("<html"));
         browser.shutdown().await;
     }
 }

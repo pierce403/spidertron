@@ -1,6 +1,7 @@
 pub mod authz_matrix;
 pub mod automate;
 mod browser_crawl;
+mod browser_state;
 pub mod ca;
 pub mod discovery;
 pub mod events;
@@ -23,6 +24,7 @@ pub use authz_matrix::{
     AuthzIdentityColumn, AuthzMatrixCell, AuthzMatrixRunResult, AuthzMatrixSpec, ExpectedAccess,
 };
 pub use automate::{AutomateRunner, FuzzCheckpoint, StartFuzzRequest};
+pub use browser_state::{BrowserCoverageGraph, BrowserCoverageState, BrowserCoverageTransition};
 pub use ca::{CaInfo, CertificateAuthority};
 pub use discovery::{
     run_content_discovery, ContentDiscoveryReport, ContentDiscoveryRequest, DiscoveredActiveItem,

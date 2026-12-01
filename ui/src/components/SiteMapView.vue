@@ -504,7 +504,7 @@ onMounted(() => {
       {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
       pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
       urls {{ latestQuickscan.urls_discovered }} ·
-      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs ·</template>
+      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs · {{ latestQuickscan.browser_coverage.states.length }} states ·</template>
       findings {{ latestQuickscan.findings_count }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}
       <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
@@ -530,6 +530,22 @@ onMounted(() => {
       View Findings ({{ latestQuickscan.findings_count }})
     </button>
   </div>
+
+  <details
+    v-if="latestQuickscan?.engine === 'browser' && latestQuickscan.browser_coverage.states.length"
+    class="mono"
+    style="padding: 4px 10px; font-size: 11.5px"
+  >
+    <summary>Browser coverage: {{ latestQuickscan.browser_coverage.states.length }} states, {{ latestQuickscan.browser_coverage.transitions.length }} transitions</summary>
+    <div v-for="state in latestQuickscan.browser_coverage.states" :key="state.id">
+      {{ state.id.slice(0, 10) }} · depth {{ state.depth }} · {{ state.observations }} views · {{ state.url_samples.join(', ') }}
+      <span v-if="state.selected_tabs.length"> · tabs {{ state.selected_tabs.join(', ') }}</span>
+    </div>
+    <div v-for="edge in latestQuickscan.browser_coverage.transitions" :key="`${edge.from_state_id}:${edge.to_state_id}:${edge.action}`">
+      {{ edge.from_state_id.slice(0, 10) }} → {{ edge.to_state_id.slice(0, 10) }} · {{ edge.action }} · {{ edge.observations }} times
+    </div>
+    <div v-if="latestQuickscan.browser_coverage.truncated">Coverage graph limit reached</div>
+  </details>
 
   <form class="toolbar" @submit.prevent="loadTree">
     <input
