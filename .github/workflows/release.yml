@@ -178,7 +178,7 @@ jobs:
             ext: tar.gz
           - target: macos-aarch64
             rust_target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-26
             platform: macos
             ext: tar.gz
           - target: macos-x86_64
