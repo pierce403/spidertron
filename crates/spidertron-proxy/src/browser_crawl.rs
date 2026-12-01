@@ -130,6 +130,7 @@ impl BrowserSession {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-gpu")
+            .arg("--disable-dev-shm-usage")
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -330,7 +331,10 @@ impl Drop for BrowserSession {
 
 async fn devtools_socket_url(child: &mut Child, profile_dir: &Path) -> Result<String, String> {
     let port_file = profile_dir.join("DevToolsActivePort");
-    for _ in 0..200 {
+    // Shared CI runners can take substantially longer than an idle workstation
+    // to start Chrome while the rest of the workspace tests run in parallel.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    while tokio::time::Instant::now() < deadline {
         if let Ok(contents) = tokio::fs::read_to_string(&port_file).await {
             let mut lines = contents.lines();
             if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
@@ -344,7 +348,7 @@ async fn devtools_socket_url(child: &mut Child, profile_dir: &Path) -> Result<St
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err("Chrome did not open its DevTools socket within 10 seconds".into())
+    Err("Chrome did not open its DevTools socket within 45 seconds".into())
 }
 
 fn chrome_executable() -> Option<PathBuf> {
