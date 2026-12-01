@@ -9,7 +9,7 @@ use spidertron_core::ws::WsFrame;
 use spidertron_proxy::ca::ensure_crypto_provider;
 use spidertron_proxy::wire::{read_raw_http_request, read_raw_http_response};
 use spidertron_proxy::{
-    run_active_scan, send_raw_request, ActiveScanRequest, CheckCoverageStatus, AutomateRunner, CertificateAuthority,
+    run_active_scan, run_passive_checks, send_raw_request, ActiveScanRequest, CheckCoverageStatus, AutomateRunner, CertificateAuthority,
     InterceptController, NodeEvent, ProxyContext, ProxyServer, ReplayRequestParams,
     StartFuzzRequest, WsActiveRegistry, ACTIVE_CHECK_REGISTRY_VERSION,
 };
@@ -113,9 +113,16 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                 let Ok(Some(req)) = read_raw_http_request(&mut tls, &mut buf).await else {
                     return;
                 };
+                let request_line = String::from_utf8_lossy(&req).lines().next().unwrap_or("").to_string();
+                let path = request_line.split_whitespace().nth(1).unwrap_or("");
+                let hsts = match path {
+                    "/hsts-zero" => "Strict-Transport-Security: max-age=0; includeSubDomains\r\n",
+                    "/hsts-good" => "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n",
+                    _ => "",
+                };
                 let body = format!("TLS-OK:{}", req.len());
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{hsts}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(resp.as_bytes()).await;
@@ -195,7 +202,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    {
+    for path in ["/secure", "/hsts-zero", "/hsts-good"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -214,7 +221,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
             .await
             .unwrap();
         tls.write_all(
-            format!("GET /secure HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\nConnection: close\r\n\r\n")
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await
@@ -224,6 +231,19 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         let resp = read_raw_http_response(&mut tls, &mut tbuf, "GET").await.unwrap();
         assert!(String::from_utf8_lossy(&resp).contains("TLS-OK:"));
     }
+    let https_exchanges = store.list_exchanges(&project_id, &ExchangeFilter::default()).unwrap();
+    let zero = https_exchanges.iter().find(|exchange| exchange.path == "/hsts-zero").unwrap();
+    let good = https_exchanges.iter().find(|exchange| exchange.path == "/hsts-good").unwrap();
+    let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &zero.id, None);
+    let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &good.id, None);
+    let hsts_findings = store.list_findings(&project_id).unwrap();
+    assert!(hsts_findings.iter().any(|finding|
+        finding.rule_id == "passive.disabled_hsts" && finding.exchange_id.as_deref() == Some(&zero.id)),
+        "zero-age HSTS was not reported: {hsts_findings:?}");
+    assert!(!hsts_findings.iter().any(|finding|
+        finding.exchange_id.as_deref() == Some(&good.id)
+            && matches!(finding.rule_id.as_str(), "passive.disabled_hsts" | "passive.missing_hsts")),
+        "positive HSTS policy was misreported: {hsts_findings:?}");
 
     // 3. Live Intercept: hold, mutate raw bytes, forward, verify upstream got modified bytes
     {

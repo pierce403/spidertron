@@ -41,6 +41,31 @@ fn cookie_has_flag(set_cookie: &str, flag: &str) -> bool {
     })
 }
 
+fn hsts_max_age(value: &str) -> Option<u64> {
+    let mut max_age = None;
+    for directive in value.split(';') {
+        let Some((name, raw)) = directive.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("max-age") {
+            continue;
+        }
+        if max_age.is_some() {
+            return None;
+        }
+        let raw = raw.trim();
+        let digits = raw
+            .strip_prefix('"')
+            .and_then(|part| part.strip_suffix('"'))
+            .unwrap_or(raw);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        max_age = Some(digits.parse().ok()?);
+    }
+    max_age
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
@@ -113,6 +138,26 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 evidence: format!("https://{}:{}{}", ex.summary.host, ex.summary.port, ex.summary.path),
                 remediation: "Include Strict-Transport-Security with an appropriate max-age directive.",
             });
+        }
+
+        if ex.summary.scheme == "https" {
+            let hsts_headers: Vec<_> = ex
+                .resp_headers
+                .iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("strict-transport-security"))
+                .collect();
+            if hsts_headers.len() == 1 && hsts_max_age(&hsts_headers[0].value) == Some(0) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.disabled_hsts",
+                    title: "HSTS policy disabled by max-age=0",
+                    severity: "low",
+                    category: "transport",
+                    confidence: "high",
+                    description: "HTTPS response sets Strict-Transport-Security: max-age=0, which removes the host's HSTS policy.".into(),
+                    evidence: format!("https://{}:{}{} returned HSTS max-age=0", ex.summary.host, ex.summary.port, ex.summary.path),
+                    remediation: "Set a positive HSTS max-age after confirming the host and intended subdomains serve HTTPS.",
+                });
+            }
         }
 
         if ex.summary.scheme == "http" && is_html && (200..300).contains(&status) {
@@ -326,6 +371,7 @@ fn is_site_wide_passive_rule(rule_id: &str) -> bool {
         rule_id,
         "passive.missing_csp"
             | "passive.missing_hsts"
+            | "passive.disabled_hsts"
             | "passive.missing_x_content_type_options"
             | "passive.missing_clickjacking_protection"
             | "passive.server_version_disclosure"
@@ -1299,8 +1345,18 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn hsts_zero_age_requires_one_valid_max_age_directive() {
+        assert_eq!(hsts_max_age("max-age=0; includeSubDomains"), Some(0));
+        assert_eq!(hsts_max_age("MAX-AGE = \"0\""), Some(0));
+        assert_eq!(hsts_max_age("max-age=31536000; includeSubDomains"), Some(31_536_000));
+        assert_eq!(hsts_max_age("max-age=0; max-age=31536000"), None);
+        assert_eq!(hsts_max_age("max-age=0extra"), None);
+        assert_eq!(hsts_max_age("includeSubDomains"), None);
+    }
 
     #[test]
     fn cookie_flags_require_exact_attributes_after_the_value() {
