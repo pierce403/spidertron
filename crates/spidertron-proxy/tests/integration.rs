@@ -133,14 +133,20 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     "/xfo-bad" => "X-Frame-Options: ALLOW-FROM https://example.invalid\r\n",
                     _ => "",
                 };
-                let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-") {
+                let csp = match path {
+                    "/csp-good" => "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n",
+                    "/csp-bad" => "Content-Security-Policy: report-uri https://example.invalid/frame-ancestors\r\n",
+                    "/csp-open" => "Content-Security-Policy: frame-ancestors *\r\n",
+                    _ => "",
+                };
+                let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-") || path.starts_with("/csp-") {
                     "text/html"
                 } else {
                     "text/plain"
                 };
                 let body = format!("TLS-OK:{}", req.len());
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}{csp}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(resp.as_bytes()).await;
@@ -220,7 +226,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -304,6 +310,23 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         finding.rule_id == "passive.missing_clickjacking_protection"
             && finding.exchange_id.as_deref() == Some(&xfo_good.id)),
         "effective X-Frame-Options value was misreported: {xfo_findings:?}");
+    let csp_good = https_exchanges.iter().find(|exchange| exchange.path == "/csp-good").unwrap();
+    let csp_bad = https_exchanges.iter().find(|exchange| exchange.path == "/csp-bad").unwrap();
+    let csp_open = https_exchanges.iter().find(|exchange| exchange.path == "/csp-open").unwrap();
+    for exchange in [csp_good, csp_bad, csp_open] {
+        let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
+    }
+    let csp_findings = store.list_findings(&project_id).unwrap();
+    for exchange in [csp_bad, csp_open] {
+        assert!(csp_findings.iter().any(|finding|
+            finding.rule_id == "passive.missing_clickjacking_protection"
+                && finding.exchange_id.as_deref() == Some(&exchange.id)),
+            "ineffective CSP frame-ancestors policy was not reported: {csp_findings:?}");
+    }
+    assert!(!csp_findings.iter().any(|finding|
+        finding.rule_id == "passive.missing_clickjacking_protection"
+            && finding.exchange_id.as_deref() == Some(&csp_good.id)),
+        "restrictive CSP frame-ancestors was misreported: {csp_findings:?}");
 
     // 3. Live Intercept: hold, mutate raw bytes, forward, verify upstream got modified bytes
     {

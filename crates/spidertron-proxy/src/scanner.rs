@@ -76,6 +76,23 @@ fn effective_x_frame_options(value: &str) -> bool {
     value.eq_ignore_ascii_case("DENY") || value.eq_ignore_ascii_case("SAMEORIGIN")
 }
 
+fn has_restrictive_frame_ancestors(csp: &str) -> bool {
+    for directive in csp.split(';') {
+        let mut parts = directive.split_ascii_whitespace();
+        if !parts.next().is_some_and(|name| name.eq_ignore_ascii_case("frame-ancestors")) {
+            continue;
+        }
+        let sources: Vec<_> = parts.collect();
+        if sources.len() == 1 && sources[0].eq_ignore_ascii_case("'none'") {
+            return true;
+        }
+        return !sources.is_empty() && sources.iter().all(|source| {
+            *source != "*" && (!source.starts_with('\'') || source.eq_ignore_ascii_case("'self'"))
+        });
+    }
+    false
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
@@ -103,9 +120,9 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 .filter(|header| header.name.eq_ignore_ascii_case("x-frame-options"))
                 .collect();
             let has_xfo = xfo_headers.len() == 1 && effective_x_frame_options(&xfo_headers[0].value);
-            let has_frame_ancestors = header_value(&ex.resp_headers, "content-security-policy")
-                .map(|v| v.to_ascii_lowercase().contains("frame-ancestors"))
-                .unwrap_or(false);
+            let has_frame_ancestors = ex.resp_headers.iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
+                .any(|header| has_restrictive_frame_ancestors(&header.value));
             if !has_xfo && !has_frame_ancestors {
                 out.push(CandidateFinding {
                     rule_id: "passive.missing_clickjacking_protection",
@@ -1371,8 +1388,19 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn frame_ancestors_requires_its_own_restrictive_directive() {
+        assert!(has_restrictive_frame_ancestors("default-src 'self'; frame-ancestors 'none'"));
+        assert!(has_restrictive_frame_ancestors("frame-ancestors 'self' https://partner.example"));
+        assert!(!has_restrictive_frame_ancestors("report-uri https://example.invalid/frame-ancestors"));
+        assert!(!has_restrictive_frame_ancestors("frame-ancestors-extra 'none'"));
+        assert!(!has_restrictive_frame_ancestors("frame-ancestors *"));
+        assert!(!has_restrictive_frame_ancestors("frame-ancestors 'unsafe-inline'"));
+        assert!(!has_restrictive_frame_ancestors("frame-ancestors"));
+    }
 
     #[test]
     fn x_frame_options_requires_one_supported_policy_value() {
