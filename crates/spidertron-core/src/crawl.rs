@@ -312,13 +312,26 @@ pub fn is_crawlable_asset(path: &str) -> bool {
     !skip_exts.iter().any(|ext| lower.ends_with(ext))
 }
 
-/// Extract HTTP(S) URLs from HTML `href`, `src`, and `action` attributes.
+/// Extract HTTP(S) URLs from HTML links/resources and GET form actions.
+/// This lightweight parser does not synthesize form control values; the
+/// browser engine handles rendered GET form parameters from the live DOM.
 pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     static ATTR_RE: OnceLock<Regex> = OnceLock::new();
     let re = ATTR_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:href|src|action)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))"#)
+        Regex::new(r#"(?i)\b(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))"#)
             .expect("valid html link regex")
     });
+    static FORM_RE: OnceLock<Regex> = OnceLock::new();
+    static FORM_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static SENSITIVE_INPUT_RE: OnceLock<Regex> = OnceLock::new();
+    let form_re = FORM_RE.get_or_init(||
+        Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form\s*>").expect("valid form regex"));
+    let form_attr_re = FORM_ATTR_RE.get_or_init(||
+        Regex::new(r#"(?i)\b(method|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+            .expect("valid form attribute regex"));
+    let sensitive_input_re = SENSITIVE_INPUT_RE.get_or_init(||
+        Regex::new(r#"(?is)<input\b[^>]*\btype\s*=\s*(?:"(?:password|file)"|'(?:password|file)'|(?:password|file)(?:\s|/|>))"#)
+            .expect("valid sensitive input regex"));
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -330,6 +343,26 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
             .map(|m| m.as_str())
             .unwrap_or("");
         if let Some(url) = resolve_url(base, raw) {
+            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    for form in form_re.captures_iter(html) {
+        if sensitive_input_re.is_match(&form[2]) { continue; }
+        let mut method = "get";
+        let mut action = None;
+        for attribute in form_attr_re.captures_iter(&form[1]) {
+            let value = attribute.get(2).or_else(|| attribute.get(3))
+                .or_else(|| attribute.get(4)).map(|value| value.as_str()).unwrap_or("");
+            if attribute[1].eq_ignore_ascii_case("method") {
+                method = value;
+            } else {
+                action = Some(value);
+            }
+        }
+        if !method.eq_ignore_ascii_case("get") { continue; }
+        if let Some(url) = action.and_then(|action| resolve_url(base, action)) {
             if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                 out.push(url);
             }
@@ -484,6 +517,9 @@ mod tests {
             <a href="/about">About</a>
             <a href="contact?ref=home">Contact</a>
             <form action="/login" method="POST"></form>
+            <form action="/search" method="GET"><input name="q"></form>
+            <form action="/private" method="GET"><input name="pw" type="password"></form>
+            <form action="/upload" method="GET"><input type=file name="upload"></form>
             <script src="/static/app.js"></script>
             <img src="/logo.png" />
             <link rel="stylesheet" href="/site.css" />
@@ -493,7 +529,10 @@ mod tests {
         let urls: Vec<String> = links.iter().map(|u| u.display_url()).collect();
         assert!(urls.contains(&"http://127.0.0.1:9000/about".to_string()));
         assert!(urls.contains(&"http://127.0.0.1:9000/contact?ref=home".to_string()));
-        assert!(urls.contains(&"http://127.0.0.1:9000/login".to_string()));
+        assert!(!urls.contains(&"http://127.0.0.1:9000/login".to_string()));
+        assert!(urls.contains(&"http://127.0.0.1:9000/search".to_string()));
+        assert!(!urls.contains(&"http://127.0.0.1:9000/private".to_string()));
+        assert!(!urls.contains(&"http://127.0.0.1:9000/upload".to_string()));
         assert!(urls.contains(&"http://127.0.0.1:9000/static/app.js".to_string()));
         assert!(!urls.iter().any(|u| u.ends_with(".png") || u.ends_with(".css")));
         assert!(is_crawlable_asset("/nested/sitemap.xml.gz"));

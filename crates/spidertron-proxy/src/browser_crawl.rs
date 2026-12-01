@@ -348,6 +348,32 @@ impl BrowserSession {
         Ok(result["result"]["value"].as_bool().unwrap_or(false))
     }
 
+    /// Construct GET form URLs from successful DOM controls without running
+    /// submit handlers. Password and file forms need an explicit operator flow.
+    pub async fn get_form_urls(&self) -> Result<Vec<String>, String> {
+        let result = self.call("Runtime.evaluate", json!({
+            "expression":r#"Array.from(document.forms).slice(0, 8).flatMap(form => {
+                if (form.method.toLowerCase() !== 'get'
+                    || form.querySelector('input[type="password"], input[type="file"]')) return [];
+                try {
+                    const url = new URL(form.action, document.baseURI);
+                    const query = new URLSearchParams(url.search);
+                    for (const [name, value] of new FormData(form)) {
+                        if (typeof value === 'string') query.append(name, value);
+                    }
+                    url.search = query.toString();
+                    return [url.href];
+                } catch (_) { return []; }
+            })"#,
+            "returnByValue":true,
+        })).await?;
+        if result.get("exceptionDetails").is_some() {
+            return Err("Chrome could not inspect GET forms".into());
+        }
+        Ok(result["result"]["value"].as_array().into_iter().flatten()
+            .filter_map(|url| url.as_str().map(str::to_string)).collect())
+    }
+
     pub async fn shutdown(&mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;

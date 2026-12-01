@@ -513,6 +513,19 @@ impl QuickScanRunner {
                         &mut visited, &mut query_counts, &mut queue);
                 }
             }
+            if depth < max_depth && pause_reason.is_none() {
+                match browser.get_form_urls().await {
+                    Ok(forms) => {
+                        let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                        let urls = forms.into_iter().filter_map(|form|
+                            parse_quickscan_target(&form).ok().map(|target| target.url)).collect();
+                        enqueue_candidates(urls, depth + 1, max_depth, &target.url.host,
+                            include_subdomains, &live_rules, &mut visited, &mut query_counts,
+                            &mut queue);
+                    }
+                    Err(error) => { fatal_error = Some(error); break; }
+                }
+            }
             // Tab controls can reveal same-URL views and start asynchronous
             // requests. Activate only visible, enabled tabs, never generic
             // buttons or forms. Fetch interception still enforces scope and
@@ -621,6 +634,17 @@ impl QuickScanRunner {
                                 max_depth, &target.url.host, include_subdomains, &live_rules,
                                 &mut visited, &mut query_counts, &mut queue);
                         }
+                    }
+                    match browser.get_form_urls().await {
+                        Ok(forms) => {
+                            let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                            let urls = forms.into_iter().filter_map(|form|
+                                parse_quickscan_target(&form).ok().map(|target| target.url)).collect();
+                            enqueue_candidates(urls, depth + 1, max_depth, &target.url.host,
+                                include_subdomains, &live_rules, &mut visited, &mut query_counts,
+                                &mut queue);
+                        }
+                        Err(error) => { fatal_error = Some(error); break; }
                     }
                 }
             }

@@ -835,11 +835,22 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                         <button role="tab" aria-selected="false" disabled id="disabled">Disabled</button>
                         <button id="generic">Generic action</button>
                         <script>
+                        function addForm(action, method, type, value) {{
+                            const form = document.createElement('form');
+                            form.action = action; form.method = method;
+                            const input = document.createElement('input');
+                            input.name = 'q'; input.type = type; input.value = value;
+                            form.appendChild(input); document.body.appendChild(form);
+                        }}
+                        addForm('/search', 'GET', 'text', 'root');
+                        addForm('/mutate', 'POST', 'text', 'unsafe');
+                        addForm('/password-search', 'GET', 'password', 'secret');
                         document.getElementById('details').addEventListener('click', () => {{
                             fetch('/api/tab-items');
                             const link = document.createElement('a');
                             link.href = '/tab-only'; link.textContent = 'Tab route';
                             document.body.appendChild(link);
+                            addForm('/search', 'GET', 'text', 'tab');
                         }});
                         document.getElementById('disabled').addEventListener('click', () => fetch('/never-disabled'));
                         document.getElementById('generic').addEventListener('click', () => fetch('/never-generic'));
@@ -855,6 +866,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                     "/tab-only" => ("200 OK", "text/html", "<html><body>tab route</body></html>".into()),
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
                     "/api/tab-items" => ("200 OK", "application/json", "{\"items\":[1]}".into()),
+                    "/search?q=root" | "/search?q=tab" => ("200 OK", "text/html", "<html><body>search</body></html>".into()),
                     _ => ("404 Not Found", "text/plain", "missing".into()),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -870,7 +882,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         no_auto_update: true,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
-    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":8}}"#);
+    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":12}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&request)).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -892,6 +904,10 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(target_hits.iter().any(|line| line.contains("GET /api/items ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /api/tab-items ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /tab-only ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /search?q=root ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /search?q=tab ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("/mutate ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("/password-search ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("GET /never-disabled ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("GET /never-generic ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("POST /unsafe ")), "{target_hits:?}");
@@ -903,7 +919,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(exchanges.iter().any(|entry| entry["path"] == "/api/items"), "{exchanges:?}");
 
     hits.lock().unwrap().clear();
-    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","allow_state_changing":true,"max_depth":1,"max_pages":8}}"#);
+    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","allow_state_changing":true,"max_depth":1,"max_pages":12}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&opted_in)).await;
     assert_eq!(code, 200, "{body}");
     let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -936,6 +952,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(shallow_job["status"], "completed", "{shallow_job}");
     assert_eq!(shallow_job["browser_tabs_activated"], 0, "{shallow_job}");
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/tab-items ")));
+    assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /search?")));
     node.shutdown();
     server.abort();
     outside_task.abort();
