@@ -1,6 +1,7 @@
 use crate::events::NodeEvent;
 use crate::pools::RequestRateGate;
 use crate::replay::{send_raw_request, ReplayRequestParams};
+use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
@@ -413,12 +414,31 @@ pub struct ActiveScanRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveScanSummary {
+    #[serde(default)]
+    pub check_registry_version: u32,
     pub probes_sent: usize,
     pub findings: Vec<FindingRecord>,
+    #[serde(default)]
+    pub check_coverage: Vec<ActiveCheckCoverage>,
     #[serde(default)]
     pub skipped_checks: Vec<String>,
     #[serde(default)]
     pub incomplete: bool,
+}
+
+fn stop_boolean_check(
+    summary: &mut ActiveScanSummary,
+    mut coverage: ActiveCheckCoverage,
+    status: CheckCoverageStatus,
+    reason: impl Into<String>,
+    incomplete: bool,
+) {
+    let reason = reason.into();
+    coverage.status = status;
+    coverage.reason = Some(reason.clone());
+    summary.skipped_checks.push(format!("active.boolean_sqli_string: {reason}"));
+    summary.incomplete |= incomplete;
+    summary.check_coverage.push(coverage);
 }
 
 /// Extended active audit adds a four-request Boolean SQL predicate comparison.
@@ -434,6 +454,7 @@ pub async fn run_extended_active_scan_with_limits(
     let mut summary = run_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(3), rate_gate, cancelled,
     ).await?;
+    let mut coverage = ActiveCheckCoverage::new("active.boolean_sqli_string", &req.exchange_id, "query");
     let base = store.get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
@@ -441,18 +462,21 @@ pub async fn run_extended_active_scan_with_limits(
         .filter_map(|part| part.split_once('='))
         .find(|(name, value)| !name.is_empty() && !value.is_empty())
     else {
-        summary.skipped_checks.push("active.boolean_sqli_string: no valued query parameter".into());
+        stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
+            "no valued query parameter", false);
         return Ok(summary);
     };
+    coverage.insertion_point = format!("query:{param}");
     if summary.probes_sent < 3 || max_probes.saturating_sub(summary.probes_sent) < 4 {
-        summary.skipped_checks.push("active.boolean_sqli_string: four-request budget unavailable".into());
-        summary.incomplete = true;
+        stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
+            "four-request budget unavailable", true);
         return Ok(summary);
     }
     let baseline_body = bounded_text_body(&base.resp_raw);
     if base.summary.method != "GET" || base.summary.status_code != Some(200)
         || baseline_body.as_deref().is_none_or(str::is_empty) {
-        summary.skipped_checks.push("active.boolean_sqli_string: baseline is not a bounded successful GET response".into());
+        stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
+            "baseline is not a bounded successful GET response", false);
         return Ok(summary);
     }
 
@@ -465,8 +489,8 @@ pub async fn run_extended_active_scan_with_limits(
     let mut responses = Vec::with_capacity(4);
     for (label, suffix) in variants {
         if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
-            summary.incomplete = true;
+            stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
+                "cancelled", true);
             return Ok(summary);
         }
         let pool_manager = crate::pools::global_pool_manager();
@@ -485,15 +509,15 @@ pub async fn run_extended_active_scan_with_limits(
             }
         } else { Some(acquire.await) };
         let Some(admission) = admission else {
-            summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
-            summary.incomplete = true;
+            stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
+                "cancelled", true);
             return Ok(summary);
         };
         let lease = match admission {
             Ok(lease) => lease,
             Err(reason) => {
-                summary.skipped_checks.push(format!("active.boolean_sqli_string: {reason}"));
-                summary.incomplete = true;
+                stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
+                    reason.to_string(), true);
                 return Ok(summary);
             }
         };
@@ -506,23 +530,23 @@ pub async fn run_extended_active_scan_with_limits(
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     } => {
-                        summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
-                        summary.incomplete = true;
+                        stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
+                            "cancelled", true);
                         return Ok(summary);
                     },
                 }
             } else { gate.wait().await; }
         }
         if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
-            summary.incomplete = true;
+            stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
+                "cancelled", true);
             return Ok(summary);
         }
         let live_rules = store.list_scope_rules(&req.project_id).map_err(|error| error.to_string())?;
         if !is_in_scope(&live_rules, &base.summary.scheme, &base.summary.host,
             base.summary.port, &base.summary.path, false) {
-            summary.skipped_checks.push("active.boolean_sqli_string: scope revoked".into());
-            summary.incomplete = true;
+            stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
+                "scope revoked", true);
             return Ok(summary);
         }
         let payload = format!("{original_value}{suffix}");
@@ -537,6 +561,7 @@ pub async fn run_extended_active_scan_with_limits(
             protected_fields: Vec::new(),
         }).await;
         summary.probes_sent += 1;
+        coverage.probe_exchange_ids.push(outcome.exchange.id.clone());
         if let Some(ref lease) = lease {
             let timed_out = outcome.exchange.failure_stage.contains("timeout")
                 || outcome.error_text.to_ascii_lowercase().contains("timeout");
@@ -544,14 +569,14 @@ pub async fn run_extended_active_scan_with_limits(
                 store.as_ref(), &req.project_id, &lease.pool_id,
                 outcome.exchange.status_code, timed_out,
             ), crate::pools::PoolOutcomeAction::PauseJob(_)) {
-                summary.skipped_checks.push("active.boolean_sqli_string: resource pool paused".into());
-                summary.incomplete = true;
+                stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
+                    "resource pool paused", true);
                 return Ok(summary);
             }
         }
         if outcome.raw_response.is_empty() {
-            summary.skipped_checks.push(format!("active.boolean_sqli_string: {label} returned no response"));
-            summary.incomplete = true;
+            stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Error,
+                format!("{label} returned no response"), true);
             return Ok(summary);
         }
         responses.push((label, outcome));
@@ -596,9 +621,21 @@ pub async fn run_extended_active_scan_with_limits(
         };
         if let Ok(saved) = store.insert_finding(&rec) {
             let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
+            coverage.finding_ids.push(saved.id.clone());
             summary.findings.push(saved);
+        } else {
+            coverage.status = CheckCoverageStatus::Error;
+            coverage.reason = Some("finding could not be persisted".into());
+            summary.incomplete = true;
         }
     }
+    if coverage.status != CheckCoverageStatus::Error {
+        coverage.status = CheckCoverageStatus::Completed;
+        if !comparable {
+            coverage.reason = Some("probe responses were not comparable to baseline".into());
+        }
+    }
+    summary.check_coverage.push(coverage);
     Ok(summary)
 }
 
@@ -650,6 +687,8 @@ pub async fn run_active_scan_with_limits(
     let use_tls = base.summary.scheme == "https";
     let mut probes_sent = 0usize;
     let mut findings = Vec::new();
+    let mut check_coverage = Vec::new();
+    let mut stop_reason: Option<String> = None;
     let baseline_body = response_body_text(&base.resp_raw);
     let baseline_sql_error = sql_error_signature(&baseline_body);
     let baseline_probe_header = has_probe_header(&base.resp_raw);
@@ -698,9 +737,12 @@ pub async fn run_active_scan_with_limits(
 
     'outer: for param in param_names.iter().take(6) {
         for &(rule_id, title, severity, category, payload, indicator) in probes {
-            if probes_sent >= max_probes
-                || cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
-            {
+            if probes_sent >= max_probes {
+                stop_reason = Some("request budget exhausted".into());
+                break 'outer;
+            }
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                stop_reason = Some("cancelled".into());
                 break 'outer;
             }
             // Re-verify live project scope and acquire shared resource pool lease before EVERY probe!
@@ -718,7 +760,10 @@ pub async fn run_active_scan_with_limits(
                 .await
             {
                 Ok(l) => l,
-                Err(_) => break 'outer,
+                Err(reason) => {
+                    stop_reason = Some(format!("resource pool denied request: {reason}"));
+                    break 'outer;
+                }
             };
             if let Some(gate) = rate_gate {
                 if let Some(flag) = cancelled {
@@ -728,13 +773,17 @@ pub async fn run_active_scan_with_limits(
                             while !flag.load(Ordering::SeqCst) {
                                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             }
-                        } => break 'outer,
+                        } => {
+                            stop_reason = Some("cancelled during rate wait".into());
+                            break 'outer;
+                        },
                     }
                 } else {
                     gate.wait().await;
                 }
             }
             if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                stop_reason = Some("cancelled".into());
                 break 'outer;
             }
             let live_rules = store.list_scope_rules(&req.project_id).map_err(|e| e.to_string())?;
@@ -746,6 +795,7 @@ pub async fn run_active_scan_with_limits(
                 &base.summary.path,
                 false,
             ) {
+                stop_reason = Some("scope revoked".into());
                 break 'outer;
             }
 
@@ -774,6 +824,11 @@ pub async fn run_active_scan_with_limits(
             )
             .await;
 
+            let mut coverage = ActiveCheckCoverage::new(
+                rule_id, &base.summary.id, &format!("query:{param}"));
+            coverage.probe_exchange_ids.push(outcome.exchange.id.clone());
+
+            let mut pool_paused = false;
             if let Some(ref l) = lease {
                 let timed_out = outcome.exchange.failure_stage.contains("timeout")
                     || outcome.error_text.to_ascii_lowercase().contains("timeout");
@@ -787,15 +842,28 @@ pub async fn run_active_scan_with_limits(
                     ),
                     crate::pools::PoolOutcomeAction::PauseJob(_)
                 ) {
-                    probes_sent += 1;
-                    break 'outer;
+                    pool_paused = true;
                 }
             }
             probes_sent += 1;
 
+            if pool_paused {
+                coverage.status = CheckCoverageStatus::Incomplete;
+                coverage.reason = Some("resource pool paused after probe".into());
+                check_coverage.push(coverage);
+                stop_reason = Some("resource pool paused".into());
+                break 'outer;
+            }
+
             if outcome.raw_response.is_empty() {
+                coverage.status = CheckCoverageStatus::Error;
+                coverage.reason = Some(if outcome.error_text.is_empty() {
+                    "probe returned no response".into()
+                } else { outcome.error_text.clone() });
+                check_coverage.push(coverage);
                 continue;
             }
+            coverage.status = CheckCoverageStatus::Completed;
             let response_body = response_body_text(&outcome.raw_response);
             let observed_signal = match rule_id {
                 "active.reflected_html_marker" => {
@@ -842,19 +910,36 @@ pub async fn run_active_scan_with_limits(
                 };
                 if let Ok(saved) = store.insert_finding(&rec) {
                     let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
+                    coverage.finding_ids.push(saved.id.clone());
                     findings.push(saved);
+                } else {
+                    coverage.status = CheckCoverageStatus::Error;
+                    coverage.reason = Some("finding could not be persisted".into());
                 }
             }
+            check_coverage.push(coverage);
         }
     }
 
-    let incomplete = probes_sent < param_names.len().min(6) * probes.len();
+    let attempted = check_coverage.len();
+    for (param, rule_id) in param_names.iter().take(6)
+        .flat_map(|param| probes.iter().map(move |probe| (param, probe.0)))
+        .skip(attempted) {
+        let mut coverage = ActiveCheckCoverage::new(
+            rule_id, &base.summary.id, &format!("query:{param}"));
+        coverage.reason = Some(stop_reason.clone().unwrap_or_else(|| "not executed".into()));
+        check_coverage.push(coverage);
+    }
+    let incomplete = check_coverage.iter().any(|coverage|
+        coverage.status != CheckCoverageStatus::Completed);
     Ok(ActiveScanSummary {
+        check_registry_version: ACTIVE_CHECK_REGISTRY_VERSION,
         probes_sent,
         findings,
-        skipped_checks: if incomplete {
-            vec!["active.baseline_probes: request budget, scope, or resource pool interrupted remaining parameters".into()]
-        } else { Vec::new() },
+        check_coverage,
+        skipped_checks: stop_reason.map(|reason|
+            vec![format!("active.baseline_probes: {reason} interrupted remaining parameters")])
+            .unwrap_or_default(),
         incomplete,
     })
 }

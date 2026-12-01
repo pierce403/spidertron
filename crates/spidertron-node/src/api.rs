@@ -343,6 +343,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/export/burp-xml", get(export_project_burp_xml))
         .route("/api/projects/{pid}/import/burp-xml", post(import_project_burp_xml))
         .route("/api/projects/{pid}/scan/active", post(trigger_active_scan))
+        .route("/api/scanner/checks", get(get_scanner_checks))
         // Attack-Surface & Content/Parameter Discovery (PAR-20)
         .route("/api/projects/{pid}/discovery/summary", get(discovery_summary_handler))
         .route(
@@ -3142,6 +3143,10 @@ async fn update_finding_status(
 #[derive(Deserialize)]
 struct TriggerActiveScanReq {
     exchange_id: String,
+}
+
+async fn get_scanner_checks() -> Json<spidertron_proxy::ActiveCheckCatalog> {
+    Json(spidertron_proxy::active_check_catalog())
 }
 
 async fn trigger_active_scan(

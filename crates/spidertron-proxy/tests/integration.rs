@@ -9,7 +9,7 @@ use spidertron_core::ws::WsFrame;
 use spidertron_proxy::ca::ensure_crypto_provider;
 use spidertron_proxy::wire::{read_raw_http_request, read_raw_http_response};
 use spidertron_proxy::{
-    run_active_scan, send_raw_request, ActiveScanRequest, AutomateRunner, CertificateAuthority,
+    run_active_scan, send_raw_request, ActiveScanRequest, CheckCoverageStatus, AutomateRunner, CertificateAuthority,
     InterceptController, NodeEvent, ProxyContext, ProxyServer, ReplayRequestParams,
     StartFuzzRequest, WsActiveRegistry,
 };
@@ -531,6 +531,19 @@ async fn active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targ
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
         }).await.unwrap();
         assert_eq!(scan.probes_sent, 3, "{route}");
+        assert_eq!(scan.check_registry_version, 1);
+        assert_eq!(scan.check_coverage.len(), 3, "{route}");
+        assert!(!scan.incomplete, "{route}");
+        for coverage in &scan.check_coverage {
+            assert_eq!(coverage.status, CheckCoverageStatus::Completed, "{route}");
+            assert_eq!(coverage.baseline_exchange_id, base.exchange.id);
+            assert_eq!(coverage.insertion_point, "query:item");
+            assert_eq!(coverage.probe_exchange_ids.len(), 1);
+            assert_eq!(coverage.finding_ids.len(), usize::from(expected.contains(&coverage.check_id.as_str())));
+            let probe = store.get_exchange(&project_id, &coverage.probe_exchange_ids[0]).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+        }
         let found: Vec<&str> = scan.findings.iter().map(|finding| finding.rule_id.as_str()).collect();
         assert_eq!(found, expected, "{route}: {found:?}");
         for finding in &scan.findings {
@@ -546,6 +559,26 @@ async fn active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targ
         source: Some("scanner".into()), limit: 100, ..Default::default()
     }).unwrap();
     assert_eq!(probes.len(), cases.len() * 3);
+    let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+        project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+        use_tls: false,
+        raw_request: format!("GET /sql-fixed?item=seed&other=seed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+        auto_content_length: false, source: TrafficSource::Replay,
+        attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+        parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+        protocol: Default::default(), raw_h2_headers: None, session_id: None,
+        protected_fields: Vec::new(),
+    }).await;
+    let limited = spidertron_proxy::scanner::run_active_scan_with_limits(store.clone(), ctx.events.clone(),
+        ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())) },
+        4, None, None).await.unwrap();
+    assert_eq!(limited.probes_sent, 4);
+    assert_eq!(limited.check_coverage.len(), 6);
+    assert_eq!(limited.check_coverage.iter().filter(|item| item.status == CheckCoverageStatus::Completed).count(), 4);
+    assert_eq!(limited.check_coverage.iter().filter(|item| item.status == CheckCoverageStatus::Skipped).count(), 2);
+    assert!(limited.check_coverage[4..].iter().all(|item| item.reason.as_deref() == Some("request budget exhausted") && item.probe_exchange_ids.is_empty()));
+    assert!(limited.incomplete);
     target.abort();
 }
 
@@ -636,6 +669,17 @@ async fn extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite
                 attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())) },
             7, None, None).await.unwrap();
         assert_eq!(scan.probes_sent, 7, "{route}");
+        assert_eq!(scan.check_coverage.len(), 4, "{route}");
+        let boolean = scan.check_coverage.iter().find(|coverage| coverage.check_id == "active.boolean_sqli_string").unwrap();
+        assert_eq!(boolean.status, CheckCoverageStatus::Completed, "{route}");
+        assert_eq!(boolean.insertion_point, "query:q");
+        assert_eq!(boolean.probe_exchange_ids.len(), 4, "{route}");
+        assert_eq!(boolean.finding_ids.len(), usize::from(route == "/vuln"));
+        for probe_id in &boolean.probe_exchange_ids {
+            let probe = store.get_exchange(&project_id, probe_id).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+        }
         assert!(!scan.incomplete, "{route}");
         assert!(scan.skipped_checks.is_empty(), "{route}: {:?}", scan.skipped_checks);
         let boolean_findings: Vec<_> = scan.findings.iter()
@@ -654,6 +698,11 @@ async fn extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite
                     attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())) },
                 6, None, None).await.unwrap();
             assert_eq!(partial.probes_sent, 3);
+            assert_eq!(partial.check_coverage.len(), 4);
+            let boolean = partial.check_coverage.iter().find(|coverage| coverage.check_id == "active.boolean_sqli_string").unwrap();
+            assert_eq!(boolean.status, CheckCoverageStatus::Skipped);
+            assert!(boolean.reason.as_deref().unwrap().contains("budget"));
+            assert!(boolean.probe_exchange_ids.is_empty());
             assert!(partial.incomplete);
             assert!(partial.findings.iter().all(|finding| finding.rule_id != "active.boolean_sqli_string"));
             assert!(partial.skipped_checks.iter().any(|reason| reason.contains("budget")));
@@ -3428,6 +3477,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         requests_per_second: None,
         audit_requests_sent: 0,
         audit_checks_skipped: 0,
+        audit_check_coverage: Vec::new(),
         audit_skip_reasons: Vec::new(),
         pages_crawled: 3,
         urls_discovered: 7,

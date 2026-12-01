@@ -14,6 +14,7 @@ pub mod quickscan;
 pub mod replay;
 pub mod replay_groups;
 pub mod scanner;
+pub mod scanner_registry;
 pub mod sessions;
 pub mod transport;
 pub mod wire;
@@ -47,6 +48,10 @@ pub use replay_groups::{
 pub use scanner::{
     run_active_scan, run_passive_checks, run_passive_checks_with_dedup, ActiveScanRequest,
     ActiveScanSummary,
+};
+pub use scanner_registry::{
+    active_check_catalog, ActiveCheckCatalog, ActiveCheckCoverage, ActiveCheckDescriptor,
+    CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION,
 };
 pub use sessions::{
     global_session_coordinator, load_session_workspace, save_session_workspace_preserving_secrets,

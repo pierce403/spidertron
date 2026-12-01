@@ -343,6 +343,15 @@ export interface QuickScanJobRecord {
   requests_per_second: number | null;
   audit_requests_sent: number;
   audit_checks_skipped: number;
+  audit_check_coverage: Array<{
+    check_id: string;
+    baseline_exchange_id: string;
+    insertion_point: string;
+    status: "completed" | "skipped" | "incomplete" | "error";
+    reason: string | null;
+    probe_exchange_ids: string[];
+    finding_ids: string[];
+  }>;
   audit_skip_reasons: string[];
   pages_crawled: number;
   urls_discovered: number;

@@ -532,6 +532,18 @@ onMounted(() => {
   </div>
 
   <details
+    v-if="latestQuickscan?.audit_check_coverage?.length"
+    class="mono"
+    style="padding: 4px 10px; font-size: 11.5px"
+  >
+    <summary>Active check coverage: {{ latestQuickscan.audit_check_coverage.length }} check runs</summary>
+    <div v-for="(check, index) in latestQuickscan.audit_check_coverage" :key="`${check.baseline_exchange_id}:${check.insertion_point}:${check.check_id}:${index}`">
+      {{ check.status }} · {{ check.check_id }} · {{ check.insertion_point }} · baseline {{ check.baseline_exchange_id.slice(0, 10) }} · {{ check.probe_exchange_ids.length }} probes · {{ check.finding_ids.length }} findings
+      <span v-if="check.reason"> · {{ check.reason }}</span>
+    </div>
+  </details>
+
+  <details
     v-if="latestQuickscan?.engine === 'browser' && latestQuickscan.browser_coverage.states.length"
     class="mono"
     style="padding: 4px 10px; font-size: 11.5px"

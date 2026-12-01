@@ -5,6 +5,7 @@ use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, Requ
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner::{run_active_scan_with_limits, run_extended_active_scan_with_limits,
     run_passive_checks_with_dedup, ActiveScanRequest, ActiveScanSummary};
+use crate::scanner_registry::ActiveCheckCoverage;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
@@ -195,6 +196,8 @@ pub struct QuickScanJobRecord {
     pub audit_requests_sent: u32,
     #[serde(default)]
     pub audit_checks_skipped: u32,
+    #[serde(default)]
+    pub audit_check_coverage: Vec<ActiveCheckCoverage>,
     #[serde(default)]
     pub audit_skip_reasons: Vec<String>,
     pub pages_crawled: u32,
@@ -705,10 +708,12 @@ impl QuickScanRunner {
                     rate_gate.as_deref(), Some(&ctrl.cancelled)).await;
                 match result {
                     Ok(summary) => {
+                        self.record_audit_coverage(store.as_ref(), &events, &job_id, &summary.check_coverage);
                         audit_requests += summary.probes_sent;
                         audited_count += 1;
                         findings_count += summary.findings.len() as u32;
-                        self.record_audit_skips(store.as_ref(), &events, &job_id, &summary.skipped_checks);
+                        self.record_audit_skips(store.as_ref(), &events, &job_id,
+                            &summary.check_coverage, &summary.skipped_checks);
                         if summary.incomplete {
                             incomplete_reason.get_or_insert_with(|| "one or more active checks were incomplete".into());
                         }
@@ -860,17 +865,36 @@ impl QuickScanRunner {
         store: &dyn ProjectStore,
         events: &broadcast::Sender<NodeEvent>,
         job_id: &str,
+        coverage: &[ActiveCheckCoverage],
         reasons: &[String],
     ) {
-        if reasons.is_empty() { return; }
+        let skipped = coverage.iter().filter(|check|
+            check.status != crate::scanner_registry::CheckCoverageStatus::Completed).count() as u32;
+        if skipped == 0 { return; }
         self.update_job(store, events, job_id, |job| {
-            job.audit_checks_skipped = job.audit_checks_skipped.saturating_add(reasons.len() as u32);
-            for reason in reasons {
+            job.audit_checks_skipped = job.audit_checks_skipped.saturating_add(skipped);
+            for reason in reasons.iter().cloned().chain(coverage.iter().filter(|check|
+                check.status != crate::scanner_registry::CheckCoverageStatus::Completed)
+                .filter_map(|check| check.reason.as_ref().map(|reason|
+                    format!("{}: {reason}", check.check_id)))) {
                 if job.audit_skip_reasons.len() >= 10 { break; }
-                if !job.audit_skip_reasons.contains(reason) {
-                    job.audit_skip_reasons.push(reason.clone());
+                if !job.audit_skip_reasons.contains(&reason) {
+                    job.audit_skip_reasons.push(reason);
                 }
             }
+        });
+    }
+
+    fn record_audit_coverage(
+        &self,
+        store: &dyn ProjectStore,
+        events: &broadcast::Sender<NodeEvent>,
+        job_id: &str,
+        coverage: &[ActiveCheckCoverage],
+    ) {
+        if coverage.is_empty() { return; }
+        self.update_job(store, events, job_id, |job| {
+            job.audit_check_coverage.extend_from_slice(coverage);
         });
     }
 
@@ -972,6 +996,7 @@ impl QuickScanRunner {
             requests_per_second: req.requests_per_second,
             audit_requests_sent: 0,
             audit_checks_skipped: 0,
+            audit_check_coverage: Vec::new(),
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             urls_discovered: 0,
@@ -1096,17 +1121,22 @@ impl QuickScanRunner {
             .await;
             match result {
                 Ok(summary) if summary.probes_sent > 0 => {
+                    self.record_audit_coverage(store.as_ref(), &events, &job_id, &summary.check_coverage);
                     audit_requests_sent += summary.probes_sent;
                     active_done += 1;
                     findings_count += summary.findings.len() as u32;
-                    self.record_audit_skips(store.as_ref(), &events, &job_id, &summary.skipped_checks);
+                    self.record_audit_skips(store.as_ref(), &events, &job_id,
+                        &summary.check_coverage, &summary.skipped_checks);
                     coverage_incomplete |= summary.incomplete;
                     self.update_job(store.as_ref(), &events, &job_id, |job| {
                         job.audit_requests_sent = audit_requests_sent as u32;
                         job.findings_count = findings_count;
                     });
                 }
-                Ok(_) => {
+                Ok(summary) => {
+                    self.record_audit_coverage(store.as_ref(), &events, &job_id, &summary.check_coverage);
+                    self.record_audit_skips(store.as_ref(), &events, &job_id,
+                        &summary.check_coverage, &summary.skipped_checks);
                     pause_reason = Some("audit stopped by live scope or resource budget".into());
                     break;
                 }
@@ -1317,6 +1347,7 @@ impl QuickScanRunner {
             requests_per_second: req.requests_per_second,
             audit_requests_sent: 0,
             audit_checks_skipped: 0,
+            audit_check_coverage: Vec::new(),
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             urls_discovered: 1,
@@ -1841,17 +1872,22 @@ impl QuickScanRunner {
                 .await;
                 match result {
                     Ok(summary) if summary.probes_sent > 0 => {
+                        self.record_audit_coverage(store.as_ref(), &events, &job_id, &summary.check_coverage);
                         audit_requests_sent += summary.probes_sent;
                         audited_candidates += 1;
                         findings_count += summary.findings.len() as u32;
-                        self.record_audit_skips(store.as_ref(), &events, &job_id, &summary.skipped_checks);
+                        self.record_audit_skips(store.as_ref(), &events, &job_id,
+                            &summary.check_coverage, &summary.skipped_checks);
                         audit_limit_reached |= summary.incomplete;
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.audit_requests_sent = audit_requests_sent as u32;
                             job.findings_count = findings_count;
                         });
                     }
-                    Ok(_) => {
+                    Ok(summary) => {
+                        self.record_audit_coverage(store.as_ref(), &events, &job_id, &summary.check_coverage);
+                        self.record_audit_skips(store.as_ref(), &events, &job_id,
+                            &summary.check_coverage, &summary.skipped_checks);
                         pause_reason = Some("audit stopped by live scope or resource budget".into());
                         break;
                     }

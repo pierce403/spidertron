@@ -1,0 +1,138 @@
+//! Versioned public inventory of the active checks that actually execute.
+//! An entry describes a bounded signal check, not complete coverage of its
+//! vulnerability class or a confirmed exploit.
+
+use serde::{Deserialize, Serialize};
+
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveCheckCatalog {
+    pub version: u32,
+    pub coverage_boundary: &'static str,
+    pub checks: Vec<ActiveCheckDescriptor>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveCheckDescriptor {
+    pub id: &'static str,
+    pub status: &'static str,
+    pub profile: &'static str,
+    pub insertion_point: &'static str,
+    pub evidence_type: &'static str,
+    pub prerequisites: &'static str,
+    pub disposition: &'static str,
+    pub upstream_reference: &'static str,
+    pub synthetic_fixture: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckCoverageStatus {
+    Completed,
+    Skipped,
+    Incomplete,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveCheckCoverage {
+    pub check_id: String,
+    pub baseline_exchange_id: String,
+    pub insertion_point: String,
+    pub status: CheckCoverageStatus,
+    pub reason: Option<String>,
+    pub probe_exchange_ids: Vec<String>,
+    pub finding_ids: Vec<String>,
+}
+
+impl ActiveCheckCoverage {
+    pub fn new(check_id: &str, baseline_exchange_id: &str, insertion_point: &str) -> Self {
+        Self {
+            check_id: check_id.into(),
+            baseline_exchange_id: baseline_exchange_id.into(),
+            insertion_point: insertion_point.into(),
+            status: CheckCoverageStatus::Skipped,
+            reason: None,
+            probe_exchange_ids: Vec::new(),
+            finding_ids: Vec::new(),
+        }
+    }
+}
+
+pub fn active_check_catalog() -> ActiveCheckCatalog {
+    ActiveCheckCatalog {
+        version: ACTIVE_CHECK_REGISTRY_VERSION,
+        coverage_boundary: "Only the listed bounded query-value signal checks execute. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        checks: vec![
+            ActiveCheckDescriptor {
+                id: "active.reflected_html_marker",
+                status: "implemented",
+                profile: "basic_active",
+                insertion_point: "query_value",
+                evidence_type: "new unencoded HTML response reflection",
+                prerequisites: "recorded response, explicit scope, query insertion point",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/11-Injection/01-Reflected_Cross_Site_Scripting/",
+                synthetic_fixture: "active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets",
+            },
+            ActiveCheckDescriptor {
+                id: "active.sql_error_anomaly",
+                status: "implemented",
+                profile: "basic_active",
+                insertion_point: "query_value",
+                evidence_type: "new database-specific error signature",
+                prerequisites: "recorded response, explicit scope, query insertion point",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
+                synthetic_fixture: "active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets",
+            },
+            ActiveCheckDescriptor {
+                id: "active.header_injection_check",
+                status: "implemented",
+                profile: "basic_active",
+                insertion_point: "query_value",
+                evidence_type: "new injected response header",
+                prerequisites: "recorded response, explicit scope, query insertion point",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/15-HTTP_Response_Splitting/",
+                synthetic_fixture: "active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets",
+            },
+            ActiveCheckDescriptor {
+                id: "active.boolean_sqli_string",
+                status: "implemented",
+                profile: "extended_active",
+                insertion_point: "first_valued_query_parameter",
+                evidence_type: "two stable true/false string-context response pairs",
+                prerequisites: "bounded status-200 GET baseline, valued query parameter, four additional requests",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
+                synthetic_fixture: "extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite",
+            },
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn catalog_is_versioned_and_lists_only_executable_checks() {
+        let catalog = active_check_catalog();
+        assert_eq!(catalog.version, 1);
+        let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.contains("active.boolean_sqli_string"));
+        assert!(catalog
+            .checks
+            .iter()
+            .all(|check| check.status == "implemented"
+                && !check.synthetic_fixture.is_empty()
+                && check.disposition == "heuristic_signal"
+                && check
+                    .upstream_reference
+                    .starts_with("https://wstg.owasp.org/")));
+    }
+}

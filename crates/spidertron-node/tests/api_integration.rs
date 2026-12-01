@@ -196,6 +196,15 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     .unwrap();
 
     let pid = node.runtime.proxy_ctx.current_project_id();
+
+    let (unauthenticated, _) = http_call(node.api_addr, "GET", "/api/scanner/checks", None, None, None, None).await;
+    assert_eq!(unauthenticated, 401);
+    let (code, body) = http_call(node.api_addr, "GET", "/api/scanner/checks", Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(catalog["version"], 1);
+    assert_eq!(catalog["checks"].as_array().unwrap().len(), 4);
+    assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
 
     let seed = |host: &str, path: &str, query: &str, status: u16| -> String {
@@ -1304,6 +1313,11 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
         let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
         assert_eq!(job["audit_level"], "extended_active");
         assert_eq!(job["audit_requests_sent"], 7, "{job}");
+        assert_eq!(job["audit_check_coverage"].as_array().unwrap().len(), 4, "{job}");
+        let boolean = job["audit_check_coverage"].as_array().unwrap().iter().find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
+        assert_eq!(boolean["status"], "completed", "{job}");
+        assert_eq!(boolean["probe_exchange_ids"].as_array().unwrap().len(), 4, "{job}");
+        assert_eq!(boolean["finding_ids"].as_array().unwrap().len(), usize::from(path == "vulnerable"), "{job}");
         assert_eq!(job["audit_checks_skipped"], 0, "{job}");
         assert_eq!(job["findings_count"], u64::from(path == "vulnerable"), "{job}");
     }
@@ -1315,6 +1329,7 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
     let selected_job = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected).await;
     assert_eq!(selected_job["operation"], "selected_audit");
     assert_eq!(selected_job["audit_requests_sent"], 14, "{selected_job}");
+    assert_eq!(selected_job["audit_check_coverage"].as_array().unwrap().len(), 8, "{selected_job}");
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings"), Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let findings: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
@@ -1323,6 +1338,9 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
     let skipped = wait_job(node.api_addr, &pid, token, "quickscan", &noquery).await;
     assert_eq!(skipped["audit_requests_sent"], 3, "{skipped}");
     assert_eq!(skipped["audit_checks_skipped"], 1, "{skipped}");
+    let boolean = skipped["audit_check_coverage"].as_array().unwrap().iter().find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
+    assert_eq!(boolean["status"], "skipped");
+    assert!(boolean["reason"].as_str().unwrap().contains("no valued query"));
     assert!(skipped["audit_skip_reasons"][0].as_str().unwrap().contains("no valued query"), "{skipped}");
     node.shutdown();
     server.abort();
