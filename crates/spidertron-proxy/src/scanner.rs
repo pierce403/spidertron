@@ -448,7 +448,7 @@ fn stop_boolean_check(
 }
 
 /// Extended active audit runs bounded Boolean SQL, Unix file-read, CORS, redirect,
-/// template-expression, and POSIX shell-output checks.
+/// template-expression, POSIX shell-output, and numeric Boolean SQL checks.
 /// Basic scanning remains the unchanged three-probe profile.
 pub async fn run_extended_active_scan_with_limits(
     store: Arc<dyn ProjectStore>,
@@ -478,7 +478,11 @@ pub async fn run_extended_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(15),
         rate_gate, cancelled, summary,
     ).await?;
-    crate::scanner_command::run_shell_arithmetic_check(
+    let summary = crate::scanner_command::run_shell_arithmetic_check(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(17),
+        rate_gate, cancelled, summary,
+    ).await?;
+    crate::scanner_numeric_sql::run_numeric_boolean_check(
         store, events, req, max_probes, rate_gate, cancelled, summary,
     ).await
 }
@@ -1113,7 +1117,7 @@ pub(crate) fn bounded_text_body(raw: &[u8]) -> Option<String> {
     String::from_utf8(view.bytes).ok()
 }
 
-fn sql_error_signature(body: &str) -> Option<&'static str> {
+pub(crate) fn sql_error_signature(body: &str) -> Option<&'static str> {
     let lower = body.to_ascii_lowercase();
     if lower.contains("sqlstate") {
         Some("SQLSTATE")

@@ -286,7 +286,7 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         max_pages: u32,
         /// Maximum active audit requests for this job (1..=5000)
-        #[arg(long, default_value_t = 4250)]
+        #[arg(long, default_value_t = 5000)]
         max_audit_requests: u32,
         /// Maximum link crawl depth (0..=8)
         #[arg(long, default_value_t = 3)]
