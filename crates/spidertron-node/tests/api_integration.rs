@@ -1797,7 +1797,7 @@ async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
 }
 
 #[tokio::test]
-async fn quickscan_follows_web_manifest_start_url_with_depth_and_scope() {
+async fn quickscan_follows_web_manifest_entries_with_depth_and_scope() {
     use spidertron_proxy::wire::read_raw_http_request;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1827,10 +1827,18 @@ async fn quickscan_follows_web_manifest_start_url_with_depth_and_scope() {
                 seen.lock().unwrap().push(path.clone());
                 let (status, content_type, body) = match path.as_str() {
                     "/" => ("200 OK", "text/html", "<html><link rel='manifest' href='/assets/app.webmanifest'><link rel='manifest' href='/assets/bad.webmanifest'><a href='/data.json'>Data</a></html>".to_string()),
-                    "/assets/app.webmanifest" => ("200 OK", "application/manifest+json", r#"{"start_url":"../dashboard?view=main"}"#.to_string()),
+                    "/assets/app.webmanifest" => ("200 OK", "application/manifest+json", serde_json::json!({
+                        "start_url": "../dashboard?view=main",
+                        "shortcuts": [
+                            {"name": "Settings", "url": "../settings"},
+                            {"name": "Outside", "url": format!("http://127.0.0.1:{outside_port}/shortcut-escape")},
+                            {"url": "/unnamed"},
+                        ],
+                    }).to_string()),
                     "/assets/bad.webmanifest" => ("200 OK", "application/manifest+json", format!(r#"{{"start_url":"http://127.0.0.1:{outside_port}/escape"}}"#)),
                     "/data.json" => ("200 OK", "application/json", r#"{"start_url":"/phantom"}"#.to_string()),
                     "/dashboard?view=main" => ("200 OK", "text/html", "<html>Manifest entry page</html>".to_string()),
+                    "/settings" => ("200 OK", "text/html", "<html>Manifest shortcut page</html>".to_string()),
                     _ => ("404 Not Found", "text/plain", "missing".to_string()),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1870,6 +1878,8 @@ async fn quickscan_follows_web_manifest_start_url_with_depth_and_scope() {
         assert!(paths.contains(&"/assets/bad.webmanifest".to_string()), "{paths:?}");
         assert!(paths.contains(&"/data.json".to_string()), "{paths:?}");
         assert_eq!(paths.contains(&"/dashboard?view=main".to_string()), depth == 2, "{paths:?}");
+        assert_eq!(paths.contains(&"/settings".to_string()), depth == 2, "{paths:?}");
+        assert!(!paths.contains(&"/unnamed".to_string()), "{paths:?}");
         assert!(!paths.contains(&"/phantom".to_string()), "{paths:?}");
         assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
     }

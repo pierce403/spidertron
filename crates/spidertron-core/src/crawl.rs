@@ -953,6 +953,31 @@ pub fn extract_manifest_start_url(base: &CrawlUrl, body: &[u8]) -> Option<CrawlU
     (url.origin_key() == base.origin_key() && is_crawlable_asset(&url.path)).then_some(url)
 }
 
+/// Read at most 16 same-origin task URLs from manifest shortcuts in order.
+pub fn extract_manifest_shortcut_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
+    if body.len() > 512 * 1024 { return Vec::new(); }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else { return Vec::new(); };
+    let Some(shortcuts) = value.as_object().and_then(|object| object.get("shortcuts"))
+        .and_then(serde_json::Value::as_array) else { return Vec::new(); };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in shortcuts.iter().take(16) {
+        let Some(object) = entry.as_object() else { continue; };
+        if !object.get("name").and_then(serde_json::Value::as_str)
+            .is_some_and(|name| !name.trim().is_empty()) { continue; }
+        let Some(raw) = object.get("url")
+            .and_then(serde_json::Value::as_str).map(str::trim) else { continue; };
+        if raw.is_empty() || raw.len() > 2048 { continue; }
+        if let Some(url) = resolve_url(base, raw) {
+            if url.origin_key() == base.origin_key()
+                && is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
 /// Read concrete GET paths from a bounded OpenAPI 3 or Swagger 2 JSON document.
 /// The declared server must resolve to this origin; templated paths and
 /// overrides are left for the explicit importer, which can request input.
@@ -1549,6 +1574,21 @@ mod tests {
             assert!(extract_manifest_start_url(&base, body).is_none());
         }
         assert!(extract_manifest_start_url(&base, &vec![b' '; 512 * 1024 + 1]).is_none());
+    }
+
+    #[test]
+    fn manifest_shortcuts_are_bounded_named_and_same_origin() {
+        let base = parse_quickscan_target("https://app.local/assets/app.webmanifest").unwrap().url;
+        let body = br#"{"shortcuts":[{"name":"Settings","url":"../settings"},{"name":"Reports","url":"/reports"},{"name":"Duplicate","url":"/reports"},{"name":"External","url":"https://outside.invalid/escape"},{"name":"Image","url":"/icon.png"},{"url":"/unnamed"},{"name":" ","url":"/blank"},{"name":"Invalid","url":123}]}"#;
+        let urls: Vec<_> = extract_manifest_shortcut_urls(&base, body).iter()
+            .map(CrawlUrl::display_url).collect();
+        assert_eq!(urls, ["https://app.local/settings", "https://app.local/reports"]);
+        let mut entries = vec![serde_json::json!({"name":"Repeat","url":"/repeat"}); 16];
+        entries.push(serde_json::json!({"name":"Too late","url":"/seventeenth"}));
+        let capped = serde_json::to_vec(&serde_json::json!({"shortcuts": entries})).unwrap();
+        assert_eq!(extract_manifest_shortcut_urls(&base, &capped).len(), 1);
+        assert!(extract_manifest_shortcut_urls(&base, b"<html>fallback</html>").is_empty());
+        assert!(extract_manifest_shortcut_urls(&base, &vec![b' '; 512 * 1024 + 1]).is_empty());
     }
 
     #[test]

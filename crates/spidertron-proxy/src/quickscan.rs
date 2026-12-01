@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_html_links_with_inline_scripts, extract_inline_source_map_js_paths, extract_js_paths, extract_js_source_map_reference, extract_json_next_urls, extract_manifest_start_url, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
+    extract_html_links, extract_html_links_with_inline_scripts, extract_inline_source_map_js_paths, extract_js_paths, extract_js_source_map_reference, extract_json_next_urls, extract_manifest_shortcut_urls, extract_manifest_start_url, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -2988,6 +2988,7 @@ fn extract_links_from_outcome(
             if let Some(start) = extract_manifest_start_url(url, &body) {
                 out.push(start);
             }
+            out.extend(extract_manifest_shortcut_urls(url, &body));
         }
     } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
     {
