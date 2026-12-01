@@ -254,7 +254,12 @@ enum Commands {
         cmd: ScopeCmd,
     },
     /// Run active scanner checks against an in-scope exchange
-    Scan { exchange_id: String },
+    Scan {
+        exchange_id: String,
+        /// Permit bounded active probes of a recorded URL-encoded POST form
+        #[arg(long, default_value_t = false)]
+        allow_state_changing: bool,
+    },
     /// Quickscan a domain or URL: auto-add to scope, crawl in-scope pages, and optionally audit
     Quickscan {
         /// Target domain or URL (e.g. example.com, https://app.example.com, 127.0.0.1:8080)
@@ -2354,13 +2359,13 @@ async fn async_main() -> Result<()> {
                 }
             }
         }
-        Commands::Scan { exchange_id } => {
+        Commands::Scan { exchange_id, allow_state_changing } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             let val = client
                 .request_json(
                     "POST",
                     &format!("/api/projects/{pid}/scan/active"),
-                    Some(json!({ "exchange_id": exchange_id })),
+                    Some(json!({ "exchange_id": exchange_id, "allow_state_changing": allow_state_changing })),
                 )
                 .await?;
             print_output(cli.json, &val);

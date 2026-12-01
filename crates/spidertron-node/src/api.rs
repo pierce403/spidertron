@@ -1722,6 +1722,8 @@ struct StartSiteMapAuditReq {
     max_audit_requests: u32,
     #[serde(default)]
     requests_per_second: Option<f64>,
+    #[serde(default)]
+    allow_state_changing: bool,
 }
 
 fn default_qs_max_audit_items() -> u32 {
@@ -1769,6 +1771,7 @@ async fn start_site_map_audit(
                 max_audit_items: body.max_audit_items,
                 max_audit_requests: body.max_audit_requests,
                 requests_per_second: body.requests_per_second,
+                allow_state_changing: body.allow_state_changing,
                 attribution: attr.clone(),
             },
         )
@@ -1786,6 +1789,7 @@ async fn start_site_map_audit(
             "max_audit_items": job.max_audit_items,
             "max_audit_requests": job.max_audit_requests,
             "requests_per_second": job.requests_per_second,
+            "allow_state_changing": job.allow_state_changing,
             "audit_items_total": job.audit_items_total,
         }),
     );
@@ -3155,6 +3159,8 @@ async fn update_finding_status(
 #[derive(Deserialize)]
 struct TriggerActiveScanReq {
     exchange_id: String,
+    #[serde(default)]
+    allow_state_changing: bool,
 }
 
 async fn get_scanner_checks() -> Json<spidertron_proxy::ActiveCheckCatalog> {
@@ -3175,6 +3181,7 @@ async fn trigger_active_scan(
             project_id: pid.clone(),
             exchange_id: body.exchange_id.clone(),
             attribution: attr.clone(),
+            allow_state_changing: body.allow_state_changing,
         },
     )
     .await
@@ -3192,7 +3199,7 @@ async fn trigger_active_scan(
             summary.probes_sent,
             summary.findings.len()
         ),
-        serde_json::json!({ "probes_sent": summary.probes_sent, "findings": summary.findings.len() }),
+        serde_json::json!({ "probes_sent": summary.probes_sent, "findings": summary.findings.len(), "allow_state_changing": body.allow_state_changing }),
     );
     Ok(Json(summary))
 }

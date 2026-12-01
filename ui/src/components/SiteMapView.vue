@@ -30,7 +30,7 @@ const emit = defineEmits<{
   (e: "open-findings"): void;
   (e: "send-to-replay", detail: ExchangeDetail): void;
   (e: "send-to-automate", detail: ExchangeDetail): void;
-  (e: "run-active-scan", exchangeId: string): void;
+  (e: "run-active-scan", exchangeId: string, allowStateChanging: boolean): void;
   (e: "refresh-all"): void;
   (e: "notify", msg: string): void;
 }>();
@@ -43,6 +43,7 @@ const quickMaxDepth = ref(3);
 const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
 const quickEngine = ref<"static" | "browser">("static");
 const quickAllowStateChanging = ref(false);
+const auditPostForms = ref(false);
 const quickAuditLevel = ref<"passive" | "basic_active" | "extended_active">("passive");
 const quickRequestsPerSecond = ref(2);
 const quickSubdomains = ref(false);
@@ -136,6 +137,7 @@ async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "ba
         max_audit_items: quickMaxAuditItems.value,
         max_audit_requests: quickMaxAuditRequests.value,
         requests_per_second: quickRequestsPerSecond.value,
+        allow_state_changing: auditPostForms.value,
       }
     );
     emit("notify", `Started ${auditLevel.replace("_", " ")} audit on ${node.id} (${job.audit_items_total} recorded items)`);
@@ -449,6 +451,9 @@ onMounted(() => {
     </label>
     <label v-if="quickEngine === 'browser'" class="check-label" title="Allow the page to send POST, PUT, PATCH, and DELETE requests during browser discovery">
       <input v-model="quickAllowStateChanging" type="checkbox" /> State changes
+    </label>
+    <label class="check-label" title="Permit active probes of recorded URL-encoded POST forms in selected Site Map audits and direct Active Scan">
+      <input v-model="auditPostForms" type="checkbox" /> Audit POST forms
     </label>
     <label v-if="quickMode === 'crawl_and_audit'" class="check-label">
       Audit
@@ -830,7 +835,7 @@ onMounted(() => {
               <button type="button" class="tab-chip" :class="{ active: reqTab === 'hex' }" @click="reqTab = 'hex'">Hex</button>
               <button type="button" class="btn btn-primary" @click="emit('send-to-replay', exchangeDetail)">→ Replay</button>
               <button type="button" class="btn" @click="emit('send-to-automate', exchangeDetail)">→ Automate</button>
-              <button type="button" class="btn btn-mint" @click="emit('run-active-scan', exchangeDetail.summary.id)">Active Scan</button>
+              <button type="button" class="btn btn-mint" @click="emit('run-active-scan', exchangeDetail.summary.id, auditPostForms && exchangeDetail.summary.method === 'POST')">Active Scan</button>
             </div>
           </div>
           <pre v-if="reqTab === 'raw'" class="code-view">{{ exchangeDetail.req_text }}</pre>

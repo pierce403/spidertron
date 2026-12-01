@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 4;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,15 +63,15 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value and Origin-header signal checks execute. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, and Origin-header signal checks execute. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
                 status: "implemented",
                 profile: "basic_active",
-                insertion_point: "query_value",
+                insertion_point: "query_value or opted_in_post_form_value",
                 evidence_type: "new unencoded HTML response reflection",
-                prerequisites: "recorded response, explicit scope, query insertion point",
+                prerequisites: "recorded response, explicit scope, GET query or opted-in bounded URL-encoded POST form",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/11-Injection/01-Reflected_Cross_Site_Scripting/",
                 synthetic_fixture: "active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets",
@@ -80,9 +80,9 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.sql_error_anomaly",
                 status: "implemented",
                 profile: "basic_active",
-                insertion_point: "query_value",
+                insertion_point: "query_value or opted_in_post_form_value",
                 evidence_type: "new database-specific error signature",
-                prerequisites: "recorded response, explicit scope, query insertion point",
+                prerequisites: "recorded response, explicit scope, GET query or opted-in bounded URL-encoded POST form",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
                 synthetic_fixture: "active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets",
@@ -91,9 +91,9 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.header_injection_check",
                 status: "implemented",
                 profile: "basic_active",
-                insertion_point: "query_value",
+                insertion_point: "query_value or opted_in_post_form_value",
                 evidence_type: "new injected response header",
-                prerequisites: "recorded response, explicit scope, query insertion point",
+                prerequisites: "recorded response, explicit scope, GET query or opted-in bounded URL-encoded POST form",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/15-HTTP_Response_Splitting/",
                 synthetic_fixture: "active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targets",
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 4);
+        assert_eq!(catalog.version, 5);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 7);
         assert!(ids.contains("active.boolean_sqli_string"));

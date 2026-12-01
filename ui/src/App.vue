@@ -529,11 +529,11 @@ function sendToComparer(slot: "left" | "right", seed: ComparerSeed) {
   }
 }
 
-async function runActiveScan(exchangeId: string) {
+async function runActiveScan(exchangeId: string, allowStateChanging: boolean) {
   try {
     const res = await client.post<{ probes_sent: number; findings: FindingRecord[] }>(
       `/api/projects/${activeProjectId.value}/scan/active`,
-      { exchange_id: exchangeId }
+      { exchange_id: exchangeId, allow_state_changing: allowStateChanging }
     );
     notify(`Active scan complete: ${res.probes_sent} probes, ${res.findings.length} finding(s)`);
     findings.value = await client.get<FindingRecord[]>(

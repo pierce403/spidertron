@@ -5,7 +5,7 @@ use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus, ACTIVE_C
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
-use spidertron_core::http::{decoded_body_view, decoded_body_view_bounded, find_header_end, header_value, parse_raw_response};
+use spidertron_core::http::{decoded_body_view, decoded_body_view_bounded, find_header_end, header_value, parse_raw_request, parse_raw_response};
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
 use std::collections::HashSet;
@@ -410,6 +410,8 @@ pub struct ActiveScanRequest {
     pub project_id: String,
     pub exchange_id: String,
     pub attribution: ActorAttribution,
+    #[serde(default)]
+    pub allow_state_changing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,6 +711,15 @@ pub async fn run_active_scan_with_limits(
         ));
     }
 
+    let form_parameters = if base.summary.method.eq_ignore_ascii_case("GET") {
+        None
+    } else if base.summary.method.eq_ignore_ascii_case("POST") && req.allow_state_changing {
+        Some(form_parameter_names(&base.req_raw).ok_or_else(||
+            "active POST scan requires a bounded URL-encoded form with one valid Content-Length and no transfer/content encoding".to_string())?)
+    } else {
+        return Err("active scan supports GET, or recorded POST URL-encoded forms with explicit allow_state_changing opt-in".into());
+    };
+
     let use_tls = base.summary.scheme == "https";
     let mut probes_sent = 0usize;
     let mut findings = Vec::new();
@@ -719,7 +730,9 @@ pub async fn run_active_scan_with_limits(
     let baseline_probe_header = has_probe_header(&base.resp_raw);
 
     // Parse query parameters to probe (or inject a synthetic test parameter if none present)
-    let mut param_names: Vec<String> = if base.summary.query.is_empty() {
+    let mut param_names: Vec<String> = if let Some(ref names) = form_parameters {
+        names.clone()
+    } else if base.summary.query.is_empty() {
         vec!["q".to_string()]
     } else {
         base.summary
@@ -729,7 +742,7 @@ pub async fn run_active_scan_with_limits(
             .filter(|k| !k.is_empty())
             .collect()
     };
-    if param_names.is_empty() {
+    if param_names.is_empty() && form_parameters.is_none() {
         param_names.push("q".to_string());
     }
 
@@ -824,7 +837,12 @@ pub async fn run_active_scan_with_limits(
                 break 'outer;
             }
 
-            let mutated_raw = mutate_query_param(&base.req_raw, param, payload);
+            let mutated_raw = if form_parameters.is_some() {
+                mutate_form_param(&base.req_raw, param, payload)
+                    .ok_or_else(|| "recorded POST form changed during audit".to_string())?
+            } else {
+                mutate_query_param(&base.req_raw, param, payload)
+            };
             let outcome = send_raw_request(
                 Arc::clone(&store),
                 events.clone(),
@@ -849,8 +867,9 @@ pub async fn run_active_scan_with_limits(
             )
             .await;
 
+            let insertion_point = if form_parameters.is_some() { "form" } else { "query" };
             let mut coverage = ActiveCheckCoverage::new(
-                rule_id, &base.summary.id, &format!("query:{param}"));
+                rule_id, &base.summary.id, &format!("{insertion_point}:{param}"));
             coverage.probe_exchange_ids.push(outcome.exchange.id.clone());
 
             let mut pool_paused = false;
@@ -950,8 +969,9 @@ pub async fn run_active_scan_with_limits(
     for (param, rule_id) in param_names.iter().take(6)
         .flat_map(|param| probes.iter().map(move |probe| (param, probe.0)))
         .skip(attempted) {
+        let insertion_point = if form_parameters.is_some() { "form" } else { "query" };
         let mut coverage = ActiveCheckCoverage::new(
-            rule_id, &base.summary.id, &format!("query:{param}"));
+            rule_id, &base.summary.id, &format!("{insertion_point}:{param}"));
         coverage.reason = Some(stop_reason.clone().unwrap_or_else(|| "not executed".into()));
         check_coverage.push(coverage);
     }
@@ -1075,14 +1095,90 @@ pub(crate) fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8
     out
 }
 
+const MAX_ACTIVE_FORM_BODY: usize = 32 * 1024;
+
+/// Admit only forms whose body boundaries are unambiguous. Preserve the
+/// original request bytes; Replay updates Content-Length after mutation.
+pub(crate) fn form_parameter_names(raw: &[u8]) -> Option<Vec<String>> {
+    let request = parse_raw_request(raw).ok()?;
+    if !request.method.eq_ignore_ascii_case("POST") { return None; }
+    let content_types: Vec<_> = request.headers.iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("content-type"))
+        .collect();
+    if content_types.len() != 1 || !content_types[0].value.split(';').next()?.trim()
+        .eq_ignore_ascii_case("application/x-www-form-urlencoded") { return None; }
+    if request.headers.iter().any(|header|
+        header.name.eq_ignore_ascii_case("transfer-encoding")
+            || header.name.eq_ignore_ascii_case("content-encoding")) { return None; }
+    let lengths: Vec<_> = request.headers.iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("content-length"))
+        .collect();
+    if lengths.len() != 1 { return None; }
+    let (_, offset, _) = find_header_end(raw)?;
+    let body = raw.get(offset..)?;
+    if body.is_empty() || body.len() > MAX_ACTIVE_FORM_BODY
+        || lengths[0].value.trim().parse::<usize>().ok()? != body.len() { return None; }
+    let mut names = Vec::new();
+    for part in body.split(|byte| *byte == b'&') {
+        let eq = part.iter().position(|byte| *byte == b'=')?;
+        let name = &part[..eq];
+        if name.is_empty() || !name.iter().all(|byte|
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'[' | b']')) {
+            return None;
+        }
+        let name = std::str::from_utf8(name).ok()?;
+        if !names.iter().any(|existing| existing == name) { names.push(name.to_string()); }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+pub(crate) fn mutate_form_param(raw: &[u8], param: &str, value: &str) -> Option<Vec<u8>> {
+    form_parameter_names(raw)?.iter().any(|name| name == param).then_some(())?;
+    let (_, offset, _) = find_header_end(raw)?;
+    let body = &raw[offset..];
+    let mut rebuilt = Vec::with_capacity(raw.len() + value.len());
+    rebuilt.extend_from_slice(&raw[..offset]);
+    let mut replaced = false;
+    for (index, part) in body.split(|byte| *byte == b'&').enumerate() {
+        if index > 0 { rebuilt.push(b'&'); }
+        if !replaced {
+            if let Some(eq) = part.iter().position(|byte| *byte == b'=') {
+                if &part[..eq] == param.as_bytes() {
+                    rebuilt.extend_from_slice(&part[..=eq]);
+                    rebuilt.extend_from_slice(value.as_bytes());
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        rebuilt.extend_from_slice(part);
+    }
+    replaced.then_some(rebuilt)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::mutate_query_param;
+    use super::{form_parameter_names, mutate_form_param, mutate_query_param};
 
     #[test]
     fn query_mutation_preserves_every_non_target_wire_byte() {
         let raw = b"GET /search?q=old&z=1 HTTP/1.1\r\nHoSt: test.local\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\x00\xfe\r\n\r\n";
         let changed = mutate_query_param(raw, "q", "new%27");
         assert_eq!(changed, b"GET /search?q=new%27&z=1 HTTP/1.1\r\nHoSt: test.local\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\x00\xfe\r\n\r\n");
+    }
+
+    #[test]
+    fn form_mutation_preserves_all_non_target_wire_bytes_and_rejects_ambiguous_bodies() {
+        let raw = b"POST /save HTTP/1.1\r\nHoSt: test.local\r\nContent-Type: application/x-www-form-urlencoded; charset=UTF-8\r\nContent-Length: 22\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\r\n\r\nitem=seed&keep=%ff+raw";
+        assert_eq!(form_parameter_names(raw), Some(vec!["item".into(), "keep".into()]));
+        let changed = mutate_form_param(raw, "item", "new%27").unwrap();
+        assert_eq!(changed, b"POST /save HTTP/1.1\r\nHoSt: test.local\r\nContent-Type: application/x-www-form-urlencoded; charset=UTF-8\r\nContent-Length: 22\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\r\n\r\nitem=new%27&keep=%ff+raw");
+        let mut wrong_length = raw.to_vec();
+        let length_at = raw.windows(b"Content-Length: 22".len())
+            .position(|part| part == b"Content-Length: 22").unwrap();
+        wrong_length[length_at + b"Content-Length: 2".len()] = b'3';
+        assert!(form_parameter_names(&wrong_length).is_none());
+        let ambiguous = b"POST /save HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\nitem=seed";
+        assert!(form_parameter_names(ambiguous).is_none());
     }
 }

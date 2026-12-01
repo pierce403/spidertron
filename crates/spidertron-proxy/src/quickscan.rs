@@ -71,6 +71,7 @@ pub struct StartSelectedAuditRequest {
     pub max_audit_items: u32,
     pub max_audit_requests: u32,
     pub requests_per_second: Option<f64>,
+    pub allow_state_changing: bool,
     pub attribution: ActorAttribution,
 }
 
@@ -505,7 +506,7 @@ impl QuickScanRunner {
                                         );
                                         findings_count += found.len() as u32;
                                         if audit_level.includes_active()
-                                            && is_active_audit_candidate(&outcome.exchange, audit_level) {
+                                            && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, allow_state_changing) {
                                             audit_candidates.push(outcome.exchange.id.clone());
                                         }
                                     }
@@ -646,7 +647,7 @@ impl QuickScanRunner {
                                                 );
                                                 findings_count += found.len() as u32;
                                                 if audit_level.includes_active()
-                                                    && is_active_audit_candidate(&outcome.exchange, audit_level) {
+                                                    && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, allow_state_changing) {
                                                     audit_candidates.push(outcome.exchange.id.clone());
                                                 }
                                             }
@@ -725,7 +726,7 @@ impl QuickScanRunner {
                 if audit_requests >= audit_request_limit { break; }
                 let result = run_audit_candidate(Arc::clone(&store), events.clone(),
                     ActiveScanRequest { project_id: project_id.clone(), exchange_id,
-                        attribution: attribution.clone() },
+                        attribution: attribution.clone(), allow_state_changing },
                     audit_level,
                     (audit_request_limit - audit_requests).min(audit_level.per_item_budget()),
                     rate_gate.as_deref(), Some(&ctrl.cancelled)).await;
@@ -1018,7 +1019,7 @@ impl QuickScanRunner {
             max_audit_requests: req.max_audit_requests,
             max_depth: 0,
             engine: CrawlEngine::Static,
-            allow_state_changing: false,
+            allow_state_changing: req.allow_state_changing,
             browser_requests_sent: 0,
             browser_requests_blocked: 0,
             browser_tabs_activated: 0,
@@ -1110,7 +1111,18 @@ impl QuickScanRunner {
             )
             .len() as u32;
             items_done += 1;
-            if req.audit_level.includes_active() && is_active_audit_candidate(exchange, req.audit_level) {
+            let active_eligible = req.audit_level.includes_active()
+                && is_active_audit_candidate(store.as_ref(), exchange, req.audit_level, req.allow_state_changing);
+            let post_skip = if req.audit_level.includes_active()
+                && exchange.method.eq_ignore_ascii_case("POST")
+                && !req.allow_state_changing {
+                Some("recorded POST form active probes require Audit POST forms opt-in")
+            } else if req.audit_level.includes_active()
+                && exchange.method.eq_ignore_ascii_case("POST")
+                && !active_eligible {
+                Some("recorded POST is not a bounded URL-encoded form with an eligible response")
+            } else { None };
+            if active_eligible {
                 active_candidates.push((exchange.id.clone(), exchange_url(exchange)));
             }
             self.update_job(store.as_ref(), &events, &job_id, |job| {
@@ -1118,6 +1130,13 @@ impl QuickScanRunner {
                 job.audit_items_skipped = items_skipped;
                 job.findings_count = findings_count;
                 job.current_url = exchange_url(exchange);
+                if let Some(reason) = post_skip {
+                    job.audit_checks_skipped = job.audit_checks_skipped.saturating_add(1);
+                    if !job.audit_skip_reasons.iter().any(|existing| existing == reason)
+                        && job.audit_skip_reasons.len() < 10 {
+                        job.audit_skip_reasons.push(reason.into());
+                    }
+                }
             });
             tokio::task::yield_now().await;
         }
@@ -1150,6 +1169,7 @@ impl QuickScanRunner {
                     project_id: req.project_id.clone(),
                     exchange_id,
                     attribution: req.attribution.clone(),
+                    allow_state_changing: req.allow_state_changing,
                 },
                 req.audit_level,
                 (req.max_audit_requests as usize - audit_requests_sent).min(req.audit_level.per_item_budget()),
@@ -1666,7 +1686,7 @@ impl QuickScanRunner {
                 );
                 findings_count += found.len() as u32;
                 if audit_level.includes_active()
-                    && is_active_audit_candidate(&first_outcome.exchange, audit_level)
+                    && is_active_audit_candidate(store.as_ref(), &first_outcome.exchange, audit_level, false)
                 {
                     audit_candidates.push(first_outcome.exchange.id.clone());
                 }
@@ -1845,7 +1865,7 @@ impl QuickScanRunner {
                                 );
                                 findings_count += found.len() as u32;
                                 if audit_level.includes_active()
-                                    && is_active_audit_candidate(&outcome.exchange, audit_level)
+                                    && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, false)
                                 {
                                     audit_candidates.push(outcome.exchange.id.clone());
                                 }
@@ -1909,6 +1929,7 @@ impl QuickScanRunner {
                         project_id: project_id.clone(),
                         exchange_id,
                         attribution: attribution.clone(),
+                        allow_state_changing: false,
                     },
                     audit_level,
                     (audit_request_limit - audit_requests_sent).min(audit_level.per_item_budget()),
@@ -2201,7 +2222,16 @@ fn extract_links_from_outcome(
     out
 }
 
-fn is_active_audit_candidate(exchange: &ExchangeSummary, level: AuditLevel) -> bool {
+fn is_active_audit_candidate(
+    store: &dyn ProjectStore, exchange: &ExchangeSummary, level: AuditLevel,
+    allow_state_changing: bool,
+) -> bool {
+    if exchange.method.eq_ignore_ascii_case("POST") {
+        return allow_state_changing
+            && exchange.status_code.is_some_and(|code| (200..300).contains(&code))
+            && store.get_exchange(&exchange.project_id, &exchange.id).ok().flatten()
+                .is_some_and(|detail| crate::scanner::form_parameter_names(&detail.req_raw).is_some());
+    }
     if !exchange.method.eq_ignore_ascii_case("GET") { return false; }
     if exchange.status_code.is_some_and(|code| (200..300).contains(&code)) {
         return exchange.content_type.to_ascii_lowercase().contains("text/html")

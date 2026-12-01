@@ -18,7 +18,7 @@ const emit = defineEmits<{
   (e: "send-to-replay", detail: ExchangeDetail): void;
   (e: "send-to-automate", detail: ExchangeDetail): void;
   (e: "send-to-comparer", slot: "left" | "right", seed: ComparerSeed): void;
-  (e: "run-active-scan", exchangeId: string): void;
+  (e: "run-active-scan", exchangeId: string, allowStateChanging: boolean): void;
   (e: "notify", msg: string): void;
 }>();
 
@@ -36,6 +36,7 @@ const savedQueries = ref<{ id: string; name: string; query: string }[]>([]);
 const httpqlError = ref("");
 
 const detail = ref<ExchangeDetail | null>(null);
+const auditPostForms = ref(false);
 const reqTab = ref<"raw" | "original" | "inspector" | "headers" | "hex">("raw");
 const respTab = ref<"raw" | "original" | "interim" | "inspector" | "headers" | "hex">("raw");
 const notesDraft = ref("");
@@ -349,7 +350,10 @@ async function exportArtifact() {
             >
               → Cmp B
             </button>
-            <button type="button" class="btn btn-mint" @click="emit('run-active-scan', detail.summary.id)">Active Scan</button>
+            <label v-if="detail.summary.method === 'POST'" class="check-label" title="Permit active probes of this recorded URL-encoded POST form">
+              <input v-model="auditPostForms" type="checkbox" /> Audit POST form
+            </label>
+            <button type="button" class="btn btn-mint" @click="emit('run-active-scan', detail.summary.id, auditPostForms && detail.summary.method === 'POST')">Active Scan</button>
           </div>
         </div>
         <div
