@@ -463,6 +463,81 @@ pub fn extract_refresh_header_url(base: &CrawlUrl, value: &str) -> Option<CrawlU
     is_crawlable_asset(&url.path).then_some(url)
 }
 
+/// Extract bounded `rel=next` targets from one RFC 8288 Link field value.
+/// Other relation types are left to HTML, sitemap, or browser discovery.
+pub fn extract_next_link_header_urls(base: &CrawlUrl, value: &str) -> Vec<CrawlUrl> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in split_link_field(value, b',').into_iter().take(32) {
+        let item = item.trim();
+        let Some(target) = item.strip_prefix('<').and_then(|part| part.split_once('>')) else {
+            continue;
+        };
+        if target.0.is_empty() || target.0.len() > 2048 {
+            continue;
+        }
+        let mut relation = None;
+        let mut saw_relation = false;
+        for parameter in split_link_field(target.1, b';').into_iter().skip(1).take(16) {
+            let Some((name, value)) = parameter.split_once('=') else { continue; };
+            if !name.trim().eq_ignore_ascii_case("rel") || saw_relation {
+                continue;
+            }
+            saw_relation = true;
+            let value = value.trim();
+            let value = if value.starts_with('"') {
+                let Some(inner) = value.strip_prefix('"').and_then(|part| part.strip_suffix('"')) else {
+                    continue;
+                };
+                let mut unescaped = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(ch) = chars.next() {
+                    unescaped.push(if ch == '\\' { chars.next().unwrap_or('\\') } else { ch });
+                }
+                unescaped
+            } else {
+                value.to_string()
+            };
+            relation = Some(value);
+        }
+        if !relation.as_deref().is_some_and(|value|
+            value.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("next"))) {
+            continue;
+        }
+        if let Some(url) = resolve_url(base, target.0) {
+            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+fn split_link_field(value: &str, separator: u8) -> Vec<&str> {
+    let bytes = value.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut angle = false;
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if escaped { escaped = false; continue; }
+        if quoted && byte == b'\\' { escaped = true; continue; }
+        if byte == b'"' { quoted = !quoted; continue; }
+        if !quoted {
+            if byte == b'<' { angle = true; }
+            else if byte == b'>' { angle = false; }
+            else if !angle && byte == separator {
+                parts.push(&value[start..index]);
+                if parts.len() == 32 { return parts; }
+                start = index + 1;
+            }
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
 /// Extract paths and sitemap URLs from `robots.txt`.
 pub fn extract_robots_urls(base: &CrawlUrl, body: &str) -> Vec<CrawlUrl> {
     let mut out = Vec::new();
@@ -718,6 +793,22 @@ mod tests {
         let external = extract_html_links(&base,
             r#"<base href="https://outside.invalid/area/"><a href="page">Page</a>"#);
         assert_eq!(external[0].display_url(), "https://outside.invalid/area/page");
+    }
+
+    #[test]
+    fn next_link_headers_resolve_pagination_without_other_relations() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/api/items?page=1").unwrap().url;
+        let links = extract_next_link_header_urls(&base,
+            "</api/items?page=2>; rel=next; title=\"two, items\", </skip>; rel=prev, <../api/items?page=3>; rel=\"alternate NEXT\", <https://outside.invalid/no>; rel=next");
+        let urls: Vec<_> = links.iter().map(CrawlUrl::display_url).collect();
+        assert_eq!(urls, [
+            "http://127.0.0.1:9000/api/items?page=2",
+            "http://127.0.0.1:9000/api/items?page=3",
+            "https://outside.invalid/no",
+        ]);
+        assert!(extract_next_link_header_urls(&base, "</no>; rel=prev, </image.png>; rel=next, <javascript:alert(1)>; rel=next").is_empty());
+        assert!(extract_next_link_header_urls(&base, "</no>; rel=prev; rel=next").is_empty());
+        assert_eq!(extract_next_link_header_urls(&base, "</api/items?page=2>; rel=next, </api/items?page=2>; rel=next").len(), 1);
     }
 
     #[test]

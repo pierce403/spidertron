@@ -927,6 +927,87 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
 }
 
 #[tokio::test]
+async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let outside = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let outside_port = outside.local_addr().unwrap().port();
+    let outside_hits = Arc::new(AtomicUsize::new(0));
+    let outside_seen = Arc::clone(&outside_hits);
+    let outside_server = tokio::spawn(async move {
+        while let Ok((_socket, _)) = outside.accept().await {
+            outside_seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&hits);
+    let page_one_links = format!("Link: </api/items?page=2>; rel=\"next\"; title=\"a,b\", </skip>; rel=prev\r\nLink: <http://127.0.0.1:{outside_port}/escape>; rel=next\r\n");
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            let page_one_links = page_one_links.clone();
+            tokio::spawn(async move {
+                let mut raw = [0u8; 2048];
+                let n = socket.read(&mut raw).await.unwrap_or(0);
+                if n == 0 { return; }
+                let path = String::from_utf8_lossy(&raw[..n]).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (status, headers, body) = if path == "/api/items?page=1" {
+                    ("200 OK", page_one_links.as_str(), "{\"items\":[1]}")
+                } else if path == "/api/items?page=2" {
+                    ("200 OK", "", "{\"items\":[2]}")
+                } else { ("404 Not Found", "", "missing") };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "link-next-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "link-next-test".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    for depth in [0, 1] {
+        hits.lock().unwrap().clear();
+        let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+            Some(token), None, None, Some(&serde_json::json!({
+                "target": format!("http://127.0.0.1:{port}/api/items?page=1"),
+                "mode": "crawl", "max_depth": depth, "max_pages": 20,
+            }).to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..200 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+                Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{body}");
+            job = serde_json::from_str(&body).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        let paths = hits.lock().unwrap().clone();
+        assert!(paths.contains(&"/api/items?page=1".to_string()), "{paths:?}");
+        assert_eq!(paths.contains(&"/api/items?page=2".to_string()), depth == 1, "{paths:?}");
+        assert!(!paths.contains(&"/skip".to_string()), "{paths:?}");
+        assert_eq!(job["depth_reached"], depth, "{job}");
+        assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
+    }
+    node.shutdown();
+    server.abort();
+    outside_server.abort();
+}
+
+#[tokio::test]
 async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};

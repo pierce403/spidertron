@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_js_paths, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
+    extract_html_links, extract_js_paths, extract_next_link_header_urls, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -737,7 +737,7 @@ impl QuickScanRunner {
                                     let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                     let next_depth = if is_crawl_metadata(&response_url) { depth } else { depth + 1 };
                                     enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                                        next_depth, max_depth, &target.url.host, include_subdomains,
+                                        next_depth, max_depth, &target.url.host, target.url.port, include_subdomains,
                                         &live_rules, &mut visited, &mut query_counts, &mut queue);
                                     if pages_crawled == 1 && response_url == target.url && max_depth >= 1 {
                                         enqueue_candidates(vec![
@@ -749,7 +749,7 @@ impl QuickScanRunner {
                                             response_url.with_path("/.git/config"),
                                             response_url.with_path("/.git/HEAD"),
                                             response_url.with_path("/.env")],
-                                            0, max_depth, &target.url.host, include_subdomains,
+                                            0, max_depth, &target.url.host, target.url.port, include_subdomains,
                                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                                     }
                                 }
@@ -782,7 +782,7 @@ impl QuickScanRunner {
             if let Ok(document) = parse_quickscan_target(&document_url) {
                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                 enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                    max_depth, &target.url.host, include_subdomains, &live_rules,
+                    max_depth, &target.url.host, target.url.port, include_subdomains, &live_rules,
                     &mut visited, &mut query_counts, &mut queue);
             }
             if depth < max_depth && pause_reason.is_none() {
@@ -792,6 +792,7 @@ impl QuickScanRunner {
                         let urls = forms.into_iter().filter_map(|form|
                             parse_quickscan_target(&form.url).ok().map(|target| target.url)).collect();
                         enqueue_candidates(urls, depth + 1, max_depth, &target.url.host,
+                            target.url.port,
                             include_subdomains, &live_rules, &mut visited, &mut query_counts,
                             &mut queue);
                     }
@@ -839,7 +840,7 @@ impl QuickScanRunner {
                         }
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                            depth + 1, max_depth, &target.url.host, include_subdomains,
+                            depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                     }
                     let document_url = run.observation.url.clone();
@@ -850,7 +851,7 @@ impl QuickScanRunner {
                     if let Ok(document) = parse_quickscan_target(&document_url) {
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                            max_depth, &target.url.host, include_subdomains, &live_rules,
+                            max_depth, &target.url.host, target.url.port, include_subdomains, &live_rules,
                             &mut visited, &mut query_counts, &mut queue);
                     }
                     if let Some(ref state_id) = current_state_id {
@@ -898,7 +899,7 @@ impl QuickScanRunner {
                         }
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                            depth + 1, max_depth, &target.url.host, include_subdomains,
+                            depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                     }
                     let document_url = run.observation.url.clone();
@@ -909,7 +910,7 @@ impl QuickScanRunner {
                     if let Ok(document) = parse_quickscan_target(&document_url) {
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                            max_depth, &target.url.host, include_subdomains, &live_rules,
+                            max_depth, &target.url.host, target.url.port, include_subdomains, &live_rules,
                             &mut visited, &mut query_counts, &mut queue);
                     }
                     if let Some(ref state_id) = current_state_id {
@@ -1011,7 +1012,7 @@ impl QuickScanRunner {
                                             }
                                             let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                             enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                                                depth + 1, max_depth, &target.url.host, include_subdomains,
+                                                depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                                                 &live_rules, &mut visited, &mut query_counts, &mut queue);
                                         }
                                     }
@@ -1043,7 +1044,7 @@ impl QuickScanRunner {
                     if let Ok(document) = parse_quickscan_target(&document_url) {
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                            max_depth, &target.url.host, include_subdomains, &live_rules,
+                            max_depth, &target.url.host, target.url.port, include_subdomains, &live_rules,
                             &mut visited, &mut query_counts, &mut queue);
                     }
                     match browser.get_forms().await {
@@ -1052,6 +1053,7 @@ impl QuickScanRunner {
                             let urls = forms.into_iter().filter_map(|form|
                                 parse_quickscan_target(&form.url).ok().map(|target| target.url)).collect();
                             enqueue_candidates(urls, depth + 1, max_depth, &target.url.host,
+                                target.url.port,
                                 include_subdomains, &live_rules, &mut visited, &mut query_counts,
                                 &mut queue);
                         }
@@ -1098,7 +1100,7 @@ impl QuickScanRunner {
                                 }
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                 enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                                    depth + 1, max_depth, &target.url.host, include_subdomains,
+                                    depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                                     &live_rules, &mut visited, &mut query_counts, &mut queue);
                             }
                             let document_url = run.observation.url.clone();
@@ -1109,7 +1111,7 @@ impl QuickScanRunner {
                             if let Ok(document) = parse_quickscan_target(&document_url) {
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                 enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                                    max_depth, &target.url.host, include_subdomains, &live_rules,
+                                    max_depth, &target.url.host, target.url.port, include_subdomains, &live_rules,
                                     &mut visited, &mut query_counts, &mut queue);
                             }
                             if let Some(ref state_id) = current_state_id {
@@ -1157,7 +1159,7 @@ impl QuickScanRunner {
                                 }
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                 enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                                    depth + 1, max_depth, &target.url.host, include_subdomains,
+                                    depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                                     &live_rules, &mut visited, &mut query_counts, &mut queue);
                             }
                             let document_url = run.observation.url.clone();
@@ -1168,7 +1170,7 @@ impl QuickScanRunner {
                             if let Ok(document) = parse_quickscan_target(&document_url) {
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                 enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
-                                    max_depth, &target.url.host, include_subdomains, &live_rules,
+                                    max_depth, &target.url.host, target.url.port, include_subdomains, &live_rules,
                                     &mut visited, &mut query_counts, &mut queue);
                             }
                             if let Some(ref state_id) = current_state_id {
@@ -2198,6 +2200,7 @@ impl QuickScanRunner {
                 if is_crawl_metadata(&active_seed) { 0 } else { 1 },
                 max_depth,
                 &target.url.host,
+                active_seed.port,
                 include_subdomains,
                 &live_rules,
                 &mut visited,
@@ -2222,6 +2225,7 @@ impl QuickScanRunner {
                     0,
                     max_depth,
                     &target.url.host,
+                    active_seed.port,
                     include_subdomains,
                     &live_rules,
                     &mut visited,
@@ -2392,6 +2396,7 @@ impl QuickScanRunner {
                                     if is_crawl_metadata(&url) { depth } else { depth + 1 },
                                     max_depth,
                                     &target.url.host,
+                                    active_seed.port,
                                     include_subdomains,
                                     &live_rules,
                                     &mut visited,
@@ -2691,6 +2696,17 @@ fn extract_links_from_outcome(
         }
     }
     if (200..300).contains(&parsed.status_code) {
+        let mut next_links_remaining = 32;
+        for header in parsed.headers.iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("link"))
+            .take(8)
+        {
+            let mut links = extract_next_link_header_urls(url, &header.value);
+            links.truncate(next_links_remaining);
+            next_links_remaining -= links.len();
+            out.extend(links);
+            if next_links_remaining == 0 { break; }
+        }
         let refresh_headers: Vec<_> = parsed.headers.iter()
             .filter(|header| header.name.eq_ignore_ascii_case("refresh"))
             .collect();
@@ -2832,6 +2848,7 @@ fn enqueue_candidates(
     depth: u32,
     max_depth: u32,
     target_host: &str,
+    target_port: u16,
     include_subdomains: bool,
     scope_rules: &[ScopeRule],
     visited: &mut HashMap<CrawlUrl, u32>,
@@ -2849,7 +2866,7 @@ fn enqueue_candidates(
         let on_target = cand.host == base_host
             || cand.host == format!("www.{base_host}")
             || (include_subdomains && cand.host.ends_with(&format!(".{base_host}")));
-        if !on_target {
+        if !on_target || cand.port != target_port {
             continue;
         }
         // Strict live scope enforcement: NEVER enqueue anything outside active project scope!
