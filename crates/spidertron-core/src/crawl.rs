@@ -1068,10 +1068,34 @@ pub fn extract_robots_urls(base: &CrawlUrl, body: &str) -> Vec<CrawlUrl> {
 
 /// Extract sitemap `<loc>` URLs and XHTML alternate page links.
 pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
+    static ROOT_RE: OnceLock<Regex> = OnceLock::new();
+    static DEFAULT_NAMESPACE_RE: OnceLock<Regex> = OnceLock::new();
     static LOC_RE: OnceLock<Regex> = OnceLock::new();
     static NAMESPACE_RE: OnceLock<Regex> = OnceLock::new();
     static ALTERNATE_LINK_RE: OnceLock<Regex> = OnceLock::new();
     static LINK_ATTRIBUTE_RE: OnceLock<Regex> = OnceLock::new();
+    let mut xml = xml.trim_start_matches('\u{feff}').trim();
+    if let Some(after) = xml.strip_prefix("<?xml") {
+        let Some(end) = after.find("?>") else { return Vec::new(); };
+        xml = after[end + 2..].trim_start();
+    }
+    for _ in 0..4 {
+        let Some(after) = xml.strip_prefix("<!--") else { break; };
+        let Some(end) = after.find("-->") else { return Vec::new(); };
+        xml = after[end + 3..].trim_start();
+    }
+    let root_re = ROOT_RE.get_or_init(|| Regex::new(
+        r"^<(?:(?P<prefix>[a-z_][a-z0-9_.-]*):)?(?P<kind>urlset|sitemapindex)(?P<attrs>\s[^<>]*)?>"
+    ).expect("valid sitemap root regex"));
+    let Some(root) = root_re.captures(xml) else { return Vec::new(); };
+    let prefix = root.name("prefix").map(|part| part.as_str());
+    let kind = root.name("kind").unwrap().as_str();
+    let closing = match prefix {
+        Some(prefix) => format!("</{prefix}:{kind}>"),
+        None => format!("</{kind}>"),
+    };
+    if !xml.ends_with(&closing) { return Vec::new(); }
+    let root_attrs = root.name("attrs").map(|part| part.as_str()).unwrap_or("");
     let re = LOC_RE.get_or_init(|| {
         Regex::new(r"(?is)<(?:(?P<open>[a-z_][a-z0-9_.-]*):)?loc\s*>\s*(?P<url>[^<\s]+)\s*</(?:(?P<close>[a-z_][a-z0-9_.-]*):)?loc\s*>")
             .expect("valid sitemap loc regex")
@@ -1080,6 +1104,24 @@ pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
         Regex::new(r#"(?is)\bxmlns:([a-z_][a-z0-9_.-]*)\s*=\s*(?:"([^"]+)"|'([^']+)')"#)
             .expect("valid sitemap namespace regex")
     });
+    let sitemap_namespace = |namespace: &str| matches!(namespace,
+        "http://www.sitemaps.org/schemas/sitemap/0.9"
+            | "https://www.sitemaps.org/schemas/sitemap/0.9");
+    if let Some(prefix) = prefix {
+        let bound = namespace_re.captures_iter(root_attrs).any(|caps|
+            &caps[1] == prefix && caps.get(2).or_else(|| caps.get(3))
+                .is_some_and(|part| sitemap_namespace(part.as_str())));
+        if !bound { return Vec::new(); }
+    } else {
+        let default_re = DEFAULT_NAMESPACE_RE.get_or_init(|| Regex::new(
+            r#"\bxmlns\s*=\s*(?:"([^"]+)"|'([^']+)')"#
+        ).expect("valid default sitemap namespace regex"));
+        if default_re.captures(root_attrs).is_some_and(|caps|
+            caps.get(1).or_else(|| caps.get(2))
+                .is_some_and(|part| !sitemap_namespace(part.as_str()))) {
+            return Vec::new();
+        }
+    }
     let mut sitemap_prefixes = HashSet::new();
     let mut xhtml_prefixes = HashSet::new();
     for caps in namespace_re.captures_iter(xml) {
@@ -1705,6 +1747,25 @@ mod tests {
             "http://127.0.0.1:9000/search?one=1&two=2",
             "http://127.0.0.1:9000/plain",
         ]);
+    }
+
+    #[test]
+    fn sitemap_parser_requires_a_complete_sitemap_root() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/sitemap.xml").unwrap().url;
+        let valid = "\u{feff}<?xml version=\"1.0\"?>\n<!-- generated -->\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>/valid</loc></url></urlset>";
+        assert_eq!(extract_sitemap_xml_urls(&base, valid)[0].path, "/valid");
+        let index = "<sm:sitemapindex xmlns:sm=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><sm:sitemap><sm:loc>/child.xml</sm:loc></sm:sitemap></sm:sitemapindex>";
+        assert_eq!(extract_sitemap_xml_urls(&base, index)[0].path, "/child.xml");
+        for invalid in [
+            "<html><body><loc>/phantom</loc></body></html>",
+            "<feed><loc>/phantom</loc></feed>",
+            "<urlset xmlns=\"http://unrelated.invalid/ns\"><url><loc>/phantom</loc></url></urlset>",
+            "<sm:urlset><sm:loc>/phantom</sm:loc></sm:urlset>",
+            "<urlset><url><loc>/phantom</loc></url>",
+            "<urlset><url><loc>/phantom</loc></url></urlset><html>fallback</html>",
+        ] {
+            assert!(extract_sitemap_xml_urls(&base, invalid).is_empty(), "{invalid}");
+        }
     }
 
     #[test]

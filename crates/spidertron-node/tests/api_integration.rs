@@ -508,6 +508,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/not-git/HEAD">Unrelated HEAD</a>
                             <a href="/not-env">Unrelated environment text</a>
                             <a href="/not-actuator/env">Unrelated Actuator-shaped JSON</a>
+                            <a href="/not-sitemap.xml">HTML sitemap fallback</a>
                             <a href="/not-status?auto">Unrelated status text</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
@@ -611,6 +612,10 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "application/vnd.spring-boot.actuator.v3+json",
                         "",
                         r#"{"activeProfiles":[],"defaultProfiles":["default"],"propertySources":[{"name":"systemEnvironment","properties":{"SPRING_DATASOURCE_PASSWORD":{"value":"synthetic-actuator-canary"}}}]}"#,
+                    ),
+                    "/not-sitemap.xml" => (
+                        "200 OK", "text/html", "",
+                        "<html><body><loc>/phantom-from-html</loc></body></html>",
                     ),
                     "/phpinfo.php" => (
                         "200 OK",
@@ -823,6 +828,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/appsettings.json"), "paths={paths:?}");
     assert!(paths.contains(&"/actuator/env"), "paths={paths:?}");
     assert!(paths.contains(&"/not-actuator/env"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-sitemap.xml"), "paths={paths:?}");
+    assert!(!paths.contains(&"/phantom-from-html"), "paths={paths:?}");
     assert!(paths.contains(&"/phpinfo.php"), "paths={paths:?}");
     assert!(paths.contains(&"/server-status"), "paths={paths:?}");
     assert!(paths.contains(&"/not-status"), "paths={paths:?}");
