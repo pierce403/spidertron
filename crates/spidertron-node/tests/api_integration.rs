@@ -429,6 +429,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "Server: TestHTTP/2.4\r\nRefresh: 0; url=/header-landed\r\n",
                         r#"<!doctype html><html><head><meta content="0; URL=/meta-landed" http-equiv="refresh"><meta http-equiv="refresh" content="0;url=http://outofscope.invalid/meta-escape"></head><body>
                             <a href="/about">About</a>
+                            <a href="/base-page">Base page</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
                             <a href="/excluded/secret">Excluded</a>
@@ -441,6 +442,18 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/html; charset=utf-8",
                         "Server: TestHTTP/2.4\r\nRefresh: 0;url=/duplicate-header\r\nRefresh: 0;url=/duplicate-header\r\n",
                         "<html><body><h1>About</h1></body></html>",
+                    ),
+                    "/base-page" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><head><base href=\"/base-area/\"></head><body><a href=\"only-via-base\">Nested</a></body></html>",
+                    ),
+                    "/base-area/only-via-base" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><body>Discovered through base URL</body></html>",
                     ),
                     "/login" => (
                         "200 OK",
@@ -639,6 +652,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
         .collect();
     assert!(paths.contains(&"/"), "paths={paths:?}");
     assert!(paths.contains(&"/about"), "paths={paths:?}");
+    assert!(paths.contains(&"/base-page"), "paths={paths:?}");
+    assert!(paths.contains(&"/base-area/only-via-base"), "paths={paths:?}");
+    assert!(!paths.contains(&"/only-via-base"), "relative link ignored the document base: {paths:?}");
     assert!(paths.contains(&"/login"), "paths={paths:?}");
     assert!(paths.contains(&"/landed"), "paths={paths:?}");
     assert!(paths.contains(&"/meta-landed"), "paths={paths:?}");

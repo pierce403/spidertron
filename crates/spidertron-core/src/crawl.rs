@@ -326,6 +326,8 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     static SENSITIVE_INPUT_RE: OnceLock<Regex> = OnceLock::new();
     static META_RE: OnceLock<Regex> = OnceLock::new();
     static META_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static BASE_RE: OnceLock<Regex> = OnceLock::new();
+    static BASE_HREF_RE: OnceLock<Regex> = OnceLock::new();
     let form_re = FORM_RE.get_or_init(||
         Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form\s*>").expect("valid form regex"));
     let form_attr_re = FORM_ATTR_RE.get_or_init(||
@@ -339,17 +341,48 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     let meta_attr_re = META_ATTR_RE.get_or_init(||
         Regex::new(r#"(?i)(?:^|\s)(http-equiv|content)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
             .expect("valid meta attribute regex"));
+    let base_re = BASE_RE.get_or_init(||
+        Regex::new(r"(?is)<base\b([^>]*)>").expect("valid base tag regex"));
+    let base_href_re = BASE_HREF_RE.get_or_init(||
+        Regex::new(r#"(?i)(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+            .expect("valid base href regex"));
+
+    let base_tags: Vec<_> = base_re.captures_iter(html).collect();
+    let mut effective_base = base.clone();
+    for tag in &base_tags {
+        let Some(href) = base_href_re.captures(&tag[1]) else {
+            continue;
+        };
+        let raw = href.get(1).or_else(|| href.get(2))
+            .or_else(|| href.get(3)).map(|value| value.as_str()).unwrap_or("");
+        if let Some(url) = resolve_url(base, raw) {
+            effective_base = url;
+        }
+        break;
+    }
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut base_tag_index = 0;
     for caps in re.captures_iter(html) {
+        let attr_start = caps.get(0).map(|capture| capture.start()).unwrap_or(0);
+        while base_tag_index < base_tags.len()
+            && base_tags[base_tag_index].get(0).is_some_and(|tag| tag.end() <= attr_start)
+        {
+            base_tag_index += 1;
+        }
+        if base_tags.get(base_tag_index).and_then(|tag| tag.get(0))
+            .is_some_and(|tag| tag.start() <= attr_start)
+        {
+            continue;
+        }
         let raw = caps
             .get(1)
             .or_else(|| caps.get(2))
             .or_else(|| caps.get(3))
             .map(|m| m.as_str())
             .unwrap_or("");
-        if let Some(url) = resolve_url(base, raw) {
+        if let Some(url) = resolve_url(&effective_base, raw) {
             if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                 out.push(url);
             }
@@ -369,7 +402,7 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
             }
         }
         if !method.eq_ignore_ascii_case("get") { continue; }
-        if let Some(url) = action.and_then(|action| resolve_url(base, action)) {
+        if let Some(url) = action.and_then(|action| resolve_url(&effective_base, action)) {
             if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                 out.push(url);
             }
@@ -398,7 +431,7 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
         let Some(raw_url) = content.and_then(refresh_redirect_url) else {
             continue;
         };
-        if let Some(url) = resolve_url(base, raw_url) {
+        if let Some(url) = resolve_url(&effective_base, raw_url) {
             if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                 out.push(url);
             }
@@ -665,6 +698,26 @@ mod tests {
             "https://app.local/next?a=1&b=2",
             "https://app.local/quoted",
         ]);
+    }
+
+    #[test]
+    fn html_base_href_resolves_relative_links_forms_and_refreshes() {
+        let base = parse_quickscan_target("https://app.local/start/index.html").unwrap().url;
+        let html = r#"<head><base target="_self"><base href="/portal/"><base href="/ignored/">
+            <meta http-equiv="refresh" content="0;url=next"></head><body>
+            <a href="users?a=1&amp;b=2">Users</a>
+            <form action="search" method="GET"><input name="q"></form>
+        </body>"#;
+        let links: Vec<_> = extract_html_links(&base, html)
+            .into_iter().map(|url| url.display_url()).collect();
+        assert_eq!(links, vec![
+            "https://app.local/portal/users?a=1&b=2",
+            "https://app.local/portal/search",
+            "https://app.local/portal/next",
+        ]);
+        let external = extract_html_links(&base,
+            r#"<base href="https://outside.invalid/area/"><a href="page">Page</a>"#);
+        assert_eq!(external[0].display_url(), "https://outside.invalid/area/page");
     }
 
     #[test]
