@@ -194,6 +194,64 @@ fn setup_ctx() -> (Arc<SqliteStore>, Arc<ProxyContext>, String, String) {
 }
 
 #[tokio::test]
+async fn authenticated_shared_cache_policy_marks_only_explicit_unblocked_responses() {
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let path = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let cache = match path.as_str() {
+                    "/auth-public" | "/anon-public" | "/auth-401" | "/auth-text" => "Cache-Control: public, max-age=60\r\n",
+                    "/auth-smaxage" => "Cache-Control: s-maxage=60\r\n",
+                    "/auth-private" => "Cache-Control: public\r\nCache-Control: private\r\n",
+                    "/auth-nostore" => "Cache-Control: s-maxage=60, no-store\r\n",
+                    _ => "Cache-Control: publicity=1, s-maxage=0\r\n",
+                };
+                let status = if path == "/auth-401" { "401 Unauthorized" } else { "200 OK" };
+                let content_type = if path == "/auth-text" { "text/plain" } else { "application/json" };
+                let body = "{\"account\":\"synthetic\"}";
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cache}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    for (path, expected) in [
+        ("/auth-public", true), ("/auth-smaxage", true),
+        ("/auth-private", false), ("/auth-nostore", false),
+        ("/anon-public", false), ("/auth-401", false),
+        ("/auth-publicity", false), ("/auth-text", false),
+    ] {
+        let authorization = if path == "/anon-public" { "" }
+            else { "Authorization: Bearer synthetic-private-token\r\n" };
+        let raw_request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{authorization}Connection: close\r\n\r\n").into_bytes();
+        let outcome = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let findings = run_passive_checks(store.clone(), ctx.events.clone(), &project_id,
+            &outcome.exchange.id, None);
+        let cache_findings: Vec<_> = findings.iter()
+            .filter(|finding| finding.rule_id == "passive.authenticated_shared_cache").collect();
+        assert_eq!(cache_findings.len(), usize::from(expected), "{path}: {findings:?}");
+        for finding in cache_findings {
+            assert_eq!(finding.exchange_id.as_deref(), Some(outcome.exchange.id.as_str()));
+            assert!(!finding.evidence.contains("synthetic-private-token"));
+            assert!(finding.evidence.contains(path));
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     let (store, ctx, project_id, task_id) = setup_ctx();
     let (http_port, _h1) = spawn_echo_http_server().await;

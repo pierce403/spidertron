@@ -41,6 +41,50 @@ fn cookie_has_flag(set_cookie: &str, flag: &str) -> bool {
     })
 }
 
+fn authenticated_shared_cache_directive(values: &[&str]) -> Option<&'static str> {
+    let mut public = false;
+    let mut shared_age = false;
+    let mut blocked = false;
+    for value in values {
+        for directive in split_cache_directives(value).into_iter().take(64) {
+            let directive = directive.trim();
+            if directive.eq_ignore_ascii_case("no-store") || directive.eq_ignore_ascii_case("private") {
+                blocked = true;
+            } else if directive.eq_ignore_ascii_case("public") {
+                public = true;
+            } else if let Some((name, age)) = directive.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("s-maxage") {
+                    let age = age.trim();
+                    let age = age.strip_prefix('"').and_then(|part| part.strip_suffix('"')).unwrap_or(age);
+                    shared_age |= age.bytes().all(|byte| byte.is_ascii_digit())
+                        && !age.is_empty() && age.parse::<u64>().is_ok_and(|seconds| seconds > 0);
+                }
+            }
+        }
+    }
+    if blocked { None } else if public { Some("public") }
+    else if shared_age { Some("s-maxage") } else { None }
+}
+
+fn split_cache_directives(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, byte) in value.bytes().enumerate() {
+        if escaped { escaped = false; continue; }
+        if quoted && byte == b'\\' { escaped = true; continue; }
+        if byte == b'"' { quoted = !quoted; continue; }
+        if byte == b',' && !quoted {
+            out.push(&value[start..index]);
+            if out.len() == 64 { return out; }
+            start = index + 1;
+        }
+    }
+    out.push(&value[start..]);
+    out
+}
+
 fn hsts_max_age(value: &str) -> Option<u64> {
     let mut max_age = None;
     for directive in value.split(';') {
@@ -282,6 +326,28 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 evidence: "Access-Control-Allow-Origin: * / Access-Control-Allow-Credentials: true".into(),
                 remediation: "Allowlist trusted origins when credentialed sharing is needed, or remove the misleading credentials flag.",
             });
+        }
+
+        if ex.summary.method.eq_ignore_ascii_case("GET") && (200..300).contains(&status)
+            && !decoded_body.is_empty()
+            && header_value(&ex.req_headers, "authorization").is_some_and(|value| !value.trim().is_empty())
+            && (is_html || ct.contains("json"))
+        {
+            let cache_values: Vec<_> = ex.resp_headers.iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("cache-control"))
+                .map(|header| header.value.as_str()).collect();
+            if let Some(directive) = authenticated_shared_cache_directive(&cache_values) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.authenticated_shared_cache",
+                    title: "Authenticated response permits shared caching",
+                    severity: "medium",
+                    category: "cache",
+                    confidence: "medium",
+                    description: "A successful HTML or JSON GET response to an Authorization-bearing request has a shared-cache-enabling Cache-Control directive. This is a policy lead; the scanner has not shown that the body is user-specific or that a shared cache stores it.".into(),
+                    evidence: format!("GET {}: Authorization present; Cache-Control: {directive}", ex.summary.path),
+                    remediation: "Use Cache-Control: private or no-store for user-specific authenticated responses, and avoid shared-cache directives on them.",
+                });
+            }
         }
 
         // Check Set-Cookie flags
@@ -1540,8 +1606,22 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn authenticated_cache_policy_requires_exact_unblocked_shared_directive() {
+        assert_eq!(authenticated_shared_cache_directive(&["public, max-age=60"]), Some("public"));
+        assert_eq!(authenticated_shared_cache_directive(&["s-maxage=60"]), Some("s-maxage"));
+        assert_eq!(authenticated_shared_cache_directive(&["s-maxage=\"60\""]), Some("s-maxage"));
+        assert_eq!(authenticated_shared_cache_directive(&["public", "no-store"]), None);
+        assert_eq!(authenticated_shared_cache_directive(&["s-maxage=60, private"]), None);
+        assert_eq!(authenticated_shared_cache_directive(&["publicity=1, s-maxage=0"]), None);
+        assert_eq!(authenticated_shared_cache_directive(&["extension=\"one, public, two\""]), None);
+        assert_eq!(authenticated_shared_cache_directive(&["public, extension=\"one,no-store\""]), Some("public"));
+        assert_eq!(authenticated_shared_cache_directive(&["s-maxage=invalid"]), None);
+        assert_eq!(authenticated_shared_cache_directive(&["private=\"Set-Cookie\", public"]), Some("public"));
+    }
 
     #[test]
     fn dotenv_requires_multiple_assignments_and_sensitive_key() {
