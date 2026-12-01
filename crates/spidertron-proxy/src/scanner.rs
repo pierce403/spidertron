@@ -31,7 +31,15 @@ pub struct CandidateFinding {
 
 /// Extensible passive analyzer trait for adding custom checks over recorded traffic.
 pub trait PassiveCheck: Send + Sync {
+    fn id(&self) -> &'static str;
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding>;
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PassiveCheckCoverage {
+    pub check_id: String,
+    pub responses_inspected: u32,
+    pub findings_created: u32,
 }
 
 fn cookie_has_flag(set_cookie: &str, flag: &str) -> bool {
@@ -240,6 +248,7 @@ fn has_http_stylesheet_link(html: &str) -> bool {
 
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
+    fn id(&self) -> &'static str { "passive.security_headers" }
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
         let ct = ex.summary.content_type.to_ascii_lowercase();
@@ -795,6 +804,7 @@ fn exposed_apache_server_status(body: &str) -> bool {
 }
 
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
+    fn id(&self) -> &'static str { "passive.secrets_and_disclosures" }
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
 
@@ -1029,7 +1039,7 @@ pub fn run_passive_checks(
     exchange_id: &str,
     task_id: Option<String>,
 ) -> Vec<FindingRecord> {
-    run_passive_checks_with_dedup(store, events, project_id, exchange_id, task_id, None)
+    run_passive_checks_with_dedup(store, events, project_id, exchange_id, task_id, None, None)
 }
 
 /// Run built-in passive analyzers with optional origin-level deduplication for site-wide header/transport rules
@@ -1041,6 +1051,7 @@ pub fn run_passive_checks_with_dedup(
     exchange_id: &str,
     task_id: Option<String>,
     mut origin_rule_seen: Option<&mut HashSet<(String, String)>>,
+    mut coverage: Option<&mut Vec<PassiveCheckCoverage>>,
 ) -> Vec<FindingRecord> {
     let Ok(Some(detail)) = store.get_exchange(project_id, exchange_id) else {
         return Vec::new();
@@ -1067,6 +1078,7 @@ pub fn run_passive_checks_with_dedup(
 
     let mut created = Vec::new();
     for check in checks {
+        let before = created.len();
         for cand in check.inspect(&detail, &decoded_body) {
             if let Some(ref mut seen) = origin_rule_seen {
                 if is_site_wide_passive_rule(cand.rule_id)
@@ -1103,6 +1115,16 @@ pub fn run_passive_checks_with_dedup(
                 let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
                 created.push(saved);
             }
+        }
+        if let Some(ref mut rows) = coverage {
+            let row = if let Some(row) = rows.iter_mut().find(|row| row.check_id == check.id()) {
+                row
+            } else {
+                rows.push(PassiveCheckCoverage { check_id: check.id().into(), ..Default::default() });
+                rows.last_mut().expect("new passive coverage row")
+            };
+            row.responses_inspected = row.responses_inspected.saturating_add(1);
+            row.findings_created = row.findings_created.saturating_add((created.len() - before) as u32);
         }
     }
     created

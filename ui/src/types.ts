@@ -364,6 +364,11 @@ export interface QuickScanJobRecord {
   urls_discovered: number;
   findings_count: number;
   passive_responses_submitted: number;
+  passive_check_coverage: Array<{
+    check_id: string;
+    responses_inspected: number;
+    findings_created: number;
+  }>;
   current_url: string;
   error_text: string;
   actor_name: string;

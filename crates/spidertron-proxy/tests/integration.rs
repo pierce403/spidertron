@@ -5908,6 +5908,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         urls_discovered: 7,
         findings_count: 1,
         passive_responses_submitted: 0,
+        passive_check_coverage: Vec::new(),
         current_url: "http://127.0.0.1/p3".into(),
         error_text: String::new(),
         actor_name: "fabian".into(),
@@ -5921,11 +5922,13 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     legacy_qs.as_object_mut().unwrap().remove("depth_reached");
     legacy_qs.as_object_mut().unwrap().remove("pages_by_depth");
     legacy_qs.as_object_mut().unwrap().remove("passive_responses_submitted");
+    legacy_qs.as_object_mut().unwrap().remove("passive_check_coverage");
     let recovered_legacy: QuickScanJobRecord = serde_json::from_value(legacy_qs).unwrap();
     assert_eq!(recovered_legacy.max_audit_requests, 5000);
     assert_eq!(recovered_legacy.depth_reached, 0);
     assert!(recovered_legacy.pages_by_depth.is_empty());
     assert_eq!(recovered_legacy.passive_responses_submitted, 0);
+    assert!(recovered_legacy.passive_check_coverage.is_empty());
     store
         .set_meta(
             &format!("quickscan_jobs:{pid}"),

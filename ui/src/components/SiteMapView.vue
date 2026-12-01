@@ -616,6 +616,7 @@ onMounted(() => {
       skipped {{ latestQuickscan.audit_items_skipped }} ·
       findings {{ latestQuickscan.findings_count }} ·
       passive submissions {{ latestQuickscan.passive_responses_submitted }} ·
+      passive checks {{ latestQuickscan.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}
       <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
     </span>
@@ -628,6 +629,7 @@ onMounted(() => {
       <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs · {{ latestQuickscan.browser_get_forms_submitted }} GET forms submitted · {{ latestQuickscan.browser_forms_attempted }} POST forms attempted · {{ latestQuickscan.browser_coverage.states.length }} states ·</template>
       findings {{ latestQuickscan.findings_count }} ·
       passive submissions {{ latestQuickscan.passive_responses_submitted }} ·
+      passive checks {{ latestQuickscan.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}
       <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
     </span>
