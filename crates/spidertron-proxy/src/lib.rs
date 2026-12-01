@@ -15,6 +15,7 @@ pub mod replay;
 pub mod replay_groups;
 pub mod scanner;
 pub mod scanner_registry;
+mod scanner_path_traversal;
 pub mod sessions;
 pub mod transport;
 pub mod wire;

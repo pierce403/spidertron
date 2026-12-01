@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 1;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -109,6 +109,17 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
                 synthetic_fixture: "extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite",
             },
+            ActiveCheckDescriptor {
+                id: "active.unix_path_traversal_read",
+                status: "implemented",
+                profile: "extended_active",
+                insertion_point: "first_valued_path_like_query_parameter",
+                evidence_type: "new bounded Unix passwd-shaped response after a missing-file control",
+                prerequisites: "bounded status-200 GET baseline, valued path-like query parameter, two additional requests",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/05-Authorization/01-Directory_Traversal_File_Include/",
+                synthetic_fixture: "extended_unix_traversal_check_distinguishes_file_read_from_protected_and_static_targets",
+            },
         ],
     }
 }
@@ -121,10 +132,11 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 1);
+        assert_eq!(catalog.version, 2);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
-        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.len(), 5);
         assert!(ids.contains("active.boolean_sqli_string"));
+        assert!(ids.contains("active.unix_path_traversal_read"));
         assert!(catalog
             .checks
             .iter()

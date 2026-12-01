@@ -441,9 +441,26 @@ fn stop_boolean_check(
     summary.check_coverage.push(coverage);
 }
 
-/// Extended active audit adds a four-request Boolean SQL predicate comparison.
+/// Extended active audit runs bounded Boolean SQL and Unix file-read checks.
 /// Basic scanning remains the unchanged three-probe profile.
 pub async fn run_extended_active_scan_with_limits(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ActiveScanSummary, String> {
+    let summary = run_boolean_active_scan_with_limits(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(7),
+        rate_gate, cancelled,
+    ).await?;
+    crate::scanner_path_traversal::run_path_traversal_check(
+        store, events, req, max_probes, rate_gate, cancelled, summary,
+    ).await
+}
+
+async fn run_boolean_active_scan_with_limits(
     store: Arc<dyn ProjectStore>,
     events: broadcast::Sender<NodeEvent>,
     req: ActiveScanRequest,
@@ -955,7 +972,7 @@ fn response_body_text(raw: &[u8]) -> String {
     String::from_utf8_lossy(&body[..body.len().min(512 * 1024)]).into_owned()
 }
 
-fn bounded_text_body(raw: &[u8]) -> Option<String> {
+pub(crate) fn bounded_text_body(raw: &[u8]) -> Option<String> {
     let parsed = parse_raw_response(raw).ok()?;
     let (_, offset, _) = find_header_end(raw)?;
     let view = decoded_body_view_bounded(raw, &parsed.headers, offset, 512 * 1024);
@@ -1002,7 +1019,7 @@ fn is_html_response(raw: &[u8]) -> bool {
         })
 }
 
-fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8> {
+pub(crate) fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8> {
     // Locate only the request target; every other original byte (including
     // duplicate, non-UTF8, and unusually cased headers) remains untouched.
     let Some(line_end) = raw.iter().position(|&byte| byte == b'\n') else { return raw.to_vec(); };

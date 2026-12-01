@@ -450,7 +450,7 @@ onMounted(() => {
       <select v-model="quickAuditLevel" class="select">
         <option value="passive">Passive</option>
         <option value="basic_active">Basic active</option>
-        <option value="extended_active">Extended active (Boolean SQL)</option>
+        <option value="extended_active">Extended active (Boolean SQL + Unix file read)</option>
       </select>
     </label>
     <label class="check-label" title="Maximum requests per second across this job">
