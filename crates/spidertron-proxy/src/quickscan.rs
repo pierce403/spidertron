@@ -27,6 +27,7 @@ use tokio::task::JoinSet;
 const META_QUICKSCAN_PREFIX: &str = "quickscan_jobs:";
 const MAX_QUICKSCAN_AUDIT_REQUESTS: usize = 60;
 const MAX_SELECTED_AUDIT_ITEMS: usize = 250;
+const MAX_BROWSER_TAB_ACTIVATIONS: u32 = 64;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -169,6 +170,8 @@ pub struct QuickScanJobRecord {
     pub browser_requests_sent: u32,
     #[serde(default)]
     pub browser_requests_blocked: u32,
+    #[serde(default)]
+    pub browser_tabs_activated: u32,
     #[serde(default)]
     pub operation: QuickScanOperation,
     #[serde(default)]
@@ -387,6 +390,7 @@ impl QuickScanRunner {
         let mut pages_crawled = 0u32;
         let mut requests_sent = 0u32;
         let mut requests_blocked = 0u32;
+        let mut tabs_activated = 0u32;
         let request_limit = max_pages.saturating_mul(12).clamp(20, 2500);
         let mut findings_count = 0u32;
         let mut origin_rule_seen = HashSet::new();
@@ -507,6 +511,117 @@ impl QuickScanRunner {
                     enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
                         max_depth, &target.url.host, include_subdomains, &live_rules,
                         &mut visited, &mut query_counts, &mut queue);
+                }
+            }
+            // Tab controls can reveal same-URL views and start asynchronous
+            // requests. Activate only visible, enabled tabs, never generic
+            // buttons or forms. Fetch interception still enforces scope and
+            // the same request/rate budgets for every resulting request.
+            if depth < max_depth && pause_reason.is_none() {
+                let candidates = match browser.tab_candidates().await {
+                    Ok(candidates) => candidates,
+                    Err(error) => { fatal_error = Some(error); break; }
+                };
+                for index in candidates {
+                    if ctrl.cancelled.load(Ordering::SeqCst) || pause_reason.is_some()
+                        || fatal_error.is_some() { break; }
+                    if tabs_activated >= MAX_BROWSER_TAB_ACTIVATIONS {
+                        incomplete_reason.get_or_insert_with(||
+                            format!("browser tab activation limit of {MAX_BROWSER_TAB_ACTIVATIONS} reached"));
+                        break;
+                    }
+                    if requests_sent >= request_limit {
+                        incomplete_reason.get_or_insert_with(||
+                            format!("browser request limit of {request_limit} reached"));
+                        break;
+                    }
+                    let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                    if !is_in_scope(&live_rules, &url.scheme, &url.host, url.port, &url.path, false) {
+                        pause_reason = Some(format!("scope revoked for {}", url.display_url()));
+                        break;
+                    }
+                    match browser.activate_tab(index).await {
+                        Ok(true) => {
+                            tabs_activated += 1;
+                            self.update_job(store.as_ref(), &events, &job_id,
+                                |job| job.browser_tabs_activated = tabs_activated);
+                        }
+                        Ok(false) => continue,
+                        Err(error) => { fatal_error = Some(error); break; }
+                    }
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut last_activity = tokio::time::Instant::now();
+                    loop {
+                        if ctrl.cancelled.load(Ordering::SeqCst) { break; }
+                        let until = (last_activity + std::time::Duration::from_millis(700)).min(deadline);
+                        let event = tokio::select! {
+                            _ = cancel_rx.changed() => { continue; }
+                            result = tokio::time::timeout_at(until, browser.next_event()) => result,
+                        };
+                        match event {
+                            Err(_) => {
+                                if tokio::time::Instant::now() >= deadline {
+                                    incomplete_reason.get_or_insert_with(||
+                                        format!("browser tab timed out: {current}"));
+                                }
+                                break;
+                            }
+                            Ok(Err(error)) => { fatal_error = Some(error); break; }
+                            Ok(Ok(BrowserEvent::Load)) => {}
+                            Ok(Ok(BrowserEvent::Request(request))) => {
+                                if requests_sent >= request_limit {
+                                    let _ = browser.fail_request(&request.id).await;
+                                    requests_blocked += 1;
+                                    incomplete_reason.get_or_insert_with(||
+                                        format!("browser request limit of {request_limit} reached"));
+                                    continue;
+                                }
+                                match context.dispatch(&browser, request).await {
+                                    Ok(BrowserDispatch::Blocked) => { requests_blocked += 1; }
+                                    Ok(BrowserDispatch::Sent { url: response_url, outcome, pause_reason: pr }) => {
+                                        requests_sent += 1;
+                                        if let Some(reason) = pr { pause_reason = Some(reason); }
+                                        if !outcome.raw_response.is_empty() {
+                                            if mode == QuickScanMode::CrawlAndAudit {
+                                                let found = run_passive_checks_with_dedup(
+                                                    Arc::clone(&store), events.clone(), &project_id,
+                                                    &outcome.exchange.id, attribution.task_id.clone(),
+                                                    Some(&mut origin_rule_seen),
+                                                );
+                                                findings_count += found.len() as u32;
+                                                if audit_level.includes_active()
+                                                    && is_active_audit_candidate(&outcome.exchange) {
+                                                    audit_candidates.push(outcome.exchange.id.clone());
+                                                }
+                                            }
+                                            let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                                            enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                                depth + 1, max_depth, &target.url.host, include_subdomains,
+                                                &live_rules, &mut visited, &mut query_counts, &mut queue);
+                                        }
+                                    }
+                                    Err(error) => { fatal_error = Some(error); break; }
+                                }
+                                self.update_job(store.as_ref(), &events, &job_id, |job| {
+                                    job.browser_requests_sent = requests_sent;
+                                    job.browser_requests_blocked = requests_blocked;
+                                    job.urls_discovered = visited.len() as u32;
+                                    job.findings_count = findings_count;
+                                });
+                                last_activity = tokio::time::Instant::now();
+                                if pause_reason.is_some() { break; }
+                            }
+                        }
+                    }
+                    if fatal_error.is_some() { break; }
+                    if let Ok((document_url, html)) = browser.document().await {
+                        if let Ok(document) = parse_quickscan_target(&document_url) {
+                            let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                            enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
+                                max_depth, &target.url.host, include_subdomains, &live_rules,
+                                &mut visited, &mut query_counts, &mut queue);
+                        }
+                    }
                 }
             }
             self.update_job(store.as_ref(), &events, &job_id, |job| {
@@ -789,6 +904,7 @@ impl QuickScanRunner {
             allow_state_changing: false,
             browser_requests_sent: 0,
             browser_requests_blocked: 0,
+            browser_tabs_activated: 0,
             operation: QuickScanOperation::SelectedAudit,
             selected_node_id: Some(req.target.node_id.clone()),
             audit_items_total: candidates.len() as u32,
@@ -1132,6 +1248,7 @@ impl QuickScanRunner {
             allow_state_changing: req.allow_state_changing,
             browser_requests_sent: 0,
             browser_requests_blocked: 0,
+            browser_tabs_activated: 0,
             operation: QuickScanOperation::Crawl,
             selected_node_id: None,
             audit_items_total: 0,

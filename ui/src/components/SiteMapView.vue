@@ -504,7 +504,7 @@ onMounted(() => {
       {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
       pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
       urls {{ latestQuickscan.urls_discovered }} ·
-      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked ·</template>
+      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs ·</template>
       findings {{ latestQuickscan.findings_count }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}
       <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>

@@ -311,6 +311,7 @@ export interface QuickScanJobRecord {
   allow_state_changing: boolean;
   browser_requests_sent: number;
   browser_requests_blocked: number;
+  browser_tabs_activated: number;
   operation: "crawl" | "selected_audit";
   selected_node_id: string | null;
   audit_items_total: number;

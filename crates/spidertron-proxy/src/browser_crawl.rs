@@ -310,6 +310,44 @@ impl BrowserSession {
         Ok((url, html.chars().take(512 * 1024).collect()))
     }
 
+    /// Only tab controls are activated automatically. Submit buttons and
+    /// generic click handlers can perform arbitrary application mutations.
+    pub async fn tab_candidates(&self) -> Result<Vec<usize>, String> {
+        let result = self.call("Runtime.evaluate", json!({
+            "expression":r#"Array.from(document.querySelectorAll('[role="tab"]')).flatMap((tab, index) => {
+                const style = getComputedStyle(tab);
+                return tab.getClientRects().length && style.visibility !== 'hidden'
+                    && !tab.disabled && tab.getAttribute('aria-disabled') !== 'true'
+                    && tab.getAttribute('aria-selected') !== 'true' ? [index] : [];
+            })"#,
+            "returnByValue":true,
+        })).await?;
+        if result.get("exceptionDetails").is_some() {
+            return Err("Chrome could not inspect tab controls".into());
+        }
+        Ok(result["result"]["value"].as_array().into_iter().flatten()
+            .filter_map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok()))
+            .take(8).collect())
+    }
+
+    pub async fn activate_tab(&self, index: usize) -> Result<bool, String> {
+        let result = self.call("Runtime.evaluate", json!({
+            "expression":format!(r#"(() => {{
+                const tab = document.querySelectorAll('[role="tab"]')[{index}];
+                if (!tab || !tab.getClientRects().length
+                    || getComputedStyle(tab).visibility === 'hidden' || tab.disabled
+                    || tab.getAttribute('aria-disabled') === 'true'
+                    || tab.getAttribute('aria-selected') === 'true') return false;
+                tab.click(); return true;
+            }})()"#),
+            "returnByValue":true,
+        })).await?;
+        if result.get("exceptionDetails").is_some() {
+            return Err("Chrome could not activate tab control".into());
+        }
+        Ok(result["result"]["value"].as_bool().unwrap_or(false))
+    }
+
     pub async fn shutdown(&mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;

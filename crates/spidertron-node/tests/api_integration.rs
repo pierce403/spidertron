@@ -829,7 +829,20 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                 hits.lock().unwrap().push(line.clone());
                 let path = line.split_whitespace().nth(1).unwrap_or("/");
                 let (status, kind, body) = match path {
-                    "/" => ("200 OK", "text/html", format!(r#"<html><body><script>
+                    "/" => ("200 OK", "text/html", format!(r#"<html><body>
+                        <button role="tab" aria-selected="true">Overview</button>
+                        <button role="tab" aria-selected="false" id="details">Details</button>
+                        <button role="tab" aria-selected="false" disabled id="disabled">Disabled</button>
+                        <button id="generic">Generic action</button>
+                        <script>
+                        document.getElementById('details').addEventListener('click', () => {{
+                            fetch('/api/tab-items');
+                            const link = document.createElement('a');
+                            link.href = '/tab-only'; link.textContent = 'Tab route';
+                            document.body.appendChild(link);
+                        }});
+                        document.getElementById('disabled').addEventListener('click', () => fetch('/never-disabled'));
+                        document.getElementById('generic').addEventListener('click', () => fetch('/never-generic'));
                         setTimeout(() => {{
                             fetch('/api/items');
                             fetch('/unsafe', {{method:'POST', body:'change=1'}});
@@ -839,7 +852,9 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                         }}, 20);
                     </script></body></html>"#)),
                     "/js-only" => ("200 OK", "text/html", "<html><body>rendered route</body></html>".into()),
+                    "/tab-only" => ("200 OK", "text/html", "<html><body>tab route</body></html>".into()),
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
+                    "/api/tab-items" => ("200 OK", "application/json", "{\"items\":[1]}".into()),
                     _ => ("404 Not Found", "text/plain", "missing".into()),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -870,10 +885,15 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(job["status"], "completed", "{job}");
     assert_eq!(job["engine"], "browser");
     assert!(job["browser_requests_sent"].as_u64().unwrap() >= 3, "{job}");
+    assert_eq!(job["browser_tabs_activated"], 1, "{job}");
     assert!(job["browser_requests_blocked"].as_u64().unwrap() >= 2, "{job}");
     let target_hits = hits.lock().unwrap().clone();
     assert!(target_hits.iter().any(|line| line.contains("GET /js-only ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /api/items ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /api/tab-items ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /tab-only ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("GET /never-disabled ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("GET /never-generic ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("POST /unsafe ")), "{target_hits:?}");
     assert_eq!(outside_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"), Some(token), None, None, None).await;
@@ -899,6 +919,23 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(hits.lock().unwrap().iter().any(|line| line.contains("POST /unsafe ")), "opted-in browser POST was not sent: {opted_job}");
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("POST /upload ")), "opaque browser body must not be re-encoded");
     assert_eq!(outside_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    hits.lock().unwrap().clear();
+    let no_depth = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":0,"max_pages":1}}"#);
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&no_depth)).await;
+    assert_eq!(code, 200, "{body}");
+    let mut shallow_job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let shallow_id = shallow_job["id"].as_str().unwrap().to_string();
+    for _ in 0..600 {
+        if shallow_job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{shallow_id}"), Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        shallow_job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(shallow_job["status"], "completed", "{shallow_job}");
+    assert_eq!(shallow_job["browser_tabs_activated"], 0, "{shallow_job}");
+    assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/tab-items ")));
     node.shutdown();
     server.abort();
     outside_task.abort();
