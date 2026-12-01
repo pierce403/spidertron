@@ -190,6 +190,37 @@ fn has_restrictive_frame_ancestors(csp: &str) -> bool {
     false
 }
 
+fn csp_allows_arbitrary_inline_scripts(policies: &[&str]) -> bool {
+    !policies.is_empty() && policies.iter().all(|policy| {
+        // A comma-separated policy list needs separate parsing; decline a
+        // finding until every enforced member can be evaluated.
+        if policy.contains(',') { return false; }
+        let mut script_elem = None;
+        let mut script = None;
+        let mut default = None;
+        for directive in policy.split(';') {
+            let mut parts = directive.split_ascii_whitespace();
+            let Some(name) = parts.next() else { continue; };
+            let sources: Vec<_> = parts.collect();
+            if name.eq_ignore_ascii_case("script-src-elem") && script_elem.is_none() {
+                script_elem = Some(sources);
+            } else if name.eq_ignore_ascii_case("script-src") && script.is_none() {
+                script = Some(sources);
+            } else if name.eq_ignore_ascii_case("default-src") && default.is_none() {
+                default = Some(sources);
+            }
+        }
+        let Some(sources) = script_elem.or(script).or(default) else { return false; };
+        sources.iter().any(|source| source.eq_ignore_ascii_case("'unsafe-inline'"))
+            && !sources.iter().any(|source| {
+                let lower = source.to_ascii_lowercase();
+                lower == "'strict-dynamic'" || lower.starts_with("'nonce-")
+                    || lower.starts_with("'sha256-") || lower.starts_with("'sha384-")
+                    || lower.starts_with("'sha512-")
+            })
+    })
+}
+
 fn has_http_stylesheet_link(html: &str) -> bool {
     let Ok(tags) = Regex::new(r"(?is)<link\b[^>]*>") else { return false; };
     let Ok(rel) = Regex::new(r#"(?i)\srel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#) else { return false; };
@@ -227,6 +258,24 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 evidence: format!("{} {} returned text/html without CSP", ex.summary.method, ex.summary.path),
                 remediation: "Set a strict Content-Security-Policy header on HTML responses.",
             });
+        }
+
+        if is_html && (200..300).contains(&status) {
+            let policies: Vec<_> = ex.resp_headers.iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
+                .map(|header| header.value.as_str()).collect();
+            if csp_allows_arbitrary_inline_scripts(&policies) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.csp_allows_unsafe_inline_script",
+                    title: "CSP permits arbitrary inline scripts",
+                    severity: "low",
+                    category: "headers",
+                    confidence: "high",
+                    description: "Every inspected enforced CSP permits arbitrary inline script elements through its effective source directive. This is a policy weakness, not proof of script injection.".into(),
+                    evidence: format!("{} {} returned an enforced CSP allowing arbitrary inline scripts; policy values omitted", ex.summary.method, ex.summary.path),
+                    remediation: "Remove 'unsafe-inline' from script sources and use nonces or hashes for intended inline scripts.",
+                });
+            }
         }
 
         if ex.summary.scheme == "https" && is_html && (200..300).contains(&status) {
@@ -1880,7 +1929,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -1984,6 +2033,24 @@ mod tests {
         assert!(!exposed_phpinfo_html("<html><body>Documentation for phpinfo() and PHP Version 8.3.12</body></html>"));
         assert!(!exposed_phpinfo_html("<html><title>Sign in</title><h1>PHP Version 8.3.12</h1><td class='e'>System</td></html>"));
         assert!(!exposed_phpinfo_html(&" ".repeat(512 * 1024 + 1)));
+    }
+
+    #[test]
+    fn csp_inline_script_lead_requires_every_enforced_policy_to_allow_it() {
+        assert!(csp_allows_arbitrary_inline_scripts(&["default-src 'self'; script-src 'unsafe-inline' https:"]));
+        assert!(csp_allows_arbitrary_inline_scripts(&["default-src 'unsafe-inline'", "script-src-elem 'unsafe-inline'"]));
+        for policies in [
+            vec!["script-src 'self'"],
+            vec!["script-src 'unsafe-inline' 'nonce-synthetic'"],
+            vec!["script-src 'unsafe-inline' 'sha256-synthetic'"],
+            vec!["script-src 'unsafe-inline' 'strict-dynamic'"],
+            vec!["script-src 'unsafe-inline'; script-src-elem 'self'"],
+            vec!["script-src 'unsafe-inline'", "script-src 'self'"],
+            vec!["report-uri https://example.invalid/unsafe-inline"],
+            vec!["script-src 'unsafe-inline', script-src 'self'"],
+        ] {
+            assert!(!csp_allows_arbitrary_inline_scripts(&policies), "{policies:?}");
+        }
     }
 
     #[test]

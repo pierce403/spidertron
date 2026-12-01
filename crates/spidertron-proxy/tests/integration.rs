@@ -137,6 +137,10 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     "/csp-good" => "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n",
                     "/csp-bad" => "Content-Security-Policy: report-uri https://example.invalid/frame-ancestors\r\n",
                     "/csp-open" => "Content-Security-Policy: frame-ancestors *\r\n",
+                    "/csp-inline" => "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline' https:\r\n",
+                    "/csp-inline-nonce" => "Content-Security-Policy: script-src 'unsafe-inline' 'nonce-synthetic-private'\r\n",
+                    "/csp-inline-restrict" => "Content-Security-Policy: script-src 'unsafe-inline'\r\nContent-Security-Policy: script-src 'self'\r\n",
+                    "/csp-inline-elem" => "Content-Security-Policy: script-src 'unsafe-inline'; script-src-elem 'self'\r\n",
                     _ => "",
                 };
                 let referrer = match path {
@@ -392,7 +396,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel", "/referrer-unsafe", "/referrer-safe", "/referrer-fallback", "/referrer-unknown"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/csp-inline", "/csp-inline-nonce", "/csp-inline-restrict", "/csp-inline-elem", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel", "/referrer-unsafe", "/referrer-safe", "/referrer-fallback", "/referrer-unknown"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -493,6 +497,19 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         finding.rule_id == "passive.missing_clickjacking_protection"
             && finding.exchange_id.as_deref() == Some(&csp_good.id)),
         "restrictive CSP frame-ancestors was misreported: {csp_findings:?}");
+    for (path, expected) in [
+        ("/csp-inline", true), ("/csp-inline-nonce", false),
+        ("/csp-inline-restrict", false), ("/csp-inline-elem", false),
+    ] {
+        let exchange = https_exchanges.iter().find(|exchange| exchange.path == path).unwrap();
+        let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
+        let findings = store.list_findings(&project_id).unwrap();
+        let matching: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.csp_allows_unsafe_inline_script"
+                && finding.exchange_id.as_deref() == Some(exchange.id.as_str())).collect();
+        assert_eq!(matching.len(), usize::from(expected), "{path}: {findings:?}");
+        assert!(matching.iter().all(|finding| !finding.evidence.contains("synthetic-private")));
+    }
 
     for (path, rejected) in [
         ("/cookie-none-bad", true), ("/cookie-none-good", false),
