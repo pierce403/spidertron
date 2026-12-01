@@ -71,7 +71,7 @@ async fn spawn_echo_http_server() -> (u16, tokio::task::JoinHandle<()>) {
                     let body = if (first.contains('\'') || first.contains("%27")) && !first.contains("spdr_ref_") {
                         "Database error: SQLSTATE[42000] syntax error near quote".to_string()
                     } else {
-                        format!("<html><body>Result: {first} api_key=TESTSECRETKEY1234567890</body></html>")
+                        format!("<html><body>Result: {first} api_key=TESTSECRETKEY1234567890 AKIAABCDEFGHIJKLMNOP -----BEGIN PRIVATE KEY-----</body></html>")
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=notsecure-httponly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -340,6 +340,14 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     assert!(cookie_finding.evidence.contains("omits HttpOnly"), "{}", cookie_finding.evidence);
     assert!(!cookie_finding.evidence.contains("notsecure-httponly"), "{}", cookie_finding.evidence);
     assert!(passive_findings.iter().any(|f| f.rule_id == "passive.leaked_secret_token"));
+    for rule in ["passive.leaked_secret_token", "passive.leaked_aws_key", "passive.leaked_private_key"] {
+        let finding = passive_findings.iter().find(|finding| finding.rule_id == rule).unwrap();
+        assert!(finding.evidence.contains("decoded response-body byte offset"), "{}", finding.evidence);
+        for secret in ["TESTSECRETKEY1234567890", "AKIAABCDEFGHIJKLMNOP", "BEGIN PRIVATE KEY"] {
+            assert!(!finding.evidence.contains(secret), "{} copied {secret}", finding.evidence);
+        }
+        assert_eq!(finding.exchange_id.as_deref(), Some(replay_out.exchange.id.as_str()));
+    }
 
     // 6. Active Scanner: refuses out-of-scope first, succeeds after adding explicit include scope
     let refused = run_active_scan(

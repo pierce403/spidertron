@@ -268,7 +268,10 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                         category: "disclosure",
                         confidence: "medium",
                         description: "Response body contains a pattern matching sensitive credential or key material.".into(),
-                        evidence: m.as_str().chars().take(120).collect(),
+                        evidence: format!(
+                            "Matched at decoded response-body byte offset {}; value omitted (see linked exchange)",
+                            m.start()
+                        ),
                         remediation: "Remove embedded credentials/secrets from client-visible responses and rotate exposed keys.",
                     });
                 }
