@@ -2360,7 +2360,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
         Some(token), None, None, Some(&serde_json::json!({
             "node_id": node_id, "audit_level": "extended_active",
-            "allow_state_changing": true, "max_audit_requests": 15
+            "allow_state_changing": true, "max_audit_requests": 28
         }).to_string())).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2373,7 +2373,13 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
         assert_eq!(code, 200, "{body}");
         job = serde_json::from_str(&body).unwrap();
     }
-    assert_eq!(job["audit_requests_sent"], 12, "{job}");
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["audit_requests_sent"], 28, "{job}");
+    let last_field = job["audit_check_coverage"].as_array().unwrap().iter()
+        .find(|check| check["check_id"] == "active.reflected_html_marker"
+            && check["insertion_point"].as_str().unwrap().starts_with("json:/inputs/4@")).unwrap();
+    assert_eq!(last_field["status"], "completed", "{job}");
+    assert_eq!(last_field["finding_ids"].as_array().unwrap().len(), 1);
     let boolean = job["audit_check_coverage"].as_array().unwrap().iter()
         .find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
     assert!(boolean["insertion_point"].as_str().unwrap().starts_with("json:/item/name@"));
@@ -2386,7 +2392,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     assert_eq!(template["status"], "completed", "{job}");
     assert_eq!(template["probe_exchange_ids"].as_array().unwrap().len(), 2);
     assert_eq!(template["finding_ids"].as_array().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap().len(), 35);
+    assert_eq!(requests.lock().unwrap().len(), 51);
 
     let number_body = r#"{"item":{"id":1},"flag":true}"#;
     let number_raw = format!("POST /jsonnum HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{number_body}", number_body.len());

@@ -678,28 +678,36 @@ pub async fn run_extended_active_scan_with_limits(
     rate_gate: Option<&RequestRateGate>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ActiveScanSummary, String> {
+    let is_post = store
+        .get_exchange(&req.project_id, &req.exchange_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?
+        .summary.method.eq_ignore_ascii_case("POST");
+    let (boolean_cap, traversal_cap, cors_cap, redirect_cap, template_cap, shell_cap) =
+        if is_post { (22, 24, 24, 26, 28, 30) }
+        else { (10, 12, 11, 14, 16, 18) };
     let summary = run_boolean_active_scan_with_limits(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(10),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(boolean_cap),
         rate_gate, cancelled,
     ).await?;
     let summary = crate::scanner_path_traversal::run_path_traversal_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(12),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(traversal_cap),
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_cors::run_cors_origin_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(11),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(cors_cap),
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_redirect::run_open_redirect_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(14),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(redirect_cap),
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_ssti::run_template_arithmetic_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(16),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(template_cap),
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_command::run_shell_arithmetic_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(18),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(shell_cap),
         rate_gate, cancelled, summary,
     ).await?;
     crate::scanner_numeric_sql::run_numeric_boolean_check(
@@ -718,9 +726,9 @@ async fn run_boolean_active_scan_with_limits(
     let base = store.get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
-    // Extended POST audits can run the basic profile on two body values before
-    // four Boolean probes and two template probes. Other families require GET.
-    let basic_cap = if base.summary.method.eq_ignore_ascii_case("POST") { 6 } else { 3 };
+    // Cover the same six validated POST values as basic audit before the
+    // extended families; the job budget still governs every dispatched probe.
+    let basic_cap = if base.summary.method.eq_ignore_ascii_case("POST") { 18 } else { 3 };
     let mut summary = run_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(basic_cap), rate_gate, cancelled,
     ).await?;

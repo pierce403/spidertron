@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 16;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 17;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or digit-valued JSON number scalar, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and digit-valued numeric-context Boolean SQL differentials, paired Unix file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or digit-valued JSON number scalar, and Origin-header signal checks execute. Basic GET checks address repeated query names by occurrence; basic and extended POST baseline checks address up to six validated string fields, including repeated form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and digit-valued numeric-context Boolean SQL differentials, paired Unix file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 16);
+        assert_eq!(catalog.version, 17);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 10);
         assert!(ids.contains("active.boolean_sqli_string"));

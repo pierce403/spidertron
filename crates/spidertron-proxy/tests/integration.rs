@@ -2210,7 +2210,7 @@ async fn extended_open_redirect_audits_opted_in_recorded_post_values() {
         for route in ["vuln", "fixed", "duplicate", "relative"] {
             let path = format!("/{kind}-{route}");
             let body = if kind == "form" {
-                "next=&next=%2Fhome&keep=raw%ff".to_string()
+                "next=&next=%2Fhome&keep=raw%ff&a=1&b=2&last=6".to_string()
             } else {
                 r#"{ "item": { "next": "/home", "keep": "yes" }, "flag": true }"#.to_string()
             };
@@ -2230,16 +2230,17 @@ async fn extended_open_redirect_audits_opted_in_recorded_post_values() {
                 attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false };
             let before = seen.lock().unwrap().len();
             assert!(run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
-                request.clone(), 16, None, None).await.unwrap_err().contains("explicit allow_state_changing"));
+                request.clone(), 34, None, None).await.unwrap_err().contains("explicit allow_state_changing"));
             assert_eq!(seen.lock().unwrap().len(), before);
             let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
             let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
-                opted_in.clone(), 16, None, None).await.unwrap();
+                opted_in.clone(), 34, None, None).await.unwrap();
+            assert!(!scan.incomplete, "{path}: {:?}", scan.skipped_checks);
             if kind == "form" {
-                assert!(scan.incomplete && scan.skipped_checks.iter().any(|reason|
-                    reason.contains("remaining parameters")), "{path}: {:?}", scan.skipped_checks);
-            } else {
-                assert!(!scan.incomplete, "{path}: {:?}", scan.skipped_checks);
+                let last = scan.check_coverage.iter().find(|check|
+                    check.check_id == "active.reflected_html_marker" && check.insertion_point == "form:last").unwrap();
+                assert_eq!(last.status, CheckCoverageStatus::Completed);
+                assert_eq!(last.probe_exchange_ids.len(), 1);
             }
             let check = scan.check_coverage.iter().find(|check|
                 check.check_id == "active.server_side_open_redirect").unwrap();
@@ -2259,7 +2260,9 @@ async fn extended_open_redirect_audits_opted_in_recorded_post_values() {
                     .parse::<usize>().unwrap(), probe.req_raw.len() - offset);
                 if kind == "form" {
                     assert!(probe.req_raw[offset..].starts_with(b"next=&next=https%3A%2F%2Fspdr-"));
-                    assert!(probe.req_raw[offset..].ends_with(b"&keep=raw%ff"));
+                    assert!(probe.req_raw[offset..].windows(b"&keep=raw%ff".len())
+                        .any(|part| part == b"&keep=raw%ff"));
+                    assert!(probe.req_raw[offset..].ends_with(b"&last=6"));
                 } else {
                     let json: serde_json::Value = serde_json::from_slice(&probe.req_raw[offset..]).unwrap();
                     assert_eq!(json["item"]["keep"], "yes");
@@ -2272,7 +2275,7 @@ async fn extended_open_redirect_audits_opted_in_recorded_post_values() {
                 assert!(finding.evidence.contains(&base.exchange.id));
                 assert!(!finding.evidence.contains("session=synthetic"));
                 let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
-                    opted_in, 11, None, None).await.unwrap();
+                    opted_in, if kind == "form" { 19 } else { 11 }, None, None).await.unwrap();
                 let skipped = partial.check_coverage.iter().find(|check|
                     check.check_id == "active.server_side_open_redirect").unwrap();
                 assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
