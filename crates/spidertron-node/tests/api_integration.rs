@@ -434,6 +434,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/about">About</a>
                             <a href="/base-page">Base page</a>
                             <a href="/not-git/config">Unrelated config</a>
+                            <a href="/not-env">Unrelated environment text</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
                             <a href="/excluded/secret">Excluded</a>
@@ -506,6 +507,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/plain",
                         "",
                         "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://private.invalid/synthetic-canary\n",
+                    ),
+                    "/.env" | "/not-env" => (
+                        "200 OK",
+                        "text/plain",
+                        "",
+                        "APP_ENV=production\nSECRET_KEY=synthetic-env-canary\n",
                     ),
                     "/robots.txt" => (
                         "200 OK",
@@ -698,6 +705,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/config"), "paths={paths:?}");
+    assert!(paths.contains(&"/.env"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-env"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap_index.xml"), "paths={paths:?}");
@@ -758,6 +767,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_git_config"), 1);
     let git_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_git_config").unwrap();
     assert!(!git_finding["evidence"].as_str().unwrap().contains("synthetic-canary"));
+    assert_eq!(count_rule("passive.exposed_dotenv"), 1);
+    let env_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_dotenv").unwrap();
+    assert!(!env_finding["evidence"].as_str().unwrap().contains("synthetic-env-canary"));
 
     // Verify quickscan.start audit action was recorded
     let (a_code, a_body) = http_call(

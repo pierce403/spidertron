@@ -355,6 +355,38 @@ fn exposed_git_config(body: &str) -> bool {
     false
 }
 
+fn exposed_dotenv(body: &str) -> bool {
+    let mut assignments = 0usize;
+    let mut sensitive_key = false;
+    for line in body.lines().take(1024) {
+        let line = line.trim();
+        if line.starts_with('<') {
+            return false;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if value.trim().is_empty()
+            || !key.as_bytes().first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            || !key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            continue;
+        }
+        assignments += 1;
+        let upper = key.to_ascii_uppercase();
+        sensitive_key |= upper.contains("PASSWORD")
+            || upper.contains("SECRET")
+            || upper.contains("TOKEN")
+            || upper.contains("API_KEY")
+            || matches!(upper.as_str(), "DATABASE_URL" | "APP_KEY" | "AWS_ACCESS_KEY_ID");
+        if assignments >= 2 && sensitive_key {
+            return true;
+        }
+    }
+    false
+}
+
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
@@ -374,6 +406,23 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root .git/config endpoint returned a recognizable Git repository configuration file.".into(),
                 evidence: "GET /.git/config returned HTTP 200 with [core] repositoryformatversion; file contents omitted (see linked exchange)".into(),
                 remediation: "Block web access to the .git directory and remove any exposed repository data from public assets.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/.env"
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_dotenv(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_dotenv",
+                title: "Environment configuration file exposed",
+                severity: "high",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root .env endpoint returned assignment-formatted configuration with a sensitive key name.".into(),
+                evidence: "GET /.env returned HTTP 200 with multiple assignments and a sensitive key name; values omitted (see linked exchange)".into(),
+                remediation: "Block web access to .env files, remove exposed configuration from public assets, and rotate any exposed credentials.".into(),
             });
         }
 
@@ -1427,8 +1476,17 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_git_config, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn dotenv_requires_multiple_assignments_and_sensitive_key() {
+        assert!(exposed_dotenv("APP_ENV=production\nSECRET_KEY=synthetic-only\n"));
+        assert!(!exposed_dotenv("SECRET_KEY=synthetic-only\n"));
+        assert!(!exposed_dotenv("APP_ENV=production\nAPP_DEBUG=false\n"));
+        assert!(!exposed_dotenv("<html>\nSECRET_KEY=synthetic-only\nAPP_ENV=production\n"));
+        assert!(!exposed_dotenv("APP_ENV=production\nSECRET_KEY=\n"));
+    }
 
     #[test]
     fn git_config_requires_core_repository_format_version() {
