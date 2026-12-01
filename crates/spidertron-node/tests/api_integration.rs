@@ -509,6 +509,24 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "",
                         "<?xml version=\"1.0\"?><sitemapindex><sitemap><loc>/sitemap-extra.xml.gz</loc></sitemap><sitemap><loc>/sitemap-http-encoded.xml.gz</loc></sitemap><sitemap><loc>/large.xml.gz</loc></sitemap></sitemapindex>",
                     ),
+                    "/sitemap_index.xml" => (
+                        "200 OK",
+                        "application/xml",
+                        "",
+                        "<sitemapindex><sitemap><loc>/sitemap-index-child.xml</loc></sitemap></sitemapindex>",
+                    ),
+                    "/sitemap-index-child.xml" => (
+                        "200 OK",
+                        "application/xml",
+                        "",
+                        "<urlset><url><loc>/index-only</loc></url></urlset>",
+                    ),
+                    "/index-only" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><body>Only in sitemap_index.xml</body></html>",
+                    ),
                     "/files/" => (
                         "200 OK",
                         "text/html; charset=utf-8",
@@ -664,6 +682,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
+    assert!(paths.contains(&"/sitemap_index.xml"), "paths={paths:?}");
+    assert!(paths.contains(&"/sitemap-index-child.xml"), "paths={paths:?}");
+    assert!(paths.contains(&"/index-only"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap-extra.xml.gz"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap-http-encoded.xml.gz"), "paths={paths:?}");
     assert!(paths.contains(&"/large.xml.gz"), "paths={paths:?}");
