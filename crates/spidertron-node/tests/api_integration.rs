@@ -391,7 +391,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
 
-                if path == "/sitemap-extra.xml.gz"
+                if path == "/sitemap.xml.gz"
+                    || path == "/sitemap-extra.xml.gz"
                     || path == "/sitemap-http-encoded.xml.gz"
                     || path == "/large.xml.gz"
                 {
@@ -402,6 +403,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         )
                     } else if path == "/sitemap-http-encoded.xml.gz" {
                         "<urlset><url><loc>/http-encoded/</loc></url></urlset>".to_string()
+                    } else if path == "/sitemap.xml.gz" {
+                        "<urlset><url><loc>/gzip-root-only</loc></url></urlset>".to_string()
                     } else {
                         "<urlset><url><loc>/files/</loc></url><url><loc>/excluded/secret</loc></url><url><loc>http://outofscope.invalid/escape</loc></url></urlset>".to_string()
                     };
@@ -526,6 +529,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/html; charset=utf-8",
                         "",
                         "<html><body>Only in sitemap_index.xml</body></html>",
+                    ),
+                    "/gzip-root-only" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><body>Only in sitemap.xml.gz</body></html>",
                     ),
                     "/files/" => (
                         "200 OK",
@@ -685,6 +694,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/sitemap_index.xml"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap-index-child.xml"), "paths={paths:?}");
     assert!(paths.contains(&"/index-only"), "paths={paths:?}");
+    assert!(paths.contains(&"/sitemap.xml.gz"), "paths={paths:?}");
+    assert!(paths.contains(&"/gzip-root-only"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap-extra.xml.gz"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap-http-encoded.xml.gz"), "paths={paths:?}");
     assert!(paths.contains(&"/large.xml.gz"), "paths={paths:?}");

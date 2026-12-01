@@ -744,6 +744,7 @@ impl QuickScanRunner {
                                             response_url.with_path("/robots.txt"),
                                             response_url.with_path("/sitemap.xml"),
                                             response_url.with_path("/sitemap_index.xml"),
+                                            response_url.with_path("/sitemap.xml.gz"),
                                             response_url.with_path("/.well-known/security.txt")],
                                             0, max_depth, &target.url.host, include_subdomains,
                                             &live_rules, &mut visited, &mut query_counts, &mut queue);
@@ -2207,6 +2208,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/robots.txt"),
                     active_seed.with_path("/sitemap.xml"),
                     active_seed.with_path("/sitemap_index.xml"),
+                    active_seed.with_path("/sitemap.xml.gz"),
                     active_seed.with_path("/.well-known/security.txt"),
                 ];
                 enqueue_candidates(
