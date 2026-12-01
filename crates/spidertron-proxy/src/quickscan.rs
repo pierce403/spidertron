@@ -137,6 +137,10 @@ pub struct StartQuickScanRequest {
     pub project_id: String,
     pub target: String,
     #[serde(default)]
+    pub branch_path_prefix: Option<String>,
+    #[serde(default)]
+    pub additional_seed_urls: Vec<String>,
+    #[serde(default)]
     pub include_subdomains: bool,
     #[serde(default = "default_max_pages")]
     pub max_pages: u32,
@@ -184,6 +188,8 @@ pub struct QuickScanJobRecord {
     pub project_id: String,
     pub target_input: String,
     pub seed_url: String,
+    #[serde(default)]
+    pub branch_path_prefix: Option<String>,
     pub host: String,
     pub scope_rule_ids: Vec<String>,
     pub scope_added: bool,
@@ -1540,6 +1546,7 @@ impl QuickScanRunner {
             project_id: req.project_id.clone(),
             target_input: req.target.node_id.clone(),
             seed_url: req.target.node_id.clone(),
+            branch_path_prefix: None,
             host: req.target.host.clone(),
             scope_rule_ids: Vec::new(),
             scope_added: false,
@@ -1776,6 +1783,32 @@ impl QuickScanRunner {
         req: StartQuickScanRequest,
     ) -> Result<QuickScanJobRecord, String> {
         let target = parse_quickscan_target(&req.target)?;
+        let branch_path_prefix = if let Some(prefix) = req.branch_path_prefix.as_deref() {
+            let normalized = spidertron_core::sitemap::normalize_sitemap_path(prefix);
+            if prefix != normalized || !path_matches_prefix(&target.url.path, prefix) {
+                return Err("branch_path_prefix must be a canonical ancestor of the seed URL".into());
+            }
+            if req.engine != CrawlEngine::Static {
+                return Err("Site Map branch crawling currently requires the static engine".into());
+            }
+            Some(normalized)
+        } else { None };
+        if !req.additional_seed_urls.is_empty() && branch_path_prefix.is_none() {
+            return Err("additional crawl seeds require a Site Map branch".into());
+        }
+        if req.additional_seed_urls.len() > req.max_pages as usize + 1 {
+            return Err("too many additional crawl seeds for the page budget".into());
+        }
+        let mut additional_seeds = Vec::new();
+        for raw in &req.additional_seed_urls {
+            let seed = parse_quickscan_target(raw)?.url;
+            if branch_path_prefix.as_deref().is_none_or(|prefix| path_matches_prefix(&seed.path, prefix))
+                && seed.origin_key() == target.url.origin_key() {
+                additional_seeds.push(seed);
+            } else {
+                return Err("additional crawl seeds must stay on the selected branch origin".into());
+            }
+        }
         let audit_request_limit = validate_audit_request_limit(req.max_audit_requests)?;
         if !(1..=MAX_CRAWL_PAGES).contains(&req.max_pages) {
             return Err(format!("max_pages must be between 1 and {MAX_CRAWL_PAGES}"));
@@ -1920,6 +1953,7 @@ impl QuickScanRunner {
             project_id: req.project_id.clone(),
             target_input: req.target.trim().to_string(),
             seed_url: target.url.display_url(),
+            branch_path_prefix: branch_path_prefix.clone(),
             host: target.url.host.clone(),
             scope_added: !scope_rule_ids.is_empty(),
             scope_rule_ids,
@@ -1987,6 +2021,7 @@ impl QuickScanRunner {
         let session_id = req.session_id.clone();
         let pool_id = req.pool_id.clone();
         let include_subdomains = req.include_subdomains;
+        let branch_prefix = branch_path_prefix;
         let mode = req.mode;
         let engine = req.engine;
         let allow_state_changing = req.allow_state_changing;
@@ -2022,6 +2057,8 @@ impl QuickScanRunner {
                     attribution,
                     session_id,
                     pool_id,
+                    branch_prefix,
+                    additional_seeds,
                     ctrl,
                     cancel_rx,
                 )
@@ -2052,6 +2089,8 @@ impl QuickScanRunner {
         attribution: ActorAttribution,
         session_id: Option<String>,
         pool_id: Option<String>,
+        branch_prefix: Option<String>,
+        additional_seeds: Vec<CrawlUrl>,
         ctrl: Arc<QuickScanControl>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
@@ -2235,7 +2274,10 @@ impl QuickScanRunner {
             }
 
             let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-            let discovered = extract_links_from_outcome(&active_seed, &first_outcome, true);
+            let discovered = restrict_branch_candidates(
+                extract_links_from_outcome(&active_seed, &first_outcome, true),
+                branch_prefix.as_deref(), &target.url,
+            );
             enqueue_candidates(
                 discovered,
                 if is_crawl_metadata(&active_seed) { 0 } else { 1 },
@@ -2249,8 +2291,14 @@ impl QuickScanRunner {
                 &mut queue,
             );
 
+            enqueue_candidates(
+                restrict_branch_candidates(additional_seeds, branch_prefix.as_deref(), &target.url),
+                0, max_depth, &target.url.host, active_seed.port, include_subdomains,
+                &live_rules, &mut visited, &mut path_query_counts, &mut queue,
+            );
+
             // Seed standard discovery endpoints on the working origin if max_depth >= 1.
-            if max_depth >= 1 {
+            if max_depth >= 1 && branch_prefix.as_deref().is_none_or(|prefix| prefix == "/") {
                 let well_known = [
                     active_seed.with_path("/robots.txt"),
                     active_seed.with_path("/sitemap.xml"),
@@ -2436,7 +2484,10 @@ impl QuickScanRunner {
                                 // Re-read LIVE project scope before enqueueing any newly discovered URLs!
                                 let live_rules =
                                     store.list_scope_rules(&project_id).unwrap_or_default();
-                                let discovered = extract_links_from_outcome(&url, &outcome, true);
+                                let discovered = restrict_branch_candidates(
+                                    extract_links_from_outcome(&url, &outcome, true),
+                                    branch_prefix.as_deref(), &target.url,
+                                );
                                 enqueue_candidates(
                                     discovered,
                                     if is_crawl_metadata(&url) { depth } else { depth + 1 },
@@ -2914,6 +2965,14 @@ fn assign_browser_queue_origins(
 ) {
     for (url, _) in queue.iter().take(limit) {
         origins.entry(url.clone()).or_insert_with(|| state_id.to_string());
+    }
+}
+
+fn restrict_branch_candidates(candidates: Vec<CrawlUrl>, prefix: Option<&str>, origin: &CrawlUrl) -> Vec<CrawlUrl> {
+    match prefix {
+        Some(prefix) => candidates.into_iter()
+            .filter(|url| path_matches_prefix(&url.path, prefix) && url.origin_key() == origin.origin_key()).collect(),
+        None => candidates,
     }
 }
 

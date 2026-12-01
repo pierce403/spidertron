@@ -90,6 +90,31 @@ async function startQuickscan(targetOverride?: string) {
   }
 }
 
+async function startSelectedCrawl(node: SiteMapNode, mode: "crawl" | "crawl_and_audit") {
+  if (!props.projectId || quickBusy.value) return;
+  nodeMenu.value = null;
+  quickBusy.value = true;
+  try {
+    const job = await props.client.post<QuickScanJobRecord>(
+      `/api/projects/${props.projectId}/sitemap/crawl`,
+      {
+        node_id: node.id, mode,
+        max_pages: quickMaxPages.value,
+        max_depth: quickMaxDepth.value,
+        max_audit_requests: quickMaxAuditRequests.value,
+        audit_level: quickAuditLevel.value,
+        requests_per_second: quickRequestsPerSecond.value,
+      }
+    );
+    emit("notify", `Started ${mode === "crawl" ? "crawl" : "crawl + audit"} on ${node.id} (${job.max_pages} page limit)`);
+    emit("refresh-all");
+  } catch (err) {
+    emit("notify", `Branch crawl failed: ${String(err)}`);
+  } finally {
+    quickBusy.value = false;
+  }
+}
+
 async function cancelQuickscan(jobId: string) {
   if (!props.projectId) return;
   try {
@@ -104,7 +129,7 @@ function openNodeMenu(node: SiteMapNode, x: number, y: number) {
   nodeMenu.value = {
     node,
     x: Math.max(8, Math.min(x, window.innerWidth - 250)),
-    y: Math.max(8, Math.min(y, window.innerHeight - 170)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 240)),
   };
   void selectNode(node);
   void nextTick(() => firstMenuAction.value?.focus());
@@ -751,8 +776,8 @@ onMounted(() => {
             class="btn"
             style="padding: 1px 6px; font-size: 10.5px"
             :disabled="quickBusy"
-            :title="`Start Quickscan from this location, up to depth ${quickMaxDepth}`"
-            @click.stop="startQuickscan(row.node.id)"
+            :title="`Crawl this Site Map branch, up to depth ${quickMaxDepth}`"
+            @click.stop="startSelectedCrawl(row.node, quickMode)"
           >
             Scan
           </button>
@@ -787,7 +812,8 @@ onMounted(() => {
         <button ref="firstMenuAction" type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'passive')">Audit passive</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'basic_active')">Audit basic active</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'extended_active')">Audit extended active</button>
-        <button type="button" role="menuitem" :disabled="quickBusy" @click="startQuickscan(nodeMenu.node.id); nodeMenu = null">Quickscan from here</button>
+        <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl')">Crawl branch</button>
+        <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl_and_audit')">Crawl + audit branch</button>
       </div>
     </section>
 

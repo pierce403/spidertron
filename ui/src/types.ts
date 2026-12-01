@@ -300,6 +300,7 @@ export interface QuickScanJobRecord {
   project_id: string;
   target_input: string;
   seed_url: string;
+  branch_path_prefix: string | null;
   host: string;
   scope_rule_ids: string[];
   scope_added: boolean;

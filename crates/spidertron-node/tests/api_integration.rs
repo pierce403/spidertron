@@ -3892,6 +3892,110 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
 }
 
 #[tokio::test]
+async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break; };
+            let hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { return; }
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.lines().next().unwrap().split_whitespace().nth(1).unwrap_or("/").to_string();
+                hits.lock().unwrap().push(path.clone());
+                let body = match path.as_str() {
+                    "/area" => "<a href='/outside'>outside</a>",
+                    "/area/one" => "<a href='/area/new'>new</a><a href='/outside'>outside</a>",
+                    "/area/two" => "two",
+                    "/area/new" => "new",
+                    _ => "outside",
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "branch-crawl-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "branch-crawl".into(), no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+
+    async fn run_job(node: &RunningNode, pid: &str, token: &str, route: &str, body: serde_json::Value) -> serde_json::Value {
+        let (code, response) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/{route}"), Some(token), None, None, Some(&body.to_string())).await;
+        assert_eq!(code, 200, "{response}");
+        let mut job: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..160 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{response}");
+            job = serde_json::from_str(&response).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        job
+    }
+    for path in ["/area/one", "/area/two"] {
+        run_job(&node, &pid, token, "quickscan", serde_json::json!({
+            "target": format!("http://127.0.0.1:{target_port}{path}"),
+            "mode": "crawl", "max_pages": 1, "max_depth": 0,
+        })).await;
+    }
+    let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{response}");
+    let tree: serde_json::Value = serde_json::from_str(&response).unwrap();
+    let directory = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|n| n["path"] == "/area").unwrap();
+    let directory_id = directory["id"].as_str().unwrap();
+    hits.lock().unwrap().clear();
+    let job = run_job(&node, &pid, token, "sitemap/crawl", serde_json::json!({
+        "node_id": directory_id, "mode": "crawl", "max_pages": 10,
+        "max_depth": 2, "requests_per_second": 100.0,
+    })).await;
+    assert_eq!(job["branch_path_prefix"], "/area");
+    assert_eq!(job["audit_requests_sent"], 0);
+    let observed = hits.lock().unwrap().clone();
+    for path in ["/area", "/area/one", "/area/two", "/area/new"] {
+        assert!(observed.iter().any(|hit| hit == path), "missing {path}: {observed:?}");
+    }
+    assert!(observed.iter().all(|hit| hit.starts_with("/area")), "{observed:?}");
+    assert_eq!(observed.len(), 4, "{observed:?}");
+
+    hits.lock().unwrap().clear();
+    let audit_job = run_job(&node, &pid, token, "sitemap/crawl", serde_json::json!({
+        "node_id": directory_id, "mode": "crawl_and_audit", "audit_level": "passive",
+        "max_pages": 10, "max_depth": 2, "requests_per_second": 100.0,
+    })).await;
+    assert_eq!(audit_job["mode"], "crawl_and_audit");
+    assert_eq!(audit_job["audit_level"], "passive");
+    assert_eq!(audit_job["audit_requests_sent"], 0);
+    assert!(hits.lock().unwrap().iter().all(|hit| hit.starts_with("/area")));
+
+    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/crawl"),
+        Some(token), None, None, Some(&serde_json::json!({"node_id":"http://other.invalid:80/"}).to_string())).await;
+    assert_eq!(code, 404);
+    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/crawl"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "node_id": directory_id, "allow_state_changing": true,
+        }).to_string())).await;
+    assert_eq!(code, 400);
+    node.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
 async fn par05_inspector_span_edit_smart_decode_and_comparer_api() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;

@@ -5405,6 +5405,8 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
             StartQuickScanRequest {
                 project_id: pid.clone(),
                 target: format!("http://127.0.0.1:{app_port}/crawl-root"),
+                branch_path_prefix: None,
+                additional_seed_urls: Vec::new(),
                 include_subdomains: false,
                 max_pages: 6,
                 max_audit_requests: 3250,
@@ -5610,6 +5612,8 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
             StartQuickScanRequest {
                 project_id: pid.clone(),
                 target: format!("http://127.0.0.1:{app_port}/crawl-root"),
+                branch_path_prefix: None,
+                additional_seed_urls: Vec::new(),
                 include_subdomains: false,
                 max_pages: 10,
                 max_audit_requests: 3250,
@@ -5835,6 +5839,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         project_id: pid.clone(),
         target_input: "http://127.0.0.1".into(),
         seed_url: "http://127.0.0.1/".into(),
+        branch_path_prefix: None,
         host: "127.0.0.1".into(),
         scope_rule_ids: Vec::new(),
         scope_added: false,

@@ -22,6 +22,7 @@ use spidertron_core::codec::{
     apply_pipeline, reencode_layers, smart_decode, CodecOp, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES,
 };
 use spidertron_core::comparer::{compare_messages, CompareResult, DiffMode, MaskConfig};
+use spidertron_core::crawl::CrawlUrl;
 use spidertron_core::curl::{parse_curl_command, to_curl_command};
 use spidertron_core::discovery::{
     extract_passive_surface, find_resource_references, DiscoveryExchangeInput,
@@ -58,7 +59,7 @@ use spidertron_core::sequencer::{
 };
 use spidertron_core::sessions::{extract_token_from_response, CookieJar, SessionWorkspace, TokenExtractor};
 use spidertron_core::sitemap::{
-    SiteMapBuilder, SiteMapExchangeInput, SiteMapFindingInput, SiteMapNode, SiteMapOptions, SiteMapTree,
+    path_matches_prefix, SiteMapBuilder, SiteMapExchangeInput, SiteMapFindingInput, SiteMapNode, SiteMapOptions, SiteMapTree,
 };
 use spidertron_core::specs::{
     import_graphql_introspection_json, import_openapi_json, import_postman_collection_json,
@@ -89,6 +90,7 @@ use spidertron_proxy::{
 use spidertron_store::{
     ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
@@ -166,6 +168,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/exchanges", get(list_exchanges))
         .route("/api/projects/{pid}/sitemap", get(get_site_map))
         .route("/api/projects/{pid}/sitemap/audit", post(start_site_map_audit))
+        .route("/api/projects/{pid}/sitemap/crawl", post(start_site_map_crawl))
         .route(
             "/api/projects/{pid}/sitemap/artifact",
             get(export_site_map_artifact),
@@ -1745,6 +1748,84 @@ fn find_site_map_node<'a>(nodes: &'a [SiteMapNode], id: &str) -> Option<&'a Site
         }
     }
     None
+}
+
+#[derive(Deserialize)]
+struct StartSiteMapCrawlReq {
+    node_id: String,
+    #[serde(default)] mode: QuickScanMode,
+    #[serde(default = "default_qs_max_pages")] max_pages: u32,
+    #[serde(default = "default_qs_max_depth")] max_depth: u32,
+    #[serde(default = "default_qs_max_audit_requests")] max_audit_requests: u32,
+    #[serde(default)] audit_level: AuditLevel,
+    #[serde(default)] requests_per_second: Option<f64>,
+    #[serde(default)] allow_state_changing: bool,
+}
+
+async fn start_site_map_crawl(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<StartSiteMapCrawlReq>,
+) -> Result<Json<QuickScanJobRecord>, ApiErr> {
+    if !(1..=5000).contains(&body.max_pages) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "max_pages must be between 1 and 5000"));
+    }
+    if body.allow_state_changing {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "static Site Map branch crawl supports GET seeds only; audit recorded POST inputs separately"));
+    }
+    let tree = compute_site_map(&rt, &pid, &SiteMapOptions::default())?;
+    let node = find_site_map_node(&tree.roots, &body.node_id)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Site Map node not found"))?;
+    let seed = CrawlUrl {
+        scheme: node.scheme.clone(), host: node.host.clone(), port: node.port,
+        path: node.path.clone(), query: String::new(),
+    };
+    let mut additional_seed_urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut before_sequence = None;
+    const PAGE_SIZE: usize = 1000;
+    loop {
+        let page = rt.store.list_origin_exchange_summaries_page(
+            &pid, &node.scheme, &node.host, node.port, before_sequence, PAGE_SIZE,
+        ).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let page_len = page.len();
+        for exchange in page {
+            before_sequence = Some(exchange.sequence_num);
+            if !exchange.method.eq_ignore_ascii_case("GET")
+                || exchange.status_code.is_none() || exchange.is_websocket
+                || exchange.source == TrafficSource::Scanner
+                || !path_matches_prefix(&exchange.path, &node.path)
+                || !seen.insert((exchange.path.clone(), exchange.query.clone())) {
+                continue;
+            }
+            let url = CrawlUrl { path: exchange.path, query: exchange.query, ..seed.clone() };
+            if url != seed { additional_seed_urls.push(url.display_url()); }
+            if additional_seed_urls.len() > body.max_pages as usize { break; }
+        }
+        if additional_seed_urls.len() > body.max_pages as usize || page_len < PAGE_SIZE { break; }
+    }
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let job = rt.quickscan.start_job(
+        Arc::clone(&rt.store), rt.proxy_ctx.events.clone(), StartQuickScanRequest {
+            project_id: pid.clone(), target: seed.display_url(),
+            branch_path_prefix: Some(node.path.clone()), additional_seed_urls,
+            include_subdomains: false, max_pages: body.max_pages,
+            max_audit_requests: body.max_audit_requests, max_depth: body.max_depth,
+            concurrency: 4, delay_ms: 0, mode: body.mode, engine: CrawlEngine::Static,
+            allow_state_changing: body.allow_state_changing,
+            audit_level: body.audit_level, requests_per_second: body.requests_per_second,
+            attribution: attr.clone(), session_id: None, pool_id: None,
+        },
+    ).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    rt.record_action(&pid, &attr, "sitemap.crawl.start", "quickscan", &job.id,
+        format!("Started Site Map branch crawl on {}", node.id),
+        serde_json::json!({ "node_id": node.id, "mode": job.mode,
+            "max_pages": job.max_pages, "max_depth": job.max_depth,
+            "audit_level": job.audit_level, "requests_per_second": job.requests_per_second,
+            "allow_state_changing": job.allow_state_changing,
+        }));
+    Ok(Json(job))
 }
 
 async fn start_site_map_audit(
@@ -3355,6 +3436,8 @@ async fn start_quickscan(
             StartQuickScanRequest {
                 project_id: pid.clone(),
                 target: body.target,
+                branch_path_prefix: None,
+                additional_seed_urls: Vec::new(),
                 include_subdomains: body.include_subdomains,
                 max_pages: body.max_pages,
                 max_audit_requests: body.max_audit_requests,
