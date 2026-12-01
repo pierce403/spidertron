@@ -651,7 +651,7 @@ pub async fn run_extended_active_scan_with_limits(
         rate_gate, cancelled,
     ).await?;
     let summary = crate::scanner_path_traversal::run_path_traversal_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(9),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(12),
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_cors::run_cors_origin_check(

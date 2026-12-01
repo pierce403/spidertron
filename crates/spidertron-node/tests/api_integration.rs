@@ -2008,6 +2008,8 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
                 let mut leftover = Vec::new();
                 let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
                 let (_, offset, _) = find_header_end(&raw).unwrap();
+                let path = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
                 let body = raw[offset..].to_vec();
                 seen.lock().unwrap().push(raw);
                 let item = body.strip_prefix(b"item=").unwrap_or_default();
@@ -2018,7 +2020,11 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
                     .and_then(|(prefix, expression, suffix)| expression.split_once("%2A")
                         .and_then(|(left, right)| Some((prefix, left.parse::<u32>().ok()? * right.parse::<u32>().ok()?, suffix))))
                     .map(|(prefix, product, suffix)| format!("<html>{prefix}{product}{suffix}</html>"));
-                let response_body = if let Some(rendered) = rendered { rendered }
+                let response_body = if path == "/pathfile"
+                    && String::from_utf8_lossy(&body).to_ascii_lowercase().contains("%2e%2e%2f")
+                    && String::from_utf8_lossy(&body).to_ascii_lowercase().contains("etc%2fpasswd") {
+                    "root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n".into()
+                } else if let Some(rendered) = rendered { rendered }
                 else if body.windows(b"spdr_ref_".len()).any(|part| part == b"spdr_ref_") {
                     format!("<html>{}</html>", String::from_utf8_lossy(&body))
                 } else { "<html>ready</html>".into() };
@@ -2125,6 +2131,50 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     assert!(direct["check_coverage"].as_array().unwrap().iter().all(|check|
         check["insertion_point"] == "form:item"));
     assert_eq!(requests.lock().unwrap().len(), 16);
+
+    let path_body = "file=readme.txt&keep=unchanged";
+    let path_raw = format!("POST /pathfile HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path_body}", path_body.len());
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "use_tls": false,
+            "raw_request_text": path_raw
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let path_baseline: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let path_node_id = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|node| node["path"] == "/pathfile").unwrap()["id"].as_str().unwrap();
+    let before_path_audit = requests.lock().unwrap().len();
+    let no_opt_in = audit(node.api_addr, &pid, token, path_node_id, "extended_active", false).await;
+    assert_eq!(no_opt_in["audit_requests_sent"], 0);
+    assert_eq!(requests.lock().unwrap().len(), before_path_audit);
+    let path_audit = audit(node.api_addr, &pid, token, path_node_id, "extended_active", true).await;
+    let path_check = path_audit["audit_check_coverage"].as_array().unwrap().iter()
+        .find(|check| check["check_id"] == "active.unix_path_traversal_read").unwrap();
+    assert_eq!(path_check["baseline_exchange_id"], path_baseline["exchange"]["id"]);
+    assert_eq!(path_check["insertion_point"], "form:file");
+    assert_eq!(path_check["status"], "completed", "{path_audit}");
+    assert_eq!(path_check["probe_exchange_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(path_check["finding_ids"].as_array().unwrap().len(), 1);
+    for id in path_check["probe_exchange_ids"].as_array().unwrap() {
+        let id = id.as_str().unwrap();
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(detail["req_raw_base64"].as_str().unwrap()).unwrap();
+        assert!(raw.starts_with(b"POST /pathfile HTTP/1.1\r\n"));
+        assert!(raw.windows(b"&keep=unchanged".len()).any(|part| part == b"&keep=unchanged"));
+        let (_, offset, _) = find_header_end(&raw).unwrap();
+        let parsed = spidertron_core::http::parse_raw_request(&raw).unwrap();
+        assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+            .parse::<usize>().unwrap(), raw.len() - offset);
+    }
     node.shutdown();
     server.abort();
 }

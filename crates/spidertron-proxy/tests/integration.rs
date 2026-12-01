@@ -1636,7 +1636,7 @@ async fn extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite
             assert_eq!(probe.summary.source, TrafficSource::Scanner);
         }
         assert!(!scan.incomplete, "{route}");
-        assert!(scan.skipped_checks.iter().any(|reason| reason.contains("no valued path-like query parameter")), "{route}: {:?}", scan.skipped_checks);
+        assert!(scan.skipped_checks.iter().any(|reason| reason.contains("no valued path-like GET query or opted-in validated POST form/JSON string parameter")), "{route}: {:?}", scan.skipped_checks);
         let boolean_findings: Vec<_> = scan.findings.iter()
             .filter(|finding| finding.rule_id == "active.boolean_sqli_string").collect();
         assert_eq!(boolean_findings.len(), usize::from(route == "/vuln"), "{route}: {:?}", scan.findings);
@@ -1758,6 +1758,152 @@ async fn extended_unix_traversal_check_distinguishes_file_read_from_protected_an
             assert!(path_check.reason.as_deref().unwrap().contains("budget"));
             assert!(path_check.probe_exchange_ids.is_empty());
             assert!(limited.findings.iter().all(|finding| finding.rule_id != "active.unix_path_traversal_read"));
+        }
+    }
+    let repeated = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+        project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+        use_tls: false,
+        raw_request: format!("GET /vulnerable?file=&file=readme.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes(),
+        auto_content_length: false, source: TrafficSource::Replay,
+        attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+        parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+        protocol: Default::default(), raw_h2_headers: None, session_id: None,
+        protected_fields: Vec::new(),
+    }).await;
+    let repeated_scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+        ActiveScanRequest { project_id: project_id.clone(), exchange_id: repeated.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id)),
+            allow_state_changing: false }, 12, None, None).await.unwrap();
+    let repeated_check = repeated_scan.check_coverage.iter()
+        .find(|check| check.check_id == "active.unix_path_traversal_read").unwrap();
+    assert_eq!(repeated_check.insertion_point, "query:file#2");
+    assert_eq!(repeated_check.probe_exchange_ids.len(), 2);
+    assert_eq!(repeated_check.finding_ids.len(), 1);
+    for id in &repeated_check.probe_exchange_ids {
+        let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+        assert!(probe.req_raw.windows(b"?file=&file=".len()).any(|part| part == b"?file=&file="));
+        assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+            .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+    }
+    target.abort();
+}
+
+#[tokio::test]
+async fn extended_unix_traversal_audits_opted_in_form_and_json_values() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+    use std::sync::Mutex;
+
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n";
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&seen);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let captured = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let route = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let input = if route.starts_with("/json-") {
+                    let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
+                    json["item"]["file"].as_str().unwrap_or("").to_string()
+                } else {
+                    String::from_utf8_lossy(&raw[offset..]).split('&')
+                        .find_map(|part| part.strip_prefix("file=")).unwrap_or("").to_string()
+                };
+                let lower = input.to_ascii_lowercase();
+                let traversal = lower.contains("%2e%2e%2f") || lower.contains("../");
+                let passwd = lower.contains("etc%2fpasswd") || lower.contains("etc/passwd");
+                let (status, body) = if route.ends_with("-vulnerable") && traversal && passwd {
+                    (200, PASSWD)
+                } else if route.ends_with("-protected") && traversal {
+                    (403, "denied")
+                } else if route.ends_with("-static") {
+                    (200, PASSWD)
+                } else { (200, "readme contents") };
+                captured.lock().unwrap().push(raw);
+                let response = format!("HTTP/1.1 {status} Result\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for kind in ["form", "json"] {
+        for route in ["vulnerable", "protected", "static"] {
+            let path = format!("/{kind}-{route}");
+            let (content_type, body): (&str, Vec<u8>) = if kind == "form" {
+                ("application/x-www-form-urlencoded", b"file=readme.txt&keep=raw%ff".to_vec())
+            } else {
+                ("application/json", br#"{"item":{"file":"readme.txt","keep":"yes"},"flag":true}"#.to_vec())
+            };
+            let request_raw = [format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body].concat();
+            let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+                project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+                use_tls: false, raw_request: request_raw, auto_content_length: false,
+                source: TrafficSource::Replay,
+                attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+                parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+                protocol: Default::default(), raw_h2_headers: None, session_id: None,
+                protected_fields: Vec::new(),
+            }).await;
+            assert_eq!(baseline.exchange.status_code, Some(200));
+            let scan_request = ActiveScanRequest {
+                project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+                allow_state_changing: false,
+            };
+            let before = seen.lock().unwrap().len();
+            assert!(run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                scan_request.clone(), 21, None, None).await.unwrap_err().contains("explicit allow_state_changing"));
+            assert_eq!(seen.lock().unwrap().len(), before);
+            let opted_in = ActiveScanRequest { allow_state_changing: true, ..scan_request };
+            let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                opted_in.clone(), 21, None, None).await.unwrap();
+            let check = scan.check_coverage.iter()
+                .find(|check| check.check_id == "active.unix_path_traversal_read").unwrap();
+            assert_eq!(check.status, CheckCoverageStatus::Completed, "{path}: {:?}", scan.skipped_checks);
+            assert!(check.insertion_point.starts_with(if kind == "form" { "form:file" } else { "json:/item/file@" }));
+            assert_eq!(check.probe_exchange_ids.len(), 2);
+            assert_eq!(check.finding_ids.len(), usize::from(route == "vulnerable"));
+            for id in &check.probe_exchange_ids {
+                let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+                assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+                assert_eq!(probe.summary.source, TrafficSource::Scanner);
+                assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                    .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+                let parsed = spidertron_core::http::parse_raw_request(&probe.req_raw).unwrap();
+                let (_, offset, _) = spidertron_core::http::find_header_end(&probe.req_raw).unwrap();
+                assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+                    .parse::<usize>().unwrap(), probe.req_raw.len() - offset);
+                if kind == "form" {
+                    assert!(probe.req_raw[offset..].ends_with(b"&keep=raw%ff"));
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&probe.req_raw[offset..]).unwrap();
+                    assert_eq!(json["item"]["keep"], "yes");
+                    assert_eq!(json["flag"], true);
+                }
+            }
+            if route == "vulnerable" {
+                let finding = scan.findings.iter().find(|finding| finding.rule_id == "active.unix_path_traversal_read").unwrap();
+                assert!(finding.evidence.contains(&baseline.exchange.id));
+                assert!(!finding.evidence.contains("root:x:"));
+                let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                    opted_in, 11, None, None).await.unwrap();
+                let skipped = partial.check_coverage.iter()
+                    .find(|check| check.check_id == "active.unix_path_traversal_read").unwrap();
+                assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+                assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+                assert!(partial.incomplete);
+            }
         }
     }
     target.abort();

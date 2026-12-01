@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 14;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or digit-valued JSON number scalar, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and digit-valued numeric-context Boolean SQL differentials, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or digit-valued JSON number scalar, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and digit-valued numeric-context Boolean SQL differentials, paired Unix file-read traversal on path-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -113,12 +113,12 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.unix_path_traversal_read",
                 status: "implemented",
                 profile: "extended_active",
-                insertion_point: "first_valued_path_like_query_parameter",
+                insertion_point: "first_valued_path_like_query_parameter_or_opted_in_post_form_or_json_string_value",
                 evidence_type: "new bounded Unix passwd-shaped response after a missing-file control",
-                prerequisites: "bounded status-200 GET baseline, valued path-like query parameter, two additional requests",
+                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded/JSON POST baseline, valued path-like field, two additional requests",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/05-Authorization/01-Directory_Traversal_File_Include/",
-                synthetic_fixture: "extended_unix_traversal_check_distinguishes_file_read_from_protected_and_static_targets",
+                synthetic_fixture: "extended_unix_traversal_check_distinguishes_file_read_from_protected_and_static_targets; extended_unix_traversal_audits_opted_in_form_and_json_values; selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probes",
             },
             ActiveCheckDescriptor {
                 id: "active.cors_arbitrary_origin_credentials",
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 14);
+        assert_eq!(catalog.version, 15);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 10);
         assert!(ids.contains("active.boolean_sqli_string"));
@@ -195,6 +195,9 @@ mod tests {
             check.id == "active.boolean_sqli_string").unwrap();
         assert!(boolean.insertion_point.contains("json_string_value"));
         assert!(ids.contains("active.unix_path_traversal_read"));
+        let traversal = catalog.checks.iter().find(|check|
+            check.id == "active.unix_path_traversal_read").unwrap();
+        assert!(traversal.insertion_point.contains("json_string_value"));
         assert!(ids.contains("active.cors_arbitrary_origin_credentials"));
         assert!(ids.contains("active.server_side_open_redirect"));
         assert!(ids.contains("active.template_arithmetic_expression"));
