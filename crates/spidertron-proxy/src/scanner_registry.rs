@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 3;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -131,6 +131,17 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/11-Client-side/07-Cross_Origin_Resource_Sharing/",
                 synthetic_fixture: "extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_and_invalid_headers",
             },
+            ActiveCheckDescriptor {
+                id: "active.server_side_open_redirect",
+                status: "implemented",
+                profile: "extended_active",
+                insertion_point: "first_valued_destination_query_parameter",
+                evidence_type: "two distinct synthetic external URLs each returned in one exact 3xx Location header",
+                prerequisites: "successful or redirect GET baseline, URL-like query parameter, two additional requests, explicit scope",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/24-Server-side_URL_Redirect/",
+                synthetic_fixture: "extended_open_redirect_check_distinguishes_external_targets_from_safe_redirects",
+            },
         ],
     }
 }
@@ -143,12 +154,13 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 3);
+        assert_eq!(catalog.version, 4);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 7);
         assert!(ids.contains("active.boolean_sqli_string"));
         assert!(ids.contains("active.unix_path_traversal_read"));
         assert!(ids.contains("active.cors_arbitrary_origin_credentials"));
+        assert!(ids.contains("active.server_side_open_redirect"));
         assert!(catalog
             .checks
             .iter()

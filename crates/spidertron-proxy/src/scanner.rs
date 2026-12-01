@@ -441,7 +441,7 @@ fn stop_boolean_check(
     summary.check_coverage.push(coverage);
 }
 
-/// Extended active audit runs bounded Boolean SQL, Unix file-read, and CORS checks.
+/// Extended active audit runs bounded Boolean SQL, Unix file-read, CORS, and redirect checks.
 /// Basic scanning remains the unchanged three-probe profile.
 pub async fn run_extended_active_scan_with_limits(
     store: Arc<dyn ProjectStore>,
@@ -459,7 +459,11 @@ pub async fn run_extended_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(9),
         rate_gate, cancelled, summary,
     ).await?;
-    crate::scanner_cors::run_cors_origin_check(
+    let summary = crate::scanner_cors::run_cors_origin_check(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(11),
+        rate_gate, cancelled, summary,
+    ).await?;
+    crate::scanner_redirect::run_open_redirect_check(
         store, events, req, max_probes, rate_gate, cancelled, summary,
     ).await
 }

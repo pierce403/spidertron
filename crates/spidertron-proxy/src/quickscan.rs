@@ -87,7 +87,7 @@ impl AuditLevel {
     fn includes_active(self) -> bool { self != Self::Passive }
 
     fn per_item_budget(self) -> usize {
-        if self == Self::ExtendedActive { 11 } else { 3 }
+        if self == Self::ExtendedActive { 13 } else { 3 }
     }
 }
 
@@ -482,7 +482,7 @@ impl QuickScanRunner {
                                         );
                                         findings_count += found.len() as u32;
                                         if audit_level.includes_active()
-                                            && is_active_audit_candidate(&outcome.exchange) {
+                                            && is_active_audit_candidate(&outcome.exchange, audit_level) {
                                             audit_candidates.push(outcome.exchange.id.clone());
                                         }
                                     }
@@ -623,7 +623,7 @@ impl QuickScanRunner {
                                                 );
                                                 findings_count += found.len() as u32;
                                                 if audit_level.includes_active()
-                                                    && is_active_audit_candidate(&outcome.exchange) {
+                                                    && is_active_audit_candidate(&outcome.exchange, audit_level) {
                                                     audit_candidates.push(outcome.exchange.id.clone());
                                                 }
                                             }
@@ -1072,7 +1072,7 @@ impl QuickScanRunner {
             )
             .len() as u32;
             items_done += 1;
-            if req.audit_level.includes_active() && is_active_audit_candidate(exchange) {
+            if req.audit_level.includes_active() && is_active_audit_candidate(exchange, req.audit_level) {
                 active_candidates.push((exchange.id.clone(), exchange_url(exchange)));
             }
             self.update_job(store.as_ref(), &events, &job_id, |job| {
@@ -1620,7 +1620,7 @@ impl QuickScanRunner {
                 );
                 findings_count += found.len() as u32;
                 if audit_level.includes_active()
-                    && is_active_audit_candidate(&first_outcome.exchange)
+                    && is_active_audit_candidate(&first_outcome.exchange, audit_level)
                 {
                     audit_candidates.push(first_outcome.exchange.id.clone());
                 }
@@ -1799,7 +1799,7 @@ impl QuickScanRunner {
                                 );
                                 findings_count += found.len() as u32;
                                 if audit_level.includes_active()
-                                    && is_active_audit_candidate(&outcome.exchange)
+                                    && is_active_audit_candidate(&outcome.exchange, audit_level)
                                 {
                                     audit_candidates.push(outcome.exchange.id.clone());
                                 }
@@ -2155,11 +2155,15 @@ fn extract_links_from_outcome(
     out
 }
 
-fn is_active_audit_candidate(exchange: &ExchangeSummary) -> bool {
-    exchange.method.eq_ignore_ascii_case("GET")
-        && exchange.status_code.is_some_and(|code| (200..300).contains(&code))
-        && (exchange.content_type.to_ascii_lowercase().contains("text/html")
-            || !exchange.query.is_empty())
+fn is_active_audit_candidate(exchange: &ExchangeSummary, level: AuditLevel) -> bool {
+    if !exchange.method.eq_ignore_ascii_case("GET") { return false; }
+    if exchange.status_code.is_some_and(|code| (200..300).contains(&code)) {
+        return exchange.content_type.to_ascii_lowercase().contains("text/html")
+            || !exchange.query.is_empty();
+    }
+    level == AuditLevel::ExtendedActive
+        && exchange.status_code.is_some_and(crate::scanner_redirect::is_redirect_status)
+        && crate::scanner_redirect::has_destination_parameter(&exchange.query)
 }
 
 fn matches_selected_audit_target(exchange: &ExchangeSummary, target: &SelectedAuditTarget) -> bool {

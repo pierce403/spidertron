@@ -18,6 +18,7 @@ pub mod scanner_registry;
 mod scanner_path_traversal;
 mod scanner_cors;
 mod scanner_dispatch;
+mod scanner_redirect;
 pub mod sessions;
 pub mod transport;
 pub mod wire;

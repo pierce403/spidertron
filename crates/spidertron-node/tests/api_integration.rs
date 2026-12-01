@@ -202,8 +202,8 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     let (code, body) = http_call(node.api_addr, "GET", "/api/scanner/checks", Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(catalog["version"], 3);
-    assert_eq!(catalog["checks"].as_array().unwrap().len(), 6);
+    assert_eq!(catalog["version"], 4);
+    assert_eq!(catalog["checks"].as_array().unwrap().len(), 7);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
 
@@ -1274,7 +1274,15 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
                 let origin = request.lines().filter_map(|line| line.split_once(':'))
                     .find(|(name, _)| name.eq_ignore_ascii_case("origin"))
                     .map(|(_, value)| value.trim()).unwrap_or("");
-                let (content_type, body, extra_headers) = if path.starts_with("/cors-") {
+                let (content_type, body, extra_headers) = if path.starts_with("/redirect-") {
+                    let destination = path.split_once("next=").map(|(_, value)| value).unwrap_or("");
+                    let location = if path.starts_with("/redirect-vulnerable")
+                        && destination.starts_with("https://spdr-")
+                        && destination.ends_with(".invalid/landing") {
+                        destination
+                    } else { "/home" };
+                    ("text/html", "redirect", format!("Location: {location}\r\n"))
+                } else if path.starts_with("/cors-") {
                     let headers = if path.starts_with("/cors-vulnerable") && !origin.is_empty() {
                         format!("Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\n")
                     } else { String::new() };
@@ -1294,7 +1302,8 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
                 } else {
                     ("text/plain", "none", String::new())
                 };
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let status = if path.starts_with("/redirect-") { "302 Found" } else { "200 OK" };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = socket.write_all(response.as_bytes()).await;
             });
         }
@@ -1329,12 +1338,12 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
         let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
         assert_eq!(job["audit_level"], "extended_active");
         assert_eq!(job["audit_requests_sent"], 9, "{job}");
-        assert_eq!(job["audit_check_coverage"].as_array().unwrap().len(), 6, "{job}");
+        assert_eq!(job["audit_check_coverage"].as_array().unwrap().len(), 7, "{job}");
         let boolean = job["audit_check_coverage"].as_array().unwrap().iter().find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
         assert_eq!(boolean["status"], "completed", "{job}");
         assert_eq!(boolean["probe_exchange_ids"].as_array().unwrap().len(), 4, "{job}");
         assert_eq!(boolean["finding_ids"].as_array().unwrap().len(), usize::from(path == "vulnerable"), "{job}");
-        assert_eq!(job["audit_checks_skipped"], 1, "{job}");
+        assert_eq!(job["audit_checks_skipped"], 2, "{job}");
         assert_eq!(job["findings_count"], u64::from(path == "vulnerable"), "{job}");
     }
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
@@ -1345,7 +1354,7 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
     let selected_job = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected).await;
     assert_eq!(selected_job["operation"], "selected_audit");
     assert_eq!(selected_job["audit_requests_sent"], 18, "{selected_job}");
-    assert_eq!(selected_job["audit_check_coverage"].as_array().unwrap().len(), 12, "{selected_job}");
+    assert_eq!(selected_job["audit_check_coverage"].as_array().unwrap().len(), 14, "{selected_job}");
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings"), Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let findings: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
@@ -1353,7 +1362,7 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
     let noquery = format!(r#"{{"target":"http://127.0.0.1:{target_port}/noquery","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
     let skipped = wait_job(node.api_addr, &pid, token, "quickscan", &noquery).await;
     assert_eq!(skipped["audit_requests_sent"], 5, "{skipped}");
-    assert_eq!(skipped["audit_checks_skipped"], 2, "{skipped}");
+    assert_eq!(skipped["audit_checks_skipped"], 3, "{skipped}");
     let boolean = skipped["audit_check_coverage"].as_array().unwrap().iter().find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
     assert_eq!(boolean["status"], "skipped");
     assert!(boolean["reason"].as_str().unwrap().contains("no valued query"));
@@ -1379,13 +1388,40 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
         assert_eq!(cors["probe_exchange_ids"].as_array().unwrap().len(), 2, "{job}");
         assert_eq!(cors["finding_ids"].as_array().unwrap().len(), usize::from(route == "cors-vulnerable"), "{job}");
     }
-    let selected_again = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected).await;
-    assert!(selected_again["audit_check_coverage"].as_array().unwrap().iter().any(|check|
-        check["check_id"] == "active.unix_path_traversal_read"
-            && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())), "{selected_again}");
-    assert!(selected_again["audit_check_coverage"].as_array().unwrap().iter().any(|check|
-        check["check_id"] == "active.cors_arbitrary_origin_credentials"
-            && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())), "{selected_again}");
+    for route in ["redirect-vulnerable", "redirect-fixed"] {
+        let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/{route}?next=/home","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
+        let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
+        assert_eq!(job["audit_requests_sent"], 5, "{job}");
+        let redirect = job["audit_check_coverage"].as_array().unwrap().iter()
+            .find(|check| check["check_id"] == "active.server_side_open_redirect").unwrap();
+        assert_eq!(redirect["status"], "completed", "{job}");
+        assert_eq!(redirect["probe_exchange_ids"].as_array().unwrap().len(), 2, "{job}");
+        assert_eq!(redirect["finding_ids"].as_array().unwrap().len(), usize::from(route == "redirect-vulnerable"), "{job}");
+    }
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let redirect_endpoint = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "/redirect-vulnerable").unwrap();
+    let selected_redirect = format!(r#"{{"node_id":"{}","audit_level":"extended_active"}}"#,
+        redirect_endpoint["id"].as_str().unwrap());
+    let selected_redirect_job = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected_redirect).await;
+    assert!(selected_redirect_job["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["check_id"] == "active.server_side_open_redirect"
+            && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())), "{selected_redirect_job}");
+    for (path, check_id) in [
+        ("/files-vulnerable", "active.unix_path_traversal_read"),
+        ("/cors-vulnerable", "active.cors_arbitrary_origin_credentials"),
+    ] {
+        let endpoint = tree["roots"][0]["children"].as_array().unwrap().iter()
+            .find(|entry| entry["path"] == path).unwrap();
+        let selected_endpoint = format!(r#"{{"node_id":"{}","audit_level":"extended_active"}}"#,
+            endpoint["id"].as_str().unwrap());
+        let job = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected_endpoint).await;
+        assert!(job["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+            check["check_id"] == check_id
+                && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())), "{job}");
+    }
     node.shutdown();
     server.abort();
 }
