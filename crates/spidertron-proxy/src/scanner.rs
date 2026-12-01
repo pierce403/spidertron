@@ -34,6 +34,13 @@ pub trait PassiveCheck: Send + Sync {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding>;
 }
 
+fn cookie_has_flag(set_cookie: &str, flag: &str) -> bool {
+    set_cookie.split(';').skip(1).any(|attribute| {
+        let name = attribute.split_once('=').map(|(name, _)| name).unwrap_or(attribute).trim();
+        name.eq_ignore_ascii_case(flag)
+    })
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
@@ -191,14 +198,15 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         }
 
         // Check Set-Cookie flags
+        let mut cookie_index = 0;
         for hdr in &ex.resp_headers {
             if hdr.name.eq_ignore_ascii_case("set-cookie") {
-                let lower = hdr.value.to_ascii_lowercase();
+                cookie_index += 1;
                 let mut missing = Vec::new();
-                if !lower.contains("httponly") {
+                if !cookie_has_flag(&hdr.value, "HttpOnly") {
                     missing.push("HttpOnly");
                 }
-                if ex.summary.scheme == "https" && !lower.contains("secure") {
+                if ex.summary.scheme == "https" && !cookie_has_flag(&hdr.value, "Secure") {
                     missing.push("Secure");
                 }
                 if !missing.is_empty() {
@@ -209,7 +217,7 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                         category: "session",
                         confidence: "high",
                         description: format!("Set-Cookie header omits recommended flag(s): {}", missing.join(", ")),
-                        evidence: format!("Set-Cookie: {}", hdr.value),
+                        evidence: format!("Set-Cookie header #{cookie_index} omits {}", missing.join(", ")),
                         remediation: "Set HttpOnly, Secure, and SameSite attributes on sensitive cookies.",
                     });
                     break;
@@ -1288,8 +1296,18 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn cookie_flags_require_exact_attributes_after_the_value() {
+        assert!(!cookie_has_flag("sid=notsecure-httponly; Path=/secure", "Secure"));
+        assert!(!cookie_has_flag("sid=notsecure-httponly; Path=/httponly", "HttpOnly"));
+        assert!(cookie_has_flag("sid=value; Secure=0; HttpOnly=0", "Secure"));
+        assert!(cookie_has_flag("sid=value; Secure=0; HttpOnly=0", "HttpOnly"));
+        assert!(cookie_has_flag("sid=value; Path=/; secure; HTTPONLY", "Secure"));
+        assert!(cookie_has_flag("sid=value; Path=/; secure; HTTPONLY", "HttpOnly"));
+    }
 
     #[test]
     fn query_mutation_preserves_every_non_target_wire_byte() {

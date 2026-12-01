@@ -74,7 +74,7 @@ async fn spawn_echo_http_server() -> (u16, tokio::task::JoinHandle<()>) {
                         format!("<html><body>Result: {first} api_key=TESTSECRETKEY1234567890</body></html>")
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=abc123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=notsecure-httponly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -336,6 +336,9 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     let passive_findings = store.list_findings(&project_id).unwrap();
     assert!(passive_findings.iter().any(|f| f.rule_id == "passive.missing_csp"));
     assert!(passive_findings.iter().any(|f| f.rule_id == "passive.insecure_cookie"));
+    let cookie_finding = passive_findings.iter().find(|f| f.rule_id == "passive.insecure_cookie").unwrap();
+    assert!(cookie_finding.evidence.contains("omits HttpOnly"), "{}", cookie_finding.evidence);
+    assert!(!cookie_finding.evidence.contains("notsecure-httponly"), "{}", cookie_finding.evidence);
     assert!(passive_findings.iter().any(|f| f.rule_id == "passive.leaked_secret_token"));
 
     // 6. Active Scanner: refuses out-of-scope first, succeeds after adding explicit include scope
