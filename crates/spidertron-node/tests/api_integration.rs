@@ -202,7 +202,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     let (code, body) = http_call(node.api_addr, "GET", "/api/scanner/checks", Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(catalog["version"], 8);
+    assert_eq!(catalog["version"], 9);
     assert_eq!(catalog["checks"].as_array().unwrap().len(), 8);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);

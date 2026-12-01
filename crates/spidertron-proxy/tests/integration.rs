@@ -679,6 +679,102 @@ async fn recorded_post_forms_require_opt_in_and_probe_only_the_form_value() {
 }
 
 #[tokio::test]
+async fn duplicate_named_query_and_form_occurrences_are_audited_independently() {
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let route = line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/");
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let values = if raw.starts_with(b"POST ") {
+                    String::from_utf8_lossy(&raw[offset..]).to_string()
+                } else {
+                    line.split_once('?').and_then(|(_, tail)| tail.split_whitespace().next())
+                        .unwrap_or("").to_string()
+                };
+                let second = values.split('&').filter_map(|part| part.split_once('='))
+                    .filter(|(name, _)| *name == if raw.starts_with(b"POST ") { "item" } else { "q" })
+                    .nth(1).map(|(_, value)| value).unwrap_or("");
+                let body = if route.ends_with("vulnerable") && second.starts_with("spdr_ref_") {
+                    format!("<html>{second}</html>")
+                } else { "<html>ready</html>".to_string() };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for (route, is_form, vulnerable) in [
+        ("/query-vulnerable", false, true), ("/query-fixed", false, false),
+        ("/form-vulnerable", true, true), ("/form-fixed", true, false),
+    ] {
+        let body = b"item=first&item=second";
+        let raw_request = if is_form {
+            [format!("POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body.to_vec()].concat()
+        } else {
+            format!("GET {route}?q=first&q=second HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes()
+        };
+        let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        assert_eq!(baseline.exchange.status_code, Some(200));
+        let scan = spidertron_proxy::scanner::run_active_scan_with_limits(
+            store.clone(), ctx.events.clone(), ActiveScanRequest {
+                project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+                allow_state_changing: is_form,
+            }, 6, None, None,
+        ).await.unwrap();
+        assert_eq!(scan.probes_sent, 6, "{route}");
+        assert_eq!(scan.check_coverage.len(), 6, "{route}");
+        assert!(!scan.incomplete, "{route}");
+        assert_eq!(scan.findings.len(), usize::from(vulnerable), "{route}");
+        let prefix = if is_form { "form:item" } else { "query:q" };
+        for (index, coverage) in scan.check_coverage.iter().enumerate() {
+            let suffix = if index < 3 { "#1" } else { "#2" };
+            assert_eq!(coverage.insertion_point, format!("{prefix}{suffix}"));
+            assert_eq!(coverage.status, CheckCoverageStatus::Completed);
+            assert_eq!(coverage.baseline_exchange_id, baseline.exchange.id);
+            let probe = store.get_exchange(&project_id, &coverage.probe_exchange_ids[0]).unwrap().unwrap();
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+            assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+            let text = String::from_utf8_lossy(&probe.req_raw);
+            if is_form {
+                let (_, offset, _) = spidertron_core::http::find_header_end(&probe.req_raw).unwrap();
+                let parsed = spidertron_core::http::parse_raw_request(&probe.req_raw).unwrap();
+                assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap().parse::<usize>().unwrap(), probe.req_raw.len() - offset);
+                if index < 3 { assert!(text.contains("&item=second"), "{text}"); }
+                else { assert!(text.contains("item=first&item="), "{text}"); }
+            } else if index < 3 {
+                assert!(text.contains("&q=second HTTP/1.1"), "{text}");
+            } else {
+                assert!(text.contains("?q=first&q="), "{text}");
+            }
+        }
+        assert_eq!(scan.check_coverage[0].finding_ids.len(), 0, "{route}");
+        assert_eq!(scan.check_coverage[3].finding_ids.len(), usize::from(vulnerable), "{route}");
+    }
+    target.abort();
+}
+
+#[tokio::test]
 async fn recorded_json_post_strings_require_opt_in_and_keep_sibling_bytes() {
     use std::sync::Mutex;
 

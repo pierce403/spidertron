@@ -9,7 +9,7 @@ use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, 
 use spidertron_core::http::{decoded_body_view, decoded_body_view_bounded, find_header_end, header_value, parse_raw_request, parse_raw_response};
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -769,6 +769,25 @@ pub async fn run_active_scan_with_limits(
     if param_names.is_empty() && form_parameters.is_none() && json_fields.is_none() {
         param_names.push("q".to_string());
     }
+    let synthetic_query_input = form_parameters.is_none() && json_fields.is_none()
+        && !base.summary.query.split('&').any(|part| part.split_once('=')
+            .is_some_and(|(name, _)| !name.is_empty()));
+    let mut totals = HashMap::<&str, usize>::new();
+    for param in &param_names {
+        *totals.entry(param.as_str()).or_default() += 1;
+    }
+    let mut seen = HashMap::<&str, usize>::new();
+    let input_positions: Vec<_> = param_names.iter().map(|param| {
+        let occurrence = seen.entry(param.as_str()).or_default();
+        let position = *occurrence;
+        *occurrence += 1;
+        let label = if totals[param.as_str()] > 1 {
+            format!("{param}#{}", position + 1)
+        } else {
+            param.clone()
+        };
+        (position, label)
+    }).collect();
 
     let probes: &[(&str, &str, &str, &str, &str, &str)] = &[
         (
@@ -871,10 +890,12 @@ pub async fn run_active_scan_with_limits(
                 mutate_json_string(&base.req_raw, field_index, json_payload)
                     .ok_or_else(|| "recorded JSON POST changed during audit".to_string())?
             } else if form_parameters.is_some() {
-                mutate_form_param(&base.req_raw, param, payload)
+                mutate_form_param_occurrence(&base.req_raw, param, input_positions[field_index].0, payload)
                     .ok_or_else(|| "recorded POST form changed during audit".to_string())?
             } else {
-                mutate_query_param(&base.req_raw, param, payload)
+                mutate_query_param_occurrence(&base.req_raw, param,
+                    input_positions[field_index].0, payload, synthetic_query_input)
+                    .ok_or_else(|| "recorded GET query changed during audit".to_string())?
             };
             let outcome = send_raw_request(
                 Arc::clone(&store),
@@ -903,7 +924,8 @@ pub async fn run_active_scan_with_limits(
             let insertion_point = if json_fields.is_some() { "json" }
                 else if form_parameters.is_some() { "form" } else { "query" };
             let mut coverage = ActiveCheckCoverage::new(
-                rule_id, &base.summary.id, &format!("{insertion_point}:{param}"));
+                rule_id, &base.summary.id,
+                &format!("{insertion_point}:{}", input_positions[field_index].1));
             coverage.probe_exchange_ids.push(outcome.exchange.id.clone());
 
             let mut pool_paused = false;
@@ -971,7 +993,8 @@ pub async fn run_active_scan_with_limits(
                     category: category.into(),
                     confidence: "medium".into(),
                     description: format!(
-                        "A probe on parameter `{param}` produced a new `{rule_id}` response signal against {}:{}{}. This is a lead requiring manual confirmation.",
+                        "A probe on parameter `{}` produced a new `{rule_id}` response signal against {}:{}{}. This is a lead requiring manual confirmation.",
+                        input_positions[field_index].1,
                         base.summary.host, base.summary.port, base.summary.path
                     ),
                     evidence: format!(
@@ -1000,13 +1023,14 @@ pub async fn run_active_scan_with_limits(
     }
 
     let attempted = check_coverage.len();
-    for (param, rule_id) in param_names.iter().take(MAX_BASIC_INSERTION_POINTS)
-        .flat_map(|param| probes.iter().map(move |probe| (param, probe.0)))
+    for (field_index, rule_id) in (0..param_names.len().min(MAX_BASIC_INSERTION_POINTS))
+        .flat_map(|field_index| probes.iter().map(move |probe| (field_index, probe.0)))
         .skip(attempted) {
         let insertion_point = if json_fields.is_some() { "json" }
             else if form_parameters.is_some() { "form" } else { "query" };
         let mut coverage = ActiveCheckCoverage::new(
-            rule_id, &base.summary.id, &format!("{insertion_point}:{param}"));
+            rule_id, &base.summary.id,
+            &format!("{insertion_point}:{}", input_positions[field_index].1));
         coverage.reason = Some(stop_reason.clone().unwrap_or_else(|| "not executed".into()));
         check_coverage.push(coverage);
     }
@@ -1083,40 +1107,51 @@ fn is_html_response(raw: &[u8]) -> bool {
 }
 
 pub(crate) fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8> {
+    mutate_query_param_occurrence(raw, param, 0, value, true).unwrap_or_else(|| raw.to_vec())
+}
+
+fn mutate_query_param_occurrence(
+    raw: &[u8], param: &str, occurrence: usize, value: &str, append_if_absent: bool,
+) -> Option<Vec<u8>> {
     // Locate only the request target; every other original byte (including
     // duplicate, non-UTF8, and unusually cased headers) remains untouched.
-    let Some(line_end) = raw.iter().position(|&byte| byte == b'\n') else { return raw.to_vec(); };
+    let line_end = raw.iter().position(|&byte| byte == b'\n')?;
     let line = &raw[..line_end];
-    let Some(method_end) = line.iter().position(|&byte| byte == b' ') else { return raw.to_vec(); };
+    let method_end = line.iter().position(|&byte| byte == b' ')?;
     let target_start = method_end + 1;
-    let Some(target_len) = line[target_start..].iter().position(|&byte| byte == b' ') else {
-        return raw.to_vec();
-    };
+    let target_len = line[target_start..].iter().position(|&byte| byte == b' ')?;
     let target_end = target_start + target_len;
     let target = &raw[target_start..target_end];
     let mut new_target = Vec::with_capacity(target.len() + value.len() + param.len() + 2);
     if let Some(query_start) = target.iter().position(|&byte| byte == b'?') {
         new_target.extend_from_slice(&target[..=query_start]);
         let mut replaced = false;
+        let mut seen = 0usize;
         for (index, part) in target[query_start + 1..].split(|&byte| byte == b'&').enumerate() {
             if index > 0 { new_target.push(b'&'); }
             if let Some(eq) = part.iter().position(|&byte| byte == b'=') {
                 if &part[..eq] == param.as_bytes() {
-                    new_target.extend_from_slice(&part[..=eq]);
-                    new_target.extend_from_slice(value.as_bytes());
-                    replaced = true;
-                    continue;
+                    if seen == occurrence {
+                        new_target.extend_from_slice(&part[..=eq]);
+                        new_target.extend_from_slice(value.as_bytes());
+                        replaced = true;
+                        seen += 1;
+                        continue;
+                    }
+                    seen += 1;
                 }
             }
             new_target.extend_from_slice(part);
         }
         if !replaced {
+            if !append_if_absent || occurrence != 0 { return None; }
             if !new_target.ends_with(b"?") && !new_target.ends_with(b"&") { new_target.push(b'&'); }
             new_target.extend_from_slice(param.as_bytes());
             new_target.push(b'=');
             new_target.extend_from_slice(value.as_bytes());
         }
     } else {
+        if !append_if_absent || occurrence != 0 { return None; }
         new_target.extend_from_slice(target);
         new_target.push(b'?');
         new_target.extend_from_slice(param.as_bytes());
@@ -1127,7 +1162,7 @@ pub(crate) fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8
     out.extend_from_slice(&raw[..target_start]);
     out.extend_from_slice(&new_target);
     out.extend_from_slice(&raw[target_end..]);
-    out
+    Some(out)
 }
 
 const MAX_ACTIVE_FORM_BODY: usize = 32 * 1024;
@@ -1162,27 +1197,37 @@ pub(crate) fn form_parameter_names(raw: &[u8]) -> Option<Vec<String>> {
             return None;
         }
         let name = std::str::from_utf8(name).ok()?;
-        if !names.iter().any(|existing| existing == name) { names.push(name.to_string()); }
+        names.push(name.to_string());
     }
     (!names.is_empty()).then_some(names)
 }
 
 pub(crate) fn mutate_form_param(raw: &[u8], param: &str, value: &str) -> Option<Vec<u8>> {
-    form_parameter_names(raw)?.iter().any(|name| name == param).then_some(())?;
+    mutate_form_param_occurrence(raw, param, 0, value)
+}
+
+fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: usize, value: &str) -> Option<Vec<u8>> {
+    if form_parameter_names(raw)?.iter().filter(|name| *name == param).count() <= occurrence {
+        return None;
+    }
     let (_, offset, _) = find_header_end(raw)?;
     let body = &raw[offset..];
     let mut rebuilt = Vec::with_capacity(raw.len() + value.len());
     rebuilt.extend_from_slice(&raw[..offset]);
     let mut replaced = false;
+    let mut seen = 0usize;
     for (index, part) in body.split(|byte| *byte == b'&').enumerate() {
         if index > 0 { rebuilt.push(b'&'); }
         if !replaced {
             if let Some(eq) = part.iter().position(|byte| *byte == b'=') {
                 if &part[..eq] == param.as_bytes() {
-                    rebuilt.extend_from_slice(&part[..=eq]);
-                    rebuilt.extend_from_slice(value.as_bytes());
-                    replaced = true;
-                    continue;
+                    if seen == occurrence {
+                        rebuilt.extend_from_slice(&part[..=eq]);
+                        rebuilt.extend_from_slice(value.as_bytes());
+                        replaced = true;
+                        continue;
+                    }
+                    seen += 1;
                 }
             }
         }
@@ -1193,7 +1238,8 @@ pub(crate) fn mutate_form_param(raw: &[u8], param: &str, value: &str) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{form_parameter_names, mutate_form_param, mutate_query_param};
+    use super::{form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+        mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
     fn query_mutation_preserves_every_non_target_wire_byte() {
@@ -1215,5 +1261,26 @@ mod tests {
         assert!(form_parameter_names(&wrong_length).is_none());
         let ambiguous = b"POST /save HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\nitem=seed";
         assert!(form_parameter_names(ambiguous).is_none());
+    }
+
+    #[test]
+    fn duplicate_named_query_and_form_values_are_distinct_raw_insertion_points() {
+        let get = b"GET /search?q=first&x=keep&q=second HTTP/1.1\r\nHoSt: test.local\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\r\n\r\n";
+        let first = mutate_query_param(get, "q", "probe");
+        assert_eq!(first, b"GET /search?q=probe&x=keep&q=second HTTP/1.1\r\nHoSt: test.local\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\r\n\r\n");
+        let second = mutate_query_param_occurrence(get, "q", 1, "probe", false).unwrap();
+        assert_eq!(second, b"GET /search?q=first&x=keep&q=probe HTTP/1.1\r\nHoSt: test.local\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\r\n\r\n");
+        assert!(mutate_query_param_occurrence(get, "q", 2, "probe", false).is_none());
+
+        let body = b"item=first&x=keep&item=second";
+        let post = [format!("POST /save HTTP/1.1\r\nHoSt: test.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: ", body.len()).into_bytes(),
+            vec![0xff, b'\r', b'\n', b'\r', b'\n'], body.to_vec()].concat();
+        assert_eq!(form_parameter_names(&post), Some(vec!["item".into(), "x".into(), "item".into()]));
+        let first = mutate_form_param(&post, "item", "probe").unwrap();
+        assert!(first.ends_with(b"item=probe&x=keep&item=second"));
+        let second = mutate_form_param_occurrence(&post, "item", 1, "probe").unwrap();
+        assert!(second.starts_with(&post[..post.len() - body.len()]));
+        assert!(second.ends_with(b"item=first&x=keep&item=probe"));
+        assert!(mutate_form_param_occurrence(&post, "item", 2, "probe").is_none());
     }
 }
