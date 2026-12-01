@@ -1032,11 +1032,13 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
                 seen.lock().unwrap().push((method, path.clone()));
                 let body = if path == "/start" {
                     r#"<form method="POST" action="/write">
+                      <input name="view" value="summary">
                       <button formaction="/read" formmethod="GET">Read</button>
                       <button formaction="/write-other">Write</button>
                       <input type="image" formaction="/image-read" formmethod="GET">
                     </form>
                     <form method="GET" action="/search">
+                      <input type="search" name="q" value="red &amp; blue">
                       <button formaction="/alternate">Alternate</button>
                       <button formaction="/mutate" formmethod="POST">Mutate</button>
                       <button formaction="/disabled" disabled>Disabled</button>
@@ -1074,7 +1076,9 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
     assert_eq!(job["status"], "completed", "{job}");
     assert_eq!(job["depth_reached"], 1, "{job}");
     let paths = hits.lock().unwrap().clone();
-    for path in ["/start", "/read", "/image-read", "/search", "/alternate"] {
+    for path in ["/start", "/read", "/image-read", "/search", "/alternate",
+        "/read?view=summary", "/image-read?view=summary",
+        "/search?q=red+%26+blue", "/alternate?q=red+%26+blue"] {
         assert!(paths.contains(&("GET".into(), path.into())), "{path}: {paths:?}");
     }
     for path in ["/write", "/write-other", "/mutate", "/disabled"] {

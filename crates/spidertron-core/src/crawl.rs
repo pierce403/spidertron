@@ -312,9 +312,82 @@ pub fn is_crawlable_asset(path: &str) -> bool {
     !skip_exts.iter().any(|ext| lower.ends_with(ext))
 }
 
+fn encode_form_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(char::from(*byte)),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Build one bounded static GET query from default-valued, simple input controls.
+/// An unsupported named control suppresses the variant instead of sending an incomplete form.
+fn static_get_form_query(form_html: &str) -> Option<String> {
+    static INPUT_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static DISABLED_RE: OnceLock<Regex> = OnceLock::new();
+    static REQUIRED_RE: OnceLock<Regex> = OnceLock::new();
+    static UNSUPPORTED_RE: OnceLock<Regex> = OnceLock::new();
+    let input_re = INPUT_RE.get_or_init(|| Regex::new(r"(?is)<input\b([^>]*)>").expect("valid input regex"));
+    let attr_re = ATTR_RE.get_or_init(|| Regex::new(
+        r#"(?i)(?:^|\s)(type|name|value)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#
+    ).expect("valid input attribute regex"));
+    let disabled_re = DISABLED_RE.get_or_init(|| Regex::new(
+        r"(?i)(?:^|\s)disabled(?:\s|=|/|$)"
+    ).expect("valid disabled regex"));
+    let required_re = REQUIRED_RE.get_or_init(|| Regex::new(
+        r"(?i)(?:^|\s)required(?:\s|=|/|$)"
+    ).expect("valid required regex"));
+    let unsupported_re = UNSUPPORTED_RE.get_or_init(|| Regex::new(
+        r"(?is)<(?:select|textarea)\b"
+    ).expect("valid unsupported control regex"));
+    if unsupported_re.is_match(form_html) { return None; }
+
+    let mut pairs = Vec::new();
+    for input in input_re.captures_iter(form_html) {
+        let attrs = &input[1];
+        if disabled_re.is_match(attrs) { continue; }
+        let mut kind = "text";
+        let mut name = None;
+        let mut value = None;
+        for attribute in attr_re.captures_iter(attrs) {
+            let raw = attribute.get(2).or_else(|| attribute.get(3))
+                .or_else(|| attribute.get(4)).map(|value| value.as_str()).unwrap_or("");
+            if attribute[1].eq_ignore_ascii_case("type") { kind = raw; }
+            else if attribute[1].eq_ignore_ascii_case("name") { name = Some(raw); }
+            else { value = Some(raw); }
+        }
+        let Some(name) = name.filter(|name| !name.is_empty()) else { continue; };
+        if matches!(kind.to_ascii_lowercase().as_str(), "submit" | "image" | "button" | "reset") {
+            continue;
+        }
+        if !matches!(kind.to_ascii_lowercase().as_str(),
+            "text" | "search" | "hidden" | "email" | "url" | "tel" | "number") {
+            return None;
+        }
+        if pairs.len() == 16 || name.len() > 64 || value.unwrap_or("").len() > 256
+            || name.chars().any(char::is_control)
+            || value.unwrap_or("").chars().any(char::is_control) {
+            return None;
+        }
+        if required_re.is_match(attrs) && value.unwrap_or("").is_empty() {
+            return None;
+        }
+        pairs.push(format!("{}={}", encode_form_component(&decode_basic_html_entities(name)),
+            encode_form_component(&decode_basic_html_entities(value.unwrap_or("")))));
+    }
+    if pairs.is_empty() { return None; }
+    let query = pairs.join("&");
+    (query.len() <= 1024).then_some(query)
+}
+
 /// Extract HTTP(S) URLs from HTML links/resources and GET form actions.
-/// This lightweight parser does not synthesize form control values; the
-/// browser engine handles rendered GET form parameters from the live DOM.
+/// Static form query variants use only bounded default-valued simple input controls;
+/// the browser engine handles rendered controls from the live DOM.
 pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     static ATTR_RE: OnceLock<Regex> = OnceLock::new();
     let re = ATTR_RE.get_or_init(|| {
@@ -411,10 +484,18 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
                 action = Some(value);
             }
         }
+        let form_query = static_get_form_query(&form[2]);
         if method.eq_ignore_ascii_case("get") {
             if let Some(url) = action.and_then(|action| resolve_url(&effective_base, action)) {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
-                    out.push(url);
+                    out.push(url.clone());
+                }
+                if let Some(query) = &form_query {
+                    let mut submitted = url;
+                    submitted.query = query.clone();
+                    if is_crawlable_asset(&submitted.path) && seen.insert(submitted.clone()) {
+                        out.push(submitted);
+                    }
                 }
             }
         }
@@ -435,7 +516,14 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
                 || !submitter_method.eq_ignore_ascii_case("get") { continue; }
             if let Some(url) = submitter_action.and_then(|action| resolve_url(&effective_base, action)) {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
-                    out.push(url);
+                    out.push(url.clone());
+                }
+                if let Some(query) = &form_query {
+                    let mut submitted = url;
+                    submitted.query = query.clone();
+                    if is_crawlable_asset(&submitted.path) && seen.insert(submitted.clone()) {
+                        out.push(submitted);
+                    }
                 }
             }
         }
@@ -852,6 +940,7 @@ mod tests {
         assert_eq!(links, vec![
             "https://app.local/portal/users?a=1&b=2",
             "https://app.local/portal/search",
+            "https://app.local/portal/search?q=",
             "https://app.local/portal/next",
         ]);
         let external = extract_html_links(&base,
@@ -987,6 +1076,44 @@ mod tests {
             assert!(!urls.iter().any(|url| url == &format!("http://127.0.0.1:9000{path}")),
                 "{path}: {urls:?}");
         }
+    }
+
+    #[test]
+    fn static_html_serializes_bounded_default_get_inputs() {
+        let base = parse_quickscan_target("https://app.local/start").unwrap().url;
+        let html = r#"<form method="GET" action="/search?stale=1">
+            <input type="search" name="q" value="red &amp; blue">
+            <input type="hidden" name="lang" value="en us">
+            <input type="text" name="tag" value="one">
+            <input type="text" name="tag" value="two">
+            <input type="text" name="ignored" disabled value="secret">
+            <button formaction="/alternate">Go</button>
+          </form>
+          <form method="POST" action="/write">
+            <input name="view" value="summary">
+            <button formmethod="GET" formaction="/read">Read</button>
+          </form>
+          <form method="GET" action="/unsupported">
+            <input name="q" value="partial"><select name="sort"><option>recent</option></select>
+          </form>
+          <form method="GET" action="/invalid">
+            <input name="q" required>
+          </form>"#;
+        let urls: Vec<_> = extract_html_links(&base, html).into_iter()
+            .map(|url| url.display_url()).collect();
+        let query = "q=red+%26+blue&lang=en+us&tag=one&tag=two";
+        for expected in [
+            format!("https://app.local/search?{query}"),
+            format!("https://app.local/alternate?{query}"),
+            "https://app.local/read?view=summary".into(),
+        ] {
+            assert!(urls.contains(&expected), "{expected}: {urls:?}");
+        }
+        assert!(urls.contains(&"https://app.local/search?stale=1".to_string()));
+        assert!(urls.contains(&"https://app.local/unsupported".to_string()));
+        assert!(urls.contains(&"https://app.local/invalid".to_string()));
+        assert!(!urls.iter().any(|url| url.contains("ignored") || url.contains("partial")
+            || url.contains("/write?") || url.contains("/invalid?")), "{urls:?}");
     }
 
     #[test]
