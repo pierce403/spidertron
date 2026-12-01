@@ -416,8 +416,8 @@ onMounted(() => {
         class="input mono"
         type="number"
         min="1"
-        max="250"
-        style="width: 64px"
+        max="5000"
+        style="width: 72px"
       />
     </label>
     <label class="check-label" title="Maximum link crawl depth">

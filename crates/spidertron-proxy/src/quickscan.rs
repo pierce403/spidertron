@@ -29,6 +29,7 @@ use tokio::task::JoinSet;
 const META_QUICKSCAN_PREFIX: &str = "quickscan_jobs:";
 pub const DEFAULT_AUDIT_REQUEST_LIMIT: u32 = 3_250;
 pub const MAX_AUDIT_REQUEST_LIMIT: u32 = 5_000;
+pub const MAX_CRAWL_PAGES: u32 = 5_000;
 
 fn default_audit_request_limit() -> u32 { DEFAULT_AUDIT_REQUEST_LIMIT }
 
@@ -416,7 +417,7 @@ impl QuickScanRunner {
         let mut requests_sent = 0u32;
         let mut requests_blocked = 0u32;
         let mut tabs_activated = 0u32;
-        let request_limit = max_pages.saturating_mul(12).clamp(20, 2500);
+        let request_limit = max_pages.saturating_mul(12).max(20);
         let mut findings_count = 0u32;
         let mut origin_rule_seen = HashSet::new();
         let mut audit_candidates = Vec::new();
@@ -1204,7 +1205,10 @@ impl QuickScanRunner {
     ) -> Result<QuickScanJobRecord, String> {
         let target = parse_quickscan_target(&req.target)?;
         let audit_request_limit = validate_audit_request_limit(req.max_audit_requests)?;
-        let max_pages = req.max_pages.clamp(1, 250);
+        if !(1..=MAX_CRAWL_PAGES).contains(&req.max_pages) {
+            return Err(format!("max_pages must be between 1 and {MAX_CRAWL_PAGES}"));
+        }
+        let max_pages = req.max_pages;
         let max_depth = req.max_depth.clamp(0, 8);
         let concurrency = req.concurrency.clamp(1, 16);
         let delay_ms = req.delay_ms.min(5000);

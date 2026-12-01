@@ -411,7 +411,7 @@ pub fn extract_robots_urls(base: &CrawlUrl, body: &str) -> Vec<CrawlUrl> {
     out
 }
 
-/// Extract `<loc>...</loc>` URLs from XML sitemaps (capped at 200 entries).
+/// Extract all `<loc>...</loc>` URLs from an XML sitemap.
 pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
     static LOC_RE: OnceLock<Regex> = OnceLock::new();
     let re = LOC_RE.get_or_init(|| {
@@ -419,7 +419,7 @@ pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
     });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for caps in re.captures_iter(xml).take(200) {
+    for caps in re.captures_iter(xml) {
         if let Some(m) = caps.get(1) {
             if let Some(url) = resolve_url(base, m.as_str()) {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
@@ -561,5 +561,16 @@ mod tests {
             .collect();
         assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/status".to_string()));
         assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/items?limit=10".to_string()));
+    }
+
+    #[test]
+    fn sitemap_parser_keeps_locations_past_old_two_hundred_entry_limit() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/sitemap.xml").unwrap().url;
+        let xml = format!("<urlset>{}</urlset>", (0..260)
+            .map(|n| format!("<url><loc>/entry/{n}</loc></url>"))
+            .collect::<String>());
+        let urls = extract_sitemap_xml_urls(&base, &xml);
+        assert_eq!(urls.len(), 260);
+        assert_eq!(urls[259].path, "/entry/259");
     }
 }

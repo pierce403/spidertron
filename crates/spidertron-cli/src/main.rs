@@ -277,7 +277,7 @@ enum Commands {
         /// Also add *.domain to project include scope
         #[arg(long, default_value_t = false)]
         include_subdomains: bool,
-        /// Maximum number of pages to fetch (1..=250)
+        /// Maximum number of pages to fetch (1..=5000)
         #[arg(long, default_value_t = 40)]
         max_pages: u32,
         /// Maximum active audit requests for this job (1..=5000)

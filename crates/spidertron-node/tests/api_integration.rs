@@ -805,6 +805,90 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     target.abort();
 }
 
+#[tokio::test]
+async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    let sitemap = format!("<urlset>{}</urlset>", (0..260)
+        .map(|n| format!("<url><loc>/entry/{n}</loc></url>"))
+        .collect::<String>());
+    let hits = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let sitemap = sitemap.clone();
+            let hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut raw = [0u8; 2048];
+                let n = socket.read(&mut raw).await.unwrap_or(0);
+                if n == 0 { return; }
+                let request = String::from_utf8_lossy(&raw[..n]);
+                let path = request.lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/entry/") {
+                    hits.lock().unwrap().insert(path.to_string());
+                }
+                let (content_type, body) = if path == "/sitemap.xml" {
+                    ("application/xml", sitemap.as_str())
+                } else if path == "/" || path.starts_with("/entry/") {
+                    ("text/html", "<html>fixture</html>")
+                } else {
+                    ("text/plain", "missing")
+                };
+                let status = if body == "missing" { "404 Not Found" } else { "200 OK" };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "large-sitemap-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "large-sitemap".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let target = format!("http://127.0.0.1:{target_port}/");
+    for invalid in [0, 5001] {
+        let (code, body) = http_call(node.api_addr, "POST",
+            &format!("/api/projects/{pid}/quickscan"), Some(token), None, None,
+            Some(&serde_json::json!({"target": target, "max_pages": invalid}).to_string())).await;
+        assert_eq!(code, 400, "{body}");
+        assert!(body.contains("max_pages"), "{body}");
+    }
+    let request = serde_json::json!({
+        "target": target, "mode": "crawl", "max_depth": 1,
+        "max_pages": 300, "concurrency": 16,
+    });
+    let (code, body) = http_call(node.api_addr, "POST",
+        &format!("/api/projects/{pid}/quickscan"), Some(token), None, None,
+        Some(&request.to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..2000 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (code, body) = http_call(node.api_addr, "GET",
+            &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{}", job["error_text"]);
+    assert_eq!(job["max_pages"], 300);
+    assert!(job["pages_crawled"].as_u64().unwrap() > 250, "{job}");
+    assert_eq!(hits.lock().unwrap().len(), 260);
+    assert!(hits.lock().unwrap().contains("/entry/259"));
+    node.shutdown();
+    server.abort();
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests() {
