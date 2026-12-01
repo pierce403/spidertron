@@ -489,6 +489,25 @@ pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
     out
 }
 
+/// Plain-text sitemaps contain one absolute HTTP(S) URL per line.
+pub fn extract_text_sitemap_urls(body: &str) -> Vec<CrawlUrl> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in body.lines() {
+        if out.len() >= 5_000 { break; }
+        let raw = line.trim();
+        if raw.len() > 2_048 { continue; }
+        let lower = raw.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") { continue; }
+        if let Ok(target) = parse_quickscan_target(raw) {
+            if is_crawlable_asset(&target.url.path) && seen.insert(target.url.clone()) {
+                out.push(target.url);
+            }
+        }
+    }
+    out
+}
+
 /// Conservatively extract root-relative endpoint paths from JavaScript files (e.g. `"/api/v1/health"`).
 pub fn extract_js_paths(base: &CrawlUrl, js: &str) -> Vec<CrawlUrl> {
     static JS_PATH_RE: OnceLock<Regex> = OnceLock::new();
@@ -669,6 +688,16 @@ mod tests {
             "http://127.0.0.1:9000/home",
             "http://127.0.0.1:9000/fr?one=1&two=2",
             "http://127.0.0.1:9000/es",
+        ]);
+    }
+
+    #[test]
+    fn text_sitemap_keeps_absolute_urls_without_decoding_raw_queries() {
+        let body = "http://site.test/one?a=1&b=2\r\nhttps://site.test/two\nhttp://site.test/one?a=1&b=2\n/relative\nftp://site.test/skip\nhttp://site.test/image.png\n";
+        let urls = extract_text_sitemap_urls(body);
+        assert_eq!(urls.iter().map(CrawlUrl::display_url).collect::<Vec<_>>(), vec![
+            "http://site.test/one?a=1&b=2",
+            "https://site.test/two",
         ]);
     }
 }

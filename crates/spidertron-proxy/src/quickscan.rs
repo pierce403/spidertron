@@ -13,6 +13,7 @@ use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, 
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
     extract_html_links, extract_js_paths, extract_robots_urls, extract_sitemap_xml_urls,
+    extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
 use spidertron_core::http::{decoded_body_view_bounded, find_header_end, header_value, parse_raw_response};
@@ -2691,7 +2692,8 @@ fn extract_links_from_outcome(
         .to_ascii_lowercase();
     let path_lower = url.path.to_ascii_lowercase();
     let is_gzip_sitemap = path_lower.ends_with(".xml.gz");
-    if decoded.truncated && is_gzip_sitemap {
+    let is_text_sitemap = is_text_sitemap_path(&path_lower);
+    if decoded.truncated && (is_gzip_sitemap || is_text_sitemap) {
         return out;
     }
     let body = if is_gzip_sitemap && decoded.bytes.starts_with(&[0x1f, 0x8b]) {
@@ -2712,6 +2714,8 @@ fn extract_links_from_outcome(
         && (200..300).contains(&parsed.status_code)
     {
         out.extend(extract_sitemap_xml_urls(url, &body_text));
+    } else if is_text_sitemap && (200..300).contains(&parsed.status_code) {
+        out.extend(extract_text_sitemap_urls(&body_text));
     } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
     {
         out.extend(extract_html_links(url, &body_text));
@@ -2768,12 +2772,18 @@ fn exchange_url(exchange: &ExchangeSummary) -> String {
     )
 }
 
+fn is_text_sitemap_path(path: &str) -> bool {
+    let filename = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    filename.starts_with("sitemap") && filename.ends_with(".txt")
+}
+
 fn is_crawl_metadata(url: &CrawlUrl) -> bool {
     let path = url.path.to_ascii_lowercase();
     path == "/robots.txt"
         || path == "/.well-known/security.txt"
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")
+        || is_text_sitemap_path(&path)
 }
 
 fn assign_browser_queue_origins(
