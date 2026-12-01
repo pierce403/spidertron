@@ -3123,10 +3123,47 @@ async fn cancel_fuzz_job(
 
 // --- Scanner & Findings ---
 
+#[derive(Deserialize, Default)]
+struct FindingsQuery {
+    scheme: Option<String>,
+    host_exact: Option<String>,
+    port: Option<u16>,
+    path_prefix: Option<String>,
+    before_created_at_ms: Option<i64>,
+    before_id: Option<String>,
+    limit: Option<usize>,
+}
+
 async fn list_findings(
     State(rt): State<Arc<NodeRuntime>>,
     Path(pid): Path<String>,
+    Query(q): Query<FindingsQuery>,
 ) -> Result<Json<Vec<spidertron_store::FindingRecord>>, ApiErr> {
+    let has_branch = q.scheme.is_some() || q.host_exact.is_some() || q.port.is_some() || q.path_prefix.is_some();
+    if has_branch {
+        let (Some(scheme), Some(host), Some(port), Some(path_prefix)) =
+            (q.scheme, q.host_exact, q.port, q.path_prefix) else {
+                return Err(err_resp(StatusCode::BAD_REQUEST, "scheme, host_exact, port, and path_prefix are required together"));
+            };
+        if scheme.trim().is_empty() || host.trim().is_empty() || !path_prefix.starts_with('/') {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "invalid Site Map findings origin or path"));
+        }
+        if q.before_created_at_ms.is_some() != q.before_id.is_some() {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "before_created_at_ms and before_id are required together"));
+        }
+        let limit = q.limit.unwrap_or(100);
+        if !(1..=250).contains(&limit) {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "findings page limit must be between 1 and 250"));
+        }
+        let before = q.before_created_at_ms.zip(q.before_id.as_deref());
+        let items = rt.store.list_site_map_findings_page(
+            &pid, &scheme, &host, port, &path_prefix, before, limit,
+        ).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok(Json(items));
+    }
+    if q.before_created_at_ms.is_some() || q.before_id.is_some() || q.limit.is_some() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "Site Map findings pagination requires an origin and path"));
+    }
     let items = rt
         .store
         .list_findings(&pid)

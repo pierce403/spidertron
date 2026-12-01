@@ -20,7 +20,6 @@ interface FlatTreeRow {
 const props = defineProps<{
   client: SpidertronClient;
   projectId: string;
-  findings: FindingRecord[];
   quickscanJobs: QuickScanJobRecord[];
   refreshTick: number;
 }>();
@@ -167,6 +166,10 @@ const selectedNode = ref<SiteMapNode | null>(null);
 
 const rightTab = ref<"exchanges" | "findings">("exchanges");
 const nodeExchanges = ref<ExchangeSummary[]>([]);
+const nodeFindings = ref<FindingRecord[]>([]);
+const hasMoreFindings = ref(false);
+const loadingFindings = ref(false);
+let findingsLoadVersion = 0;
 const selectedExchangeId = ref<string | null>(null);
 const exchangeDetail = ref<ExchangeDetail | null>(null);
 const reqTab = ref<"raw" | "hex">("raw");
@@ -209,11 +212,6 @@ const flatRows = computed<FlatTreeRow[]>(() => {
   }
   walk(tree.value.roots, 0);
   return rows;
-});
-
-const matchingFindings = computed<FindingRecord[]>(() => {
-  const exIds = new Set(nodeExchanges.value.map((e) => e.id));
-  return props.findings.filter((f) => f.exchange_id && exIds.has(f.exchange_id));
 });
 
 function statusClass(code: number | null): string {
@@ -276,13 +274,16 @@ async function loadTree() {
     const existing = findNodeById(data.roots, selectedNodeId.value);
     if (existing) {
       selectedNode.value = existing;
-      await loadNodeExchanges(existing);
+      await Promise.all([loadNodeExchanges(existing), loadNodeFindings(existing)]);
     } else if (data.roots.length > 0) {
       await selectNode(data.roots[0]);
     } else {
       selectedNodeId.value = null;
       selectedNode.value = null;
       nodeExchanges.value = [];
+      nodeFindings.value = [];
+      hasMoreFindings.value = false;
+      findingsLoadVersion += 1;
       selectedExchangeId.value = null;
       exchangeDetail.value = null;
     }
@@ -297,11 +298,47 @@ async function selectNode(node: SiteMapNode) {
   selectedNodeId.value = node.id;
   selectedNode.value = node;
   artifactJson.value = "";
-  await loadNodeExchanges(node);
+  await Promise.all([loadNodeExchanges(node), loadNodeFindings(node)]);
+}
+
+async function loadNodeFindings(node: SiteMapNode, append = false) {
+  if (!props.projectId || (append && (loadingFindings.value || !hasMoreFindings.value))) return;
+  const version = ++findingsLoadVersion;
+  const projectId = props.projectId;
+  if (!append) {
+    nodeFindings.value = [];
+    hasMoreFindings.value = false;
+  }
+  loadingFindings.value = true;
+  try {
+    const qs = new URLSearchParams({
+      scheme: node.scheme,
+      host_exact: node.host,
+      port: String(node.port),
+      path_prefix: node.path,
+      limit: "101",
+    });
+    const last = append ? nodeFindings.value.at(-1) : undefined;
+    if (last) {
+      qs.set("before_created_at_ms", String(last.created_at_ms));
+      qs.set("before_id", last.id);
+    }
+    const page = await props.client.get<FindingRecord[]>(
+      `/api/projects/${projectId}/findings?${qs.toString()}`
+    );
+    if (version !== findingsLoadVersion || selectedNodeId.value !== node.id || props.projectId !== projectId) return;
+    nodeFindings.value = append ? [...nodeFindings.value, ...page.slice(0, 100)] : page.slice(0, 100);
+    hasMoreFindings.value = page.length > 100;
+  } catch (err) {
+    if (version === findingsLoadVersion) emit("notify", `Failed to load node findings: ${String(err)}`);
+  } finally {
+    if (version === findingsLoadVersion) loadingFindings.value = false;
+  }
 }
 
 async function loadNodeExchanges(node: SiteMapNode) {
   if (!props.projectId) return;
+  const projectId = props.projectId;
   try {
     const qs = new URLSearchParams({
       scheme: node.scheme,
@@ -311,8 +348,9 @@ async function loadNodeExchanges(node: SiteMapNode) {
       limit: "250",
     });
     const list = await props.client.get<ExchangeSummary[]>(
-      `/api/projects/${props.projectId}/exchanges?${qs.toString()}`
+      `/api/projects/${projectId}/exchanges?${qs.toString()}`
     );
+    if (selectedNodeId.value !== node.id || props.projectId !== projectId) return;
     nodeExchanges.value = list;
     if (list.length > 0) {
       const stillPresent = list.find((x) => x.id === selectedExchangeId.value);
@@ -330,10 +368,16 @@ async function loadNodeExchanges(node: SiteMapNode) {
 async function selectExchange(eid: string) {
   selectedExchangeId.value = eid;
   artifactJson.value = "";
+  const projectId = props.projectId;
   try {
-    exchangeDetail.value = await props.client.get<ExchangeDetail>(
-      `/api/projects/${props.projectId}/exchanges/${eid}`
+    const detail = await props.client.get<ExchangeDetail>(
+      `/api/projects/${projectId}/exchanges/${eid}`
     );
+    if (selectedExchangeId.value !== eid || props.projectId !== projectId) return;
+    exchangeDetail.value = detail;
+    if (!nodeExchanges.value.some((exchange) => exchange.id === eid)) {
+      nodeExchanges.value = [detail.summary, ...nodeExchanges.value].slice(0, 250);
+    }
   } catch (err) {
     emit("notify", `Failed to load exchange detail: ${String(err)}`);
   }
@@ -736,7 +780,7 @@ onMounted(() => {
               :class="{ active: rightTab === 'findings' }"
               @click="rightTab = 'findings'"
             >
-              Findings ({{ matchingFindings.length }})
+              Findings ({{ nodeFindings.length }}{{ hasMoreFindings ? "+" : "" }})
             </button>
           </div>
         </div>
@@ -793,7 +837,7 @@ onMounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="f in matchingFindings" :key="f.id">
+              <tr v-for="f in nodeFindings" :key="f.id">
                 <td class="mono" :class="sevClass(f.severity)">{{ f.severity.toUpperCase() }}</td>
                 <td><strong>{{ f.title }}</strong><div class="muted">{{ f.description }}</div></td>
                 <td class="mono muted">{{ f.rule_id }}</td>
@@ -810,11 +854,14 @@ onMounted(() => {
                   </button>
                 </td>
               </tr>
-              <tr v-if="!matchingFindings.length">
-                <td colspan="6" class="empty-state">No findings recorded under this node.</td>
+              <tr v-if="!nodeFindings.length">
+                <td colspan="6" class="empty-state">{{ loadingFindings ? "Loading findings…" : "No findings recorded under this node." }}</td>
               </tr>
             </tbody>
           </table>
+          <button v-if="hasMoreFindings" type="button" class="btn" :disabled="loadingFindings" @click="selectedNode && loadNodeFindings(selectedNode, true)">
+            {{ loadingFindings ? "Loading…" : "Load more findings" }}
+          </button>
         </div>
       </section>
 

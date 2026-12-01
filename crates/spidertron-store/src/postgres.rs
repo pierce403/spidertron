@@ -1216,6 +1216,48 @@ impl ProjectStore for PostgresStore {
             .collect())
     }
 
+    fn list_site_map_findings_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, path_prefix: &str, before: Option<(i64, &str)>, limit: usize) -> StoreResult<Vec<FindingRecord>> {
+        let mut c = self.lock()?;
+        let mut cursor = before.map(|(time, id)| (time, id.to_string()));
+        let mut result = Vec::new();
+        let limit = limit.clamp(1, 250);
+        while result.len() < limit {
+            let timestamp = cursor.as_ref().map(|value| value.0);
+            let id = cursor.as_ref().map(|value| value.1.as_str());
+            let rows = c.query(
+                "SELECT f.id, f.project_id, f.exchange_id, f.rule_id, f.title, f.severity,
+                        f.category, f.confidence, f.description, f.evidence, f.remediation,
+                        f.status, f.actor_name, f.actor_kind, f.task_id, f.created_at_ms, e.path
+                 FROM findings f JOIN exchanges e ON e.id = f.exchange_id AND e.project_id = f.project_id
+                 WHERE f.project_id = $1 AND lower(e.scheme) = lower($2)
+                   AND lower(e.host) = lower($3) AND e.port = $4
+                   AND ($5::bigint IS NULL OR f.created_at_ms < $5
+                        OR (f.created_at_ms = $5 AND f.id < $6))
+                 ORDER BY f.created_at_ms DESC, f.id DESC LIMIT $7",
+                &[&project_id, &scheme, &host, &i32::from(port), &timestamp, &id, &512_i64],
+            ).map_err(map_pg)?;
+            let batch_len = rows.len();
+            for row in rows {
+                let path: String = row.get(16);
+                let finding = FindingRecord {
+                    id: row.get(0), project_id: row.get(1), exchange_id: row.get(2),
+                    rule_id: row.get(3), title: row.get(4), severity: row.get(5),
+                    category: row.get(6), confidence: row.get(7), description: row.get(8),
+                    evidence: row.get(9), remediation: row.get(10), status: row.get(11),
+                    actor_name: row.get(12), actor_kind: ActorKind::parse(&row.get::<_, String>(13)),
+                    task_id: row.get(14), created_at_ms: row.get(15),
+                };
+                cursor = Some((finding.created_at_ms, finding.id.clone()));
+                if spidertron_core::sitemap::path_matches_prefix(&path, path_prefix) {
+                    result.push(finding);
+                    if result.len() == limit { break; }
+                }
+            }
+            if batch_len < 512 { break; }
+        }
+        Ok(result)
+    }
+
     fn update_finding_status(&self, project_id: &str, finding_id: &str, status: &str) -> StoreResult<()> {
         let mut c = self.lock()?;
         c.execute(

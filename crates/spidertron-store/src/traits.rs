@@ -82,6 +82,9 @@ pub trait ProjectStore: Send + Sync {
     // Scanner findings
     fn insert_finding(&self, finding: &FindingRecord) -> StoreResult<FindingRecord>;
     fn list_findings(&self, project_id: &str) -> StoreResult<Vec<FindingRecord>>;
+    /// Newest-first findings linked to exchanges under an exact origin and path branch.
+    /// The `(created_at_ms, id)` cursor is exclusive and resolves timestamp ties.
+    fn list_site_map_findings_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, path_prefix: &str, before: Option<(i64, &str)>, limit: usize) -> StoreResult<Vec<FindingRecord>>;
     fn update_finding_status(&self, project_id: &str, finding_id: &str, status: &str) -> StoreResult<()>;
     fn finding_exists(&self, project_id: &str, exchange_id: &str, rule_id: &str) -> StoreResult<bool>;
 

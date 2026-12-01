@@ -96,6 +96,21 @@ mod compliance_tests {
         assert_eq!(detail.summary.task_id.as_deref(), Some(task.id.as_str()));
         assert!(store.list_exchanges(&p2.id, &ExchangeFilter::default()).unwrap().is_empty());
 
+        let finding = store.insert_finding(&FindingRecord {
+            id: new_id(), project_id: p1.id.clone(), exchange_id: Some(ex.id.clone()),
+            rule_id: "fixture.branch".into(), title: "Branch finding".into(),
+            severity: "low".into(), category: "fixture".into(), confidence: "high".into(),
+            description: String::new(), evidence: String::new(), remediation: String::new(),
+            status: "open".into(), actor_name: "fabian".into(),
+            actor_kind: ActorKind::Agent, task_id: None, created_at_ms: now_ms(),
+        }).unwrap();
+        let branch = store.list_site_map_findings_page(&p1.id, "https", "DEMO.LOCAL", 443, "/v1", None, 100).unwrap();
+        assert_eq!(branch.len(), 1);
+        assert_eq!(branch[0].id, finding.id);
+        assert!(store.list_site_map_findings_page(&p1.id, "https", "demo.local", 443, "/v10", None, 100).unwrap().is_empty());
+        assert!(store.list_site_map_findings_page(&p1.id, "https", "other.local", 443, "/v1", None, 100).unwrap().is_empty());
+        assert!(store.list_site_map_findings_page(&p1.id, "https", "demo.local", 443, "/v1", Some((finding.created_at_ms, &finding.id)), 100).unwrap().is_empty());
+
         store
             .upsert_scope_rule(
                 &ScopeRule {

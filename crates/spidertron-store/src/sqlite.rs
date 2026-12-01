@@ -1242,6 +1242,52 @@ impl ProjectStore for SqliteStore {
         Ok(rows)
     }
 
+    fn list_site_map_findings_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, path_prefix: &str, before: Option<(i64, &str)>, limit: usize) -> StoreResult<Vec<FindingRecord>> {
+        let conn = self.lock()?;
+        let mut cursor = before.map(|(time, id)| (time, id.to_string()));
+        let mut result = Vec::new();
+        let limit = limit.clamp(1, 250);
+        // Filter normalized paths after the exact-origin join so raw paths with
+        // repeated slashes and query text match the Site Map's path rules.
+        while result.len() < limit {
+            let mut stmt = conn.prepare(
+                "SELECT f.id, f.project_id, f.exchange_id, f.rule_id, f.title, f.severity,
+                        f.category, f.confidence, f.description, f.evidence, f.remediation,
+                        f.status, f.actor_name, f.actor_kind, f.task_id, f.created_at_ms, e.path
+                 FROM findings f JOIN exchanges e ON e.id = f.exchange_id AND e.project_id = f.project_id
+                 WHERE f.project_id = ?1 AND lower(e.scheme) = lower(?2)
+                   AND lower(e.host) = lower(?3) AND e.port = ?4
+                   AND (?5 IS NULL OR f.created_at_ms < ?5
+                        OR (f.created_at_ms = ?5 AND f.id < ?6))
+                 ORDER BY f.created_at_ms DESC, f.id DESC LIMIT ?7"
+            ).map_err(map_db)?;
+            let timestamp = cursor.as_ref().map(|value| value.0);
+            let id = cursor.as_ref().map(|value| value.1.as_str());
+            let batch = stmt.query_map(params![project_id, scheme, host, i64::from(port), timestamp, id, 512_i64], |r| {
+                Ok((FindingRecord {
+                    id: r.get(0)?, project_id: r.get(1)?, exchange_id: r.get(2)?,
+                    rule_id: r.get(3)?, title: r.get(4)?, severity: r.get(5)?,
+                    category: r.get(6)?, confidence: r.get(7)?, description: r.get(8)?,
+                    evidence: r.get(9)?, remediation: r.get(10)?, status: r.get(11)?,
+                    actor_name: r.get(12)?, actor_kind: ActorKind::parse(&r.get::<_, String>(13)?),
+                    task_id: r.get(14)?, created_at_ms: r.get(15)?,
+                }, r.get::<_, String>(16)?))
+            }).map_err(map_db)?;
+            let mut batch_len = 0;
+            for row in batch {
+                let (finding, path) = row.map_err(map_db)?;
+                batch_len += 1;
+                cursor = Some((finding.created_at_ms, finding.id.clone()));
+                if spidertron_core::sitemap::path_matches_prefix(&path, path_prefix) {
+                    result.push(finding);
+                    if result.len() == limit { break; }
+                }
+            }
+            if batch_len < 512 { break; }
+        }
+        Ok(result)
+    }
+
     fn update_finding_status(&self, project_id: &str, finding_id: &str, status: &str) -> StoreResult<()> {
         let conn = self.lock()?;
         conn.execute(

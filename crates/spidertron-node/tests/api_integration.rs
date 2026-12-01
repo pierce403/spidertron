@@ -1952,7 +1952,7 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
 async fn sitemap_retains_old_endpoint_past_snapshot_limit_and_audits_it() {
     use spidertron_core::attribution::{now_ms, ActorAttribution, ActorKind, TrafficSource};
     use spidertron_proxy::wire::read_raw_http_request;
-    use spidertron_store::NewExchange;
+    use spidertron_store::{FindingRecord, NewExchange};
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2001,7 +2001,9 @@ async fn sitemap_retains_old_endpoint_past_snapshot_limit_and_audits_it() {
         node.runtime.store.insert_exchange(&NewExchange {
             id: format!("sitemap-filler-{index}"), project_id: pid.clone(),
             scheme: "http".into(), host: "127.0.0.1".into(), port,
-            method: "GET".into(), path: "/noise".into(), query: String::new(),
+            method: "GET".into(),
+            path: if index == 0 { "/old-unique-extra" } else { "/noise" }.into(),
+            query: String::new(),
             http_version: "HTTP/1.1".into(), status_code: Some(200),
             content_type: "text/plain".into(), duration_ms: 1,
             req_raw: Vec::new(), resp_raw: Vec::new(),
@@ -2017,6 +2019,65 @@ async fn sitemap_retains_old_endpoint_past_snapshot_limit_and_audits_it() {
     }
     assert!(!node.runtime.store.list_exchange_summaries(&pid, 25_000).unwrap()
         .iter().any(|exchange| exchange.id == baseline_id));
+    let baseline_finding_count = node.runtime.store.list_findings(&pid).unwrap().iter()
+        .filter(|finding| finding.exchange_id.as_deref() == Some(baseline_id.as_str()))
+        .count();
+
+    // Findings on the oldest exchange remain visible even though the panel's
+    // exchange list is bounded to the newest 250. Equal timestamps exercise
+    // the ID tie-breaker in the findings cursor.
+    for index in 0..205 {
+        node.runtime.store.insert_finding(&FindingRecord {
+            id: format!("old-finding-{index:03}"), project_id: pid.clone(),
+            exchange_id: Some(baseline_id.clone()), rule_id: format!("synthetic.{index}"),
+            title: "Synthetic old endpoint finding".into(), severity: "low".into(),
+            category: "synthetic".into(), confidence: "high".into(),
+            description: String::new(), evidence: String::new(), remediation: String::new(),
+            status: "open".into(), actor_name: "synthetic".into(),
+            actor_kind: ActorKind::Engine, task_id: None, created_at_ms: 1000,
+        }).unwrap();
+    }
+    for index in 0..513 {
+        node.runtime.store.insert_finding(&FindingRecord {
+            id: format!("sibling-finding-{index:03}"), project_id: pid.clone(),
+            exchange_id: Some("sitemap-filler-0".into()),
+            rule_id: format!("synthetic.sibling.{index}"),
+            title: "Sibling finding".into(), severity: "high".into(),
+            category: "synthetic".into(), confidence: "high".into(),
+            description: String::new(), evidence: String::new(), remediation: String::new(),
+            status: "open".into(), actor_name: "synthetic".into(),
+            actor_kind: ActorKind::Engine, task_id: None, created_at_ms: 2000,
+        }).unwrap();
+    }
+
+    let branch_url = format!("/api/projects/{pid}/findings?scheme=http&host_exact=127.0.0.1&port={port}&path_prefix=%2Fold-unique&limit=101");
+    let mut cursor = String::new();
+    let mut finding_ids = Vec::new();
+    loop {
+        let (code, body) = http_call(node.api_addr, "GET", &format!("{branch_url}{cursor}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        let page: Vec<FindingRecord> = serde_json::from_str(&body).unwrap();
+        let shown = page.len().min(100);
+        finding_ids.extend(page[..shown].iter().map(|finding| finding.id.clone()));
+        if page.len() <= 100 { break; }
+        let last = &page[shown - 1];
+        cursor = format!("&before_created_at_ms={}&before_id={}", last.created_at_ms, last.id);
+    }
+    assert_eq!(finding_ids.len(), 205 + baseline_finding_count);
+    assert!(!finding_ids.iter().any(|id| id.starts_with("sibling-finding-")));
+    assert_eq!(finding_ids.iter().collect::<std::collections::HashSet<_>>().len(), finding_ids.len());
+    let synthetic_ids: Vec<_> = finding_ids.iter().filter(|id| id.starts_with("old-finding-")).collect();
+    assert_eq!(synthetic_ids.len(), 205);
+    assert_eq!(synthetic_ids.first().map(|id| id.as_str()), Some("old-finding-204"));
+    assert_eq!(synthetic_ids.last().map(|id| id.as_str()), Some("old-finding-000"));
+    let (code, body) = http_call(node.api_addr, "GET", &format!("{branch_url}&before_id=old-finding-100"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = http_call(node.api_addr, "GET", &branch_url.replace("host_exact=127.0.0.1", "host_exact=other.local"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body, "[]");
 
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
         Some(token), None, None, None).await;
@@ -2027,6 +2088,7 @@ async fn sitemap_retains_old_endpoint_past_snapshot_limit_and_audits_it() {
         .find(|entry| entry["path"] == "/old-unique")
         .unwrap_or_else(|| panic!("older endpoint missing from paged Site Map: {tree}"));
     assert_eq!(endpoint["request_count"], 1);
+    assert_eq!(endpoint["subtree_finding_count"], 205 + baseline_finding_count);
     assert_eq!(endpoint["latest_exchange_id"], baseline_id);
     let node_id = endpoint["id"].as_str().unwrap();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),

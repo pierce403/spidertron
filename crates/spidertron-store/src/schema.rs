@@ -291,6 +291,7 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
         )".to_string(),
 
         "CREATE INDEX IF NOT EXISTS idx_findings_project ON findings(project_id, severity, created_at_ms)".to_string(),
+        "CREATE INDEX IF NOT EXISTS idx_findings_project_cursor ON findings(project_id, created_at_ms DESC, id DESC)".to_string(),
 
         // Complete named attribution audit ledger across ALL actions
         "CREATE TABLE IF NOT EXISTS actions (

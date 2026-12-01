@@ -914,7 +914,6 @@ onBeforeUnmount(() => {
           v-if="activeView === 'sitemap'"
           :client="client"
           :project-id="activeProjectId"
-          :findings="findings"
           :quickscan-jobs="quickscanJobs"
           :refresh-tick="sitemapRefreshTick"
           @open-exchange="openExchangeFromChild"
