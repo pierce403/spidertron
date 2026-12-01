@@ -147,12 +147,21 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     "/cookie-host-good" => "Set-Cookie: __Host-sid=synthetic-cookie-value; Secure; HttpOnly; Path=/\r\n",
                     _ => "",
                 };
-                let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-") || path.starts_with("/csp-") {
+                let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-")
+                    || path.starts_with("/csp-") || path.starts_with("/style-") {
                     "text/html"
                 } else {
                     "text/plain"
                 };
-                let body = format!("TLS-OK:{}", req.len());
+                let style = match path {
+                    "/style-http" => "<link href='http://cdn.invalid/main.css?token=synthetic-secret' rel='stylesheet'>",
+                    "/style-https" => "<link rel='stylesheet' href='https://cdn.invalid/main.css'>",
+                    "/style-alternate" => "<link rel='alternate' href='http://cdn.invalid/alternate.css'>",
+                    "/style-data-rel" => "<link data-rel='stylesheet' href='http://cdn.invalid/fake.css'>",
+                    _ => "",
+                };
+                let body = if style.is_empty() { format!("TLS-OK:{}", req.len()) }
+                    else { format!("<html><body>TLS-OK:{}{style}</body></html>", req.len()) };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}{csp}{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -339,7 +348,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -460,6 +469,21 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         for finding in matching {
             assert_eq!(finding.exchange_id.as_deref(), Some(exchange.id.as_str()));
             assert!(!finding.evidence.contains("synthetic-cookie-value"), "{finding:?}");
+        }
+    }
+    for (path, expected) in [
+        ("/style-http", true), ("/style-https", false),
+        ("/style-alternate", false), ("/style-data-rel", false),
+    ] {
+        let exchange = https_exchanges.iter().find(|exchange| exchange.path == path).unwrap();
+        let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
+        let findings = store.list_findings(&project_id).unwrap();
+        let matching: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.mixed_content"
+                && finding.exchange_id.as_deref() == Some(exchange.id.as_str())).collect();
+        assert_eq!(!matching.is_empty(), expected, "{path}: {findings:?}");
+        for finding in matching {
+            assert!(!finding.evidence.contains("synthetic-secret"), "{finding:?}");
         }
     }
 

@@ -177,6 +177,23 @@ fn has_restrictive_frame_ancestors(csp: &str) -> bool {
     false
 }
 
+fn has_http_stylesheet_link(html: &str) -> bool {
+    let Ok(tags) = Regex::new(r"(?is)<link\b[^>]*>") else { return false; };
+    let Ok(rel) = Regex::new(r#"(?i)\srel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#) else { return false; };
+    let Ok(href) = Regex::new(r#"(?i)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#) else { return false; };
+    let found = tags.find_iter(html).any(|tag| {
+        let tag = tag.as_str();
+        let attribute = |pattern: &Regex| pattern.captures(tag).and_then(|caps|
+            caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3))
+                .map(|value| value.as_str().to_string()));
+        attribute(&rel).is_some_and(|value|
+            value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet")))
+            && attribute(&href).is_some_and(|value|
+                value.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://")))
+    });
+    found
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
@@ -323,9 +340,21 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                         severity: "medium",
                         category: "transport",
                         confidence: "high",
-                        description: "HTTPS HTML document references an unencrypted http:// script, iframe, or form action.".into(),
+                        description: "HTTPS HTML document references an unencrypted http:// script, iframe, form action, or stylesheet.".into(),
                         evidence: m.as_str().chars().take(120).collect(),
                         remediation: "Serve all subresources and form targets over HTTPS.",
+                    });
+                } else if has_http_stylesheet_link(decoded_body) {
+                    out.push(CandidateFinding {
+                        rule_id: "passive.mixed_content",
+                        title: "Active mixed content referenced on HTTPS page",
+                        severity: "medium",
+                        category: "transport",
+                        confidence: "high",
+                        description: "HTTPS HTML document references an unencrypted http:// stylesheet link.".into(),
+                        evidence: format!("{} {} contains <link rel=stylesheet href=http://...>",
+                            ex.summary.method, ex.summary.path),
+                        remediation: "Serve stylesheets over HTTPS.",
                     });
                 }
             }
@@ -1680,8 +1709,17 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn stylesheet_mixed_content_requires_real_rel_and_http_href() {
+        assert!(has_http_stylesheet_link("<link rel='stylesheet' href='http://cdn.invalid/a.css'>"));
+        assert!(has_http_stylesheet_link("<LINK HREF=http://cdn.invalid/a.css REL='alternate STYLESHEET'>"));
+        assert!(!has_http_stylesheet_link("<link rel='stylesheet' href='https://cdn.invalid/a.css'>"));
+        assert!(!has_http_stylesheet_link("<link rel='alternate' href='http://cdn.invalid/a.css'>"));
+        assert!(!has_http_stylesheet_link("<link data-rel='stylesheet' href='http://cdn.invalid/a.css'>"));
+    }
 
     #[test]
     fn cookie_acceptance_rules_follow_effective_attributes_without_leaking_values() {
