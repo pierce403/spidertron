@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onBeforeUnmount, ref, watch } from "vue";
 import { formatTime, SpidertronClient } from "../api";
 import type { FindingRecord } from "../types";
 
@@ -16,6 +16,113 @@ const emit = defineEmits<{
 }>();
 
 const redactExport = ref(true);
+type OastStatus = {
+  running: boolean;
+  listen_addr: string | null;
+  public_base_url: string | null;
+  supported_protocols: string[];
+};
+type OastToken = {
+  token: string;
+  label: string;
+  callback_url: string;
+  check_id: string | null;
+  source_exchange_id: string | null;
+  expires_at_ms: number;
+};
+type OastInteraction = {
+  id: string;
+  token: string | null;
+  method: string;
+  path: string;
+  correlation_status: string;
+  is_duplicate: boolean;
+  received_at_ms: number;
+  confirmation_note: string;
+};
+const showOast = ref(false);
+const oastStatus = ref<OastStatus | null>(null);
+const oastTokens = ref<OastToken[]>([]);
+const oastInteractions = ref<OastInteraction[]>([]);
+const oastBind = ref("127.0.0.1:0");
+const oastPublicUrl = ref("");
+const oastLabel = ref("manual-test");
+const oastBusy = ref(false);
+const oastError = ref("");
+let oastTimer: number | undefined;
+
+async function refreshOast(silent = false) {
+  if (!props.projectId || !showOast.value) return;
+  const projectId = props.projectId;
+  try {
+    const pid = encodeURIComponent(projectId);
+    const [status, tokens, interactions] = await Promise.all([
+      props.client.get<OastStatus>("/api/oast/status"),
+      props.client.get<OastToken[]>(`/api/projects/${pid}/oast/tokens`),
+      props.client.get<OastInteraction[]>(`/api/projects/${pid}/oast/interactions`),
+    ]);
+    if (projectId !== props.projectId || !showOast.value) return;
+    oastStatus.value = status;
+    oastTokens.value = tokens.slice(-100).reverse();
+    oastInteractions.value = interactions.slice(-100).reverse();
+    if (!silent) oastError.value = "";
+  } catch (error) {
+    if (!silent) oastError.value = String(error);
+  }
+}
+
+async function setOastRunning(running: boolean) {
+  oastBusy.value = true;
+  oastError.value = "";
+  try {
+    if (running) {
+      await props.client.post("/api/oast/start", {
+        listen_addr: oastBind.value.trim() || "127.0.0.1:0",
+        public_base_url: oastPublicUrl.value.trim() || null,
+      });
+    } else {
+      await props.client.post("/api/oast/stop", {});
+    }
+    await refreshOast();
+    emit("notify", running ? "HTTP callback listener started" : "HTTP callback listener stopped");
+  } catch (error) {
+    oastError.value = String(error);
+  } finally {
+    oastBusy.value = false;
+  }
+}
+
+async function generateOastToken() {
+  if (!props.projectId) return;
+  oastBusy.value = true;
+  oastError.value = "";
+  try {
+    await props.client.post(`/api/projects/${encodeURIComponent(props.projectId)}/oast/tokens`, {
+      label: oastLabel.value.trim() || "manual-test",
+    });
+    await refreshOast();
+    emit("notify", "HTTP callback URL created");
+  } catch (error) {
+    oastError.value = String(error);
+  } finally {
+    oastBusy.value = false;
+  }
+}
+
+watch([showOast, () => props.projectId], ([visible]) => {
+  if (oastTimer !== undefined) window.clearInterval(oastTimer);
+  oastTimer = undefined;
+  oastStatus.value = null;
+  oastTokens.value = [];
+  oastInteractions.value = [];
+  if (visible && props.projectId) {
+    void refreshOast();
+    oastTimer = window.setInterval(() => void refreshOast(true), 3000);
+  }
+});
+onBeforeUnmount(() => {
+  if (oastTimer !== undefined) window.clearInterval(oastTimer);
+});
 
 function sevClass(sev: string): string {
   if (sev === "high" || sev === "critical") return "sev-high";
@@ -81,8 +188,10 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
 <template>
   <section class="panel" style="flex: 1">
     <div class="panel-head">
-      <span>Passive, Active &amp; Manual Findings ({{ findings.length }})</span>
+      <span>{{ showOast ? "HTTP OAST Receiver" : `Passive, Active & Manual Findings (${findings.length})` }}</span>
       <div class="tabs-row">
+        <button type="button" class="btn" :aria-pressed="showOast" @click="showOast = !showOast">{{ showOast ? "Findings" : "HTTP OAST" }}</button>
+        <template v-if="!showOast">
         <button type="button" class="btn btn-primary" @click="addManualFinding">+ Manual Finding</button>
         <label class="check-label"><input v-model="redactExport" type="checkbox" /> Redact Secrets</label>
         <button type="button" class="btn" @click="exportReport('html')">HTML</button>
@@ -90,9 +199,54 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
         <button type="button" class="btn" @click="exportReport('json')">JSON</button>
         <button type="button" class="btn" @click="exportReport('csv')">CSV</button>
         <button type="button" class="btn" @click="emit('refresh')">Refresh</button>
+        </template>
+        <button v-else type="button" class="btn" @click="refreshOast()">Refresh</button>
       </div>
     </div>
-    <div class="table-wrap">
+    <div v-if="showOast" class="table-wrap" style="padding: 12px; overflow: auto">
+      <div class="tabs-row" style="flex-wrap: wrap; margin-bottom: 12px">
+        <span class="pill">HTTP receiver: {{ oastStatus?.running ? "running" : "stopped" }}</span>
+        <span v-if="oastStatus?.running" class="mono muted">{{ oastStatus.listen_addr }} · {{ oastStatus.public_base_url }}</span>
+      </div>
+      <div class="tabs-row" style="flex-wrap: wrap; margin-bottom: 8px">
+        <label>Listen address <input v-model="oastBind" class="input mono" :disabled="oastStatus?.running || oastBusy" aria-label="OAST listen address" /></label>
+        <label>Public callback base URL <input v-model="oastPublicUrl" class="input mono" :disabled="oastStatus?.running || oastBusy" placeholder="Optional for local targets" aria-label="OAST public callback base URL" /></label>
+        <button v-if="!oastStatus?.running" type="button" class="btn btn-primary" :disabled="oastBusy || !oastStatus" @click="setOastRunning(true)">Start receiver</button>
+        <button v-else type="button" class="btn" :disabled="oastBusy" @click="setOastRunning(false)">Stop receiver</button>
+      </div>
+      <p class="muted">The receiver is shared across projects; callback records are project-isolated. Extended URL-fetch audits need a running receiver. For a remote target, set a callback URL it can reach.</p>
+      <p v-if="oastError" role="alert" class="sev-high">{{ oastError }}</p>
+      <div class="tabs-row" style="flex-wrap: wrap; margin: 16px 0 8px">
+        <strong>Recent callback URLs ({{ oastTokens.length }})</strong>
+        <input v-model="oastLabel" class="input" aria-label="New callback label" />
+        <button type="button" class="btn" :disabled="oastBusy || !oastStatus?.running" @click="generateOastToken">New test URL</button>
+      </div>
+      <table class="grid">
+        <thead><tr><th>Label</th><th>URL</th><th>Check</th><th>Expires</th></tr></thead>
+        <tbody>
+          <tr v-for="token in oastTokens" :key="token.token">
+            <td>{{ token.label }}</td><td class="mono">{{ token.callback_url }}</td>
+            <td class="mono muted">{{ token.check_id ?? "manual" }}</td>
+            <td class="mono muted">{{ formatTime(token.expires_at_ms) }}</td>
+          </tr>
+          <tr v-if="!oastTokens.length"><td colspan="4" class="empty-state">No callback URLs in this project.</td></tr>
+        </tbody>
+      </table>
+      <div class="tabs-row" style="margin: 16px 0 8px"><strong>Recent HTTP interactions ({{ oastInteractions.length }})</strong></div>
+      <table class="grid">
+        <thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Correlation</th><th>Note</th></tr></thead>
+        <tbody>
+          <tr v-for="interaction in oastInteractions" :key="interaction.id">
+            <td class="mono muted">{{ formatTime(interaction.received_at_ms) }}</td>
+            <td class="mono">{{ interaction.method }}</td><td class="mono">{{ interaction.path }}</td>
+            <td>{{ interaction.correlation_status }}{{ interaction.is_duplicate ? " · duplicate" : "" }}</td>
+            <td class="muted">{{ interaction.confirmation_note }}</td>
+          </tr>
+          <tr v-if="!oastInteractions.length"><td colspan="5" class="empty-state">No HTTP callbacks recorded for this project.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-else class="table-wrap">
       <table class="grid">
         <thead>
           <tr>
