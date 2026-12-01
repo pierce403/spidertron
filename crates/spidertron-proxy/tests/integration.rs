@@ -974,6 +974,120 @@ async fn extended_template_expression_probes_opted_in_recorded_post_forms() {
 }
 
 #[tokio::test]
+async fn extended_template_expression_probes_opted_in_recorded_json_strings() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+    use std::sync::Mutex;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let observed = Arc::clone(&received);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let observed = Arc::clone(&observed);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let route = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
+                let name = json["item"]["name"].as_str().unwrap_or("");
+                let rendered = name.split_once("{{")
+                    .and_then(|(prefix, rest)| rest.split_once("}}")
+                        .map(|(expression, suffix)| (prefix, expression, suffix)))
+                    .and_then(|(prefix, expression, suffix)| expression.split_once('*')
+                        .and_then(|(left, right)| Some(format!("{prefix}{}{suffix}",
+                            left.parse::<u32>().ok()? * right.parse::<u32>().ok()?))));
+                let result = if route == "/json-vulnerable" {
+                    rendered.unwrap_or_else(|| "ready".into())
+                } else if route == "/json-echo" { name.to_string() }
+                else { "ready".into() };
+                let body = serde_json::json!({"rendered": result}).to_string();
+                observed.lock().unwrap().push(raw);
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for route in ["/json-vulnerable", "/json-fixed", "/json-echo"] {
+        let body = br#" {"item":{"name":"seed","keep":9},"flag":true} "#;
+        let raw_request = [format!("POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body.to_vec()].concat();
+        let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        assert_eq!(baseline.exchange.status_code, Some(200));
+        let request = ActiveScanRequest {
+            project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            allow_state_changing: false,
+        };
+        let before = received.lock().unwrap().len();
+        assert!(run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
+            15, None, None).await.unwrap_err().contains("explicit allow_state_changing"));
+        assert_eq!(received.lock().unwrap().len(), before);
+        let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
+        let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in.clone(),
+            15, None, None).await.unwrap();
+        assert_eq!(scan.probes_sent, 5, "{route}: {:?}", scan.skipped_checks);
+        assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
+        let check = scan.check_coverage.iter().find(|check|
+            check.check_id == "active.template_arithmetic_expression").unwrap();
+        assert!(check.insertion_point.starts_with("json:/item/name@"));
+        assert_eq!(check.status, CheckCoverageStatus::Completed);
+        assert_eq!(check.probe_exchange_ids.len(), 2);
+        assert_eq!(check.finding_ids.len(), usize::from(route == "/json-vulnerable"));
+        for id in &check.probe_exchange_ids {
+            let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+            assert!(probe.req_raw.starts_with(format!("POST {route} HTTP/1.1\r\n").as_bytes()));
+            assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+            let parsed = spidertron_core::http::parse_raw_request(&probe.req_raw).unwrap();
+            let (_, offset, _) = spidertron_core::http::find_header_end(&probe.req_raw).unwrap();
+            assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+                .parse::<usize>().unwrap(), probe.req_raw.len() - offset);
+            let body_bytes = &probe.req_raw[offset..];
+            assert!(body_bytes.starts_with(b" {\"item\":{\"name\":"));
+            assert!(body_bytes.ends_with(b",\"keep\":9},\"flag\":true} "));
+            let json: serde_json::Value = serde_json::from_slice(&probe.req_raw[offset..]).unwrap();
+            assert_eq!(json["item"]["keep"], 9);
+            assert_eq!(json["flag"], true);
+            assert!(json["item"]["name"].as_str().unwrap().contains("{{"));
+        }
+        assert_eq!(received.lock().unwrap().len(), before + 5);
+        if route == "/json-vulnerable" {
+            let finding = scan.findings.iter().find(|finding|
+                finding.rule_id == "active.template_arithmetic_expression").unwrap();
+            assert!(finding.description.contains("json parameter `/item/name@"));
+            assert!(finding.evidence.contains(&baseline.exchange.id));
+            let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in,
+                4, None, None).await.unwrap();
+            let skipped = partial.check_coverage.iter().find(|check|
+                check.check_id == "active.template_arithmetic_expression").unwrap();
+            assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+            assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+            assert!(skipped.probe_exchange_ids.is_empty());
+            assert!(partial.incomplete);
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
 async fn extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite() {
     use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
     use std::sync::atomic::{AtomicUsize, Ordering};

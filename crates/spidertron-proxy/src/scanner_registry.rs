@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 9;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value or JSON string-value, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; JSON supports the three basic signals only. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value or JSON string-value, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in JSON strings support the three basic signals and paired template arithmetic only. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -146,9 +146,9 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.template_arithmetic_expression",
                 status: "implemented",
                 profile: "extended_active",
-                insertion_point: "first_valued_query_parameter_or_opted_in_post_form_value",
+                insertion_point: "first_valued_query_parameter_or_opted_in_post_form_or_json_string_value",
                 evidence_type: "two distinct marked arithmetic expressions evaluated in raw responses",
-                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded POST form baseline, valued parameter, two additional requests",
+                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded/JSON POST baseline, valued parameter, two additional requests",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/18-Server-side_Template_Injection/",
                 synthetic_fixture: "extended_template_expression_check_distinguishes_rendering_from_reflection",
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 9);
+        assert_eq!(catalog.version, 10);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 8);
         assert!(ids.contains("active.boolean_sqli_string"));
@@ -173,6 +173,9 @@ mod tests {
         assert!(ids.contains("active.cors_arbitrary_origin_credentials"));
         assert!(ids.contains("active.server_side_open_redirect"));
         assert!(ids.contains("active.template_arithmetic_expression"));
+        let template = catalog.checks.iter().find(|check|
+            check.id == "active.template_arithmetic_expression").unwrap();
+        assert!(template.insertion_point.contains("json_string_value"));
         assert!(catalog
             .checks
             .iter()

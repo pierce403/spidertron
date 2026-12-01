@@ -202,7 +202,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     let (code, body) = http_call(node.api_addr, "GET", "/api/scanner/checks", Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(catalog["version"], 9);
+    assert_eq!(catalog["version"], 10);
     assert_eq!(catalog["checks"].as_array().unwrap().len(), 8);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
@@ -1966,8 +1966,17 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
                 let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
                 let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
                 let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
+                let first = json["item"]["name"].as_str().unwrap_or("");
                 let last = json["inputs"][4].as_str().unwrap_or("");
-                let body = if last.starts_with("spdr_ref_") {
+                let rendered = first.split_once("{{")
+                    .and_then(|(prefix, rest)| rest.split_once("}}")
+                        .map(|(expression, suffix)| (prefix, expression, suffix)))
+                    .and_then(|(prefix, expression, suffix)| expression.split_once('*')
+                        .and_then(|(left, right)| Some(format!("{prefix}{}{suffix}",
+                            left.parse::<u32>().ok()? * right.parse::<u32>().ok()?))));
+                let body = if let Some(rendered) = rendered {
+                    format!("<html>{rendered}</html>")
+                } else if last.starts_with("spdr_ref_") {
                     format!("<html>{last}</html>")
                 } else { "<html>ready</html>".to_string() };
                 seen.lock().unwrap().push(raw);
@@ -2049,7 +2058,30 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
                 .any(|reason| reason.as_str().unwrap().contains("opt-in")));
         }
     }
-    assert_eq!(requests.lock().unwrap().len(), 23);
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "node_id": node_id, "audit_level": "extended_active",
+            "allow_state_changing": true, "max_audit_requests": 15
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["audit_requests_sent"], 8, "{job}");
+    let template = job["audit_check_coverage"].as_array().unwrap().iter()
+        .find(|check| check["check_id"] == "active.template_arithmetic_expression").unwrap();
+    assert!(template["insertion_point"].as_str().unwrap().starts_with("json:/item/name@"));
+    assert_eq!(template["status"], "completed", "{job}");
+    assert_eq!(template["probe_exchange_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(template["finding_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 31);
     node.shutdown();
     server.abort();
 }

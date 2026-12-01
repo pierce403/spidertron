@@ -8,6 +8,7 @@ use crate::scanner::{
     ActiveScanRequest, ActiveScanSummary,
 };
 use crate::scanner_dispatch::{ActiveProbeDispatcher, ProbeDispatch};
+use crate::scanner_json::{json_string_fields, mutate_json_string};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus};
 use spidertron_core::attribution::{new_id, now_ms};
 use spidertron_store::{FindingRecord, ProjectStore};
@@ -19,6 +20,7 @@ const CHECK_ID: &str = "active.template_arithmetic_expression";
 
 struct ArithmeticProbe {
     payload: String,
+    raw_payload: String,
     rendered: String,
     expression: String,
 }
@@ -32,6 +34,7 @@ fn arithmetic_probe() -> ArithmeticProbe {
     let expression = format!("{{{{{left}*{right}}}}}");
     ArithmeticProbe {
         payload: format!("{prefix}%7B%7B{left}%2A{right}%7D%7D{suffix}"),
+        raw_payload: format!("{prefix}{expression}{suffix}"),
         rendered: format!("{prefix}{}{suffix}", u32::from(left) * u32::from(right)),
         expression,
     }
@@ -66,8 +69,15 @@ pub(crate) async fn run_template_arithmetic_check(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
     let method = base.summary.method.as_str();
-    let is_post_form = method.eq_ignore_ascii_case("POST") && req.allow_state_changing;
-    let insertion_kind = if is_post_form { "form" } else { "query" };
+    let post_opted_in = method.eq_ignore_ascii_case("POST") && req.allow_state_changing;
+    let form_names = post_opted_in.then(|| form_parameter_names(&base.req_raw)).flatten();
+    let json_fields = if post_opted_in && form_names.is_none() {
+        json_string_fields(&base.req_raw)
+    } else { None };
+    let is_post_form = form_names.is_some();
+    let is_post_json = json_fields.is_some();
+    let insertion_kind = if is_post_json { "json" }
+        else if is_post_form { "form" } else { "query" };
     let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, insertion_kind);
     let param = if method.eq_ignore_ascii_case("GET") {
         base.summary
@@ -76,9 +86,8 @@ pub(crate) async fn run_template_arithmetic_check(
             .take(6)
             .filter_map(|part| part.split_once('='))
             .find(|(name, value)| !name.is_empty() && !value.is_empty())
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.to_string())
     } else if is_post_form {
-        let names = form_parameter_names(&base.req_raw);
         spidertron_core::http::find_header_end(&base.req_raw)
             .and_then(|(_, offset, _)| base.req_raw.get(offset..))
             .and_then(|body| {
@@ -93,12 +102,15 @@ pub(crate) async fn run_template_arithmetic_check(
                     })
                     .find(|(name, value)| {
                         !value.is_empty()
-                            && names
+                            && form_names
                                 .as_ref()
                                 .is_some_and(|names| names.iter().any(|item| item == name))
                     })
-                    .map(|(name, _)| name)
+                    .map(|(name, _)| name.to_string())
             })
+    } else if is_post_json {
+        json_fields.as_ref().and_then(|fields| fields.first())
+            .map(|field| format!("{}@{}", field.pointer, field.start))
     } else {
         None
     };
@@ -109,8 +121,10 @@ pub(crate) async fn run_template_arithmetic_check(
             CheckCoverageStatus::Skipped,
             if is_post_form {
                 "no valued validated form parameter"
+            } else if post_opted_in {
+                "no valued validated form or JSON string parameter"
             } else {
-                "no valued query parameter or opted-in POST form"
+                "no valued query parameter or opted-in POST input"
             },
             false,
         );
@@ -127,14 +141,14 @@ pub(crate) async fn run_template_arithmetic_check(
         );
         return Ok(summary);
     };
-    if !(method.eq_ignore_ascii_case("GET") || is_post_form)
+    if !(method.eq_ignore_ascii_case("GET") || is_post_form || is_post_json)
         || base.summary.status_code != Some(200)
     {
         stop_check(
             &mut summary,
             coverage,
             CheckCoverageStatus::Skipped,
-            "baseline is not a successful GET or opted-in form POST response",
+            "baseline is not a successful GET or opted-in form/JSON POST response",
             false,
         );
         return Ok(summary);
@@ -161,14 +175,17 @@ pub(crate) async fn run_template_arithmetic_check(
     };
     let mut responses = Vec::with_capacity(2);
     for (index, probe) in probes.iter().enumerate() {
-        let raw_request = if is_post_form {
-            mutate_form_param(&base.req_raw, param, &probe.payload)
+        let raw_request = if is_post_json {
+            mutate_json_string(&base.req_raw, 0, &probe.raw_payload)
+                .ok_or_else(|| "recorded JSON POST changed during template audit".to_string())?
+        } else if is_post_form {
+            mutate_form_param(&base.req_raw, &param, &probe.payload)
                 .ok_or_else(|| "recorded POST form changed during template audit".to_string())?
         } else {
-            mutate_query_param(&base.req_raw, param, &probe.payload)
+            mutate_query_param(&base.req_raw, &param, &probe.payload)
         };
         let outcome = match dispatcher
-            .send_with_content_length(raw_request, is_post_form)
+            .send_with_content_length(raw_request, is_post_form || is_post_json)
             .await?
         {
             ProbeDispatch::Sent(outcome) => outcome,
@@ -222,6 +239,7 @@ pub(crate) async fn run_template_arithmetic_check(
             body.contains(&probe.rendered)
                 && !body.contains(&probe.expression)
                 && !body.contains(&probe.payload)
+                && !body.contains(&probe.raw_payload)
                 && !baseline_body.contains(&probe.rendered)
         })
         && !responses[0].1.contains(&probes[1].rendered)
@@ -279,5 +297,6 @@ mod tests {
         assert!(first.payload.contains("%7B%7B"));
         assert!(first.payload.contains("%2A"));
         assert!(!first.rendered.contains("{{"));
+        assert!(first.raw_payload.contains(&first.expression));
     }
 }
