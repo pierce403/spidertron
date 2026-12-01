@@ -1170,6 +1170,89 @@ async fn quickscan_modes_and_request_rate_are_observable() {
 }
 
 #[tokio::test]
+async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = target.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { return; }
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let vulnerable = path.starts_with("/vulnerable");
+                let true_predicate = path.contains("%271%27=%271") || path.contains("%272%27=%272");
+                let (content_type, body) = if path.starts_with("/noquery") {
+                    ("text/html", "<html>ready</html>")
+                } else if path.contains("?q=alpha") && (!path.contains("%27%20AND") || vulnerable && true_predicate) {
+                    ("text/plain", "alpha")
+                } else {
+                    ("text/plain", "none")
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "extended-active-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "extended-active".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+
+    async fn wait_job(addr: std::net::SocketAddr, pid: &str, token: &str, route: &str, body: &str) -> serde_json::Value {
+        let (code, response) = http_call(addr, "POST", &format!("/api/projects/{pid}/{route}"), Some(token), None, None, Some(body)).await;
+        assert_eq!(code, 200, "{response}");
+        let mut job: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..150 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let (code, response) = http_call(addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{response}");
+            job = serde_json::from_str(&response).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        job
+    }
+
+    for path in ["vulnerable", "fixed"] {
+        let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/{path}?q=alpha","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
+        let job = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
+        assert_eq!(job["audit_level"], "extended_active");
+        assert_eq!(job["audit_requests_sent"], 7, "{job}");
+        assert_eq!(job["audit_checks_skipped"], 0, "{job}");
+        assert_eq!(job["findings_count"], u64::from(path == "vulnerable"), "{job}");
+    }
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let host_id = tree["roots"][0]["id"].as_str().unwrap();
+    let selected = format!(r#"{{"node_id":"{host_id}","audit_level":"extended_active"}}"#);
+    let selected_job = wait_job(node.api_addr, &pid, token, "sitemap/audit", &selected).await;
+    assert_eq!(selected_job["operation"], "selected_audit");
+    assert_eq!(selected_job["audit_requests_sent"], 14, "{selected_job}");
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert!(findings.iter().any(|finding| finding["rule_id"] == "active.boolean_sqli_string"));
+    let noquery = format!(r#"{{"target":"http://127.0.0.1:{target_port}/noquery","mode":"crawl_and_audit","audit_level":"extended_active","max_depth":0,"max_pages":2}}"#);
+    let skipped = wait_job(node.api_addr, &pid, token, "quickscan", &noquery).await;
+    assert_eq!(skipped["audit_requests_sent"], 3, "{skipped}");
+    assert_eq!(skipped["audit_checks_skipped"], 1, "{skipped}");
+    assert!(skipped["audit_skip_reasons"][0].as_str().unwrap().contains("no valued query"), "{skipped}");
+    node.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
 async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;

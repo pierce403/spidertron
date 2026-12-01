@@ -550,6 +550,119 @@ async fn active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targ
 }
 
 #[tokio::test]
+async fn extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn decode_query(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(decoded) = u8::from_str_radix(hex, 16) {
+                        out.push(decoded);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let noise = Arc::new(AtomicUsize::new(0));
+    let server_noise = Arc::clone(&noise);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let noise = Arc::clone(&server_noise);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let url = line.split_whitespace().nth(1).unwrap_or("/");
+                let route = url.split('?').next().unwrap_or("/");
+                let input = url.split_once("q=").map(|(_, rest)| rest.split('&').next().unwrap_or(""))
+                    .map(decode_query).unwrap_or_default();
+                let body = {
+                    let conn = rusqlite::Connection::open_in_memory().unwrap();
+                    conn.execute_batch("CREATE TABLE items(name TEXT); INSERT INTO items VALUES ('alpha');").unwrap();
+                    let selected = if route == "/fixed" {
+                        conn.query_row("SELECT name FROM items WHERE name = ?1", [&input],
+                            |row| row.get::<_, String>(0)).unwrap_or_else(|_| "none".into())
+                    } else {
+                        let query = format!("SELECT name FROM items WHERE name = '{input}'");
+                        conn.query_row(&query, [], |row| row.get::<_, String>(0))
+                            .unwrap_or_else(|_| "none".into())
+                    };
+                    match route {
+                        "/echo" => input,
+                        "/noisy" => format!("{selected}-{}", noise.fetch_add(1, Ordering::SeqCst)),
+                        "/existing-error" => "SQLSTATE[42000] existing error".into(),
+                        _ => selected,
+                    }
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for route in ["/vuln", "/fixed", "/echo", "/noisy", "/existing-error"] {
+        let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false,
+            raw_request: format!("GET {route}?q=alpha HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+            auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        assert_eq!(base.exchange.status_code, Some(200));
+        let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+            ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())) },
+            7, None, None).await.unwrap();
+        assert_eq!(scan.probes_sent, 7, "{route}");
+        assert!(!scan.incomplete, "{route}");
+        assert!(scan.skipped_checks.is_empty(), "{route}: {:?}", scan.skipped_checks);
+        let boolean_findings: Vec<_> = scan.findings.iter()
+            .filter(|finding| finding.rule_id == "active.boolean_sqli_string").collect();
+        assert_eq!(boolean_findings.len(), usize::from(route == "/vuln"), "{route}: {:?}", scan.findings);
+        if let Some(finding) = boolean_findings.first() {
+            assert_eq!(finding.confidence, "medium");
+            assert!(finding.evidence.contains(&base.exchange.id));
+            let probe = store.get_exchange(&project_id, finding.exchange_id.as_ref().unwrap()).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+        }
+        if route == "/vuln" {
+            let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+                    attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())) },
+                6, None, None).await.unwrap();
+            assert_eq!(partial.probes_sent, 3);
+            assert!(partial.incomplete);
+            assert!(partial.findings.iter().all(|finding| finding.rule_id != "active.boolean_sqli_string"));
+            assert!(partial.skipped_checks.iter().any(|reason| reason.contains("budget")));
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
 async fn par01_byte_fidelity_and_failure_complete_capture_across_proxy_intercept_and_replay() {
     use spidertron_proxy::{send_raw_request_with_limits, WireReadLimits};
 
@@ -3312,6 +3425,8 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         audit_level: Default::default(),
         requests_per_second: None,
         audit_requests_sent: 0,
+        audit_checks_skipped: 0,
+        audit_skip_reasons: Vec::new(),
         pages_crawled: 3,
         urls_discovered: 7,
         findings_count: 1,

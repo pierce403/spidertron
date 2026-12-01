@@ -269,7 +269,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_state_changing: bool,
         /// Audit checks available during crawl-and-audit
-        #[arg(long, default_value = "passive", value_parser = ["passive", "basic-active"])]
+        #[arg(long, default_value = "passive", value_parser = ["passive", "basic-active", "extended-active"])]
         audit_level: String,
         /// Maximum requests per second across this job's crawl and audit requests
         #[arg(long)]

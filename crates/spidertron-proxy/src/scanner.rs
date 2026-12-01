@@ -4,7 +4,7 @@ use crate::replay::{send_raw_request, ReplayRequestParams};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
-use spidertron_core::http::{decoded_body_view, find_header_end, header_value, parse_raw_response};
+use spidertron_core::http::{decoded_body_view, decoded_body_view_bounded, find_header_end, header_value, parse_raw_response};
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
 use std::collections::HashSet;
@@ -415,6 +415,191 @@ pub struct ActiveScanRequest {
 pub struct ActiveScanSummary {
     pub probes_sent: usize,
     pub findings: Vec<FindingRecord>,
+    #[serde(default)]
+    pub skipped_checks: Vec<String>,
+    #[serde(default)]
+    pub incomplete: bool,
+}
+
+/// Extended active audit adds a four-request Boolean SQL predicate comparison.
+/// Basic scanning remains the unchanged three-probe profile.
+pub async fn run_extended_active_scan_with_limits(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ActiveScanSummary, String> {
+    let mut summary = run_active_scan_with_limits(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(3), rate_gate, cancelled,
+    ).await?;
+    let base = store.get_exchange(&req.project_id, &req.exchange_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
+    let Some((param, original_value)) = base.summary.query.split('&')
+        .filter_map(|part| part.split_once('='))
+        .find(|(name, value)| !name.is_empty() && !value.is_empty())
+    else {
+        summary.skipped_checks.push("active.boolean_sqli_string: no valued query parameter".into());
+        return Ok(summary);
+    };
+    if summary.probes_sent < 3 || max_probes.saturating_sub(summary.probes_sent) < 4 {
+        summary.skipped_checks.push("active.boolean_sqli_string: four-request budget unavailable".into());
+        summary.incomplete = true;
+        return Ok(summary);
+    }
+    let baseline_body = bounded_text_body(&base.resp_raw);
+    if base.summary.method != "GET" || base.summary.status_code != Some(200)
+        || baseline_body.as_deref().is_none_or(str::is_empty) {
+        summary.skipped_checks.push("active.boolean_sqli_string: baseline is not a bounded successful GET response".into());
+        return Ok(summary);
+    }
+
+    let variants = [
+        ("true-1", "%27%20AND%20%271%27=%271"),
+        ("false-1", "%27%20AND%20%271%27=%272"),
+        ("true-2", "%27%20AND%20%272%27=%272"),
+        ("false-2", "%27%20AND%20%272%27=%273"),
+    ];
+    let mut responses = Vec::with_capacity(4);
+    for (label, suffix) in variants {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
+            summary.incomplete = true;
+            return Ok(summary);
+        }
+        let pool_manager = crate::pools::global_pool_manager();
+        let acquire = pool_manager.acquire_lease(
+            store.as_ref(), &req.project_id, None, &base.summary.scheme, &base.summary.host,
+            base.summary.port, &base.summary.path, true,
+        );
+        let admission = if let Some(flag) = cancelled {
+            tokio::select! {
+                result = acquire => Some(result),
+                _ = async {
+                    while !flag.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                } => None,
+            }
+        } else { Some(acquire.await) };
+        let Some(admission) = admission else {
+            summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
+            summary.incomplete = true;
+            return Ok(summary);
+        };
+        let lease = match admission {
+            Ok(lease) => lease,
+            Err(reason) => {
+                summary.skipped_checks.push(format!("active.boolean_sqli_string: {reason}"));
+                summary.incomplete = true;
+                return Ok(summary);
+            }
+        };
+        if let Some(gate) = rate_gate {
+            if let Some(flag) = cancelled {
+                tokio::select! {
+                    _ = gate.wait() => {},
+                    _ = async {
+                        while !flag.load(Ordering::SeqCst) {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    } => {
+                        summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
+                        summary.incomplete = true;
+                        return Ok(summary);
+                    },
+                }
+            } else { gate.wait().await; }
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            summary.skipped_checks.push("active.boolean_sqli_string: cancelled".into());
+            summary.incomplete = true;
+            return Ok(summary);
+        }
+        let live_rules = store.list_scope_rules(&req.project_id).map_err(|error| error.to_string())?;
+        if !is_in_scope(&live_rules, &base.summary.scheme, &base.summary.host,
+            base.summary.port, &base.summary.path, false) {
+            summary.skipped_checks.push("active.boolean_sqli_string: scope revoked".into());
+            summary.incomplete = true;
+            return Ok(summary);
+        }
+        let payload = format!("{original_value}{suffix}");
+        let outcome = send_raw_request(Arc::clone(&store), events.clone(), ReplayRequestParams {
+            project_id: req.project_id.clone(), target_host: base.summary.host.clone(),
+            target_port: base.summary.port, use_tls: base.summary.scheme == "https",
+            raw_request: mutate_query_param(&base.req_raw, param, &payload),
+            auto_content_length: false, source: TrafficSource::Scanner,
+            attribution: req.attribution.clone(), parent_exchange_id: Some(base.summary.id.clone()),
+            run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        summary.probes_sent += 1;
+        if let Some(ref lease) = lease {
+            let timed_out = outcome.exchange.failure_stage.contains("timeout")
+                || outcome.error_text.to_ascii_lowercase().contains("timeout");
+            if matches!(crate::pools::global_pool_manager().record_outcome(
+                store.as_ref(), &req.project_id, &lease.pool_id,
+                outcome.exchange.status_code, timed_out,
+            ), crate::pools::PoolOutcomeAction::PauseJob(_)) {
+                summary.skipped_checks.push("active.boolean_sqli_string: resource pool paused".into());
+                summary.incomplete = true;
+                return Ok(summary);
+            }
+        }
+        if outcome.raw_response.is_empty() {
+            summary.skipped_checks.push(format!("active.boolean_sqli_string: {label} returned no response"));
+            summary.incomplete = true;
+            return Ok(summary);
+        }
+        responses.push((label, outcome));
+    }
+
+    let baseline_body = baseline_body.expect("bounded baseline checked above");
+    let baseline_type = base.summary.content_type.to_ascii_lowercase();
+    let bodies: Option<Vec<String>> = responses.iter()
+        .map(|(_, outcome)| bounded_text_body(&outcome.raw_response)).collect();
+    let comparable = responses.iter().all(|(_, outcome)| {
+        outcome.exchange.status_code == Some(200)
+            && outcome.exchange.content_type.to_ascii_lowercase() == baseline_type
+    }) && bodies.as_ref().is_some_and(|bodies|
+        bodies.iter().all(|body| sql_error_signature(body).is_none()));
+    let detected = comparable && bodies.as_ref().is_some_and(|bodies|
+        bodies[0] == baseline_body && bodies[2] == baseline_body
+        && bodies[1] == bodies[3] && bodies[1] != baseline_body);
+    if detected {
+        let evidence = format!(
+            "Baseline exchange #{} ({}); true predicates #{} ({}) and #{} ({}) matched it; false predicates #{} ({}) and #{} ({}) matched each other but differed. All five responses had status 200 and the same content type.",
+            base.summary.sequence_num, base.summary.id,
+            responses[0].1.exchange.sequence_num, responses[0].1.exchange.id,
+            responses[2].1.exchange.sequence_num, responses[2].1.exchange.id,
+            responses[1].1.exchange.sequence_num, responses[1].1.exchange.id,
+            responses[3].1.exchange.sequence_num, responses[3].1.exchange.id,
+        );
+        let rec = FindingRecord {
+            id: new_id(), project_id: req.project_id.clone(),
+            exchange_id: Some(responses[3].1.exchange.id.clone()),
+            rule_id: "active.boolean_sqli_string".into(),
+            title: "Boolean response differential consistent with SQL injection".into(),
+            severity: "high".into(), category: "sqli".into(), confidence: "medium".into(),
+            description: format!(
+                "Two independent string-context SQL predicate pairs on parameter `{param}` produced stable true/false response groups at {}:{}{}. Review the query and response context before treating this as confirmed SQL injection.",
+                base.summary.host, base.summary.port, base.summary.path,
+            ),
+            evidence,
+            remediation: "Use parameterized database queries and validate untrusted input.".into(),
+            status: "open".into(), actor_name: req.attribution.actor_name.clone(),
+            actor_kind: req.attribution.actor_kind.clone(), task_id: req.attribution.task_id.clone(),
+            created_at_ms: now_ms(),
+        };
+        if let Ok(saved) = store.insert_finding(&rec) {
+            let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
+            summary.findings.push(saved);
+        }
+    }
+    Ok(summary)
 }
 
 /// Active scanner running bounded verification probes strictly against explicitly in-scope targets.
@@ -663,9 +848,14 @@ pub async fn run_active_scan_with_limits(
         }
     }
 
+    let incomplete = probes_sent < param_names.len().min(6) * probes.len();
     Ok(ActiveScanSummary {
         probes_sent,
         findings,
+        skipped_checks: if incomplete {
+            vec!["active.baseline_probes: request budget, scope, or resource pool interrupted remaining parameters".into()]
+        } else { Vec::new() },
+        incomplete,
     })
 }
 
@@ -678,6 +868,14 @@ fn response_body_text(raw: &[u8]) -> String {
     };
     let body = decoded_body_view(raw, &parsed.headers, body_offset);
     String::from_utf8_lossy(&body[..body.len().min(512 * 1024)]).into_owned()
+}
+
+fn bounded_text_body(raw: &[u8]) -> Option<String> {
+    let parsed = parse_raw_response(raw).ok()?;
+    let (_, offset, _) = find_header_end(raw)?;
+    let view = decoded_body_view_bounded(raw, &parsed.headers, offset, 512 * 1024);
+    if view.truncated || view.error.is_some() { return None; }
+    String::from_utf8(view.bytes).ok()
 }
 
 fn sql_error_signature(body: &str) -> Option<&'static str> {
@@ -720,47 +918,61 @@ fn is_html_response(raw: &[u8]) -> bool {
 }
 
 fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8> {
-    let Some((hdr_end, _, _)) = find_header_end(raw) else {
+    // Locate only the request target; every other original byte (including
+    // duplicate, non-UTF8, and unusually cased headers) remains untouched.
+    let Some(line_end) = raw.iter().position(|&byte| byte == b'\n') else { return raw.to_vec(); };
+    let line = &raw[..line_end];
+    let Some(method_end) = line.iter().position(|&byte| byte == b' ') else { return raw.to_vec(); };
+    let target_start = method_end + 1;
+    let Some(target_len) = line[target_start..].iter().position(|&byte| byte == b' ') else {
         return raw.to_vec();
     };
-    let head = String::from_utf8_lossy(&raw[..hdr_end]);
-    let mut lines = head.splitn(2, '\n');
-    let first_raw = lines.next().unwrap_or("");
-    let rest = lines.next().unwrap_or("");
-    let has_cr = first_raw.ends_with('\r');
-    let first = first_raw.trim_end_matches('\r');
-
-    let mut parts = first.splitn(3, ' ');
-    let method = parts.next().unwrap_or("GET");
-    let target = parts.next().unwrap_or("/");
-    let version = parts.next().unwrap_or("HTTP/1.1");
-
-    let new_target = if let Some((path, query)) = target.split_once('?') {
+    let target_end = target_start + target_len;
+    let target = &raw[target_start..target_end];
+    let mut new_target = Vec::with_capacity(target.len() + value.len() + param.len() + 2);
+    if let Some(query_start) = target.iter().position(|&byte| byte == b'?') {
+        new_target.extend_from_slice(&target[..=query_start]);
         let mut replaced = false;
-        let mut pairs: Vec<String> = query
-            .split('&')
-            .filter(|s| !s.is_empty())
-            .map(|kv| {
-                if let Some((k, _)) = kv.split_once('=') {
-                    if k == param {
-                        replaced = true;
-                        return format!("{k}={value}");
-                    }
+        for (index, part) in target[query_start + 1..].split(|&byte| byte == b'&').enumerate() {
+            if index > 0 { new_target.push(b'&'); }
+            if let Some(eq) = part.iter().position(|&byte| byte == b'=') {
+                if &part[..eq] == param.as_bytes() {
+                    new_target.extend_from_slice(&part[..=eq]);
+                    new_target.extend_from_slice(value.as_bytes());
+                    replaced = true;
+                    continue;
                 }
-                kv.to_string()
-            })
-            .collect();
-        if !replaced {
-            pairs.push(format!("{param}={value}"));
+            }
+            new_target.extend_from_slice(part);
         }
-        format!("{path}?{}", pairs.join("&"))
+        if !replaced {
+            if !new_target.ends_with(b"?") && !new_target.ends_with(b"&") { new_target.push(b'&'); }
+            new_target.extend_from_slice(param.as_bytes());
+            new_target.push(b'=');
+            new_target.extend_from_slice(value.as_bytes());
+        }
     } else {
-        format!("{target}?{param}={value}")
-    };
-
-    let cr = if has_cr { "\r" } else { "" };
-    let mut out = Vec::with_capacity(raw.len() + value.len() + 16);
-    out.extend_from_slice(format!("{method} {new_target} {version}{cr}\n{rest}").as_bytes());
-    out.extend_from_slice(&raw[hdr_end..]);
+        new_target.extend_from_slice(target);
+        new_target.push(b'?');
+        new_target.extend_from_slice(param.as_bytes());
+        new_target.push(b'=');
+        new_target.extend_from_slice(value.as_bytes());
+    }
+    let mut out = Vec::with_capacity(raw.len() + new_target.len() - target.len());
+    out.extend_from_slice(&raw[..target_start]);
+    out.extend_from_slice(&new_target);
+    out.extend_from_slice(&raw[target_end..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mutate_query_param;
+
+    #[test]
+    fn query_mutation_preserves_every_non_target_wire_byte() {
+        let raw = b"GET /search?q=old&z=1 HTTP/1.1\r\nHoSt: test.local\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\x00\xfe\r\n\r\n";
+        let changed = mutate_query_param(raw, "q", "new%27");
+        assert_eq!(changed, b"GET /search?q=new%27&z=1 HTTP/1.1\r\nHoSt: test.local\r\nX-Dup: one\r\nX-Dup: two\r\nX-Binary: \xff\x00\xfe\r\n\r\n");
+    }
 }

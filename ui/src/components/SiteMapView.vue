@@ -41,7 +41,7 @@ const quickMaxDepth = ref(3);
 const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
 const quickEngine = ref<"static" | "browser">("static");
 const quickAllowStateChanging = ref(false);
-const quickAuditLevel = ref<"passive" | "basic_active">("passive");
+const quickAuditLevel = ref<"passive" | "basic_active" | "extended_active">("passive");
 const quickRequestsPerSecond = ref(2);
 const quickSubdomains = ref(false);
 const quickBusy = ref(false);
@@ -120,7 +120,7 @@ function onMenuKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") closeNodeMenu();
 }
 
-async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "basic_active") {
+async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "basic_active" | "extended_active") {
   if (!props.projectId || auditBusy.value) return;
   nodeMenu.value = null;
   auditBusy.value = true;
@@ -450,6 +450,7 @@ onMounted(() => {
       <select v-model="quickAuditLevel" class="select">
         <option value="passive">Passive</option>
         <option value="basic_active">Basic active</option>
+        <option value="extended_active">Extended active (Boolean SQL)</option>
       </select>
     </label>
     <label class="check-label" title="Maximum requests per second across this job">
@@ -496,6 +497,7 @@ onMounted(() => {
       skipped {{ latestQuickscan.audit_items_skipped }} ·
       findings {{ latestQuickscan.findings_count }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}
+      <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
     </span>
     <span v-else class="muted">
       {{ latestQuickscan.engine === 'browser' ? 'browser JS' : 'static' }} ·
@@ -505,6 +507,7 @@ onMounted(() => {
       <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked ·</template>
       findings {{ latestQuickscan.findings_count }} ·
       audit requests {{ latestQuickscan.audit_requests_sent }}
+      <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
     </span>
     <span v-if="latestQuickscan.scope_added" class="pill ok">+ Scope</span>
     <span
@@ -661,6 +664,7 @@ onMounted(() => {
         <div class="sitemap-context-title mono">{{ nodeMenu.node.kind }} · {{ nodeMenu.node.label }}</div>
         <button ref="firstMenuAction" type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'passive')">Audit passive</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'basic_active')">Audit basic active</button>
+        <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'extended_active')">Audit extended active</button>
         <button type="button" role="menuitem" :disabled="quickBusy" @click="startQuickscan(nodeMenu.node.id); nodeMenu = null">Quickscan from here</button>
       </div>
     </section>

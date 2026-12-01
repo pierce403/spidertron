@@ -2,7 +2,8 @@ use crate::events::NodeEvent;
 use crate::browser_crawl::{BrowserEvent, BrowserRequest, BrowserSession};
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
-use crate::scanner::{run_active_scan_with_limits, run_passive_checks_with_dedup, ActiveScanRequest};
+use crate::scanner::{run_active_scan_with_limits, run_extended_active_scan_with_limits,
+    run_passive_checks_with_dedup, ActiveScanRequest, ActiveScanSummary};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
@@ -76,6 +77,31 @@ pub enum AuditLevel {
     #[default]
     Passive,
     BasicActive,
+    ExtendedActive,
+}
+
+impl AuditLevel {
+    fn includes_active(self) -> bool { self != Self::Passive }
+
+    fn per_item_budget(self) -> usize {
+        if self == Self::ExtendedActive { 7 } else { 3 }
+    }
+}
+
+async fn run_audit_candidate(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    request: ActiveScanRequest,
+    level: AuditLevel,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ActiveScanSummary, String> {
+    if level == AuditLevel::ExtendedActive {
+        run_extended_active_scan_with_limits(store, events, request, max_probes, rate_gate, cancelled).await
+    } else {
+        run_active_scan_with_limits(store, events, request, max_probes, rate_gate, cancelled).await
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +187,10 @@ pub struct QuickScanJobRecord {
     pub requests_per_second: Option<f64>,
     #[serde(default)]
     pub audit_requests_sent: u32,
+    #[serde(default)]
+    pub audit_checks_skipped: u32,
+    #[serde(default)]
+    pub audit_skip_reasons: Vec<String>,
     pub pages_crawled: u32,
     pub urls_discovered: u32,
     pub findings_count: u32,
@@ -426,7 +456,7 @@ impl QuickScanRunner {
                                             Some(&mut origin_rule_seen),
                                         );
                                         findings_count += found.len() as u32;
-                                        if audit_level == AuditLevel::BasicActive
+                                        if audit_level.includes_active()
                                             && is_active_audit_candidate(&outcome.exchange) {
                                             audit_candidates.push(outcome.exchange.id.clone());
                                         }
@@ -475,21 +505,29 @@ impl QuickScanRunner {
         }
         browser.shutdown().await;
 
-        if mode == QuickScanMode::CrawlAndAudit && audit_level == AuditLevel::BasicActive
+        if mode == QuickScanMode::CrawlAndAudit && audit_level.includes_active()
             && !ctrl.cancelled.load(Ordering::SeqCst) && pause_reason.is_none() && fatal_error.is_none() {
             self.update_job(store.as_ref(), &events, &job_id, |job| job.phase = "auditing".into());
             let mut audit_requests = 0usize;
+            let candidate_count = audit_candidates.len();
+            let mut audited_count = 0usize;
             for exchange_id in audit_candidates {
                 if audit_requests >= MAX_QUICKSCAN_AUDIT_REQUESTS { break; }
-                let result = run_active_scan_with_limits(Arc::clone(&store), events.clone(),
+                let result = run_audit_candidate(Arc::clone(&store), events.clone(),
                     ActiveScanRequest { project_id: project_id.clone(), exchange_id,
                         attribution: attribution.clone() },
-                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests).min(3),
+                    audit_level,
+                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests).min(audit_level.per_item_budget()),
                     rate_gate.as_deref(), Some(&ctrl.cancelled)).await;
                 match result {
                     Ok(summary) => {
                         audit_requests += summary.probes_sent;
+                        audited_count += 1;
                         findings_count += summary.findings.len() as u32;
+                        self.record_audit_skips(store.as_ref(), &events, &job_id, &summary.skipped_checks);
+                        if summary.incomplete {
+                            incomplete_reason.get_or_insert_with(|| "one or more active checks were incomplete".into());
+                        }
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.audit_requests_sent = audit_requests as u32;
                             job.findings_count = findings_count;
@@ -497,6 +535,9 @@ impl QuickScanRunner {
                     }
                     Err(error) => { pause_reason = Some(error); break; }
                 }
+            }
+            if audit_requests >= MAX_QUICKSCAN_AUDIT_REQUESTS && audited_count < candidate_count {
+                incomplete_reason.get_or_insert_with(|| format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
             }
         }
         let (status, error, finished) = if ctrl.cancelled.load(Ordering::SeqCst) {
@@ -630,6 +671,25 @@ impl QuickScanRunner {
         Some(snap)
     }
 
+    fn record_audit_skips(
+        &self,
+        store: &dyn ProjectStore,
+        events: &broadcast::Sender<NodeEvent>,
+        job_id: &str,
+        reasons: &[String],
+    ) {
+        if reasons.is_empty() { return; }
+        self.update_job(store, events, job_id, |job| {
+            job.audit_checks_skipped = job.audit_checks_skipped.saturating_add(reasons.len() as u32);
+            for reason in reasons {
+                if job.audit_skip_reasons.len() >= 10 { break; }
+                if !job.audit_skip_reasons.contains(reason) {
+                    job.audit_skip_reasons.push(reason.clone());
+                }
+            }
+        });
+    }
+
     fn prune_old_jobs(&self) {
         let mut guard = self.jobs.write().unwrap();
         if guard.len() <= 100 {
@@ -725,6 +785,8 @@ impl QuickScanRunner {
             audit_level: req.audit_level,
             requests_per_second: req.requests_per_second,
             audit_requests_sent: 0,
+            audit_checks_skipped: 0,
+            audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             urls_discovered: 0,
             findings_count: 0,
@@ -799,7 +861,7 @@ impl QuickScanRunner {
             )
             .len() as u32;
             items_done += 1;
-            if req.audit_level == AuditLevel::BasicActive && is_active_audit_candidate(exchange) {
+            if req.audit_level.includes_active() && is_active_audit_candidate(exchange) {
                 active_candidates.push((exchange.id.clone(), exchange_url(exchange)));
             }
             self.update_job(store.as_ref(), &events, &job_id, |job| {
@@ -822,6 +884,7 @@ impl QuickScanRunner {
         let active_count = active_candidates.len();
         let mut active_done = 0usize;
         let mut pause_reason = None;
+        let mut coverage_incomplete = false;
         for (exchange_id, url) in active_candidates {
             if ctrl.cancelled.load(Ordering::SeqCst)
                 || audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
@@ -831,7 +894,7 @@ impl QuickScanRunner {
             self.update_job(store.as_ref(), &events, &job_id, |job| {
                 job.current_url = url;
             });
-            let result = run_active_scan_with_limits(
+            let result = run_audit_candidate(
                 Arc::clone(&store),
                 events.clone(),
                 ActiveScanRequest {
@@ -839,7 +902,8 @@ impl QuickScanRunner {
                     exchange_id,
                     attribution: req.attribution.clone(),
                 },
-                (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(3),
+                req.audit_level,
+                (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(req.audit_level.per_item_budget()),
                 rate_gate.as_ref(),
                 Some(&ctrl.cancelled),
             )
@@ -849,6 +913,8 @@ impl QuickScanRunner {
                     audit_requests_sent += summary.probes_sent;
                     active_done += 1;
                     findings_count += summary.findings.len() as u32;
+                    self.record_audit_skips(store.as_ref(), &events, &job_id, &summary.skipped_checks);
+                    coverage_incomplete |= summary.incomplete;
                     self.update_job(store.as_ref(), &events, &job_id, |job| {
                         job.audit_requests_sent = audit_requests_sent as u32;
                         job.findings_count = findings_count;
@@ -873,6 +939,9 @@ impl QuickScanRunner {
         }
         if items_skipped > 0 {
             incomplete_reasons.push(format!("{items_skipped} exchange(s) skipped after scope changed"));
+        }
+        if coverage_incomplete {
+            incomplete_reasons.push("one or more active checks were incomplete".into());
         }
         let (status, error_text, finished_at_ms) = if ctrl.cancelled.load(Ordering::SeqCst) {
             ("cancelled", String::new(), Some(now_ms()))
@@ -1059,6 +1128,8 @@ impl QuickScanRunner {
             audit_level: req.audit_level,
             requests_per_second: req.requests_per_second,
             audit_requests_sent: 0,
+            audit_checks_skipped: 0,
+            audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             urls_discovered: 1,
             findings_count: 0,
@@ -1329,7 +1400,7 @@ impl QuickScanRunner {
                     Some(&mut origin_rule_seen),
                 );
                 findings_count += found.len() as u32;
-                if audit_level == AuditLevel::BasicActive
+                if audit_level.includes_active()
                     && is_active_audit_candidate(&first_outcome.exchange)
                 {
                     audit_candidates.push(first_outcome.exchange.id.clone());
@@ -1508,7 +1579,7 @@ impl QuickScanRunner {
                                     Some(&mut origin_rule_seen),
                                 );
                                 findings_count += found.len() as u32;
-                                if audit_level == AuditLevel::BasicActive
+                                if audit_level.includes_active()
                                     && is_active_audit_candidate(&outcome.exchange)
                                 {
                                     audit_candidates.push(outcome.exchange.id.clone());
@@ -1550,7 +1621,7 @@ impl QuickScanRunner {
             && queue.iter().any(|(url, depth)| visited.get(url) == Some(depth));
         let mut audit_limit_reached = false;
         if mode == QuickScanMode::CrawlAndAudit
-            && audit_level == AuditLevel::BasicActive
+            && audit_level.includes_active()
             && !ctrl.cancelled.load(Ordering::SeqCst)
             && pause_reason.is_none()
         {
@@ -1566,7 +1637,7 @@ impl QuickScanRunner {
                 {
                     break;
                 }
-                let result = run_active_scan_with_limits(
+                let result = run_audit_candidate(
                     Arc::clone(&store),
                     events.clone(),
                     ActiveScanRequest {
@@ -1574,7 +1645,8 @@ impl QuickScanRunner {
                         exchange_id,
                         attribution: attribution.clone(),
                     },
-                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(3),
+                    audit_level,
+                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(audit_level.per_item_budget()),
                     rate_gate.as_deref(),
                     Some(&ctrl.cancelled),
                 )
@@ -1584,6 +1656,8 @@ impl QuickScanRunner {
                         audit_requests_sent += summary.probes_sent;
                         audited_candidates += 1;
                         findings_count += summary.findings.len() as u32;
+                        self.record_audit_skips(store.as_ref(), &events, &job_id, &summary.skipped_checks);
+                        audit_limit_reached |= summary.incomplete;
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.audit_requests_sent = audit_requests_sent as u32;
                             job.findings_count = findings_count;
@@ -1599,7 +1673,7 @@ impl QuickScanRunner {
                     }
                 }
             }
-            audit_limit_reached = audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
+            audit_limit_reached |= audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
                 && audited_candidates < candidate_count;
         }
 
@@ -1633,7 +1707,12 @@ impl QuickScanRunner {
                 reasons.push(format!("crawl page limit of {max_pages} reached with URLs still queued"));
             }
             if audit_limit_reached {
-                reasons.push(format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
+                if self.get_job(&project_id, &job_id)
+                    .is_some_and(|job| job.audit_requests_sent < MAX_QUICKSCAN_AUDIT_REQUESTS as u32) {
+                    reasons.push("one or more active checks were incomplete".into());
+                } else {
+                    reasons.push(format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
+                }
             }
             self.finish_job(
                 store.as_ref(),
