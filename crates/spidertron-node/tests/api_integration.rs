@@ -433,6 +433,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         r#"<!doctype html><html><head><meta content="0; URL=/meta-landed" http-equiv="refresh"><meta http-equiv="refresh" content="0;url=http://outofscope.invalid/meta-escape"></head><body>
                             <a href="/about">About</a>
                             <a href="/base-page">Base page</a>
+                            <a href="/not-git/config">Unrelated config</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
                             <a href="/excluded/secret">Excluded</a>
@@ -499,6 +500,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "application/json",
                         "",
                         r#"{"ok":true}"#,
+                    ),
+                    "/.git/config" | "/not-git/config" => (
+                        "200 OK",
+                        "text/plain",
+                        "",
+                        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://private.invalid/synthetic-canary\n",
                     ),
                     "/robots.txt" => (
                         "200 OK",
@@ -689,6 +696,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(!paths.contains(&"/duplicate-header"), "duplicate Refresh header was followed: {paths:?}");
     assert!(paths.contains(&"/static/app.js"), "paths={paths:?}");
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
+    assert!(paths.contains(&"/.git/config"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap_index.xml"), "paths={paths:?}");
@@ -746,6 +755,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.insecure_cookie"), 1);
     assert_eq!(count_rule("passive.directory_listing"), 1);
     assert_eq!(count_rule("passive.verbose_error"), 1);
+    assert_eq!(count_rule("passive.exposed_git_config"), 1);
+    let git_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_git_config").unwrap();
+    assert!(!git_finding["evidence"].as_str().unwrap().contains("synthetic-canary"));
 
     // Verify quickscan.start audit action was recorded
     let (a_code, a_body) = http_call(
@@ -1145,7 +1157,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         no_auto_update: true,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
-    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":16}}"#);
+    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":24}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&request)).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1227,7 +1239,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=two"), "{exchanges:?}");
 
     hits.lock().unwrap().clear();
-    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl_and_audit","engine":"browser","allow_state_changing":true,"audit_level":"basic_active","max_depth":1,"max_pages":16}}"#);
+    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl_and_audit","engine":"browser","allow_state_changing":true,"audit_level":"basic_active","max_depth":1,"max_pages":24}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&opted_in)).await;
     assert_eq!(code, 200, "{body}");
     let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();

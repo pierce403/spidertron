@@ -334,9 +334,48 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
 }
 
 struct BuiltinSecretAndDisclosureCheck;
+
+fn exposed_git_config(body: &str) -> bool {
+    let mut in_core = false;
+    for line in body.lines().take(1024) {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_core = line.eq_ignore_ascii_case("[core]");
+        } else if in_core {
+            if let Some((name, value)) = line.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("repositoryformatversion")
+                    && !value.trim().is_empty()
+                    && value.trim().bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
+
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/.git/config"
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_git_config(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_git_config",
+                title: "Git repository configuration exposed",
+                severity: "high",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root .git/config endpoint returned a recognizable Git repository configuration file.".into(),
+                evidence: "GET /.git/config returned HTTP 200 with [core] repositoryformatversion; file contents omitted (see linked exchange)".into(),
+                remediation: "Block web access to the .git directory and remove any exposed repository data from public assets.".into(),
+            });
+        }
 
         // Detect leaked secret-like tokens in responses
         let patterns: &[(&str, &str, &str)] = &[
@@ -1388,8 +1427,16 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_git_config, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn git_config_requires_core_repository_format_version() {
+        assert!(exposed_git_config("[remote \"origin\"]\nurl = https://private.invalid/repo\n[core]\nrepositoryformatversion = 0\n"));
+        assert!(!exposed_git_config("<html><body>SPA fallback for /.git/config</body></html>"));
+        assert!(!exposed_git_config("[remote \"origin\"]\nrepositoryformatversion = 0\n"));
+        assert!(!exposed_git_config("[core]\nrepositoryformatversion = not-a-version\n"));
+    }
 
     #[test]
     fn frame_ancestors_requires_its_own_restrictive_directive() {
