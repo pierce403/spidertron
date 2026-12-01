@@ -27,7 +27,18 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 const META_QUICKSCAN_PREFIX: &str = "quickscan_jobs:";
-const MAX_QUICKSCAN_AUDIT_REQUESTS: usize = 60;
+pub const DEFAULT_AUDIT_REQUEST_LIMIT: u32 = 3_250;
+pub const MAX_AUDIT_REQUEST_LIMIT: u32 = 5_000;
+
+fn default_audit_request_limit() -> u32 { DEFAULT_AUDIT_REQUEST_LIMIT }
+
+fn validate_audit_request_limit(value: u32) -> Result<usize, String> {
+    if (1..=MAX_AUDIT_REQUEST_LIMIT).contains(&value) {
+        Ok(value as usize)
+    } else {
+        Err(format!("max_audit_requests must be between 1 and {MAX_AUDIT_REQUEST_LIMIT}"))
+    }
+}
 const MAX_SELECTED_AUDIT_ITEMS: usize = 250;
 const MAX_BROWSER_TAB_ACTIVATIONS: u32 = 64;
 
@@ -54,6 +65,7 @@ pub struct StartSelectedAuditRequest {
     pub project_id: String,
     pub target: SelectedAuditTarget,
     pub audit_level: AuditLevel,
+    pub max_audit_requests: u32,
     pub requests_per_second: Option<f64>,
     pub attribution: ActorAttribution,
 }
@@ -115,6 +127,8 @@ pub struct StartQuickScanRequest {
     pub include_subdomains: bool,
     #[serde(default = "default_max_pages")]
     pub max_pages: u32,
+    #[serde(default = "default_audit_request_limit")]
+    pub max_audit_requests: u32,
     #[serde(default = "default_max_depth")]
     pub max_depth: u32,
     #[serde(default = "default_concurrency")]
@@ -163,6 +177,8 @@ pub struct QuickScanJobRecord {
     pub status: String,
     pub phase: String,
     pub max_pages: u32,
+    #[serde(default = "default_audit_request_limit")]
+    pub max_audit_requests: u32,
     pub max_depth: u32,
     #[serde(default)]
     pub engine: CrawlEngine,
@@ -366,6 +382,7 @@ impl QuickScanRunner {
         include_subdomains: bool,
         mode: QuickScanMode,
         audit_level: AuditLevel,
+        audit_request_limit: usize,
         rate_gate: Option<Arc<RequestRateGate>>,
         attribution: ActorAttribution,
         session_id: Option<String>,
@@ -699,12 +716,12 @@ impl QuickScanRunner {
             let candidate_count = audit_candidates.len();
             let mut audited_count = 0usize;
             for exchange_id in audit_candidates {
-                if audit_requests >= MAX_QUICKSCAN_AUDIT_REQUESTS { break; }
+                if audit_requests >= audit_request_limit { break; }
                 let result = run_audit_candidate(Arc::clone(&store), events.clone(),
                     ActiveScanRequest { project_id: project_id.clone(), exchange_id,
                         attribution: attribution.clone() },
                     audit_level,
-                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests).min(audit_level.per_item_budget()),
+                    (audit_request_limit - audit_requests).min(audit_level.per_item_budget()),
                     rate_gate.as_deref(), Some(&ctrl.cancelled)).await;
                 match result {
                     Ok(summary) => {
@@ -725,8 +742,8 @@ impl QuickScanRunner {
                     Err(error) => { pause_reason = Some(error); break; }
                 }
             }
-            if audit_requests >= MAX_QUICKSCAN_AUDIT_REQUESTS && audited_count < candidate_count {
-                incomplete_reason.get_or_insert_with(|| format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
+            if audit_requests >= audit_request_limit && audited_count < candidate_count {
+                incomplete_reason.get_or_insert_with(|| format!("audit request limit of {audit_request_limit} reached"));
             }
         }
         let (status, error, finished) = if ctrl.cancelled.load(Ordering::SeqCst) {
@@ -923,6 +940,7 @@ impl QuickScanRunner {
         events: broadcast::Sender<NodeEvent>,
         req: StartSelectedAuditRequest,
     ) -> Result<QuickScanJobRecord, String> {
+        validate_audit_request_limit(req.max_audit_requests)?;
         if let Some(rate) = req.requests_per_second {
             if !rate.is_finite() || !(0.1..=100.0).contains(&rate) {
                 return Err("requests_per_second must be between 0.1 and 100".into());
@@ -979,6 +997,7 @@ impl QuickScanRunner {
             status: "running".into(),
             phase: "auditing".into(),
             max_pages: 0,
+            max_audit_requests: req.max_audit_requests,
             max_depth: 0,
             engine: CrawlEngine::Static,
             allow_state_changing: false,
@@ -1098,7 +1117,7 @@ impl QuickScanRunner {
         let mut coverage_incomplete = false;
         for (exchange_id, url) in active_candidates {
             if ctrl.cancelled.load(Ordering::SeqCst)
-                || audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
+                || audit_requests_sent >= req.max_audit_requests as usize
             {
                 break;
             }
@@ -1114,7 +1133,7 @@ impl QuickScanRunner {
                     attribution: req.attribution.clone(),
                 },
                 req.audit_level,
-                (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(req.audit_level.per_item_budget()),
+                (req.max_audit_requests as usize - audit_requests_sent).min(req.audit_level.per_item_budget()),
                 rate_gate.as_ref(),
                 Some(&ctrl.cancelled),
             )
@@ -1150,8 +1169,8 @@ impl QuickScanRunner {
         if truncated {
             incomplete_reasons.push(format!("selected audit limited to {MAX_SELECTED_AUDIT_ITEMS} recorded exchanges"));
         }
-        if audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS && active_done < active_count {
-            incomplete_reasons.push(format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
+        if audit_requests_sent >= req.max_audit_requests as usize && active_done < active_count {
+            incomplete_reasons.push(format!("audit request limit of {} reached", req.max_audit_requests));
         }
         if items_skipped > 0 {
             incomplete_reasons.push(format!("{items_skipped} exchange(s) skipped after scope changed"));
@@ -1184,6 +1203,7 @@ impl QuickScanRunner {
         req: StartQuickScanRequest,
     ) -> Result<QuickScanJobRecord, String> {
         let target = parse_quickscan_target(&req.target)?;
+        let audit_request_limit = validate_audit_request_limit(req.max_audit_requests)?;
         let max_pages = req.max_pages.clamp(1, 250);
         let max_depth = req.max_depth.clamp(0, 8);
         let concurrency = req.concurrency.clamp(1, 16);
@@ -1330,6 +1350,7 @@ impl QuickScanRunner {
             status: "running".into(),
             phase: "crawling".into(),
             max_pages,
+            max_audit_requests: req.max_audit_requests,
             max_depth,
             engine: req.engine,
             allow_state_changing: req.allow_state_changing,
@@ -1398,7 +1419,7 @@ impl QuickScanRunner {
             if engine == CrawlEngine::Browser {
                 runner.execute_browser_crawl(
                     store, events, jid, project_id, target, max_pages, max_depth,
-                    include_subdomains, mode, audit_level, rate_gate, attribution,
+                    include_subdomains, mode, audit_level, audit_request_limit, rate_gate, attribution,
                     session_id, pool_id, allow_state_changing, ctrl, cancel_rx,
                 ).await;
             } else {
@@ -1413,6 +1434,7 @@ impl QuickScanRunner {
                     include_subdomains,
                     mode,
                     audit_level,
+                    audit_request_limit,
                     rate_gate,
                     concurrency,
                     delay_ms,
@@ -1442,6 +1464,7 @@ impl QuickScanRunner {
         include_subdomains: bool,
         mode: QuickScanMode,
         audit_level: AuditLevel,
+        audit_request_limit: usize,
         rate_gate: Option<Arc<RequestRateGate>>,
         concurrency: u32,
         delay_ms: u64,
@@ -1852,7 +1875,7 @@ impl QuickScanRunner {
             let mut audited_candidates = 0usize;
             for exchange_id in audit_candidates {
                 if ctrl.cancelled.load(Ordering::SeqCst)
-                    || audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
+                    || audit_requests_sent >= audit_request_limit
                 {
                     break;
                 }
@@ -1865,7 +1888,7 @@ impl QuickScanRunner {
                         attribution: attribution.clone(),
                     },
                     audit_level,
-                    (MAX_QUICKSCAN_AUDIT_REQUESTS - audit_requests_sent).min(audit_level.per_item_budget()),
+                    (audit_request_limit - audit_requests_sent).min(audit_level.per_item_budget()),
                     rate_gate.as_deref(),
                     Some(&ctrl.cancelled),
                 )
@@ -1897,7 +1920,7 @@ impl QuickScanRunner {
                     }
                 }
             }
-            audit_limit_reached |= audit_requests_sent >= MAX_QUICKSCAN_AUDIT_REQUESTS
+            audit_limit_reached |= audit_requests_sent >= audit_request_limit
                 && audited_candidates < candidate_count;
         }
 
@@ -1932,10 +1955,10 @@ impl QuickScanRunner {
             }
             if audit_limit_reached {
                 if self.get_job(&project_id, &job_id)
-                    .is_some_and(|job| job.audit_requests_sent < MAX_QUICKSCAN_AUDIT_REQUESTS as u32) {
+                    .is_some_and(|job| job.audit_requests_sent < audit_request_limit as u32) {
                     reasons.push("one or more active checks were incomplete".into());
                 } else {
-                    reasons.push(format!("audit request limit of {MAX_QUICKSCAN_AUDIT_REQUESTS} reached"));
+                    reasons.push(format!("audit request limit of {audit_request_limit} reached"));
                 }
             }
             self.finish_job(

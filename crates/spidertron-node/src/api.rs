@@ -1716,6 +1716,8 @@ struct StartSiteMapAuditReq {
     node_id: String,
     #[serde(default)]
     audit_level: AuditLevel,
+    #[serde(default = "default_qs_max_audit_requests")]
+    max_audit_requests: u32,
     #[serde(default)]
     requests_per_second: Option<f64>,
 }
@@ -1758,6 +1760,7 @@ async fn start_site_map_audit(
                     path: node.path.clone(),
                 },
                 audit_level: body.audit_level,
+                max_audit_requests: body.max_audit_requests,
                 requests_per_second: body.requests_per_second,
                 attribution: attr.clone(),
             },
@@ -1773,6 +1776,7 @@ async fn start_site_map_audit(
         serde_json::json!({
             "node_id": node.id,
             "audit_level": job.audit_level,
+            "max_audit_requests": job.max_audit_requests,
             "requests_per_second": job.requests_per_second,
             "audit_items_total": job.audit_items_total,
         }),
@@ -3211,6 +3215,8 @@ struct StartQuickScanApiReq {
     include_subdomains: bool,
     #[serde(default = "default_qs_max_pages")]
     max_pages: u32,
+    #[serde(default = "default_qs_max_audit_requests")]
+    max_audit_requests: u32,
     #[serde(default = "default_qs_max_depth")]
     max_depth: u32,
     #[serde(default = "default_qs_concurrency")]
@@ -3237,6 +3243,10 @@ fn default_qs_max_pages() -> u32 {
     40
 }
 
+fn default_qs_max_audit_requests() -> u32 {
+    spidertron_proxy::quickscan::DEFAULT_AUDIT_REQUEST_LIMIT
+}
+
 fn default_qs_max_depth() -> u32 {
     3
 }
@@ -3254,10 +3264,11 @@ async fn start_quickscan(
 ) -> Result<Json<serde_json::Value>, ApiErr> {
     let idem_key = idempotency_cache_key(&headers, &auth, &pid, "quickscan.start");
     let req_hash = hash_token_sha256(&format!(
-        "{}:{}:{}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+        "{}:{}:{}:{}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
         body.target,
         body.include_subdomains,
         body.max_pages,
+        body.max_audit_requests,
         body.max_depth,
         body.concurrency,
         body.delay_ms,
@@ -3289,6 +3300,7 @@ async fn start_quickscan(
                 target: body.target,
                 include_subdomains: body.include_subdomains,
                 max_pages: body.max_pages,
+                max_audit_requests: body.max_audit_requests,
                 max_depth: body.max_depth,
                 concurrency: body.concurrency,
                 delay_ms: body.delay_ms,
@@ -3311,8 +3323,8 @@ async fn start_quickscan(
         "quickscan",
         &job.id,
         format!(
-            "Started Quickscan on {} (mode={:?}, engine={:?}, audit_level={:?}, max_pages={}, max_depth={}, scope_added={})",
-            job.seed_url, job.mode, job.engine, job.audit_level, job.max_pages, job.max_depth, job.scope_added
+            "Started Quickscan on {} (mode={:?}, engine={:?}, audit_level={:?}, max_pages={}, max_depth={}, max_audit_requests={}, scope_added={})",
+            job.seed_url, job.mode, job.engine, job.audit_level, job.max_pages, job.max_depth, job.max_audit_requests, job.scope_added
         ),
         serde_json::json!({
             "target": job.target_input,
@@ -3321,6 +3333,7 @@ async fn start_quickscan(
             "scope_added": job.scope_added,
             "scope_rule_ids": job.scope_rule_ids,
             "max_pages": job.max_pages,
+            "max_audit_requests": job.max_audit_requests,
             "max_depth": job.max_depth,
             "mode": job.mode,
             "engine": job.engine,

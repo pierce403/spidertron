@@ -306,6 +306,7 @@ export interface QuickScanJobRecord {
   status: "running" | "completed" | "cancelled" | "failed" | string;
   phase: string;
   max_pages: number;
+  max_audit_requests: number;
   max_depth: number;
   engine: "static" | "browser";
   allow_state_changing: boolean;

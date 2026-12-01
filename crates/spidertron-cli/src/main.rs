@@ -280,6 +280,9 @@ enum Commands {
         /// Maximum number of pages to fetch (1..=250)
         #[arg(long, default_value_t = 40)]
         max_pages: u32,
+        /// Maximum active audit requests for this job (1..=5000)
+        #[arg(long, default_value_t = 3250)]
+        max_audit_requests: u32,
         /// Maximum link crawl depth (0..=8)
         #[arg(long, default_value_t = 3)]
         max_depth: u32,
@@ -2371,6 +2374,7 @@ async fn async_main() -> Result<()> {
             requests_per_second,
             include_subdomains,
             max_pages,
+            max_audit_requests,
             max_depth,
             concurrency,
             delay_ms,
@@ -2392,6 +2396,7 @@ async fn async_main() -> Result<()> {
                         "requests_per_second": requests_per_second,
                         "include_subdomains": include_subdomains,
                         "max_pages": max_pages,
+                        "max_audit_requests": max_audit_requests,
                         "max_depth": max_depth,
                         "concurrency": concurrency,
                         "delay_ms": delay_ms,

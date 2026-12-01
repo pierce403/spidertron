@@ -3372,6 +3372,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
                 target: format!("http://127.0.0.1:{app_port}/crawl-root"),
                 include_subdomains: false,
                 max_pages: 6,
+                max_audit_requests: 3250,
                 max_depth: 2,
                 concurrency: 4,
                 delay_ms: 0,
@@ -3576,6 +3577,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
                 target: format!("http://127.0.0.1:{app_port}/crawl-root"),
                 include_subdomains: false,
                 max_pages: 10,
+                max_audit_requests: 3250,
                 max_depth: 2,
                 concurrency: 1,
                 delay_ms: 20,
@@ -3804,6 +3806,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         status: "running".into(),
         phase: "crawling".into(),
         max_pages: 10,
+        max_audit_requests: 3250,
         max_depth: 2,
         engine: Default::default(),
         allow_state_changing: false,
@@ -3834,6 +3837,10 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         created_at_ms: now_ms(),
         finished_at_ms: None,
     };
+    let mut legacy_qs = serde_json::to_value(&crashed_qs).unwrap();
+    legacy_qs.as_object_mut().unwrap().remove("max_audit_requests");
+    let recovered_legacy: QuickScanJobRecord = serde_json::from_value(legacy_qs).unwrap();
+    assert_eq!(recovered_legacy.max_audit_requests, 3250);
     store
         .set_meta(
             &format!("quickscan_jobs:{pid}"),

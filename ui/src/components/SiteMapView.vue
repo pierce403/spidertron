@@ -37,6 +37,7 @@ const emit = defineEmits<{
 
 const quickTarget = ref("");
 const quickMaxPages = ref(40);
+const quickMaxAuditRequests = ref(3250);
 const quickMaxDepth = ref(3);
 const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
 const quickEngine = ref<"static" | "browser">("static");
@@ -64,6 +65,7 @@ async function startQuickscan(targetOverride?: string) {
         target,
         include_subdomains: quickSubdomains.value,
         max_pages: quickMaxPages.value,
+        max_audit_requests: quickMaxAuditRequests.value,
         max_depth: quickMaxDepth.value,
         mode: quickMode.value,
         engine: quickEngine.value,
@@ -130,6 +132,7 @@ async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "ba
       {
         node_id: node.id,
         audit_level: auditLevel,
+        max_audit_requests: quickMaxAuditRequests.value,
         requests_per_second: quickRequestsPerSecond.value,
       }
     );
@@ -453,6 +456,10 @@ onMounted(() => {
         <option value="extended_active">Extended active (SQL + Unix file read + CORS + redirects)</option>
       </select>
     </label>
+    <label class="check-label" title="Maximum active audit requests for Quickscan or a selected Site Map audit; partial coverage is reported if reached">
+      Audit req max
+      <input v-model.number="quickMaxAuditRequests" class="input mono" type="number" min="1" max="5000" step="1" required style="width: 76px" />
+    </label>
     <label class="check-label" title="Maximum requests per second across this job">
       Req/s
       <input v-model.number="quickRequestsPerSecond" class="input mono" type="number" min="0.1" max="100" step="0.1" required style="width: 64px" />
@@ -496,7 +503,7 @@ onMounted(() => {
       items {{ latestQuickscan.audit_items_done }}/{{ latestQuickscan.audit_items_total }} ·
       skipped {{ latestQuickscan.audit_items_skipped }} ·
       findings {{ latestQuickscan.findings_count }} ·
-      audit requests {{ latestQuickscan.audit_requests_sent }}
+      audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}
       <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
     </span>
     <span v-else class="muted">
@@ -506,7 +513,7 @@ onMounted(() => {
       urls {{ latestQuickscan.urls_discovered }} ·
       <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs · {{ latestQuickscan.browser_coverage.states.length }} states ·</template>
       findings {{ latestQuickscan.findings_count }} ·
-      audit requests {{ latestQuickscan.audit_requests_sent }}
+      audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}
       <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
     </span>
     <span v-if="latestQuickscan.scope_added" class="pill ok">+ Scope</span>
