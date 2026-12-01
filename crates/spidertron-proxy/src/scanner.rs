@@ -752,6 +752,28 @@ fn exposed_dotenv(body: &str) -> bool {
     false
 }
 
+fn exposed_htpasswd(body: &str) -> bool {
+    if body.is_empty() || body.len() > 64 * 1024 { return false; }
+    let hash = Regex::new(r"^(?:\$2y\$[0-9]{2}\$[./A-Za-z0-9]{53}|\$apr1\$[./A-Za-z0-9]{1,8}\$[./A-Za-z0-9]{22}|\{SHA\}[A-Za-z0-9+/]{27}=)$")
+        .expect("htpasswd hash regex");
+    let mut records = 0usize;
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() { continue; }
+        let Some((username, encoded)) = line.split_once(':') else { return false; };
+        if username.is_empty() || username.len() > 64
+            || !username.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            || !hash.is_match(encoded)
+            || (encoded.starts_with("$2y$")
+                && !encoded[4..6].parse::<u8>().is_ok_and(|cost| (4..=17).contains(&cost))) {
+            return false;
+        }
+        records += 1;
+        if records > 1024 { return false; }
+    }
+    records > 0
+}
+
 fn xml_open_tag(body: &str, name: &str) -> bool {
     let tag = format!("<{name}");
     body.match_indices(&tag).any(|(index, _)| body.as_bytes().get(index + tag.len())
@@ -960,6 +982,24 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root .env endpoint returned assignment-formatted configuration with a sensitive key name.".into(),
                 evidence: "GET /.env returned HTTP 200 with multiple assignments and a sensitive key name; values omitted (see linked exchange)".into(),
                 remediation: "Block web access to .env files, remove exposed configuration from public assets, and rotate any exposed credentials.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/.htpasswd"
+            && ex.summary.query.is_empty()
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_htpasswd(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_htpasswd",
+                title: "HTTP Basic authentication password file exposed",
+                severity: "high",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root .htpasswd endpoint returned recognizable username and password-hash records.".into(),
+                evidence: "GET /.htpasswd returned HTTP 200 with password-file records; usernames and hashes omitted (see linked exchange)".into(),
+                remediation: "Keep password files outside the web document root, block HTTP access, and rotate exposed credentials.",
             });
         }
         if ex.summary.method.eq_ignore_ascii_case("GET")
@@ -2147,7 +2187,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_phpinfo_html, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2221,6 +2261,19 @@ mod tests {
         assert!(!exposed_dotenv("APP_ENV=production\nAPP_DEBUG=false\n"));
         assert!(!exposed_dotenv("<html>\nSECRET_KEY=synthetic-only\nAPP_ENV=production\n"));
         assert!(!exposed_dotenv("APP_ENV=production\nSECRET_KEY=\n"));
+    }
+
+    #[test]
+    fn htpasswd_requires_complete_recognizable_hash_records() {
+        let apr1 = "operator:$apr1$syntheti$ICuiDqc5bfwMGemToZFi5/\n";
+        assert!(exposed_htpasswd(apr1));
+        assert!(exposed_htpasswd(&format!("operator:$2y$05${}\n", "A".repeat(53))));
+        assert!(exposed_htpasswd(&format!("operator:{{SHA}}{}=\n", "A".repeat(27))));
+        assert!(!exposed_htpasswd("<html>operator:$apr1$syntheti$ICuiDqc5bfwMGemToZFi5/</html>"));
+        assert!(!exposed_htpasswd("operator:synthetic-plaintext-password\n"));
+        assert!(!exposed_htpasswd("operator:$apr1$syntheti$ICuiDqc5bfwMGemToZFi5/\ninvalid line\n"));
+        assert!(!exposed_htpasswd(&format!("operator:$2y$99${}\n", "A".repeat(53))));
+        assert!(!exposed_htpasswd(&"A".repeat(64 * 1024 + 1)));
     }
 
     #[test]

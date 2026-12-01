@@ -544,6 +544,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/downloads/sample.db">SQLite sample</a>
                             <a href="/downloads/fake.db">Invalid SQLite sample</a>
                             <a href="/not-env">Unrelated environment text</a>
+                            <a href="/not-htpasswd">Unrelated password-file text</a>
                             <a href="/not-actuator/env">Unrelated Actuator-shaped JSON</a>
                             <a href="/not-sitemap.xml">HTML sitemap fallback</a>
                             <a href="/commented-sitemap.xml">Sitemap with commented locations</a>
@@ -756,6 +757,10 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "<html><head><title>Index of /files/</title></head><body><h1>Index of /files/</h1><pre><a href=\"../\">../</a><a href=\"sample.txt\">sample.txt</a></pre></body></html>",
                     ),
                     "/files/sample.txt" => ("200 OK", "text/plain", "", "synthetic file"),
+                    "/.htpasswd" | "/not-htpasswd" => (
+                        "200 OK", "text/plain", "",
+                        "synthetic-operator:$apr1$syntheti$ICuiDqc5bfwMGemToZFi5/\n",
+                    ),
                     "/http-encoded/" => (
                         "200 OK",
                         "text/html; charset=utf-8",
@@ -822,7 +827,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
         Some("fabian"),
         None,
         Some(&format!(
-            r#"{{"target":"127.0.0.1:{target_port}","max_pages":60,"max_depth":3,"concurrency":4}}"#
+            r#"{{"target":"127.0.0.1:{target_port}","max_pages":80,"max_depth":3,"concurrency":4}}"#
         )),
     )
     .await;
@@ -923,6 +928,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/.git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/HEAD"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/index"), "paths={paths:?}");
+    assert!(paths.contains(&"/.htpasswd"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-htpasswd"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/HEAD"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/index"), "paths={paths:?}");
@@ -1015,6 +1022,10 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_dotenv"), 1);
     let env_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_dotenv").unwrap();
     assert!(!env_finding["evidence"].as_str().unwrap().contains("synthetic-env-canary"));
+    assert_eq!(count_rule("passive.exposed_htpasswd"), 1);
+    let htpasswd = findings.iter().find(|f| f["rule_id"] == "passive.exposed_htpasswd").unwrap();
+    assert!(!htpasswd["evidence"].as_str().unwrap().contains("synthetic-operator"));
+    assert!(!htpasswd["evidence"].as_str().unwrap().contains("ICuiDqc5"));
     assert_eq!(count_rule("passive.exposed_web_config"), 1);
     let web_config = findings.iter().find(|f| f["rule_id"] == "passive.exposed_web_config").unwrap();
     assert!(!web_config["evidence"].as_str().unwrap().contains("synthetic-web-config-canary"));
@@ -1478,7 +1489,7 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     assert!(exchanges.iter().all(|exchange| exchange["host"] == "127.0.0.1"));
 
     hits.lock().unwrap().clear();
-    let direct = run_job(node.api_addr, &pid, token, target_port, "/sitemap.xml", 25).await;
+    let direct = run_job(node.api_addr, &pid, token, target_port, "/sitemap.xml", 30).await;
     assert_eq!(direct["status"], "completed", "{direct}");
     assert_eq!(direct["depth_reached"], 2, "{direct}");
     assert_eq!(direct["pages_by_depth"], serde_json::json!([4, 1, 1]), "{direct}");
@@ -1490,7 +1501,7 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     assert!(!direct_paths.iter().any(|path| path == "/catalog/three"), "direct sitemap seed exceeded depth: {direct_paths:?}");
 
     hits.lock().unwrap().clear();
-    let direct_text = run_job(node.api_addr, &pid, token, target_port, "/sitemap.txt", 25).await;
+    let direct_text = run_job(node.api_addr, &pid, token, target_port, "/sitemap.txt", 30).await;
     assert_eq!(direct_text["status"], "completed", "{direct_text}");
     assert_eq!(direct_text["depth_reached"], 2, "{direct_text}");
     let text_paths = hits.lock().unwrap().clone();
@@ -1972,7 +1983,7 @@ async fn browser_quickscan_image_submitters_use_zero_coordinates_with_post_opt_i
             Some(token), None, None, Some(&serde_json::json!({
                 "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
                 "engine": "browser", "allow_state_changing": opt_in,
-                "max_depth": 1, "max_pages": 20,
+                "max_depth": 1, "max_pages": 24,
             }).to_string())).await;
         assert_eq!(code, 200, "{body}");
         let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2486,7 +2497,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         no_auto_update: true,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
-    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":32}}"#);
+    let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":40}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&request)).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2574,7 +2585,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=two"), "{exchanges:?}");
 
     hits.lock().unwrap().clear();
-    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl_and_audit","engine":"browser","allow_state_changing":true,"audit_level":"basic_active","max_depth":1,"max_pages":32}}"#);
+    let opted_in = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl_and_audit","engine":"browser","allow_state_changing":true,"audit_level":"basic_active","max_depth":1,"max_pages":40}}"#);
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"), Some(token), None, None, Some(&opted_in)).await;
     assert_eq!(code, 200, "{body}");
     let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -4065,7 +4076,7 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
 
     let crawl = wait_job(
         node.api_addr, &pid, token,
-        &format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","max_depth":1,"max_pages":20}}"#),
+        &format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","max_depth":1,"max_pages":24}}"#),
         "quickscan",
     ).await;
     assert_eq!(crawl["findings_count"], 0);
