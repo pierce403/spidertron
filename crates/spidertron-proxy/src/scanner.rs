@@ -14,7 +14,7 @@ use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 
 const MAX_BASIC_INSERTION_POINTS: usize = 6;
@@ -232,21 +232,54 @@ fn csp_allows_arbitrary_inline_scripts(policies: &[&str]) -> bool {
     })
 }
 
-fn has_http_stylesheet_link(html: &str) -> bool {
-    let Ok(tags) = Regex::new(r"(?is)<link\b[^>]*>") else { return false; };
-    let Ok(rel) = Regex::new(r#"(?i)\srel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#) else { return false; };
-    let Ok(href) = Regex::new(r#"(?i)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#) else { return false; };
-    let found = tags.find_iter(html).any(|tag| {
-        let tag = tag.as_str();
-        let attribute = |pattern: &Regex| pattern.captures(tag).and_then(|caps|
-            caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3))
-                .map(|value| value.as_str().to_string()));
-        attribute(&rel).is_some_and(|value|
-            value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet")))
-            && attribute(&href).is_some_and(|value|
-                value.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://")))
-    });
-    found
+fn mixed_content_tag(html: &str) -> Option<&'static str> {
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let tags = TAG_RE.get_or_init(|| Regex::new(r"(?is)<(script|iframe|form|link)(?P<attrs>\s[^>]*)?>")
+        .expect("mixed-content tag regex"));
+    let attrs = ATTR_RE.get_or_init(|| Regex::new(
+        r#"(?is)(?:^|\s)([a-z][a-z0-9:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>=`]+))"#
+    ).expect("mixed-content attribute regex"));
+    // Commented-out examples are not live resources. An unterminated comment
+    // hides the remainder of this bounded passive response view.
+    let mut visible = String::with_capacity(html.len());
+    let mut rest = html;
+    loop {
+        let Some(start) = rest.find("<!--") else { visible.push_str(rest); break; };
+        visible.push_str(&rest[..start]);
+        let Some(end) = rest[start + 4..].find("-->") else { break; };
+        rest = &rest[start + 4 + end + 3..];
+    }
+    for tag in tags.captures_iter(&visible) {
+        let name = tag.get(1)?.as_str();
+        let wanted = if name.eq_ignore_ascii_case("form") { "action" }
+            else if name.eq_ignore_ascii_case("link") { "href" } else { "src" };
+        let mut target = None;
+        let mut rel = None;
+        let mut ambiguous = false;
+        for attr in attrs.captures_iter(tag.name("attrs").map(|part| part.as_str()).unwrap_or("")) {
+            let key = attr.get(1).unwrap().as_str();
+            let value = attr.get(2).or_else(|| attr.get(3)).or_else(|| attr.get(4))
+                .map(|part| part.as_str()).unwrap_or("");
+            if key.eq_ignore_ascii_case(wanted) {
+                ambiguous |= target.replace(value).is_some();
+            } else if name.eq_ignore_ascii_case("link") && key.eq_ignore_ascii_case("rel") {
+                ambiguous |= rel.replace(value).is_some();
+            }
+        }
+        if ambiguous || name.eq_ignore_ascii_case("link") && !rel.is_some_and(|value: &str|
+            value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet"))) {
+            continue;
+        }
+        if target.is_some_and(|value: &str| value.len() > 7
+            && value.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))) {
+            return Some(if name.eq_ignore_ascii_case("script") { "script src" }
+                else if name.eq_ignore_ascii_case("iframe") { "iframe src" }
+                else if name.eq_ignore_ascii_case("form") { "form action" }
+                else { "stylesheet href" });
+        }
+    }
+    None
 }
 
 fn directory_listing_signature(body: &str, request_path: &str) -> bool {
@@ -451,31 +484,17 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         }
 
         if ex.summary.scheme == "https" && is_html {
-            if let Ok(mix_re) = Regex::new(r#"(?i)<(?:script|iframe|form)\b[^>]*\b(?:src|action)\s*=\s*["']http://([^"'>\s]+)"#) {
-                if let Some(m) = mix_re.find(decoded_body) {
-                    out.push(CandidateFinding {
-                        rule_id: "passive.mixed_content",
-                        title: "Active mixed content referenced on HTTPS page",
-                        severity: "medium",
-                        category: "transport",
-                        confidence: "high",
-                        description: "HTTPS HTML document references an unencrypted http:// script, iframe, form action, or stylesheet.".into(),
-                        evidence: m.as_str().chars().take(120).collect(),
-                        remediation: "Serve all subresources and form targets over HTTPS.",
-                    });
-                } else if has_http_stylesheet_link(decoded_body) {
-                    out.push(CandidateFinding {
-                        rule_id: "passive.mixed_content",
-                        title: "Active mixed content referenced on HTTPS page",
-                        severity: "medium",
-                        category: "transport",
-                        confidence: "high",
-                        description: "HTTPS HTML document references an unencrypted http:// stylesheet link.".into(),
-                        evidence: format!("{} {} contains <link rel=stylesheet href=http://...>",
-                            ex.summary.method, ex.summary.path),
-                        remediation: "Serve stylesheets over HTTPS.",
-                    });
-                }
+            if let Some(kind) = mixed_content_tag(decoded_body) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.mixed_content",
+                    title: "Active mixed content referenced on HTTPS page",
+                    severity: "medium",
+                    category: "transport",
+                    confidence: "high",
+                    description: format!("HTTPS HTML document references an unencrypted http:// {kind}."),
+                    evidence: format!("HTTPS HTML contains <{kind}> with an http:// URL; the URL is omitted (see linked exchange)"),
+                    remediation: "Serve all subresources and form targets over HTTPS.",
+                });
             }
         }
 
@@ -2229,7 +2248,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2255,11 +2274,30 @@ mod tests {
 
     #[test]
     fn stylesheet_mixed_content_requires_real_rel_and_http_href() {
-        assert!(has_http_stylesheet_link("<link rel='stylesheet' href='http://cdn.invalid/a.css'>"));
-        assert!(has_http_stylesheet_link("<LINK HREF=http://cdn.invalid/a.css REL='alternate STYLESHEET'>"));
-        assert!(!has_http_stylesheet_link("<link rel='stylesheet' href='https://cdn.invalid/a.css'>"));
-        assert!(!has_http_stylesheet_link("<link rel='alternate' href='http://cdn.invalid/a.css'>"));
-        assert!(!has_http_stylesheet_link("<link data-rel='stylesheet' href='http://cdn.invalid/a.css'>"));
+        assert_eq!(mixed_content_tag("<link rel='stylesheet' href='http://cdn.invalid/a.css'>"), Some("stylesheet href"));
+        assert_eq!(mixed_content_tag("<LINK HREF=http://cdn.invalid/a.css REL='alternate STYLESHEET'>"), Some("stylesheet href"));
+        assert_eq!(mixed_content_tag("<link rel='stylesheet' href='https://cdn.invalid/a.css'>"), None);
+        assert_eq!(mixed_content_tag("<link rel='alternate' href='http://cdn.invalid/a.css'>"), None);
+        assert_eq!(mixed_content_tag("<link data-rel='stylesheet' href='http://cdn.invalid/a.css'>"), None);
+    }
+
+    #[test]
+    fn active_mixed_content_requires_real_tag_attributes_and_ignores_comments() {
+        assert_eq!(mixed_content_tag("<script src=http://cdn.invalid/a.js?token=synthetic-secret>"), Some("script src"));
+        assert_eq!(mixed_content_tag("<IFRAME SRC='HTTP://cdn.invalid/frame'>"), Some("iframe src"));
+        assert_eq!(mixed_content_tag("<form method=post action=http://cdn.invalid/login>"), Some("form action"));
+        for html in [
+            "<!-- <script src='http://cdn.invalid/hidden.js'> -->",
+            "<script data-src='http://cdn.invalid/a.js'>",
+            "<iframe data-src='http://cdn.invalid/frame'>",
+            "<form data-action='http://cdn.invalid/login'>",
+            "<script action='http://cdn.invalid/a.js'>",
+            "<script src='https://cdn.invalid/a.js'>",
+            "<script src='http://cdn.invalid/a.js' src='https://cdn.invalid/a.js'>",
+            "<link rel='alternate' href='http://cdn.invalid/a.css'>",
+        ] {
+            assert_eq!(mixed_content_tag(html), None, "{html}");
+        }
     }
 
     #[test]

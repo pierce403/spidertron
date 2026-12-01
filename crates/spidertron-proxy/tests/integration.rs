@@ -160,6 +160,7 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                 };
                 let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-")
                     || path.starts_with("/csp-") || path.starts_with("/style-")
+                    || path.starts_with("/mix-")
                     || path.starts_with("/referrer-") {
                     "text/html"
                 } else {
@@ -170,6 +171,12 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     "/style-https" => "<link rel='stylesheet' href='https://cdn.invalid/main.css'>",
                     "/style-alternate" => "<link rel='alternate' href='http://cdn.invalid/alternate.css'>",
                     "/style-data-rel" => "<link data-rel='stylesheet' href='http://cdn.invalid/fake.css'>",
+                    "/mix-script-http" => "<script src=http://cdn.invalid/app.js?token=synthetic-secret></script>",
+                    "/mix-iframe-http" => "<iframe src='http://cdn.invalid/frame?token=synthetic-secret'></iframe>",
+                    "/mix-form-http" => "<form action=http://cdn.invalid/login?token=synthetic-secret method=post></form>",
+                    "/mix-data-src" => "<script data-src='http://cdn.invalid/fake.js'></script>",
+                    "/mix-comment" => "<!-- <iframe src='http://cdn.invalid/comment'> -->",
+                    "/mix-script-https" => "<script src='https://cdn.invalid/app.js'></script>",
                     _ => "",
                 };
                 let body = if style.is_empty() { format!("TLS-OK:{}", req.len()) }
@@ -451,7 +458,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/csp-inline", "/csp-inline-nonce", "/csp-inline-restrict", "/csp-inline-elem", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel", "/referrer-unsafe", "/referrer-safe", "/referrer-fallback", "/referrer-unknown"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/csp-inline", "/csp-inline-nonce", "/csp-inline-restrict", "/csp-inline-elem", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel", "/mix-script-http", "/mix-iframe-http", "/mix-form-http", "/mix-data-src", "/mix-comment", "/mix-script-https", "/referrer-unsafe", "/referrer-safe", "/referrer-fallback", "/referrer-unknown"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -590,6 +597,9 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     for (path, expected) in [
         ("/style-http", true), ("/style-https", false),
         ("/style-alternate", false), ("/style-data-rel", false),
+        ("/mix-script-http", true), ("/mix-iframe-http", true),
+        ("/mix-form-http", true), ("/mix-data-src", false),
+        ("/mix-comment", false), ("/mix-script-https", false),
     ] {
         let exchange = https_exchanges.iter().find(|exchange| exchange.path == path).unwrap();
         let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
@@ -600,6 +610,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         assert_eq!(!matching.is_empty(), expected, "{path}: {findings:?}");
         for finding in matching {
             assert!(!finding.evidence.contains("synthetic-secret"), "{finding:?}");
+            assert!(!finding.evidence.contains("cdn.invalid"), "{finding:?}");
         }
     }
     for (path, expected) in [
