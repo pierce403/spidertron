@@ -4937,6 +4937,8 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         audit_check_coverage: Vec::new(),
         audit_skip_reasons: Vec::new(),
         pages_crawled: 3,
+        depth_reached: 2,
+        pages_by_depth: vec![1, 1, 1],
         urls_discovered: 7,
         findings_count: 1,
         current_url: "http://127.0.0.1/p3".into(),
@@ -4949,8 +4951,12 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     };
     let mut legacy_qs = serde_json::to_value(&crashed_qs).unwrap();
     legacy_qs.as_object_mut().unwrap().remove("max_audit_requests");
+    legacy_qs.as_object_mut().unwrap().remove("depth_reached");
+    legacy_qs.as_object_mut().unwrap().remove("pages_by_depth");
     let recovered_legacy: QuickScanJobRecord = serde_json::from_value(legacy_qs).unwrap();
     assert_eq!(recovered_legacy.max_audit_requests, 5000);
+    assert_eq!(recovered_legacy.depth_reached, 0);
+    assert!(recovered_legacy.pages_by_depth.is_empty());
     store
         .set_meta(
             &format!("quickscan_jobs:{pid}"),

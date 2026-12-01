@@ -2429,12 +2429,14 @@ async fn async_main() -> Result<()> {
             } else {
                 let host = job["host"].as_str().unwrap_or("");
                 println!(
-                    "Quickscan {} [{}] -> {} | pages={}/{} discovered={} findings={} scope_added={}",
+                    "Quickscan {} [{}] -> {} | pages={}/{} depth={}/{} discovered={} findings={} scope_added={}",
                     jid,
                     job["status"].as_str().unwrap_or(""),
                     job["seed_url"].as_str().unwrap_or(""),
                     job["pages_crawled"].as_u64().unwrap_or(0),
                     job["max_pages"].as_u64().unwrap_or(0),
+                    job["depth_reached"].as_u64().unwrap_or(0),
+                    job["max_depth"].as_u64().unwrap_or(0),
                     job["urls_discovered"].as_u64().unwrap_or(0),
                     job["findings_count"].as_u64().unwrap_or(0),
                     job["scope_added"].as_bool().unwrap_or(false),

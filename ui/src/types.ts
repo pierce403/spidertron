@@ -358,6 +358,8 @@ export interface QuickScanJobRecord {
   }>;
   audit_skip_reasons: string[];
   pages_crawled: number;
+  depth_reached: number;
+  pages_by_depth: number[];
   urls_discovered: number;
   findings_count: number;
   current_url: string;

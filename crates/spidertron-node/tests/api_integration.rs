@@ -777,6 +777,8 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
 
     let complete = run_job(node.api_addr, &pid, token, target_port, "/", 20).await;
     assert_eq!(complete["status"], "completed", "{complete}");
+    assert_eq!(complete["depth_reached"], 2, "{complete}");
+    assert_eq!(complete["pages_by_depth"], serde_json::json!([2, 1, 1]), "{complete}");
     let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"), Some(token), None, None, None).await;
     assert_eq!(code, 200);
     let exchanges: Vec<serde_json::Value> = serde_json::from_str(&response).unwrap();
@@ -791,6 +793,8 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     hits.lock().unwrap().clear();
     let direct = run_job(node.api_addr, &pid, token, target_port, "/sitemap.xml", 20).await;
     assert_eq!(direct["status"], "completed", "{direct}");
+    assert_eq!(direct["depth_reached"], 2, "{direct}");
+    assert_eq!(direct["pages_by_depth"], serde_json::json!([1, 1, 1]), "{direct}");
     let direct_paths = hits.lock().unwrap().clone();
     assert!(direct_paths.iter().any(|path| path == "/catalog/two"), "direct sitemap seed lost crawl depth: {direct_paths:?}");
     assert!(!direct_paths.iter().any(|path| path == "/catalog/three"), "direct sitemap seed exceeded depth: {direct_paths:?}");
@@ -800,6 +804,8 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     assert_eq!(partial["status"], "incomplete", "{partial}");
     assert!(partial["error_text"].as_str().unwrap().contains("crawl page limit of 3"), "{partial}");
     assert_eq!(partial["pages_crawled"], 3);
+    assert_eq!(partial["depth_reached"], 0, "{partial}");
+    assert_eq!(partial["pages_by_depth"], serde_json::json!([1]), "{partial}");
 
     node.shutdown();
     target.abort();
@@ -925,6 +931,8 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     assert!(capped["error_text"].as_str().unwrap().contains("limited to 1"));
     let full = selected_audit(node.api_addr, &pid, token, host_id, 300).await;
     assert_eq!(full["status"], "completed", "{}", full["error_text"]);
+    assert_eq!(full["depth_reached"], 0, "{full}");
+    assert_eq!(full["pages_by_depth"], serde_json::json!([]), "{full}");
     assert_eq!(full["max_audit_items"], 300);
     assert_eq!(full["audit_items_total"], job["pages_crawled"]);
     assert_eq!(full["audit_items_done"], full["audit_items_total"]);
@@ -1072,6 +1080,9 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     }
     assert_eq!(job["status"], "completed", "{job}");
     assert_eq!(job["engine"], "browser");
+    assert_eq!(job["depth_reached"], 1, "{job}");
+    assert!(job["pages_by_depth"][0].as_u64().unwrap() >= 1, "{job}");
+    assert!(job["pages_by_depth"][1].as_u64().unwrap() >= 1, "{job}");
     assert!(job["browser_requests_sent"].as_u64().unwrap() >= 3, "{job}");
     assert_eq!(job["browser_tabs_activated"], 1, "{job}");
     assert_eq!(job["browser_get_forms_submitted"], 2, "{job}");
@@ -1210,6 +1221,8 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         shallow_job = serde_json::from_str(&body).unwrap();
     }
     assert_eq!(shallow_job["status"], "completed", "{shallow_job}");
+    assert_eq!(shallow_job["depth_reached"], 0, "{shallow_job}");
+    assert_eq!(shallow_job["pages_by_depth"], serde_json::json!([1]), "{shallow_job}");
     assert_eq!(shallow_job["browser_tabs_activated"], 0, "{shallow_job}");
     assert_eq!(shallow_job["browser_get_forms_submitted"], 0, "{shallow_job}");
     assert_eq!(shallow_job["browser_forms_attempted"], 0, "{shallow_job}");

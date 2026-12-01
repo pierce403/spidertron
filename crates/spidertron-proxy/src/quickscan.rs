@@ -234,6 +234,10 @@ pub struct QuickScanJobRecord {
     #[serde(default)]
     pub audit_skip_reasons: Vec<String>,
     pub pages_crawled: u32,
+    #[serde(default)]
+    pub depth_reached: u32,
+    #[serde(default)]
+    pub pages_by_depth: Vec<u32>,
     pub urls_discovered: u32,
     pub findings_count: u32,
     pub current_url: String,
@@ -243,6 +247,18 @@ pub struct QuickScanJobRecord {
     pub task_id: Option<String>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+}
+
+fn record_page_depth(pages_by_depth: &mut Vec<u32>, depth: u32) {
+    let index = depth as usize;
+    if pages_by_depth.len() <= index {
+        pages_by_depth.resize(index + 1, 0);
+    }
+    pages_by_depth[index] = pages_by_depth[index].saturating_add(1);
+}
+
+fn reached_depth(pages_by_depth: &[u32]) -> u32 {
+    pages_by_depth.len().saturating_sub(1) as u32
 }
 
 struct QuickScanControl {
@@ -615,6 +631,7 @@ impl QuickScanRunner {
         query_counts.insert(target.url.path_key(), 1);
         queue.push_back((target.url.clone(), 0));
         let mut pages_crawled = 0u32;
+        let mut pages_by_depth = Vec::new();
         let mut requests_sent = 0u32;
         let mut requests_blocked = 0u32;
         let mut tabs_activated = 0u32;
@@ -657,6 +674,7 @@ impl QuickScanRunner {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut load_seen = false;
             let mut main_response_seen = false;
+            let mut main_page_counted = false;
             let mut last_activity = tokio::time::Instant::now();
             loop {
                 if ctrl.cancelled.load(Ordering::SeqCst) { break; }
@@ -696,7 +714,13 @@ impl QuickScanRunner {
                                 requests_sent += 1;
                                 if let Some(reason) = pr { pause_reason = Some(reason); }
                                 if !outcome.raw_response.is_empty() {
-                                    if response_url == url { main_response_seen = true; }
+                                    if response_url == url {
+                                        main_response_seen = true;
+                                        if !main_page_counted && !is_crawl_metadata(&url) {
+                                            record_page_depth(&mut pages_by_depth, depth);
+                                            main_page_counted = true;
+                                        }
+                                    }
                                     if mode == QuickScanMode::CrawlAndAudit {
                                         let found = run_passive_checks_with_dedup(
                                             Arc::clone(&store), events.clone(), &project_id,
@@ -728,6 +752,8 @@ impl QuickScanRunner {
                         }
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.browser_requests_sent = requests_sent;
+                            job.depth_reached = reached_depth(&pages_by_depth);
+                            job.pages_by_depth = pages_by_depth.clone();
                             job.browser_requests_blocked = requests_blocked;
                             job.urls_discovered = visited.len() as u32;
                             job.findings_count = findings_count;
@@ -1159,6 +1185,8 @@ impl QuickScanRunner {
             }
             self.update_job(store.as_ref(), &events, &job_id, |job| {
                 job.pages_crawled = pages_crawled;
+                job.depth_reached = reached_depth(&pages_by_depth);
+                job.pages_by_depth = pages_by_depth.clone();
                 job.urls_discovered = visited.len() as u32;
                 job.findings_count = findings_count;
             });
@@ -1493,6 +1521,8 @@ impl QuickScanRunner {
             audit_check_coverage: Vec::new(),
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
+            depth_reached: 0,
+            pages_by_depth: Vec::new(),
             urls_discovered: 0,
             findings_count: 0,
             current_url: req.target.node_id.clone(),
@@ -1871,6 +1901,8 @@ impl QuickScanRunner {
             audit_check_coverage: Vec::new(),
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
+            depth_reached: 0,
+            pages_by_depth: Vec::new(),
             urls_discovered: 1,
             findings_count: 0,
             current_url: target.url.display_url(),
@@ -1983,6 +2015,7 @@ impl QuickScanRunner {
         let mut audit_candidates: Vec<String> = Vec::new();
 
         let mut pages_crawled: u32 = 0;
+        let mut pages_by_depth = Vec::new();
         let mut findings_count: u32 = 0;
         let mut active_seed = target.url.clone();
         let mut pause_reason: Option<String>;
@@ -2132,6 +2165,9 @@ impl QuickScanRunner {
 
         // Analyze seed response + enqueue discovered links and well-known discovery endpoints
         if !first_outcome.raw_response.is_empty() {
+            if !is_crawl_metadata(&active_seed) {
+                record_page_depth(&mut pages_by_depth, 0);
+            }
             if mode == QuickScanMode::CrawlAndAudit {
                 let found = run_passive_checks_with_dedup(
                     Arc::clone(&store),
@@ -2197,6 +2233,14 @@ impl QuickScanRunner {
             return;
         }
 
+        self.update_job(store.as_ref(), &events, &job_id, |j| {
+            j.pages_crawled = pages_crawled;
+            j.depth_reached = reached_depth(&pages_by_depth);
+            j.pages_by_depth = pages_by_depth.clone();
+            j.urls_discovered = visited.len() as u32;
+            j.findings_count = findings_count;
+        });
+
         if let Some(reason) = pause_reason {
             self.finish_job(
                 store.as_ref(),
@@ -2211,12 +2255,6 @@ impl QuickScanRunner {
             );
             return;
         }
-
-        self.update_job(store.as_ref(), &events, &job_id, |j| {
-            j.pages_crawled = pages_crawled;
-            j.urls_discovered = visited.len() as u32;
-            j.findings_count = findings_count;
-        });
 
         // 2. Bounded concurrent BFS crawl loop with live scope re-check & shared pool leases
         while !queue.is_empty()
@@ -2311,6 +2349,9 @@ impl QuickScanRunner {
                         }
 
                         if !outcome.raw_response.is_empty() {
+                            if !is_crawl_metadata(&url) {
+                                record_page_depth(&mut pages_by_depth, depth);
+                            }
                             if mode == QuickScanMode::CrawlAndAudit {
                                 let found = run_passive_checks_with_dedup(
                                     Arc::clone(&store),
@@ -2354,6 +2395,8 @@ impl QuickScanRunner {
 
             self.update_job(store.as_ref(), &events, &job_id, |j| {
                 j.pages_crawled = pages_crawled;
+                j.depth_reached = reached_depth(&pages_by_depth);
+                j.pages_by_depth = pages_by_depth.clone();
                 j.urls_discovered = visited.len() as u32;
                 j.findings_count = findings_count;
             });
@@ -2727,7 +2770,10 @@ fn exchange_url(exchange: &ExchangeSummary) -> String {
 
 fn is_crawl_metadata(url: &CrawlUrl) -> bool {
     let path = url.path.to_ascii_lowercase();
-    path == "/robots.txt" || path.ends_with(".xml") || path.ends_with(".xml.gz")
+    path == "/robots.txt"
+        || path == "/.well-known/security.txt"
+        || path.ends_with(".xml")
+        || path.ends_with(".xml.gz")
 }
 
 fn assign_browser_queue_origins(
