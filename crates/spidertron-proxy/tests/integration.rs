@@ -3405,14 +3405,20 @@ async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_tar
         ("form", "vuln"), ("form", "fixed"),
         ("json", "vuln"), ("json", "fixed"),
         ("jsonnum", "vuln"), ("jsonnum", "fixed"),
+        ("getstr", "vuln"), ("getstr", "fixed"), ("getstr", "slow"), ("getstr", "echo"),
+        ("formstr", "vuln"), ("formstr", "fixed"),
+        ("jsonstr", "vuln"), ("jsonstr", "fixed"),
     ] {
         let path = format!("/{kind}-{route}");
-        let raw_request = if kind == "get" {
-            format!("GET {path}?id=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes()
+        let raw_request = if kind == "get" || kind == "getstr" {
+            let value = if kind == "getstr" { "alpha" } else { "1" };
+            format!("GET {path}?id={value} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes()
         } else {
             let (content_type, body) = match kind {
                 "form" => ("application/x-www-form-urlencoded", b"id=1&keep=%ff+raw".to_vec()),
+                "formstr" => ("application/x-www-form-urlencoded", b"id=alpha&keep=%ff+raw".to_vec()),
                 "json" => ("application/json", br#"{"item":{"id":"1","keep":"yes"}}"#.to_vec()),
+                "jsonstr" => ("application/json", br#"{"item":{"id":"alpha","keep":"yes"}}"#.to_vec()),
                 _ => ("application/json", br#"{"item":{"id":1},"keep":"yes"}"#.to_vec()),
             };
             [format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body].concat()
@@ -3429,12 +3435,20 @@ async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_tar
         let request = ActiveScanRequest {
             project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
-            allow_state_changing: kind != "get",
+            allow_state_changing: kind != "get" && kind != "getstr",
         };
         let scan = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
             44, None, None, None).await.unwrap();
+        let check_id = if kind.ends_with("str") { "active.pg_time_sqli_string" }
+            else { "active.pg_time_sqli_numeric" };
         let check = scan.check_coverage.iter().find(|check|
-            check.check_id == "active.pg_time_sqli_numeric").unwrap();
+            check.check_id == check_id).unwrap();
+        let alternate_id = if kind.ends_with("str") { "active.pg_time_sqli_numeric" }
+            else { "active.pg_time_sqli_string" };
+        let alternate = scan.check_coverage.iter().find(|check|
+            check.check_id == alternate_id).unwrap();
+        assert_eq!(alternate.status, CheckCoverageStatus::Skipped, "{path}");
+        assert!(alternate.probe_exchange_ids.is_empty(), "{path}");
         assert_eq!(check.status, CheckCoverageStatus::Completed, "{path}: {:?}", scan.skipped_checks);
         assert_eq!(check.probe_exchange_ids.len(), 4, "{path}");
         assert_eq!(check.finding_ids.len(), usize::from(route == "vuln"), "{path}");
@@ -3445,11 +3459,16 @@ async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_tar
             assert_eq!(detail.summary.source, TrafficSource::Scanner);
             assert!(detail.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
                 .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
-            if matches!(kind, "get" | "form") {
-                assert!(detail.req_raw.windows(b"%20AND%20".len())
-                    .any(|part| part == b"%20AND%20"), "{path}");
+            if matches!(kind, "get" | "form" | "getstr" | "formstr") {
+                let encoded = if kind.ends_with("str") { b"%27%20AND%20".as_slice() }
+                    else { b"%20AND%20".as_slice() };
+                assert!(detail.req_raw.windows(encoded.len()).any(|part| part == encoded), "{path}");
             }
-            if kind != "get" {
+            if kind == "jsonstr" {
+                assert!(detail.req_raw.windows(b"' AND (SELECT 1 FROM pg_sleep(".len())
+                    .any(|part| part == b"' AND (SELECT 1 FROM pg_sleep("), "{path}");
+            }
+            if kind != "get" && kind != "getstr" {
                 let (_, offset, _) = spidertron_core::http::find_header_end(&detail.req_raw).unwrap();
                 let parsed = spidertron_core::http::parse_raw_request(&detail.req_raw).unwrap();
                 assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
@@ -3459,17 +3478,24 @@ async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_tar
         }
         if route == "vuln" {
             let finding = scan.findings.iter().find(|finding|
-                finding.rule_id == "active.pg_time_sqli_numeric").unwrap();
+                finding.rule_id == check_id).unwrap();
             assert!(finding.evidence.contains(&baseline.exchange.id));
             assert!(check.probe_exchange_ids.iter().all(|id| finding.evidence.contains(id)));
             assert!(!finding.evidence.contains("keep"));
-            let partial = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request,
+            let partial = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
                 0, None, None, None).await.unwrap();
             let skipped = partial.check_coverage.iter().find(|check|
-                check.check_id == "active.pg_time_sqli_numeric").unwrap();
+                check.check_id == check_id).unwrap();
             assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
             assert!(skipped.reason.as_deref().unwrap().contains("budget"));
             assert!(partial.incomplete);
+            if kind == "formstr" || kind == "jsonstr" {
+                let mut opted_out = request.clone();
+                opted_out.allow_state_changing = false;
+                let error = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), opted_out,
+                    44, None, None, None).await.unwrap_err();
+                assert!(error.contains("allow_state_changing opt-in"), "{path}: {error}");
+            }
         }
     }
     target.abort();

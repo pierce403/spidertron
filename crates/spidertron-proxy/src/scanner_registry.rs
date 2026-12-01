@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 23;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 24;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or bounded numeric JSON number scalar, and Origin-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and bounded numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. The separately selected intrusive profile adds four bracketed PostgreSQL timing probes on bounded numeric inputs; ordinary extended audits do not send them. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or bounded numeric JSON number scalar, and Origin-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and bounded numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. The separately selected intrusive profile adds four bracketed PostgreSQL timing probes on a bounded numeric input, or a bounded string input when no numeric candidate exists; ordinary extended audits do not send them. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -208,6 +208,17 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
                 synthetic_fixture: "intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_targets",
             },
+            ActiveCheckDescriptor {
+                id: "active.pg_time_sqli_string",
+                status: "implemented",
+                profile: "intrusive_active",
+                insertion_point: "first_bounded_string_query_parameter_or_opted_in_post_form_or_json_string_value_when_no_numeric_candidate",
+                evidence_type: "two delayed PostgreSQL pg_sleep responses versus bracketed controls with matching bodies",
+                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded/JSON POST baseline, no bounded numeric input, four additional requests, timing stable within 400 ms",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
+                synthetic_fixture: "intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_targets",
+            },
         ],
     }
 }
@@ -220,10 +231,11 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 23);
+        assert_eq!(catalog.version, 24);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
-        assert_eq!(ids.len(), 13);
+        assert_eq!(ids.len(), 14);
         assert!(ids.contains("active.pg_time_sqli_numeric"));
+        assert!(ids.contains("active.pg_time_sqli_string"));
         assert!(ids.contains("active.http_oast_url_fetch"));
         assert!(ids.contains("active.boolean_sqli_string"));
         let boolean = catalog.checks.iter().find(|check|

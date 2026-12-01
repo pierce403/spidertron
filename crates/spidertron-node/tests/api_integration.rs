@@ -203,7 +203,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(catalog["version"], spidertron_proxy::ACTIVE_CHECK_REGISTRY_VERSION);
-    assert_eq!(catalog["checks"].as_array().unwrap().len(), 13);
+    assert_eq!(catalog["checks"].as_array().unwrap().len(), 14);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
 
@@ -3596,12 +3596,12 @@ async fn intrusive_pg_timing_runs_from_quickscan_and_selected_sitemap_audit() {
                 let request = String::from_utf8_lossy(&raw);
                 let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
                 let route = path.split('?').next().unwrap_or("/");
-                if route == "/vuln" && request.contains("pg_sleep(0.9)") {
+                if matches!(route, "/vuln" | "/vulnstr") && request.contains("pg_sleep(0.9)") {
                     tokio::time::sleep(std::time::Duration::from_millis(900)).await;
                 }
                 let (status, content_type, body) = match route {
-                    "/" => ("200 OK", "text/html", "<html><a href='/vuln?id=1'>Vulnerable</a><a href='/fixed?id=1'>Fixed</a></html>"),
-                    "/vuln" | "/fixed" => ("200 OK", "text/plain", "ready"),
+                    "/" => ("200 OK", "text/html", "<html><a href='/vuln?id=1'>Vulnerable</a><a href='/fixed?id=1'>Fixed</a><a href='/vulnstr?name=alpha'>String</a><a href='/fixedstr?name=alpha'>Fixed string</a></html>"),
+                    "/vuln" | "/fixed" | "/vulnstr" | "/fixedstr" => ("200 OK", "text/plain", "ready"),
                     _ => ("404 Not Found", "text/plain", "missing"),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -3647,17 +3647,32 @@ async fn intrusive_pg_timing_runs_from_quickscan_and_selected_sitemap_audit() {
         check["check_id"] == "active.pg_time_sqli_numeric" && check["status"] == "completed"
             && check["probe_exchange_ids"].as_array().unwrap().len() == 4
             && check["finding_ids"].as_array().unwrap().len() == 1), "{selected}");
+    let string_id = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "/vulnstr").unwrap()["id"].as_str().unwrap();
+    let selected_string = wait_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
+        "node_id": string_id, "audit_level": "intrusive_active", "max_audit_requests": 44,
+    })).await;
+    assert!(selected_string["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["check_id"] == "active.pg_time_sqli_string" && check["status"] == "completed"
+            && check["probe_exchange_ids"].as_array().unwrap().len() == 4
+            && check["finding_ids"].as_array().unwrap().len() == 1), "{selected_string}");
 
     let audited = wait_job(node.api_addr, &pid, token, "quickscan", serde_json::json!({
         "target": format!("http://127.0.0.1:{port}/"),
         "mode": "crawl_and_audit", "audit_level": "intrusive_active",
-        "max_depth": 1, "max_pages": 30, "max_audit_requests": 100,
+        "max_depth": 1, "max_pages": 30, "max_audit_requests": 200,
     })).await;
     let checks: Vec<_> = audited["audit_check_coverage"].as_array().unwrap().iter()
         .filter(|check| check["check_id"] == "active.pg_time_sqli_numeric"
             && check["status"] == "completed").collect();
     assert_eq!(checks.len(), 2, "{audited}");
     assert_eq!(checks.iter().filter(|check|
+        check["finding_ids"].as_array().unwrap().len() == 1).count(), 1, "{audited}");
+    let string_checks: Vec<_> = audited["audit_check_coverage"].as_array().unwrap().iter()
+        .filter(|check| check["check_id"] == "active.pg_time_sqli_string"
+            && check["status"] == "completed").collect();
+    assert_eq!(string_checks.len(), 2, "{audited}");
+    assert_eq!(string_checks.iter().filter(|check|
         check["finding_ids"].as_array().unwrap().len() == 1).count(), 1, "{audited}");
     node.shutdown();
     target.abort();
