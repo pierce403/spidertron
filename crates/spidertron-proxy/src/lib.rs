@@ -18,6 +18,7 @@ mod scanner_json;
 pub mod scanner_registry;
 mod scanner_path_traversal;
 mod scanner_cors;
+mod scanner_command;
 mod scanner_dispatch;
 mod scanner_redirect;
 mod scanner_ssti;

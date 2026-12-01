@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 11;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value or JSON string-value, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired Boolean SQL differential, and paired template arithmetic. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value or JSON string-value, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired Boolean SQL differential, paired template arithmetic, and command-like POSIX shell arithmetic output signal. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -153,6 +153,17 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/18-Server-side_Template_Injection/",
                 synthetic_fixture: "extended_template_expression_check_distinguishes_rendering_from_reflection",
             },
+            ActiveCheckDescriptor {
+                id: "active.posix_shell_arithmetic_output",
+                status: "implemented",
+                profile: "extended_active",
+                insertion_point: "first_valued_command_like_query_parameter_or_opted_in_post_form_or_json_string_value",
+                evidence_type: "two distinct marked POSIX shell arithmetic outputs in raw responses",
+                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded/JSON POST baseline, valued command-like parameter, two additional requests",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/latest/11-Injection/11-Command_Injection/",
+                synthetic_fixture: "extended_shell_arithmetic_distinguishes_output_from_reflection_and_fixed_targets",
+            },
         ],
     }
 }
@@ -165,9 +176,9 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 11);
+        assert_eq!(catalog.version, 12);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
-        assert_eq!(ids.len(), 8);
+        assert_eq!(ids.len(), 9);
         assert!(ids.contains("active.boolean_sqli_string"));
         let boolean = catalog.checks.iter().find(|check|
             check.id == "active.boolean_sqli_string").unwrap();
@@ -179,6 +190,9 @@ mod tests {
         let template = catalog.checks.iter().find(|check|
             check.id == "active.template_arithmetic_expression").unwrap();
         assert!(template.insertion_point.contains("json_string_value"));
+        let shell = catalog.checks.iter().find(|check|
+            check.id == "active.posix_shell_arithmetic_output").unwrap();
+        assert!(shell.insertion_point.contains("json_string_value"));
         assert!(catalog
             .checks
             .iter()

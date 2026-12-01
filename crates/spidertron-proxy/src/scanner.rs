@@ -448,7 +448,7 @@ fn stop_boolean_check(
 }
 
 /// Extended active audit runs bounded Boolean SQL, Unix file-read, CORS, redirect,
-/// and template-expression checks.
+/// template-expression, and POSIX shell-output checks.
 /// Basic scanning remains the unchanged three-probe profile.
 pub async fn run_extended_active_scan_with_limits(
     store: Arc<dyn ProjectStore>,
@@ -474,7 +474,11 @@ pub async fn run_extended_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(13),
         rate_gate, cancelled, summary,
     ).await?;
-    crate::scanner_ssti::run_template_arithmetic_check(
+    let summary = crate::scanner_ssti::run_template_arithmetic_check(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(15),
+        rate_gate, cancelled, summary,
+    ).await?;
+    crate::scanner_command::run_shell_arithmetic_check(
         store, events, req, max_probes, rate_gate, cancelled, summary,
     ).await
 }
@@ -1152,7 +1156,7 @@ pub(crate) fn mutate_query_param(raw: &[u8], param: &str, value: &str) -> Vec<u8
     mutate_query_param_occurrence(raw, param, 0, value, true).unwrap_or_else(|| raw.to_vec())
 }
 
-fn mutate_query_param_occurrence(
+pub(crate) fn mutate_query_param_occurrence(
     raw: &[u8], param: &str, occurrence: usize, value: &str, append_if_absent: bool,
 ) -> Option<Vec<u8>> {
     // Locate only the request target; every other original byte (including
@@ -1248,7 +1252,7 @@ pub(crate) fn mutate_form_param(raw: &[u8], param: &str, value: &str) -> Option<
     mutate_form_param_occurrence(raw, param, 0, value)
 }
 
-fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: usize, value: &str) -> Option<Vec<u8>> {
+pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: usize, value: &str) -> Option<Vec<u8>> {
     if form_parameter_names(raw)?.iter().filter(|name| *name == param).count() <= occurrence {
         return None;
     }
