@@ -507,6 +507,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/not-git/config">Unrelated config</a>
                             <a href="/not-git/HEAD">Unrelated HEAD</a>
                             <a href="/not-env">Unrelated environment text</a>
+                            <a href="/not-actuator/env">Unrelated Actuator-shaped JSON</a>
                             <a href="/not-status?auto">Unrelated status text</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
@@ -604,6 +605,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "application/json",
                         "",
                         r#"{"ConnectionStrings":{"Main":"Server=synthetic;User ID=synthetic;Password=synthetic-appsettings-canary"}}"#,
+                    ),
+                    "/actuator/env" | "/not-actuator/env" => (
+                        "200 OK",
+                        "application/vnd.spring-boot.actuator.v3+json",
+                        "",
+                        r#"{"activeProfiles":[],"defaultProfiles":["default"],"propertySources":[{"name":"systemEnvironment","properties":{"SPRING_DATASOURCE_PASSWORD":{"value":"synthetic-actuator-canary"}}}]}"#,
                     ),
                     "/phpinfo.php" => (
                         "200 OK",
@@ -725,7 +732,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
         Some("fabian"),
         None,
         Some(&format!(
-            r#"{{"target":"127.0.0.1:{target_port}","max_pages":50,"max_depth":3,"concurrency":4}}"#
+            r#"{{"target":"127.0.0.1:{target_port}","max_pages":60,"max_depth":3,"concurrency":4}}"#
         )),
     )
     .await;
@@ -814,6 +821,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/.env"), "paths={paths:?}");
     assert!(paths.contains(&"/web.config"), "paths={paths:?}");
     assert!(paths.contains(&"/appsettings.json"), "paths={paths:?}");
+    assert!(paths.contains(&"/actuator/env"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-actuator/env"), "paths={paths:?}");
     assert!(paths.contains(&"/phpinfo.php"), "paths={paths:?}");
     assert!(paths.contains(&"/server-status"), "paths={paths:?}");
     assert!(paths.contains(&"/not-status"), "paths={paths:?}");
@@ -890,6 +899,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_appsettings_credentials"), 1);
     let appsettings = findings.iter().find(|f| f["rule_id"] == "passive.exposed_appsettings_credentials").unwrap();
     assert!(!appsettings["evidence"].as_str().unwrap().contains("synthetic-appsettings-canary"));
+    assert_eq!(count_rule("passive.exposed_actuator_env_value"), 1);
+    let actuator = findings.iter().find(|f| f["rule_id"] == "passive.exposed_actuator_env_value").unwrap();
+    assert!(!actuator["evidence"].as_str().unwrap().contains("synthetic-actuator-canary"));
     assert_eq!(count_rule("passive.exposed_phpinfo"), 1);
     let phpinfo = findings.iter().find(|f| f["rule_id"] == "passive.exposed_phpinfo").unwrap();
     assert!(!phpinfo["evidence"].as_str().unwrap().contains("synthetic-private-host"));

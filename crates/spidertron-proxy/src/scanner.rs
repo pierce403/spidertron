@@ -727,6 +727,40 @@ fn exposed_appsettings_credentials(body: &str) -> bool {
     })
 }
 
+fn exposed_actuator_env_value(body: &str) -> bool {
+    if body.len() > 256 * 1024 { return false; }
+    let Ok(serde_json::Value::Object(env)) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if !env.get("activeProfiles").is_some_and(serde_json::Value::is_array)
+        || !env.get("defaultProfiles").is_some_and(serde_json::Value::is_array) {
+        return false;
+    }
+    let Some(sources) = env.get("propertySources").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    sources.iter().any(|source| {
+        let Some(source) = source.as_object() else { return false; };
+        if !source.get("name").is_some_and(serde_json::Value::is_string) { return false; }
+        let Some(properties) = source.get("properties").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        properties.iter().any(|(name, property)| {
+            let normalized = name.to_ascii_lowercase().replace(['.', '-', '_'], " ");
+            let sensitive = normalized.split_whitespace().any(|word| matches!(word,
+                "password" | "passwd" | "secret" | "token" | "apikey" | "credential"));
+            if !sensitive { return false; }
+            let Some(value) = property.get("value").and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            let value = value.trim();
+            value.len() >= 4
+                && !value.bytes().all(|byte| byte == b'*')
+                && !matches!(value.to_ascii_lowercase().as_str(), "redacted" | "<redacted>" | "[redacted]" | "null")
+        })
+    })
+}
+
 fn exposed_phpinfo_html(body: &str) -> bool {
     if body.len() > 512 * 1024 { return false; }
     let title = Regex::new(r"(?is)<title\s*>\s*phpinfo\(\)\s*</title\s*>").expect("phpinfo title regex");
@@ -847,6 +881,24 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root appsettings.json endpoint returned a ConnectionStrings entry containing a nonempty password field.".into(),
                 evidence: "GET /appsettings.json returned HTTP 200 with a credential-bearing ConnectionStrings entry; names and values omitted (see linked exchange)".into(),
                 remediation: "Block public access to appsettings.json and rotate any exposed connection credentials.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/actuator/env"
+            && ex.summary.query.is_empty()
+            && ex.summary.status_code == Some(200)
+            && ex.summary.content_type.to_ascii_lowercase().contains("json")
+            && exposed_actuator_env_value(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_actuator_env_value",
+                title: "Spring Actuator environment value disclosed",
+                severity: "high",
+                category: "disclosure",
+                confidence: "high",
+                description: "The Actuator env endpoint returned a recognizable environment report with an unmasked value under a sensitive property name.".into(),
+                evidence: "GET /actuator/env returned HTTP 200 with an unmasked sensitive property value; name and value omitted (see linked exchange)".into(),
+                remediation: "Restrict Actuator env access, sanitize sensitive values, and review credentials exposed to the scan identity.".into(),
             });
         }
         if ex.summary.method.eq_ignore_ascii_case("GET")
@@ -1970,7 +2022,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2075,6 +2127,18 @@ mod tests {
         assert!(!exposed_appsettings_credentials(r#"{"ConnectionStrings":{"Main":"Server=db;Integrated Security=true"}}"#));
         assert!(!exposed_appsettings_credentials(r#"{"ConnectionStrings":{"Main":"Server=db;Password= ;"}}"#));
         assert!(!exposed_appsettings_credentials("<html>ConnectionStrings Password=synthetic-canary</html>"));
+    }
+
+    #[test]
+    fn actuator_env_requires_unmasked_sensitive_property_value() {
+        let report = r#"{"activeProfiles":[],"defaultProfiles":["default"],"propertySources":[{"name":"systemEnvironment","properties":{"SPRING_DATASOURCE_PASSWORD":{"value":"synthetic-actuator-canary"}}}]}"#;
+        assert!(exposed_actuator_env_value(report));
+        assert!(!exposed_actuator_env_value(&report.replace("synthetic-actuator-canary", "******")));
+        assert!(!exposed_actuator_env_value(&report.replace("SPRING_DATASOURCE_PASSWORD", "SPRING_APPLICATION_NAME")));
+        assert!(!exposed_actuator_env_value(&report.replace("\"propertySources\"", "\"otherSources\"")));
+        assert!(!exposed_actuator_env_value(&report.replace("\"systemEnvironment\"", "null")));
+        assert!(!exposed_actuator_env_value("<html>SPRING_DATASOURCE_PASSWORD: synthetic-actuator-canary</html>"));
+        assert!(!exposed_actuator_env_value(&" ".repeat(256 * 1024 + 1)));
     }
 
     #[test]

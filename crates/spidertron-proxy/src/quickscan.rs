@@ -785,6 +785,7 @@ impl QuickScanRunner {
                                             response_url.with_path("/.env"),
                                             response_url.with_path("/web.config"),
                                             response_url.with_path("/appsettings.json"),
+                                            response_url.with_path("/actuator/env"),
                                             response_url.with_path("/phpinfo.php"),
                                             CrawlUrl { query: "auto".into(), ..response_url.with_path("/server-status") },
                                             response_url.with_path("/openapi.json"),
@@ -2337,6 +2338,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/.env"),
                     active_seed.with_path("/web.config"),
                     active_seed.with_path("/appsettings.json"),
+                    active_seed.with_path("/actuator/env"),
                     active_seed.with_path("/phpinfo.php"),
                     CrawlUrl { query: "auto".into(), ..active_seed.with_path("/server-status") },
                     active_seed.with_path("/openapi.json"),
@@ -2808,7 +2810,7 @@ fn extract_links_from_outcome(
 ) -> Vec<CrawlUrl> {
     // A configured-file probe is a terminal discovery request, even when an
     // application serves its HTML fallback or login redirect at this path.
-    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env" | "/web.config" | "/appsettings.json" | "/phpinfo.php")
+    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env" | "/web.config" | "/appsettings.json" | "/actuator/env" | "/phpinfo.php")
         || (url.path == "/server-status" && url.query == "auto") {
         return Vec::new();
     }
@@ -2983,6 +2985,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/.env"
         || path == "/web.config"
         || path == "/appsettings.json"
+        || path == "/actuator/env"
         || path == "/phpinfo.php"
         || (path == "/server-status" && url.query == "auto")
         || is_openapi_json_path(&path)
