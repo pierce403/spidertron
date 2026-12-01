@@ -583,6 +583,15 @@ fn resolve_static_form_action(document_url: &CrawlUrl, effective_base: &CrawlUrl
 /// Static form query variants use only bounded default-valued simple input controls;
 /// the browser engine handles rendered controls from the live DOM.
 pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
+    extract_html_links_impl(base, html, false)
+}
+
+/// Static crawl additionally inspects bounded inline classic/module script text.
+pub fn extract_html_links_with_inline_scripts(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
+    extract_html_links_impl(base, html, true)
+}
+
+fn extract_html_links_impl(base: &CrawlUrl, html: &str, include_inline_scripts: bool) -> Vec<CrawlUrl> {
     static ATTR_RE: OnceLock<Regex> = OnceLock::new();
     let re = ATTR_RE.get_or_init(|| {
         Regex::new(r#"(?i)\b(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))"#)
@@ -597,6 +606,7 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     static META_ATTR_RE: OnceLock<Regex> = OnceLock::new();
     static BASE_RE: OnceLock<Regex> = OnceLock::new();
     static BASE_HREF_RE: OnceLock<Regex> = OnceLock::new();
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
     let form_re = FORM_RE.get_or_init(||
         Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form\s*>").expect("valid form regex"));
     let form_attr_re = FORM_ATTR_RE.get_or_init(||
@@ -620,6 +630,8 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     let base_href_re = BASE_HREF_RE.get_or_init(||
         Regex::new(r#"(?i)(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
             .expect("valid base href regex"));
+    let script_re = SCRIPT_RE.get_or_init(||
+        Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script\s*>").expect("valid inline script regex"));
 
     let base_tags: Vec<_> = base_re.captures_iter(html).collect();
     let mut effective_base = base.clone();
@@ -660,6 +672,32 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
             if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                 out.push(url);
             }
+        }
+    }
+    // Inline classic and module scripts can contain route strings even when
+    // there is no external .js file for Quickscan to fetch. Data blocks are
+    // deliberately excluded; they are not executable JavaScript.
+    if include_inline_scripts {
+        let mut inline_paths = 0;
+        for script in script_re.captures_iter(html).take(16) {
+            if html_attribute(&script[1], "src").is_some() || script[2].len() > 65_536 {
+                continue;
+            }
+            let kind = html_attribute(&script[1], "type")
+                .flatten().unwrap_or("").trim().to_ascii_lowercase();
+            let mime = kind.split(';').next().unwrap_or("").trim();
+            if !matches!(mime, "" | "module" | "text/javascript" | "application/javascript"
+                | "text/ecmascript" | "application/ecmascript") {
+                continue;
+            }
+            for url in extract_js_paths(base, &script[2]) {
+                if seen.insert(url.clone()) {
+                    out.push(url);
+                    inline_paths += 1;
+                    if inline_paths == 60 { break; }
+                }
+            }
+            if inline_paths == 60 { break; }
         }
     }
     for form in form_re.captures_iter(html) {
@@ -1241,6 +1279,28 @@ mod tests {
             .collect();
         assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/status".to_string()));
         assert!(j_urls.contains(&"http://127.0.0.1:9000/api/v1/items?limit=10".to_string()));
+    }
+
+    #[test]
+    fn static_html_extracts_bounded_inline_script_paths_not_data_blocks() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/start").unwrap().url;
+        let html = r#"<html><body>
+            <script>fetch('/api/inline-one')</script>
+            <script type="module">fetch('/api/inline-two?view=1')</script>
+            <script type="text/javascript; charset=utf-8">fetch('/api/inline-three')</script>
+            <script type="application/json">{"endpoint":"/api/data-only"}</script>
+            <script src="/external.js">fetch('/api/external-body')</script>
+            <script type="importmap">{"imports":{"x":"/api/import-map"}}</script>
+        </body></html>"#;
+        let urls: Vec<_> = extract_html_links_with_inline_scripts(&base, html).into_iter().map(|url| url.display_url()).collect();
+        for path in ["/api/inline-one", "/api/inline-two?view=1", "/api/inline-three", "/external.js"] {
+            assert!(urls.contains(&format!("http://127.0.0.1:9000{path}")), "{urls:?}");
+        }
+        for path in ["/api/data-only", "/api/external-body", "/api/import-map"] {
+            assert!(!urls.contains(&format!("http://127.0.0.1:9000{path}")), "{urls:?}");
+        }
+        let browser_urls: Vec<_> = extract_html_links(&base, html).into_iter().map(|url| url.display_url()).collect();
+        assert!(!browser_urls.contains(&"http://127.0.0.1:9000/api/inline-one".to_string()));
     }
 
     #[test]

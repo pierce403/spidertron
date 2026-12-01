@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_js_paths, extract_json_next_urls, extract_next_link_header_urls, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
+    extract_html_links, extract_html_links_with_inline_scripts, extract_js_paths, extract_json_next_urls, extract_next_link_header_urls, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -760,7 +760,7 @@ impl QuickScanRunner {
                                     }
                                     let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                     let next_depth = if is_crawl_metadata(&response_url) { depth } else { depth + 1 };
-                                    enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                    enqueue_candidates(extract_links_from_outcome(&response_url, &outcome, false),
                                         next_depth, max_depth, &target.url.host, target.url.port, include_subdomains,
                                         &live_rules, &mut visited, &mut query_counts, &mut queue);
                                     if pages_crawled == 1 && response_url == target.url && max_depth >= 1 {
@@ -865,7 +865,7 @@ impl QuickScanRunner {
                             }
                         }
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                        enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                        enqueue_candidates(extract_links_from_outcome(&response_url, &outcome, false),
                             depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                     }
@@ -930,7 +930,7 @@ impl QuickScanRunner {
                             }
                         }
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                        enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                        enqueue_candidates(extract_links_from_outcome(&response_url, &outcome, false),
                             depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                     }
@@ -1043,7 +1043,7 @@ impl QuickScanRunner {
                                                 }
                                             }
                                             let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                                            enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                            enqueue_candidates(extract_links_from_outcome(&response_url, &outcome, false),
                                                 depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                                                 &live_rules, &mut visited, &mut query_counts, &mut queue);
                                         }
@@ -1131,7 +1131,7 @@ impl QuickScanRunner {
                                     }
                                 }
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                                enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                enqueue_candidates(extract_links_from_outcome(&response_url, &outcome, false),
                                     depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                                     &live_rules, &mut visited, &mut query_counts, &mut queue);
                             }
@@ -1196,7 +1196,7 @@ impl QuickScanRunner {
                                     }
                                 }
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                                enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                enqueue_candidates(extract_links_from_outcome(&response_url, &outcome, false),
                                     depth + 1, max_depth, &target.url.host, target.url.port, include_subdomains,
                                     &live_rules, &mut visited, &mut query_counts, &mut queue);
                             }
@@ -2232,7 +2232,7 @@ impl QuickScanRunner {
             }
 
             let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-            let discovered = extract_links_from_outcome(&active_seed, &first_outcome);
+            let discovered = extract_links_from_outcome(&active_seed, &first_outcome, true);
             enqueue_candidates(
                 discovered,
                 if is_crawl_metadata(&active_seed) { 0 } else { 1 },
@@ -2430,7 +2430,7 @@ impl QuickScanRunner {
                                 // Re-read LIVE project scope before enqueueing any newly discovered URLs!
                                 let live_rules =
                                     store.list_scope_rules(&project_id).unwrap_or_default();
-                                let discovered = extract_links_from_outcome(&url, &outcome);
+                                let discovered = extract_links_from_outcome(&url, &outcome, true);
                                 enqueue_candidates(
                                     discovered,
                                     if is_crawl_metadata(&url) { depth } else { depth + 1 },
@@ -2715,6 +2715,7 @@ async fn fetch_crawl_url_pooled(
 fn extract_links_from_outcome(
     url: &CrawlUrl,
     outcome: &crate::replay::ReplaySendOutcome,
+    include_inline_scripts: bool,
 ) -> Vec<CrawlUrl> {
     // A configured-file probe is a terminal discovery request, even when an
     // application serves its HTML fallback or login redirect at this path.
@@ -2802,7 +2803,11 @@ fn extract_links_from_outcome(
         out.extend(extract_json_next_urls(url, &body));
     } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
     {
-        out.extend(extract_html_links(url, &body_text));
+        out.extend(if include_inline_scripts {
+            extract_html_links_with_inline_scripts(url, &body_text)
+        } else {
+            extract_html_links(url, &body_text)
+        });
     } else if ct.contains("javascript") || path_lower.ends_with(".js") {
         out.extend(extract_js_paths(url, &body_text));
     }
