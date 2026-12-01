@@ -991,7 +991,16 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                             link.href = '/' + 'handler-only'; link.textContent = 'Handler route';
                             document.body.appendChild(link);
                         }});
-                        addForm('/mutate', 'POST', 'text', 'unsafe');
+                        const postForm = addForm('/mutate', 'POST', 'text', 'unsafe');
+                        postForm.addEventListener('submit', () => {{
+                            fetch('/mutate', {{method:'POST',
+                                headers:{{'Content-Type':'application/x-www-form-urlencoded'}},
+                                body:new URLSearchParams(new FormData(postForm)).toString()}});
+                            fetch('/api/post-handler');
+                            const link = document.createElement('a');
+                            link.href = '/' + 'post-handler-only'; link.textContent = 'POST handler route';
+                            document.body.appendChild(link);
+                        }});
                         addForm('/secret-submit', 'POST', 'password', 'secret');
                         addForm('/upload-form', 'POST', 'file', '');
                         addForm('http://127.0.0.1:{outside_port}/leak-form', 'POST', 'text', 'leak');
@@ -1023,9 +1032,11 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                     </script></body></html>"#)),
                     "/js-only" => ("200 OK", "text/html", "<html><body>rendered route</body></html>".into()),
                     "/tab-only" => ("200 OK", "text/html", "<html><body>tab route</body></html>".into()),
-                    "/handler-only" | "/tab-handler-only" => ("200 OK", "text/html", "<html><body>submit handler route</body></html>".into()),
+                    "/handler-only" | "/tab-handler-only" | "/post-handler-only" =>
+                        ("200 OK", "text/html", "<html><body>submit handler route</body></html>".into()),
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
                     "/api/form-handler?q=root" | "/api/tab-form-handler?q=tab" => ("200 OK", "application/json", "{\"handler\":true}".into()),
+                    "/api/post-handler" => ("200 OK", "application/json", "{\"post_handler\":true}".into()),
                     "/api/tab-items" => ("200 OK", "application/json", "{\"items\":[1]}".into()),
                     "/search?q=root" | "/search?q=tab" => ("200 OK", "text/html", "<html><body>search</body></html>".into()),
                     "/mutate" | "/mutate-tab" => ("200 OK", "text/html", format!("<html>{form_body}</html>")),
@@ -1104,6 +1115,8 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=one ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=two ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/mutate ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("GET /api/post-handler ")
+        || line.contains("GET /post-handler-only ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/mutate-tab ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/secret-submit ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/upload-form ")), "{target_hits:?}");
@@ -1138,7 +1151,19 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     }
     assert_eq!(opted_job["status"], "completed", "{opted_job}");
     assert_eq!(opted_job["browser_forms_attempted"], 2, "{opted_job}");
+    let opted_graph = &opted_job["browser_coverage"];
+    let post_edge = opted_graph["transitions"].as_array().unwrap().iter().find(|edge|
+        edge["action"] == "post-form:1" && edge["from_state_id"] != edge["to_state_id"])
+        .unwrap_or_else(|| panic!("missing POST submit handler transition: {opted_graph}"));
+    assert!(opted_graph["transitions"].as_array().unwrap().iter().any(|edge|
+        edge["action"] == "navigate" && edge["from_state_id"] == post_edge["to_state_id"]
+            && edge["url_samples"].as_array().unwrap().iter().any(|sample|
+                sample.as_str().unwrap_or("").ends_with("/post-handler-only"))), "{opted_graph}");
     assert!(hits.lock().unwrap().iter().any(|line| line.contains("POST /unsafe ")), "opted-in browser POST was not sent: {opted_job}");
+    assert!(hits.lock().unwrap().iter().any(|line| line.contains("GET /api/post-handler ")),
+        "POST submit handler API call missing: {opted_job}");
+    assert!(hits.lock().unwrap().iter().any(|line| line.contains("GET /post-handler-only ")),
+        "POST submit handler route not crawled: {opted_job}");
     assert_eq!(hits.lock().unwrap().iter().filter(|line| line.contains("POST /handler-mutate ")).count(), 1,
         "submit-handler mutation must require opt-in: {opted_job}");
     assert_eq!(hits.lock().unwrap().iter().filter(|line| line.contains("POST /mutate ")).count(), 4, "root form should be sent once then audited with three probes: {opted_job}");

@@ -449,7 +449,7 @@ onMounted(() => {
         <option value="browser">Browser JS</option>
       </select>
     </label>
-    <label v-if="quickEngine === 'browser'" class="check-label" title="Allow page-initiated state changes and send eligible rendered URL-encoded POST forms through the scoped browser request gate">
+    <label v-if="quickEngine === 'browser'" class="check-label" title="Run eligible rendered POST form submit handlers and allow their state-changing traffic through the scoped browser request gate; plain forms send one URL-encoded baseline request">
       <input v-model="quickAllowStateChanging" type="checkbox" /> Browser state changes + POST forms
     </label>
     <label class="check-label" title="Permit active probes of recorded URL-encoded POST forms in selected Site Map audits and direct Active Scan">

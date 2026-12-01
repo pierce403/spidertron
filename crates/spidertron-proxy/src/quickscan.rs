@@ -381,12 +381,73 @@ impl BrowserCrawlContext {
 }
 
 struct BrowserFormDrain {
-    outcomes: Vec<(CrawlUrl, crate::replay::ReplaySendOutcome)>,
+    runs: Vec<BrowserFormRun>,
     requests_sent: u32,
     requests_blocked: u32,
     forms_attempted: u32,
     pause_reason: Option<String>,
     limit_reached: bool,
+}
+
+struct BrowserFormRun {
+    index: usize,
+    outcomes: Vec<(CrawlUrl, crate::replay::ReplaySendOutcome)>,
+    observation: BrowserStateObservation,
+}
+
+#[derive(Default)]
+struct BrowserNetworkDrain {
+    outcomes: Vec<(CrawlUrl, crate::replay::ReplaySendOutcome)>,
+    requests_sent: u32,
+    requests_blocked: u32,
+    pause_reason: Option<String>,
+    limit_reached: bool,
+}
+
+async fn drain_browser_interaction(
+    browser: &mut BrowserSession,
+    context: &BrowserCrawlContext,
+    remaining_requests: u32,
+    ctrl: &QuickScanControl,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<BrowserNetworkDrain, String> {
+    let mut result = BrowserNetworkDrain::default();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut last_activity = tokio::time::Instant::now();
+    loop {
+        if ctrl.cancelled.load(Ordering::SeqCst) { break; }
+        let until = (last_activity + std::time::Duration::from_millis(700)).min(deadline);
+        let event = tokio::select! {
+            _ = cancel_rx.changed() => { continue; }
+            value = tokio::time::timeout_at(until, browser.next_event()) => value,
+        };
+        match event {
+            Err(_) => break,
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(BrowserEvent::Load)) => {},
+            Ok(Ok(BrowserEvent::Request(request))) => {
+                if result.requests_sent >= remaining_requests {
+                    browser.fail_request(&request.id).await?;
+                    result.requests_blocked += 1;
+                    result.limit_reached = true;
+                } else {
+                    match context.dispatch(browser, request).await? {
+                        BrowserDispatch::Blocked => result.requests_blocked += 1,
+                        BrowserDispatch::Sent { url, outcome, pause_reason } => {
+                            result.requests_sent += 1;
+                            result.outcomes.push((url, outcome));
+                            if pause_reason.is_some() {
+                                result.pause_reason = pause_reason;
+                                break;
+                            }
+                        }
+                    }
+                }
+                last_activity = tokio::time::Instant::now();
+            }
+        }
+    }
+    Ok(result)
 }
 
 struct BrowserGetFormRun {
@@ -434,44 +495,16 @@ async fn dispatch_get_form_handlers(
         if !browser.submit_get_form(&candidate).await? { continue; }
         seen.insert(candidate.url.clone());
         result.forms_submitted += 1;
-        let mut outcomes = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut last_activity = tokio::time::Instant::now();
-        loop {
-            if ctrl.cancelled.load(Ordering::SeqCst) { break; }
-            let until = (last_activity + std::time::Duration::from_millis(700)).min(deadline);
-            let event = tokio::select! {
-                _ = cancel_rx.changed() => { continue; }
-                value = tokio::time::timeout_at(until, browser.next_event()) => value,
-            };
-            match event {
-                Err(_) => break,
-                Ok(Err(error)) => return Err(error),
-                Ok(Ok(BrowserEvent::Load)) => {},
-                Ok(Ok(BrowserEvent::Request(request))) => {
-                    if result.requests_sent >= remaining_requests {
-                        browser.fail_request(&request.id).await?;
-                        result.requests_blocked += 1;
-                        result.request_limit_reached = true;
-                    } else {
-                        match context.dispatch(browser, request).await? {
-                            BrowserDispatch::Blocked => result.requests_blocked += 1,
-                            BrowserDispatch::Sent { url, outcome, pause_reason } => {
-                                result.requests_sent += 1;
-                                outcomes.push((url, outcome));
-                                if pause_reason.is_some() {
-                                    result.pause_reason = pause_reason;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    last_activity = tokio::time::Instant::now();
-                }
-            }
-        }
+        let drain = drain_browser_interaction(browser, context,
+            remaining_requests.saturating_sub(result.requests_sent), ctrl, cancel_rx).await?;
+        result.requests_sent += drain.requests_sent;
+        result.requests_blocked += drain.requests_blocked;
+        result.request_limit_reached |= drain.limit_reached;
+        if drain.pause_reason.is_some() { result.pause_reason = drain.pause_reason; }
         let observation = browser.state_observation().await?;
-        result.runs.push(BrowserGetFormRun { index: candidate.index, outcomes, observation });
+        result.runs.push(BrowserGetFormRun {
+            index: candidate.index, outcomes: drain.outcomes, observation,
+        });
         if result.request_limit_reached { break; }
     }
     Ok(result)
@@ -487,57 +520,47 @@ async fn dispatch_rendered_post_forms(
 ) -> Result<BrowserFormDrain, String> {
     let forms = browser.post_form_requests().await?;
     let mut result = BrowserFormDrain {
-        outcomes: Vec::new(), requests_sent: 0, requests_blocked: 0,
+        runs: Vec::new(), requests_sent: 0, requests_blocked: 0,
         forms_attempted: 0,
         pause_reason: None, limit_reached: false,
     };
-    let mut queued = 0u32;
     for form in forms {
-        if ctrl.cancelled.load(Ordering::SeqCst) { break; }
-        if !seen.insert(form.clone()) { continue; }
-        if queued >= remaining_requests {
+        if ctrl.cancelled.load(Ordering::SeqCst) || result.pause_reason.is_some() { break; }
+        if seen.contains(&form.request) { continue; }
+        if result.requests_sent >= remaining_requests {
             result.limit_reached = true;
             break;
         }
-        browser.fetch_post_form(&form).await?;
-        queued += 1;
+        if !browser.submit_post_form(&form).await? { continue; }
+        seen.insert(form.request.clone());
         result.forms_attempted += 1;
-    }
-    if queued == 0 { return Ok(result); }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut last_activity = tokio::time::Instant::now();
-    loop {
-        if ctrl.cancelled.load(Ordering::SeqCst) { break; }
-        let until = (last_activity + std::time::Duration::from_millis(700)).min(deadline);
-        let event = tokio::select! {
-            _ = cancel_rx.changed() => { continue; }
-            value = tokio::time::timeout_at(until, browser.next_event()) => value,
-        };
-        match event {
-            Err(_) => break,
-            Ok(Err(error)) => return Err(error),
-            Ok(Ok(BrowserEvent::Load)) => {},
-            Ok(Ok(BrowserEvent::Request(request))) => {
-                if result.requests_sent >= remaining_requests {
-                    browser.fail_request(&request.id).await?;
-                    result.requests_blocked += 1;
-                    result.limit_reached = true;
-                } else {
-                    match context.dispatch(browser, request).await? {
-                        BrowserDispatch::Blocked => result.requests_blocked += 1,
-                        BrowserDispatch::Sent { url, outcome, pause_reason } => {
-                            result.requests_sent += 1;
-                            result.outcomes.push((url, outcome));
-                            if pause_reason.is_some() {
-                                result.pause_reason = pause_reason;
-                                break;
-                            }
-                        }
-                    }
-                }
-                last_activity = tokio::time::Instant::now();
-            }
+        let mut drain = drain_browser_interaction(browser, context,
+            remaining_requests.saturating_sub(result.requests_sent), ctrl, cancel_rx).await?;
+        // A plain form has no JavaScript request after default navigation is
+        // suppressed. Send its recorded URL-encoded baseline exactly once.
+        // A handler that issued any request owns its own workflow; avoid an
+        // extra state-changing fallback send.
+        if drain.requests_sent == 0 && drain.requests_blocked == 0
+            && drain.pause_reason.is_none() && !drain.limit_reached
+            && !ctrl.cancelled.load(Ordering::SeqCst) {
+            browser.fetch_post_form(&form.request).await?;
+            let fallback = drain_browser_interaction(browser, context,
+                remaining_requests.saturating_sub(result.requests_sent), ctrl, cancel_rx).await?;
+            drain.requests_sent += fallback.requests_sent;
+            drain.requests_blocked += fallback.requests_blocked;
+            drain.outcomes.extend(fallback.outcomes);
+            drain.limit_reached |= fallback.limit_reached;
+            if fallback.pause_reason.is_some() { drain.pause_reason = fallback.pause_reason; }
         }
+        result.requests_sent += drain.requests_sent;
+        result.requests_blocked += drain.requests_blocked;
+        result.limit_reached |= drain.limit_reached;
+        if drain.pause_reason.is_some() { result.pause_reason = drain.pause_reason; }
+        let observation = browser.state_observation().await?;
+        result.runs.push(BrowserFormRun {
+            index: form.index, outcomes: drain.outcomes, observation,
+        });
+        if result.limit_reached { break; }
     }
     Ok(result)
 }
@@ -822,28 +845,45 @@ impl QuickScanRunner {
                         format!("browser request limit of {request_limit} reached"));
                 }
                 if drain.pause_reason.is_some() { pause_reason = drain.pause_reason; }
-                for (response_url, outcome) in drain.outcomes {
-                    if outcome.raw_response.is_empty() { continue; }
-                    if mode == QuickScanMode::CrawlAndAudit {
-                        findings_count += run_passive_checks_with_dedup(
-                            Arc::clone(&store), events.clone(), &project_id,
-                            &outcome.exchange.id, attribution.task_id.clone(),
-                            Some(&mut origin_rule_seen),
-                        ).len() as u32;
-                        if audit_level.includes_active()
-                            && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, true) {
-                            audit_candidates.push(outcome.exchange.id.clone());
+                for run in drain.runs {
+                    for (response_url, outcome) in run.outcomes {
+                        if outcome.raw_response.is_empty() { continue; }
+                        if mode == QuickScanMode::CrawlAndAudit {
+                            findings_count += run_passive_checks_with_dedup(
+                                Arc::clone(&store), events.clone(), &project_id,
+                                &outcome.exchange.id, attribution.task_id.clone(),
+                                Some(&mut origin_rule_seen),
+                            ).len() as u32;
+                            if audit_level.includes_active()
+                                && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, true) {
+                                audit_candidates.push(outcome.exchange.id.clone());
+                            }
                         }
+                        let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                        enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                            depth + 1, max_depth, &target.url.host, include_subdomains,
+                            &live_rules, &mut visited, &mut query_counts, &mut queue);
                     }
-                    let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                    enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                        depth + 1, max_depth, &target.url.host, include_subdomains,
-                        &live_rules, &mut visited, &mut query_counts, &mut queue);
+                    let document_url = run.observation.url.clone();
+                    let html = run.observation.html.clone();
+                    current_state_id = browser_coverage.observe(
+                        run.observation, depth, current_state_id.as_deref(),
+                        &format!("post-form:{}", run.index));
+                    if let Ok(document) = parse_quickscan_target(&document_url) {
+                        let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                        enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
+                            max_depth, &target.url.host, include_subdomains, &live_rules,
+                            &mut visited, &mut query_counts, &mut queue);
+                    }
+                    if let Some(ref state_id) = current_state_id {
+                        assign_browser_queue_origins(&queue, &mut queue_origins, state_id, max_pages as usize);
+                    }
                 }
                 self.update_job(store.as_ref(), &events, &job_id, |job| {
                     job.browser_requests_sent = requests_sent;
                     job.browser_requests_blocked = requests_blocked;
                     job.browser_forms_attempted = forms_attempted;
+                    job.browser_coverage = browser_coverage.clone();
                     job.urls_discovered = visited.len() as u32;
                     job.findings_count = findings_count;
                 });
@@ -1064,28 +1104,45 @@ impl QuickScanRunner {
                                 format!("browser request limit of {request_limit} reached"));
                         }
                         if drain.pause_reason.is_some() { pause_reason = drain.pause_reason; }
-                        for (response_url, outcome) in drain.outcomes {
-                            if outcome.raw_response.is_empty() { continue; }
-                            if mode == QuickScanMode::CrawlAndAudit {
-                                findings_count += run_passive_checks_with_dedup(
-                                    Arc::clone(&store), events.clone(), &project_id,
-                                    &outcome.exchange.id, attribution.task_id.clone(),
-                                    Some(&mut origin_rule_seen),
-                                ).len() as u32;
-                                if audit_level.includes_active()
-                                    && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, true) {
-                                    audit_candidates.push(outcome.exchange.id.clone());
+                        for run in drain.runs {
+                            for (response_url, outcome) in run.outcomes {
+                                if outcome.raw_response.is_empty() { continue; }
+                                if mode == QuickScanMode::CrawlAndAudit {
+                                    findings_count += run_passive_checks_with_dedup(
+                                        Arc::clone(&store), events.clone(), &project_id,
+                                        &outcome.exchange.id, attribution.task_id.clone(),
+                                        Some(&mut origin_rule_seen),
+                                    ).len() as u32;
+                                    if audit_level.includes_active()
+                                        && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, true) {
+                                        audit_candidates.push(outcome.exchange.id.clone());
+                                    }
                                 }
+                                let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                                enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
+                                    depth + 1, max_depth, &target.url.host, include_subdomains,
+                                    &live_rules, &mut visited, &mut query_counts, &mut queue);
                             }
-                            let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
-                            enqueue_candidates(extract_links_from_outcome(&response_url, &outcome),
-                                depth + 1, max_depth, &target.url.host, include_subdomains,
-                                &live_rules, &mut visited, &mut query_counts, &mut queue);
+                            let document_url = run.observation.url.clone();
+                            let html = run.observation.html.clone();
+                            current_state_id = browser_coverage.observe(
+                                run.observation, depth, current_state_id.as_deref(),
+                                &format!("post-form:{}", run.index));
+                            if let Ok(document) = parse_quickscan_target(&document_url) {
+                                let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+                                enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
+                                    max_depth, &target.url.host, include_subdomains, &live_rules,
+                                    &mut visited, &mut query_counts, &mut queue);
+                            }
+                            if let Some(ref state_id) = current_state_id {
+                                assign_browser_queue_origins(&queue, &mut queue_origins, state_id, max_pages as usize);
+                            }
                         }
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.browser_requests_sent = requests_sent;
                             job.browser_requests_blocked = requests_blocked;
                             job.browser_forms_attempted = forms_attempted;
+                            job.browser_coverage = browser_coverage.clone();
                             job.urls_discovered = visited.len() as u32;
                             job.findings_count = findings_count;
                         });
