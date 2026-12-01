@@ -172,6 +172,26 @@ async fn par28_authenticated_cli_workflow_parity_end_to_end() {
     assert!(!ok);
     assert!(err.contains("404"), "{err}");
 
+    let endpoint_id = map["roots"][0]["children"][0]["id"].as_str().unwrap();
+    let (ok, audit_out, err) = run_cli(&api_url, root_token, &[
+        "sitemap-audit", endpoint_id, "--audit-level", "passive",
+        "--max-audit-items", "2", "--max-audit-requests", "10",
+        "--requests-per-second", "100",
+    ]).await;
+    assert!(ok, "sitemap-audit failed: {err} {audit_out}");
+    let audit: Value = serde_json::from_str(&audit_out).unwrap();
+    assert_eq!(audit["status"], "completed", "{audit}");
+    assert_eq!(audit["operation"], "selected_audit");
+    assert_eq!(audit["selected_node_id"], endpoint_id);
+    assert_eq!(audit["audit_items_total"], 1);
+    assert_eq!(audit["audit_items_done"], 1);
+    assert_eq!(audit["audit_requests_sent"], 0);
+    let (ok, _, err) = run_cli(&api_url, root_token, &[
+        "sitemap-audit", "http://other.invalid:80/", "--no-wait",
+    ]).await;
+    assert!(!ok);
+    assert!(err.contains("404"), "{err}");
+
     // 5. Launch Fuzz job with Idempotency-Key via CLI + verify deduplication + results
     let (ok, out, err) = run_cli(
         &api_url,

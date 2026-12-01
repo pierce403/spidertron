@@ -150,6 +150,24 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_wait: bool,
     },
+    /// Audit recorded exchanges under a selected Site Map node without crawling
+    SitemapAudit {
+        /// Exact node ID from `spidertron --json sitemap`
+        node_id: String,
+        #[arg(long, default_value = "passive", value_parser = ["passive", "basic-active", "extended-active"])]
+        audit_level: String,
+        #[arg(long, default_value_t = 5000)]
+        max_audit_items: u32,
+        #[arg(long, default_value_t = 5000)]
+        max_audit_requests: u32,
+        #[arg(long)]
+        requests_per_second: Option<f64>,
+        /// Permit active probes of recorded POST form and JSON string inputs
+        #[arg(long, default_value_t = false)]
+        allow_state_changing: bool,
+        #[arg(long, default_value_t = false)]
+        no_wait: bool,
+    },
     /// Show full raw request & response for an exchange ID
     Show { exchange_id: String },
     /// Replay a raw HTTP request file or stdin through spidertrond
@@ -1589,6 +1607,49 @@ async fn async_main() -> Result<()> {
                     job["max_pages"].as_u64().unwrap_or(0),
                     job["depth_reached"].as_u64().unwrap_or(0),
                     job["max_depth"].as_u64().unwrap_or(0),
+                    job["findings_count"].as_u64().unwrap_or(0),
+                );
+                if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
+                    eprintln!("Error: {err}");
+                }
+            }
+        }
+        Commands::SitemapAudit {
+            node_id, audit_level, max_audit_items, max_audit_requests,
+            requests_per_second, allow_state_changing, no_wait,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let mut job = client.request_json(
+                "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+                Some(json!({
+                    "node_id": node_id,
+                    "audit_level": audit_level.replace('-', "_"),
+                    "max_audit_items": max_audit_items,
+                    "max_audit_requests": max_audit_requests,
+                    "requests_per_second": requests_per_second,
+                    "allow_state_changing": allow_state_changing,
+                })),
+            ).await?;
+            let jid = job["id"].as_str()
+                .ok_or_else(|| anyhow!("missing Site Map audit job id"))?.to_string();
+            if !no_wait {
+                while job["status"].as_str() == Some("running") {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    job = client.request_json(
+                        "GET", &format!("/api/projects/{pid}/quickscan/{jid}"), None,
+                    ).await?;
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            } else {
+                println!(
+                    "Site Map audit {} [{}] {} | items={}/{} probes={} findings={}",
+                    jid, job["status"].as_str().unwrap_or(""),
+                    job["selected_node_id"].as_str().unwrap_or(""),
+                    job["audit_items_done"].as_u64().unwrap_or(0),
+                    job["audit_items_total"].as_u64().unwrap_or(0),
+                    job["audit_requests_sent"].as_u64().unwrap_or(0),
                     job["findings_count"].as_u64().unwrap_or(0),
                 );
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
