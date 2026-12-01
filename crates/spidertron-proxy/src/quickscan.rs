@@ -27,7 +27,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 const META_QUICKSCAN_PREFIX: &str = "quickscan_jobs:";
-pub const DEFAULT_AUDIT_REQUEST_LIMIT: u32 = 3_250;
+pub const DEFAULT_AUDIT_REQUEST_LIMIT: u32 = 3_750;
 pub const MAX_AUDIT_REQUEST_LIMIT: u32 = 5_000;
 pub const MAX_CRAWL_PAGES: u32 = 5_000;
 
@@ -105,7 +105,7 @@ impl AuditLevel {
     fn includes_active(self) -> bool { self != Self::Passive }
 
     fn per_item_budget(self) -> usize {
-        if self == Self::ExtendedActive { 13 } else { 3 }
+        if self == Self::ExtendedActive { 15 } else { 3 }
     }
 }
 

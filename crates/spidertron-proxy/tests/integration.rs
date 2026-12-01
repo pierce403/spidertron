@@ -535,7 +535,7 @@ async fn active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targ
             allow_state_changing: false,
         }).await.unwrap();
         assert_eq!(scan.probes_sent, 3, "{route}");
-        assert_eq!(scan.check_registry_version, 5);
+        assert_eq!(scan.check_registry_version, 6);
         assert_eq!(scan.check_coverage.len(), 3, "{route}");
         assert!(!scan.incomplete, "{route}");
         for coverage in &scan.check_coverage {
@@ -763,9 +763,9 @@ async fn extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
             ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
                 attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false },
-            9, None, None).await.unwrap();
-        assert_eq!(scan.probes_sent, 9, "{route}");
-        assert_eq!(scan.check_coverage.len(), 7, "{route}");
+            11, None, None).await.unwrap();
+        assert_eq!(scan.probes_sent, 11, "{route}");
+        assert_eq!(scan.check_coverage.len(), 8, "{route}");
         let boolean = scan.check_coverage.iter().find(|coverage| coverage.check_id == "active.boolean_sqli_string").unwrap();
         assert_eq!(boolean.status, CheckCoverageStatus::Completed, "{route}");
         assert_eq!(boolean.insertion_point, "query:q");
@@ -794,7 +794,7 @@ async fn extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite
                     attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false },
                 6, None, None).await.unwrap();
             assert_eq!(partial.probes_sent, 5);
-            assert_eq!(partial.check_coverage.len(), 7);
+            assert_eq!(partial.check_coverage.len(), 8);
             let boolean = partial.check_coverage.iter().find(|coverage| coverage.check_id == "active.boolean_sqli_string").unwrap();
             assert_eq!(boolean.status, CheckCoverageStatus::Skipped);
             assert!(boolean.reason.as_deref().unwrap().contains("budget"));
@@ -862,10 +862,10 @@ async fn extended_unix_traversal_check_distinguishes_file_read_from_protected_an
         let request = ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false };
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
-            11, None, None).await.unwrap();
-        assert_eq!(scan.probes_sent, 11, "{route}");
-        assert_eq!(scan.check_registry_version, 5);
-        assert_eq!(scan.check_coverage.len(), 7, "{route}");
+            13, None, None).await.unwrap();
+        assert_eq!(scan.probes_sent, 13, "{route}");
+        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let path_check = scan.check_coverage.iter()
             .find(|check| check.check_id == "active.unix_path_traversal_read").unwrap();
@@ -982,8 +982,8 @@ async fn extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             11, None, None).await.unwrap();
         assert_eq!(scan.probes_sent, 5, "{route}");
-        assert_eq!(scan.check_registry_version, 5);
-        assert_eq!(scan.check_coverage.len(), 7, "{route}");
+        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let cors = scan.check_coverage.iter().find(|check|
             check.check_id == "active.cors_arbitrary_origin_credentials").unwrap();
@@ -1105,10 +1105,10 @@ async fn extended_open_redirect_check_distinguishes_external_targets_from_safe_r
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false };
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             13, None, None).await.unwrap();
-        let expected_probes = if route == "/vuln200" { 7 } else { 5 };
+        let expected_probes = if route == "/vuln200" { 9 } else { 5 };
         assert_eq!(scan.probes_sent, expected_probes, "{route}");
-        assert_eq!(scan.check_registry_version, 5);
-        assert_eq!(scan.check_coverage.len(), 7, "{route}");
+        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let redirect = scan.check_coverage.iter().find(|check|
             check.check_id == "active.server_side_open_redirect").unwrap();
@@ -1146,6 +1146,98 @@ async fn extended_open_redirect_check_distinguishes_external_targets_from_safe_r
                 check.check_id == "active.server_side_open_redirect").unwrap();
             assert_eq!(check.status, CheckCoverageStatus::Skipped);
             assert!(check.reason.as_deref().unwrap().contains("budget"));
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
+async fn extended_template_expression_check_distinguishes_rendering_from_reflection() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let route = path.split('?').next().unwrap_or("/");
+                let value = path.split_once("q=").map(|(_, value)| value.split('&').next().unwrap_or(""))
+                    .unwrap_or("");
+                let rendered = value.split_once("%7B%7B")
+                    .and_then(|(prefix, rest)| rest.split_once("%7D%7D").map(|(expression, suffix)| (prefix, expression, suffix)))
+                    .and_then(|(prefix, expression, suffix)| expression.split_once("%2A")
+                        .and_then(|(left, right)| Some((prefix, left.parse::<u32>().ok()? * right.parse::<u32>().ok()?, suffix))))
+                    .map(|(prefix, product, suffix)| format!("{prefix}{product}{suffix}"));
+                let is_expression = rendered.is_some();
+                let body = match route {
+                    "/vulnerable" | "/status" | "/type" => rendered.unwrap_or_else(|| "baseline".into()),
+                    "/echo" => value.to_string(),
+                    "/client" => format!("<script>window.value='{value}'</script>"),
+                    "/static" => "spdr static product 494949".into(),
+                    _ => "fixed".into(),
+                };
+                let status = if route == "/status" && is_expression { "403 Forbidden" } else { "200 OK" };
+                let content_type = if route == "/type" && is_expression { "text/plain" } else { "text/html" };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for route in ["/vulnerable", "/fixed", "/echo", "/client", "/static", "/status", "/type"] {
+        let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false,
+            raw_request: format!("GET {route}?q=alpha HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nCookie: session=synthetic\r\nConnection: close\r\n\r\n").into_bytes(),
+            auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let request = ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false };
+        let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
+            15, None, None).await.unwrap();
+        assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
+        assert_eq!(scan.check_registry_version, 6);
+        assert_eq!(scan.check_coverage.len(), 8);
+        let check = scan.check_coverage.iter().find(|check|
+            check.check_id == "active.template_arithmetic_expression").unwrap();
+        assert_eq!(check.status, CheckCoverageStatus::Completed, "{route}");
+        assert_eq!(check.probe_exchange_ids.len(), 2, "{route}");
+        assert_eq!(check.finding_ids.len(), usize::from(route == "/vulnerable"), "{route}");
+        for probe_id in &check.probe_exchange_ids {
+            let probe = store.get_exchange(&project_id, probe_id).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+            let duplicate_headers = b"X-Dup: one\r\nX-Dup: two\r\n";
+            assert!(probe.req_raw.windows(duplicate_headers.len()).any(|part| part == duplicate_headers));
+        }
+        if route == "/vulnerable" {
+            let finding = scan.findings.iter().find(|finding|
+                finding.rule_id == "active.template_arithmetic_expression").unwrap();
+            assert_eq!(finding.confidence, "medium");
+            assert!(finding.evidence.contains(&base.exchange.id));
+            assert!(check.probe_exchange_ids.iter().all(|id| finding.evidence.contains(id)));
+            assert!(!finding.evidence.contains("session=synthetic"));
+            let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request,
+                10, None, None).await.unwrap();
+            let skipped = partial.check_coverage.iter().find(|check|
+                check.check_id == "active.template_arithmetic_expression").unwrap();
+            assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+            assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+            assert!(partial.incomplete);
         }
     }
     target.abort();
@@ -3939,7 +4031,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     let mut legacy_qs = serde_json::to_value(&crashed_qs).unwrap();
     legacy_qs.as_object_mut().unwrap().remove("max_audit_requests");
     let recovered_legacy: QuickScanJobRecord = serde_json::from_value(legacy_qs).unwrap();
-    assert_eq!(recovered_legacy.max_audit_requests, 3250);
+    assert_eq!(recovered_legacy.max_audit_requests, 3750);
     store
         .set_meta(
             &format!("quickscan_jobs:{pid}"),

@@ -37,7 +37,7 @@ const emit = defineEmits<{
 
 const quickTarget = ref("");
 const quickMaxPages = ref(40);
-const quickMaxAuditRequests = ref(3250);
+const quickMaxAuditRequests = ref(3750);
 const quickMaxAuditItems = ref(5000);
 const quickMaxDepth = ref(3);
 const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
