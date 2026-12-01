@@ -220,7 +220,9 @@ def verify_unix_target(assets: Path, target_id: str, expected_version: str) -> N
                             start_new_session=True,
                         )
                         try:
-                            deadline = time.monotonic() + 15.0
+                            # CI can spend most of the old 15-second window
+                            # starting WebKitGTK under Xvfb before IPC begins.
+                            deadline = time.monotonic() + 45.0
                             ok = False
                             while time.monotonic() < deadline:
                                 text = desk_log.read_text(errors="replace")
