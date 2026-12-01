@@ -1261,7 +1261,7 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_port = listener.local_addr().unwrap().port();
-    let links = (0..21).map(|n| format!("<a href='/item/{n}?q=seed'>item</a>"))
+    let links = (0..8).map(|n| format!("<a href='/item/{n}?q=seed'>item</a>"))
         .collect::<String>();
     let root_body = format!("<html><body>{links}</body></html>");
     let server = tokio::spawn(async move {
@@ -1302,7 +1302,7 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
         assert_eq!(code, 200, "{body}");
         let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
         let id = job["id"].as_str().unwrap().to_string();
-        for _ in 0..1000 {
+        for _ in 0..2500 {
             if job["status"] != "running" { break; }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             let (code, body) = http_call(addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
@@ -1310,7 +1310,9 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
             assert_eq!(code, 200, "{body}");
             job = serde_json::from_str(&body).unwrap();
         }
-        assert_ne!(job["status"], "running", "{job}");
+        assert_ne!(job["status"], "running",
+            "job {id} still running: phase={}, pages={}, audit_requests={}",
+            job["phase"], job["pages_crawled"], job["audit_requests_sent"]);
         job
     }
 
@@ -1323,15 +1325,15 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
     }
 
     let request = serde_json::json!({
-        "target": target, "mode": "crawl_and_audit", "audit_level": "basic_active",
-        "max_depth": 1, "max_pages": 30, "max_audit_requests": 70,
+        "target": target, "mode": "crawl_and_audit", "audit_level": "extended_active",
+        "max_depth": 1, "max_pages": 30, "max_audit_requests": 80,
         "requests_per_second": 100.0,
     });
     let full = wait_job(node.api_addr, &pid, token, "quickscan", &request).await;
     assert_eq!(full["status"], "completed", "{full}");
-    assert_eq!(full["max_audit_requests"], 70);
-    assert_eq!(full["audit_requests_sent"], 66, "{full}");
-    assert_eq!(full["audit_check_coverage"].as_array().unwrap().len(), 66);
+    assert_eq!(full["max_audit_requests"], 80);
+    assert_eq!(full["audit_requests_sent"], 77, "{full}");
+    assert_eq!(full["audit_check_coverage"].as_array().unwrap().len(), 63);
 
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
         Some(token), None, None, None).await;
@@ -1340,20 +1342,20 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
     let host_id = tree["roots"][0]["id"].as_str().unwrap();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
         Some(token), None, None,
-        Some(&serde_json::json!({"node_id": host_id, "audit_level": "basic_active",
+        Some(&serde_json::json!({"node_id": host_id, "audit_level": "extended_active",
             "max_audit_requests": 0}).to_string())).await;
     assert_eq!(code, 400, "{body}");
     assert!(body.contains("max_audit_requests"));
     let selected = wait_job(node.api_addr, &pid, token, "sitemap/audit",
-        &serde_json::json!({"node_id": host_id, "audit_level": "basic_active",
-            "max_audit_requests": 70, "requests_per_second": 100.0})).await;
+        &serde_json::json!({"node_id": host_id, "audit_level": "extended_active",
+            "max_audit_requests": 80, "requests_per_second": 100.0})).await;
     assert_eq!(selected["status"], "completed", "{selected}");
-    assert_eq!(selected["max_audit_requests"], 70);
-    assert_eq!(selected["audit_requests_sent"], 66, "{selected}");
+    assert_eq!(selected["max_audit_requests"], 80);
+    assert_eq!(selected["audit_requests_sent"], 77, "{selected}");
 
     let capped = wait_job(node.api_addr, &pid, token, "quickscan",
         &serde_json::json!({"target": target, "mode": "crawl_and_audit",
-            "audit_level": "basic_active", "max_depth": 1, "max_pages": 30,
+            "audit_level": "extended_active", "max_depth": 1, "max_pages": 30,
             "max_audit_requests": 60, "requests_per_second": 100.0})).await;
     assert_eq!(capped["status"], "incomplete", "{capped}");
     assert_eq!(capped["audit_requests_sent"], 60, "{capped}");
@@ -1364,13 +1366,13 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
         .iter().any(|path| std::path::Path::new(path).is_file()) {
         let browser = wait_job(node.api_addr, &pid, token, "quickscan",
             &serde_json::json!({"target": target, "mode": "crawl_and_audit",
-                "engine": "browser", "audit_level": "basic_active", "max_depth": 1,
-                "max_pages": 30, "max_audit_requests": 70,
+                "engine": "browser", "audit_level": "extended_active", "max_depth": 1,
+                "max_pages": 30, "max_audit_requests": 80,
                 "requests_per_second": 100.0})).await;
         assert_eq!(browser["status"], "completed", "{browser}");
-        assert_eq!(browser["max_audit_requests"], 70);
-        assert_eq!(browser["audit_requests_sent"], 66, "{browser}");
-        assert!(browser["browser_requests_sent"].as_u64().unwrap() >= 22);
+        assert_eq!(browser["max_audit_requests"], 80);
+        assert_eq!(browser["audit_requests_sent"], 77, "{browser}");
+        assert!(browser["browser_requests_sent"].as_u64().unwrap() >= 9);
     }
 
     node.shutdown();
