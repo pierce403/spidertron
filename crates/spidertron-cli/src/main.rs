@@ -1600,7 +1600,7 @@ async fn async_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&job)?);
             } else {
                 println!(
-                    "Site Map crawl {} [{}] {} | pages={}/{} depth={}/{} findings={}",
+                    "Site Map crawl {} [{}] {} | pages={}/{} depth={}/{} findings={} passive_submissions={}",
                     jid, job["status"].as_str().unwrap_or(""),
                     job["seed_url"].as_str().unwrap_or(""),
                     job["pages_crawled"].as_u64().unwrap_or(0),
@@ -1608,6 +1608,7 @@ async fn async_main() -> Result<()> {
                     job["depth_reached"].as_u64().unwrap_or(0),
                     job["max_depth"].as_u64().unwrap_or(0),
                     job["findings_count"].as_u64().unwrap_or(0),
+                    job["passive_responses_submitted"].as_u64().unwrap_or(0),
                 );
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
                     eprintln!("Error: {err}");
@@ -1644,13 +1645,14 @@ async fn async_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&job)?);
             } else {
                 println!(
-                    "Site Map audit {} [{}] {} | items={}/{} probes={} findings={}",
+                    "Site Map audit {} [{}] {} | items={}/{} probes={} findings={} passive_submissions={}",
                     jid, job["status"].as_str().unwrap_or(""),
                     job["selected_node_id"].as_str().unwrap_or(""),
                     job["audit_items_done"].as_u64().unwrap_or(0),
                     job["audit_items_total"].as_u64().unwrap_or(0),
                     job["audit_requests_sent"].as_u64().unwrap_or(0),
                     job["findings_count"].as_u64().unwrap_or(0),
+                    job["passive_responses_submitted"].as_u64().unwrap_or(0),
                 );
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
                     eprintln!("Error: {err}");
@@ -2554,7 +2556,7 @@ async fn async_main() -> Result<()> {
             } else {
                 let host = job["host"].as_str().unwrap_or("");
                 println!(
-                    "Quickscan {} [{}] -> {} | pages={}/{} depth={}/{} discovered={} findings={} scope_added={}",
+                    "Quickscan {} [{}] -> {} | pages={}/{} depth={}/{} discovered={} findings={} passive_submissions={} scope_added={}",
                     jid,
                     job["status"].as_str().unwrap_or(""),
                     job["seed_url"].as_str().unwrap_or(""),
@@ -2564,6 +2566,7 @@ async fn async_main() -> Result<()> {
                     job["max_depth"].as_u64().unwrap_or(0),
                     job["urls_discovered"].as_u64().unwrap_or(0),
                     job["findings_count"].as_u64().unwrap_or(0),
+                    job["passive_responses_submitted"].as_u64().unwrap_or(0),
                     job["scope_added"].as_bool().unwrap_or(false),
                 );
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {

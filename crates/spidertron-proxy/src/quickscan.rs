@@ -248,6 +248,8 @@ pub struct QuickScanJobRecord {
     pub pages_by_depth: Vec<u32>,
     pub urls_discovered: u32,
     pub findings_count: u32,
+    #[serde(default)]
+    pub passive_responses_submitted: u32,
     pub current_url: String,
     pub error_text: String,
     pub actor_name: String,
@@ -672,6 +674,7 @@ impl QuickScanRunner {
         let mut seen_post_forms = HashSet::new();
         let request_limit = max_pages.saturating_mul(12).max(20);
         let mut findings_count = 0u32;
+        let mut passive_responses_submitted = 0u32;
         let mut origin_rule_seen = HashSet::new();
         let mut audit_candidates = Vec::new();
         let mut pause_reason = None;
@@ -758,6 +761,7 @@ impl QuickScanRunner {
                                             &outcome.exchange.id, attribution.task_id.clone(),
                                             Some(&mut origin_rule_seen),
                                         );
+                                        passive_responses_submitted += 1;
                                         findings_count += found.len() as u32;
                                         if audit_level.includes_active()
                                             && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, allow_state_changing) {
@@ -799,6 +803,7 @@ impl QuickScanRunner {
                             job.browser_requests_blocked = requests_blocked;
                             job.urls_discovered = visited.len() as u32;
                             job.findings_count = findings_count;
+                            job.passive_responses_submitted = passive_responses_submitted;
                         });
                         last_activity = tokio::time::Instant::now();
                     }
@@ -864,6 +869,7 @@ impl QuickScanRunner {
                     for (response_url, outcome) in run.outcomes {
                         if outcome.raw_response.is_empty() { continue; }
                         if mode == QuickScanMode::CrawlAndAudit {
+                            passive_responses_submitted += 1;
                             findings_count += run_passive_checks_with_dedup(
                                 Arc::clone(&store), events.clone(), &project_id,
                                 &outcome.exchange.id, attribution.task_id.clone(),
@@ -901,6 +907,7 @@ impl QuickScanRunner {
                     job.browser_coverage = browser_coverage.clone();
                     job.urls_discovered = visited.len() as u32;
                     job.findings_count = findings_count;
+                    job.passive_responses_submitted = passive_responses_submitted;
                 });
             }
             if depth < max_depth && allow_state_changing && pause_reason.is_none() {
@@ -929,6 +936,7 @@ impl QuickScanRunner {
                     for (response_url, outcome) in run.outcomes {
                         if outcome.raw_response.is_empty() { continue; }
                         if mode == QuickScanMode::CrawlAndAudit {
+                            passive_responses_submitted += 1;
                             findings_count += run_passive_checks_with_dedup(
                                 Arc::clone(&store), events.clone(), &project_id,
                                 &outcome.exchange.id, attribution.task_id.clone(),
@@ -966,6 +974,7 @@ impl QuickScanRunner {
                     job.browser_coverage = browser_coverage.clone();
                     job.urls_discovered = visited.len() as u32;
                     job.findings_count = findings_count;
+                    job.passive_responses_submitted = passive_responses_submitted;
                 });
             }
             if let Some(ref state_id) = current_state_id {
@@ -1046,6 +1055,7 @@ impl QuickScanRunner {
                                                     &outcome.exchange.id, attribution.task_id.clone(),
                                                     Some(&mut origin_rule_seen),
                                                 );
+                                                passive_responses_submitted += 1;
                                                 findings_count += found.len() as u32;
                                                 if audit_level.includes_active()
                                                     && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, allow_state_changing) {
@@ -1065,6 +1075,7 @@ impl QuickScanRunner {
                                     job.browser_requests_blocked = requests_blocked;
                                     job.urls_discovered = visited.len() as u32;
                                     job.findings_count = findings_count;
+                                    job.passive_responses_submitted = passive_responses_submitted;
                                 });
                                 last_activity = tokio::time::Instant::now();
                                 if pause_reason.is_some() { break; }
@@ -1130,6 +1141,7 @@ impl QuickScanRunner {
                             for (response_url, outcome) in run.outcomes {
                                 if outcome.raw_response.is_empty() { continue; }
                                 if mode == QuickScanMode::CrawlAndAudit {
+                                    passive_responses_submitted += 1;
                                     findings_count += run_passive_checks_with_dedup(
                                         Arc::clone(&store), events.clone(), &project_id,
                                         &outcome.exchange.id, attribution.task_id.clone(),
@@ -1167,6 +1179,7 @@ impl QuickScanRunner {
                             job.browser_coverage = browser_coverage.clone();
                             job.urls_discovered = visited.len() as u32;
                             job.findings_count = findings_count;
+                            job.passive_responses_submitted = passive_responses_submitted;
                         });
                     }
                     if allow_state_changing && pause_reason.is_none() {
@@ -1195,6 +1208,7 @@ impl QuickScanRunner {
                             for (response_url, outcome) in run.outcomes {
                                 if outcome.raw_response.is_empty() { continue; }
                                 if mode == QuickScanMode::CrawlAndAudit {
+                                    passive_responses_submitted += 1;
                                     findings_count += run_passive_checks_with_dedup(
                                         Arc::clone(&store), events.clone(), &project_id,
                                         &outcome.exchange.id, attribution.task_id.clone(),
@@ -1232,6 +1246,7 @@ impl QuickScanRunner {
                             job.browser_coverage = browser_coverage.clone();
                             job.urls_discovered = visited.len() as u32;
                             job.findings_count = findings_count;
+                            job.passive_responses_submitted = passive_responses_submitted;
                         });
                     }
                     if let Some(ref state_id) = current_state_id {
@@ -1245,6 +1260,7 @@ impl QuickScanRunner {
                 job.pages_by_depth = pages_by_depth.clone();
                 job.urls_discovered = visited.len() as u32;
                 job.findings_count = findings_count;
+                job.passive_responses_submitted = passive_responses_submitted;
             });
             prioritize_browser_application_urls(&mut queue);
             if pause_reason.is_some() { break; }
@@ -1282,6 +1298,7 @@ impl QuickScanRunner {
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.audit_requests_sent = audit_requests as u32;
                             job.findings_count = findings_count;
+                            job.passive_responses_submitted = passive_responses_submitted;
                         });
                     }
                     Err(error) => { pause_reason = Some(error); break; }
@@ -1583,6 +1600,7 @@ impl QuickScanRunner {
             pages_by_depth: Vec::new(),
             urls_discovered: 0,
             findings_count: 0,
+            passive_responses_submitted: 0,
             current_url: req.target.node_id.clone(),
             error_text: String::new(),
             actor_name: req.attribution.actor_name.clone(),
@@ -1625,6 +1643,7 @@ impl QuickScanRunner {
     ) {
         let mut origin_rule_seen = HashSet::new();
         let mut findings_count = 0u32;
+        let mut passive_responses_submitted = 0u32;
         let mut items_done = 0u32;
         let mut items_skipped = 0u32;
         let mut active_candidates = Vec::new();
@@ -1644,6 +1663,7 @@ impl QuickScanRunner {
                 items_skipped += 1;
                 continue;
             }
+            passive_responses_submitted += 1;
             findings_count += run_passive_checks_with_dedup(
                 Arc::clone(&store),
                 events.clone(),
@@ -1672,6 +1692,7 @@ impl QuickScanRunner {
                 job.audit_items_done = items_done;
                 job.audit_items_skipped = items_skipped;
                 job.findings_count = findings_count;
+                job.passive_responses_submitted = passive_responses_submitted;
                 job.current_url = exchange_url(exchange);
                 if let Some(reason) = post_skip {
                     job.audit_checks_skipped = job.audit_checks_skipped.saturating_add(1);
@@ -1732,6 +1753,7 @@ impl QuickScanRunner {
                     self.update_job(store.as_ref(), &events, &job_id, |job| {
                         job.audit_requests_sent = audit_requests_sent as u32;
                         job.findings_count = findings_count;
+                        job.passive_responses_submitted = passive_responses_submitted;
                     });
                 }
                 Ok(summary) => {
@@ -1990,6 +2012,7 @@ impl QuickScanRunner {
             pages_by_depth: Vec::new(),
             urls_discovered: 1,
             findings_count: 0,
+            passive_responses_submitted: 0,
             current_url: target.url.display_url(),
             error_text: String::new(),
             actor_name: req.attribution.actor_name.clone(),
@@ -2107,6 +2130,7 @@ impl QuickScanRunner {
         let mut pages_crawled: u32 = 0;
         let mut pages_by_depth = Vec::new();
         let mut findings_count: u32 = 0;
+        let mut passive_responses_submitted = 0u32;
         let mut active_seed = target.url.clone();
         let mut pause_reason: Option<String>;
 
@@ -2267,6 +2291,7 @@ impl QuickScanRunner {
                     attribution.task_id.clone(),
                     Some(&mut origin_rule_seen),
                 );
+                passive_responses_submitted += 1;
                 findings_count += found.len() as u32;
                 if audit_level.includes_active()
                     && is_active_audit_candidate(store.as_ref(), &first_outcome.exchange, audit_level, false)
@@ -2351,6 +2376,7 @@ impl QuickScanRunner {
             j.pages_by_depth = pages_by_depth.clone();
             j.urls_discovered = visited.len() as u32;
             j.findings_count = findings_count;
+            j.passive_responses_submitted = passive_responses_submitted;
         });
 
         if let Some(reason) = pause_reason {
@@ -2473,6 +2499,7 @@ impl QuickScanRunner {
                                     attribution.task_id.clone(),
                                     Some(&mut origin_rule_seen),
                                 );
+                                passive_responses_submitted += 1;
                                 findings_count += found.len() as u32;
                                 if audit_level.includes_active()
                                     && is_active_audit_candidate(store.as_ref(), &outcome.exchange, audit_level, false)
@@ -2515,6 +2542,7 @@ impl QuickScanRunner {
                 j.pages_by_depth = pages_by_depth.clone();
                 j.urls_discovered = visited.len() as u32;
                 j.findings_count = findings_count;
+                j.passive_responses_submitted = passive_responses_submitted;
             });
         }
 
@@ -2565,6 +2593,7 @@ impl QuickScanRunner {
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.audit_requests_sent = audit_requests_sent as u32;
                             job.findings_count = findings_count;
+                            job.passive_responses_submitted = passive_responses_submitted;
                         });
                     }
                     Ok(summary) => {

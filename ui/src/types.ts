@@ -363,6 +363,7 @@ export interface QuickScanJobRecord {
   pages_by_depth: number[];
   urls_discovered: number;
   findings_count: number;
+  passive_responses_submitted: number;
   current_url: string;
   error_text: string;
   actor_name: string;

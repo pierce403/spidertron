@@ -686,6 +686,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(job["status"], "completed", "job={job}");
     assert!(job["pages_crawled"].as_u64().unwrap() >= 10, "job={job}");
     assert!(job["findings_count"].as_u64().unwrap() >= 5, "job={job}");
+    assert!(job["passive_responses_submitted"].as_u64().unwrap() >= 10, "job={job}");
 
     // Verify scope rule was persisted for 127.0.0.1
     let (sc_code, sc_body) = http_call(
@@ -3859,6 +3860,7 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
         "quickscan",
     ).await;
     assert_eq!(crawl["findings_count"], 0);
+    assert_eq!(crawl["passive_responses_submitted"], 0);
     let (code, tree_body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
     assert_eq!(code, 200);
     let tree: serde_json::Value = serde_json::from_str(&tree_body).unwrap();
@@ -3877,6 +3879,7 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
     assert_eq!(dir_job["operation"], "selected_audit");
     assert_eq!(dir_job["audit_items_total"], 2);
     assert_eq!(dir_job["audit_items_done"], 2);
+    assert_eq!(dir_job["passive_responses_submitted"], 2);
     assert_eq!(dir_job["audit_requests_sent"], 0);
     assert!(dir_job["findings_count"].as_u64().unwrap() > 0);
     assert_eq!(hits.lock().unwrap().len(), hits_after_crawl, "passive audit sent target traffic");
