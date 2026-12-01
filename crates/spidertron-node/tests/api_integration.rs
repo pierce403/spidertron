@@ -2040,7 +2040,16 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
                 else if body.windows(b"spdr_ref_".len()).any(|part| part == b"spdr_ref_") {
                     format!("<html>{}</html>", String::from_utf8_lossy(&body))
                 } else { "<html>ready</html>".into() };
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
+                let destination = if path == "/redirect-form" {
+                    String::from_utf8_lossy(&body).split('&')
+                        .filter_map(|part| part.strip_prefix("next="))
+                        .find(|value| value.starts_with("https%3A%2F%2Fspdr-"))
+                        .map(|value| value.replace("%3A", ":").replace("%2F", "/"))
+                } else { None };
+                let (status, headers) = if let Some(destination) = destination {
+                    ("302 Found", format!("Location: {destination}\r\n"))
+                } else { ("200 OK", String::new()) };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
                 let _ = socket.write_all(response.as_bytes()).await;
             });
         }
@@ -2182,6 +2191,51 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
             .decode(detail["req_raw_base64"].as_str().unwrap()).unwrap();
         assert!(raw.starts_with(b"POST /pathfile HTTP/1.1\r\n"));
         assert!(raw.windows(b"&keep=unchanged".len()).any(|part| part == b"&keep=unchanged"));
+        let (_, offset, _) = find_header_end(&raw).unwrap();
+        let parsed = spidertron_core::http::parse_raw_request(&raw).unwrap();
+        assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+            .parse::<usize>().unwrap(), raw.len() - offset);
+    }
+    let redirect_body = "next=%2Fhome&keep=unchanged";
+    let redirect_raw = format!("POST /redirect-form HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{redirect_body}", redirect_body.len());
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "use_tls": false,
+            "raw_request_text": redirect_raw
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let redirect_baseline: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let redirect_node_id = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|node| node["path"] == "/redirect-form").unwrap()["id"].as_str().unwrap();
+    let before_redirect_audit = requests.lock().unwrap().len();
+    let no_opt_in = audit(node.api_addr, &pid, token, redirect_node_id, "extended_active", false).await;
+    assert_eq!(no_opt_in["audit_requests_sent"], 0);
+    assert_eq!(requests.lock().unwrap().len(), before_redirect_audit);
+    let redirect_audit = audit(node.api_addr, &pid, token, redirect_node_id, "extended_active", true).await;
+    let redirect_check = redirect_audit["audit_check_coverage"].as_array().unwrap().iter()
+        .find(|check| check["check_id"] == "active.server_side_open_redirect").unwrap();
+    assert_eq!(redirect_check["baseline_exchange_id"], redirect_baseline["exchange"]["id"]);
+    assert_eq!(redirect_check["insertion_point"], "form:next");
+    assert_eq!(redirect_check["status"], "completed", "{redirect_audit}");
+    assert_eq!(redirect_check["probe_exchange_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(redirect_check["finding_ids"].as_array().unwrap().len(), 1);
+    for id in redirect_check["probe_exchange_ids"].as_array().unwrap() {
+        let id = id.as_str().unwrap();
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(detail["req_raw_base64"].as_str().unwrap()).unwrap();
+        assert!(raw.starts_with(b"POST /redirect-form HTTP/1.1\r\n"));
+        assert!(raw.windows(b"&keep=unchanged".len()).any(|part| part == b"&keep=unchanged"));
+        assert!(raw.windows(b"next=https%3A%2F%2Fspdr-".len())
+            .any(|part| part == b"next=https%3A%2F%2Fspdr-"));
         let (_, offset, _) = find_header_end(&raw).unwrap();
         let parsed = spidertron_core::http::parse_raw_request(&raw).unwrap();
         assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()

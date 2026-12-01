@@ -691,15 +691,15 @@ pub async fn run_extended_active_scan_with_limits(
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_redirect::run_open_redirect_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(13),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(14),
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_ssti::run_template_arithmetic_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(15),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(16),
         rate_gate, cancelled, summary,
     ).await?;
     let summary = crate::scanner_command::run_shell_arithmetic_check(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(17),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(18),
         rate_gate, cancelled, summary,
     ).await?;
     crate::scanner_numeric_sql::run_numeric_boolean_check(

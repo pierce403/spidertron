@@ -2157,6 +2157,134 @@ async fn extended_open_redirect_check_distinguishes_external_targets_from_safe_r
 }
 
 #[tokio::test]
+async fn extended_open_redirect_audits_opted_in_recorded_post_values() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+    use std::sync::Mutex;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let observed = Arc::clone(&seen);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let observed = Arc::clone(&observed);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let route = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = &raw[offset..];
+                let destination = if route.starts_with("/form-") {
+                    String::from_utf8_lossy(body).split('&')
+                        .filter_map(|part| part.strip_prefix("next="))
+                        .find(|value| !value.is_empty()).unwrap_or("")
+                        .replace("%3A", ":").replace("%2F", "/")
+                } else {
+                    serde_json::from_slice::<serde_json::Value>(body).unwrap()["item"]["next"]
+                        .as_str().unwrap_or("").to_string()
+                };
+                observed.lock().unwrap().push(raw);
+                let synthetic = destination.starts_with("https://spdr-")
+                    && destination.ends_with(".invalid/landing");
+                let (status, locations) = if synthetic && route.ends_with("-vuln") {
+                    ("302 Found", format!("Location: {destination}\r\n"))
+                } else if synthetic && route.ends_with("-duplicate") {
+                    ("302 Found", format!("Location: {destination}\r\nLocation: {destination}\r\n"))
+                } else if synthetic && route.ends_with("-relative") {
+                    ("302 Found", "Location: /home\r\n".into())
+                } else { ("200 OK", String::new()) };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{locations}Content-Length: 5\r\nConnection: close\r\n\r\nready");
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for kind in ["form", "json"] {
+        for route in ["vuln", "fixed", "duplicate", "relative"] {
+            let path = format!("/{kind}-{route}");
+            let body = if kind == "form" {
+                "next=&next=%2Fhome&keep=raw%ff".to_string()
+            } else {
+                r#"{ "item": { "next": "/home", "keep": "yes" }, "flag": true }"#.to_string()
+            };
+            let content_type = if kind == "form" { "application/x-www-form-urlencoded" } else { "application/json" };
+            let raw_request = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nCookie: session=synthetic\r\nConnection: close\r\n\r\n{body}", body.len());
+            let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+                project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+                use_tls: false, raw_request: raw_request.into_bytes(), auto_content_length: false,
+                source: TrafficSource::Replay,
+                attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+                parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+                protocol: Default::default(), raw_h2_headers: None, session_id: None,
+                protected_fields: Vec::new(),
+            }).await;
+            assert_eq!(base.exchange.status_code, Some(200));
+            let request = ActiveScanRequest { project_id: project_id.clone(), exchange_id: base.exchange.id.clone(),
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())), allow_state_changing: false };
+            let before = seen.lock().unwrap().len();
+            assert!(run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                request.clone(), 16, None, None).await.unwrap_err().contains("explicit allow_state_changing"));
+            assert_eq!(seen.lock().unwrap().len(), before);
+            let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
+            let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                opted_in.clone(), 16, None, None).await.unwrap();
+            if kind == "form" {
+                assert!(scan.incomplete && scan.skipped_checks.iter().any(|reason|
+                    reason.contains("remaining parameters")), "{path}: {:?}", scan.skipped_checks);
+            } else {
+                assert!(!scan.incomplete, "{path}: {:?}", scan.skipped_checks);
+            }
+            let check = scan.check_coverage.iter().find(|check|
+                check.check_id == "active.server_side_open_redirect").unwrap();
+            assert_eq!(check.status, CheckCoverageStatus::Completed, "{path}: {:?}", scan.skipped_checks);
+            assert!(check.insertion_point.starts_with(if kind == "form" { "form:next#2" } else { "json:/item/next@" }));
+            assert_eq!(check.probe_exchange_ids.len(), 2);
+            assert_eq!(check.finding_ids.len(), usize::from(route == "vuln"), "{path}");
+            for id in &check.probe_exchange_ids {
+                let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+                assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+                assert_eq!(probe.summary.source, TrafficSource::Scanner);
+                assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                    .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+                let (_, offset, _) = spidertron_core::http::find_header_end(&probe.req_raw).unwrap();
+                let parsed = spidertron_core::http::parse_raw_request(&probe.req_raw).unwrap();
+                assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+                    .parse::<usize>().unwrap(), probe.req_raw.len() - offset);
+                if kind == "form" {
+                    assert!(probe.req_raw[offset..].starts_with(b"next=&next=https%3A%2F%2Fspdr-"));
+                    assert!(probe.req_raw[offset..].ends_with(b"&keep=raw%ff"));
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&probe.req_raw[offset..]).unwrap();
+                    assert_eq!(json["item"]["keep"], "yes");
+                    assert_eq!(json["flag"], true);
+                }
+            }
+            if route == "vuln" {
+                let finding = scan.findings.iter().find(|finding|
+                    finding.rule_id == "active.server_side_open_redirect").unwrap();
+                assert!(finding.evidence.contains(&base.exchange.id));
+                assert!(!finding.evidence.contains("session=synthetic"));
+                let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                    opted_in, 11, None, None).await.unwrap();
+                let skipped = partial.check_coverage.iter().find(|check|
+                    check.check_id == "active.server_side_open_redirect").unwrap();
+                assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+                assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+                assert!(partial.incomplete);
+            }
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
 async fn extended_template_expression_check_distinguishes_rendering_from_reflection() {
     use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
 

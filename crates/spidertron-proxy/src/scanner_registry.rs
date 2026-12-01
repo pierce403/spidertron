@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 15;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 16;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or digit-valued JSON number scalar, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and digit-valued numeric-context Boolean SQL differentials, paired Unix file-read traversal on path-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or digit-valued JSON number scalar, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and digit-valued numeric-context Boolean SQL differentials, paired Unix file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -135,12 +135,12 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.server_side_open_redirect",
                 status: "implemented",
                 profile: "extended_active",
-                insertion_point: "first_valued_destination_query_parameter",
+                insertion_point: "first_valued_destination_query_parameter_or_opted_in_post_form_or_json_string_value",
                 evidence_type: "two distinct synthetic external URLs each returned in one exact 3xx Location header",
-                prerequisites: "successful or redirect GET baseline, URL-like query parameter, two additional requests, explicit scope",
+                prerequisites: "successful or redirect GET baseline or opted-in validated POST baseline, URL-like field, two additional requests, explicit scope",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/24-Server-side_URL_Redirect/",
-                synthetic_fixture: "extended_open_redirect_check_distinguishes_external_targets_from_safe_redirects",
+                synthetic_fixture: "extended_open_redirect_check_distinguishes_external_targets_from_safe_redirects; extended_open_redirect_audits_opted_in_recorded_post_values; selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probes",
             },
             ActiveCheckDescriptor {
                 id: "active.template_arithmetic_expression",
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 15);
+        assert_eq!(catalog.version, 16);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 10);
         assert!(ids.contains("active.boolean_sqli_string"));
@@ -200,6 +200,9 @@ mod tests {
         assert!(traversal.insertion_point.contains("json_string_value"));
         assert!(ids.contains("active.cors_arbitrary_origin_credentials"));
         assert!(ids.contains("active.server_side_open_redirect"));
+        let redirect = catalog.checks.iter().find(|check|
+            check.id == "active.server_side_open_redirect").unwrap();
+        assert!(redirect.insertion_point.contains("json_string_value"));
         assert!(ids.contains("active.template_arithmetic_expression"));
         let template = catalog.checks.iter().find(|check|
             check.id == "active.template_arithmetic_expression").unwrap();
