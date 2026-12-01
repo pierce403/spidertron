@@ -260,6 +260,53 @@ async fn authenticated_shared_cache_policy_marks_only_explicit_unblocked_respons
 }
 
 #[tokio::test]
+async fn cleartext_cookie_finding_covers_api_and_redirect_responses_without_cookie_values() {
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let path = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let cookie = if path == "/api-cookie" || path == "/redirect-cookie" {
+                    "Set-Cookie: sid=synthetic-private-cookie; Secure; HttpOnly\r\n"
+                } else { "" };
+                let status = if path == "/redirect-cookie" { "302 Found" } else { "200 OK" };
+                let body = "{}";
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    for (path, expected) in [("/api-cookie", true), ("/redirect-cookie", true),
+        ("/no-cookie", false)] {
+        let raw_request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes();
+        let outcome = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let findings = run_passive_checks(store.clone(), ctx.events.clone(), &project_id,
+            &outcome.exchange.id, None);
+        let matching: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.cleartext_cookie").collect();
+        assert_eq!(matching.len(), usize::from(expected), "{path}: {findings:?}");
+        for finding in matching {
+            assert_eq!(finding.exchange_id.as_deref(), Some(outcome.exchange.id.as_str()));
+            assert!(finding.evidence.contains(path));
+            assert!(!finding.evidence.contains("synthetic-private-cookie"));
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     let (store, ctx, project_id, task_id) = setup_ctx();
     let (http_port, _h1) = spawn_echo_http_server().await;
@@ -402,6 +449,10 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         let exchange = https_exchanges.iter().find(|exchange| exchange.path == path).unwrap();
         let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
         let findings = store.list_findings(&project_id).unwrap();
+        assert!(!findings.iter().any(|finding|
+            finding.rule_id == "passive.cleartext_cookie"
+                && finding.exchange_id.as_deref() == Some(exchange.id.as_str())),
+            "HTTPS cookie misreported as cleartext: {path}");
         let matching: Vec<_> = findings.iter().filter(|finding|
             finding.rule_id == "passive.rejected_cookie_attributes"
                 && finding.exchange_id.as_deref() == Some(exchange.id.as_str())).collect();

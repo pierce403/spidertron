@@ -390,6 +390,22 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             }
         }
 
+        if ex.summary.scheme == "http" {
+            if ex.resp_headers.iter().any(|header|
+                header.name.eq_ignore_ascii_case("set-cookie")) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.cleartext_cookie",
+                    title: "Set-Cookie transmitted over cleartext HTTP",
+                    severity: "medium",
+                    category: "transport",
+                    confidence: "high",
+                    description: "The response sends a Set-Cookie field over an unencrypted HTTP connection. The scanner has not determined whether this cookie carries a session or sensitive value.".into(),
+                    evidence: format!("Set-Cookie header #1 on http://{}:{}{}", ex.summary.host, ex.summary.port, ex.summary.path),
+                    remediation: "Set cookies only on HTTPS responses and redirect HTTP requests before issuing cookies.",
+                });
+            }
+        }
+
         // Report attribute combinations that conformant browsers reject.
         for (index, hdr) in ex.resp_headers.iter()
             .filter(|header| header.name.eq_ignore_ascii_case("set-cookie")).enumerate() {
