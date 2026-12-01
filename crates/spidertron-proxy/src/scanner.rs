@@ -1,4 +1,5 @@
 use crate::events::NodeEvent;
+use crate::oast::OastManager;
 use crate::pools::RequestRateGate;
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION};
@@ -1322,6 +1323,19 @@ pub async fn run_extended_active_scan_with_limits(
     rate_gate: Option<&RequestRateGate>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ActiveScanSummary, String> {
+    run_extended_active_scan_with_oast(store, events, req, max_probes, rate_gate, cancelled, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_extended_active_scan_with_oast(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+    oast: Option<&OastManager>,
+) -> Result<ActiveScanSummary, String> {
     let (boolean_cap, traversal_cap, cors_cap, redirect_cap, template_cap, shell_cap) =
         (22, 24, 26, 28, 30, 32);
     let summary = run_boolean_active_scan_with_limits(
@@ -1351,8 +1365,11 @@ pub async fn run_extended_active_scan_with_limits(
     let summary = crate::scanner_numeric_sql::run_numeric_boolean_check(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(36), rate_gate, cancelled, summary,
     ).await?;
-    crate::scanner_path_traversal::run_windows_path_traversal_check(
-        store, events, req, max_probes, rate_gate, cancelled, summary,
+    let summary = crate::scanner_path_traversal::run_windows_path_traversal_check(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(38), rate_gate, cancelled, summary,
+    ).await?;
+    crate::scanner_ssrf::run_http_oast_url_fetch_check(
+        store, events, req, max_probes, rate_gate, cancelled, summary, oast,
     ).await
 }
 

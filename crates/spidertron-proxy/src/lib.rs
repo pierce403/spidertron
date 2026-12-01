@@ -20,6 +20,7 @@ mod scanner_path_traversal;
 mod scanner_cors;
 mod scanner_command;
 mod scanner_numeric_sql;
+mod scanner_ssrf;
 mod scanner_dispatch;
 mod scanner_redirect;
 mod scanner_ssti;

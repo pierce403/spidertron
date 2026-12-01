@@ -1,9 +1,10 @@
 use crate::events::NodeEvent;
+use crate::oast::OastManager;
 use crate::browser_crawl::{BrowserEvent, BrowserRequest, BrowserSession};
 use crate::browser_state::{BrowserCoverageGraph, BrowserStateObservation};
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
-use crate::scanner::{run_active_scan_with_limits, run_extended_active_scan_with_limits,
+use crate::scanner::{run_active_scan_with_limits, run_extended_active_scan_with_oast,
     run_passive_checks_with_dedup, ActiveScanRequest, ActiveScanSummary, PassiveCheckCoverage,
     BASIC_ACTIVE_PER_ITEM_BUDGET};
 use crate::scanner_registry::ActiveCheckCoverage;
@@ -111,7 +112,7 @@ impl AuditLevel {
         match self {
             Self::Passive => 0,
             Self::BasicActive => BASIC_ACTIVE_PER_ITEM_BUDGET,
-            Self::ExtendedActive => 38,
+            Self::ExtendedActive => 40,
         }
     }
 }
@@ -124,9 +125,10 @@ async fn run_audit_candidate(
     max_probes: usize,
     rate_gate: Option<&RequestRateGate>,
     cancelled: Option<&AtomicBool>,
+    oast: Option<&OastManager>,
 ) -> Result<ActiveScanSummary, String> {
     if level == AuditLevel::ExtendedActive {
-        run_extended_active_scan_with_limits(store, events, request, max_probes, rate_gate, cancelled).await
+        run_extended_active_scan_with_oast(store, events, request, max_probes, rate_gate, cancelled, oast).await
     } else {
         run_active_scan_with_limits(store, events, request, max_probes, rate_gate, cancelled).await
     }
@@ -1324,7 +1326,7 @@ impl QuickScanRunner {
                         attribution: attribution.clone(), allow_state_changing },
                     audit_level,
                     (audit_request_limit - audit_requests).min(audit_level.per_item_budget()),
-                    rate_gate.as_deref(), Some(&ctrl.cancelled)).await;
+                    rate_gate.as_deref(), Some(&ctrl.cancelled), Some(self.oast.as_ref())).await;
                 match result {
                     Ok(summary) => {
                         self.record_audit_coverage(store.as_ref(), &events, &job_id, &summary.check_coverage);
@@ -1371,13 +1373,19 @@ impl QuickScanRunner {
 pub struct QuickScanRunner {
     jobs: RwLock<HashMap<String, QuickScanJobRecord>>,
     controls: Mutex<HashMap<String, Arc<QuickScanControl>>>,
+    oast: Arc<OastManager>,
 }
 
 impl QuickScanRunner {
     pub fn new() -> Self {
+        Self::with_oast(Arc::new(OastManager::new()))
+    }
+
+    pub fn with_oast(oast: Arc<OastManager>) -> Self {
         Self {
             jobs: RwLock::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
+            oast,
         }
     }
 
@@ -1785,6 +1793,7 @@ impl QuickScanRunner {
                 (req.max_audit_requests as usize - audit_requests_sent).min(req.audit_level.per_item_budget()),
                 rate_gate.as_ref(),
                 Some(&ctrl.cancelled),
+                Some(self.oast.as_ref()),
             )
             .await;
             match result {
@@ -2636,6 +2645,7 @@ impl QuickScanRunner {
                     (audit_request_limit - audit_requests_sent).min(audit_level.per_item_budget()),
                     rate_gate.as_deref(),
                     Some(&ctrl.cancelled),
+                    Some(self.oast.as_ref()),
                 )
                 .await;
                 match result {

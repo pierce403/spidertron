@@ -15,14 +15,14 @@ use tokio::sync::broadcast;
 
 const CHECK_ID: &str = "active.server_side_open_redirect";
 
-enum DestinationInsertion {
+pub(crate) enum DestinationInsertion {
     Query { name: String, occurrence: usize },
     Form { name: String, occurrence: usize },
     Json { pointer: String, index: usize },
 }
 
 impl DestinationInsertion {
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Query { .. } => "query",
             Self::Form { .. } => "form",
@@ -30,7 +30,7 @@ impl DestinationInsertion {
         }
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Query { name, occurrence } | Self::Form { name, occurrence } => {
                 if *occurrence == 0 { name.clone() } else { format!("{name}#{}", occurrence + 1) }
@@ -39,7 +39,7 @@ impl DestinationInsertion {
         }
     }
 
-    fn mutate(&self, raw: &[u8], destination: &str) -> Option<Vec<u8>> {
+    pub(crate) fn mutate(&self, raw: &[u8], destination: &str) -> Option<Vec<u8>> {
         match self {
             Self::Query { name, occurrence } =>
                 mutate_query_param_occurrence(raw, name, *occurrence, destination, false),
@@ -87,12 +87,12 @@ pub(crate) fn has_destination_parameter(query: &str) -> bool {
     first_destination_parameter(query).is_some()
 }
 
-fn select_destination_input(base: &ExchangeDetail, allow_state_changing: bool) -> Option<DestinationInsertion> {
+pub(crate) fn select_destination_input(base: &ExchangeDetail, allow_state_changing: bool, eligible: fn(&str) -> bool) -> Option<DestinationInsertion> {
     if base.summary.method.eq_ignore_ascii_case("GET") {
         let parts: Vec<_> = base.summary.query.split('&').take(8)
             .filter_map(|part| part.split_once('=')).collect();
         return parts.iter().position(|(name, value)|
-            is_destination_parameter(name) && !value.is_empty()).map(|index| {
+            eligible(name) && !value.is_empty()).map(|index| {
                 let name = parts[index].0;
                 let occurrence = parts[..index].iter().filter(|(prior, _)| *prior == name).count();
                 DestinationInsertion::Query { name: name.into(), occurrence }
@@ -110,7 +110,7 @@ fn select_destination_input(base: &ExchangeDetail, allow_state_changing: bool) -
                 Some((std::str::from_utf8(&part[..equal]).ok()?, &part[equal + 1..]))
             }).collect();
         return parts.iter().position(|(name, value)|
-            is_destination_parameter(name) && !value.is_empty()).map(|index| {
+            eligible(name) && !value.is_empty()).map(|index| {
                 let name = parts[index].0;
                 let occurrence = parts[..index].iter().filter(|(prior, _)| *prior == name).count();
                 DestinationInsertion::Form { name: name.into(), occurrence }
@@ -119,7 +119,7 @@ fn select_destination_input(base: &ExchangeDetail, allow_state_changing: bool) -
     json_string_fields(&base.req_raw)?.iter().take(8).enumerate()
         .find_map(|(index, field)| {
             let name = field.pointer.rsplit('/').next()?;
-            is_destination_parameter(name).then(|| DestinationInsertion::Json {
+            eligible(name).then(|| DestinationInsertion::Json {
                 pointer: format!("{}@{}", field.pointer, field.start), index,
             })
         })
@@ -172,7 +172,7 @@ pub(crate) async fn run_open_redirect_check(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
     let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, "query_or_opted_in_post_value");
-    let Some(input) = select_destination_input(&base, req.allow_state_changing) else {
+    let Some(input) = select_destination_input(&base, req.allow_state_changing, is_destination_parameter) else {
         stop_check(
             &mut summary,
             coverage,

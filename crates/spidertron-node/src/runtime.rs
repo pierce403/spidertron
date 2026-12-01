@@ -828,7 +828,8 @@ impl RunningNode {
             .unwrap_or(false);
 
         let automate = Arc::new(AutomateRunner::new());
-        let quickscan = Arc::new(QuickScanRunner::new());
+        let oast = Arc::new(OastManager::new());
+        let quickscan = Arc::new(QuickScanRunner::with_oast(Arc::clone(&oast)));
 
         // PAR-10 restart recovery: never label interrupted jobs as completed and never silently
         // re-dispatch state-changing work on startup.
@@ -848,7 +849,7 @@ impl RunningNode {
             idempotency: Mutex::new(IdempotencyCache::default()),
             automate,
             quickscan,
-            oast: Arc::new(OastManager::new()),
+            oast,
             identity,
             peer_status: PeerLayerStatus::default(),
             auth_token: config.auth_token.clone(),
