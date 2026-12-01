@@ -14,6 +14,7 @@ pub mod quickscan;
 pub mod replay;
 pub mod replay_groups;
 pub mod scanner;
+mod scanner_json;
 pub mod scanner_registry;
 mod scanner_path_traversal;
 mod scanner_cors;

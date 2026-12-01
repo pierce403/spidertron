@@ -256,7 +256,7 @@ enum Commands {
     /// Run active scanner checks against an in-scope exchange
     Scan {
         exchange_id: String,
-        /// Permit bounded active probes of a recorded URL-encoded POST form
+        /// Permit bounded active probes of recorded URL-encoded POST forms or JSON string values
         #[arg(long, default_value_t = false)]
         allow_state_changing: bool,
     },

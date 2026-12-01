@@ -11,7 +11,7 @@ use spidertron_proxy::wire::{read_raw_http_request, read_raw_http_response};
 use spidertron_proxy::{
     run_active_scan, send_raw_request, ActiveScanRequest, CheckCoverageStatus, AutomateRunner, CertificateAuthority,
     InterceptController, NodeEvent, ProxyContext, ProxyServer, ReplayRequestParams,
-    StartFuzzRequest, WsActiveRegistry,
+    StartFuzzRequest, WsActiveRegistry, ACTIVE_CHECK_REGISTRY_VERSION,
 };
 use spidertron_store::{ExchangeFilter, ProjectStore, SqliteStore, TaskRecord};
 use std::sync::{Arc, RwLock};
@@ -535,7 +535,7 @@ async fn active_signals_compare_baselines_on_synthetic_vulnerable_and_fixed_targ
             allow_state_changing: false,
         }).await.unwrap();
         assert_eq!(scan.probes_sent, 3, "{route}");
-        assert_eq!(scan.check_registry_version, 7);
+        assert_eq!(scan.check_registry_version, ACTIVE_CHECK_REGISTRY_VERSION);
         assert_eq!(scan.check_coverage.len(), 3, "{route}");
         assert!(!scan.incomplete, "{route}");
         for coverage in &scan.check_coverage {
@@ -674,6 +674,99 @@ async fn recorded_post_forms_require_opt_in_and_probe_only_the_form_value() {
             assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap().parse::<usize>().unwrap(), probe.req_raw.len() - offset);
         }
         assert_eq!(received.lock().unwrap().len(), recorded_count + 3);
+    }
+    target.abort();
+}
+
+#[tokio::test]
+async fn recorded_json_post_strings_require_opt_in_and_keep_sibling_bytes() {
+    use std::sync::Mutex;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let observed = Arc::clone(&received);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let observed = Arc::clone(&observed);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let route = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
+                let name = json["item"]["name"].as_str().unwrap_or("");
+                let (extra_header, body) = if route == "/json-vulnerable" && name.starts_with("spdr_ref_") {
+                    ("", format!("<html>{name}</html>"))
+                } else if route == "/json-vulnerable" && name.contains('\'') {
+                    ("", "SQLSTATE[42000] database syntax error".to_string())
+                } else if route == "/json-vulnerable" && name.contains("\r\n") {
+                    ("X-Spidertron-Probe: 1\r\n", "<html>ready</html>".to_string())
+                } else {
+                    ("", "<html>ready</html>".to_string())
+                };
+                observed.lock().unwrap().push(raw);
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for (route, expected_findings) in [("/json-vulnerable", 3), ("/json-fixed", 0)] {
+        let body = br#" {"item": {"name":"seed", "keep":"unchanged"}, "flag":true} "#;
+        let raw_request = format!("POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len())
+            .into_bytes().into_iter().chain(body.iter().copied()).collect();
+        let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        assert_eq!(baseline.exchange.status_code, Some(200));
+        let request = ActiveScanRequest {
+            project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            allow_state_changing: false,
+        };
+        let before = received.lock().unwrap().len();
+        assert!(run_active_scan(store.clone(), ctx.events.clone(), request.clone()).await
+            .unwrap_err().contains("explicit allow_state_changing"));
+        assert_eq!(received.lock().unwrap().len(), before);
+        let scan = spidertron_proxy::scanner::run_active_scan_with_limits(
+            store.clone(), ctx.events.clone(), ActiveScanRequest { allow_state_changing: true, ..request },
+            3, None, None,
+        ).await.unwrap();
+        assert_eq!(scan.probes_sent, 3);
+        assert_eq!(scan.findings.len(), expected_findings, "{route}: {:?}", scan.findings);
+        assert_eq!(scan.check_coverage.len(), 6);
+        assert!(scan.incomplete);
+        for coverage in &scan.check_coverage[..3] {
+            assert!(coverage.insertion_point.starts_with("json:/item/name@"));
+            assert_eq!(coverage.status, CheckCoverageStatus::Completed);
+            assert_eq!(coverage.baseline_exchange_id, baseline.exchange.id);
+            let probe = store.get_exchange(&project_id, &coverage.probe_exchange_ids[0]).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+            assert!(probe.req_raw.starts_with(format!("POST {route} HTTP/1.1\r\n").as_bytes()));
+            assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+            let parsed = spidertron_core::http::parse_raw_request(&probe.req_raw).unwrap();
+            let (_, offset, _) = spidertron_core::http::find_header_end(&probe.req_raw).unwrap();
+            assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap().parse::<usize>().unwrap(), probe.req_raw.len() - offset);
+            let json: serde_json::Value = serde_json::from_slice(&probe.req_raw[offset..]).unwrap();
+            assert_eq!(json["item"]["keep"], "unchanged");
+            assert_eq!(json["flag"], true);
+        }
+        assert_eq!(received.lock().unwrap().len(), before + 3);
     }
     target.abort();
 }
@@ -970,7 +1063,7 @@ async fn extended_unix_traversal_check_distinguishes_file_read_from_protected_an
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             13, None, None).await.unwrap();
         assert_eq!(scan.probes_sent, 13, "{route}");
-        assert_eq!(scan.check_registry_version, 7);
+        assert_eq!(scan.check_registry_version, ACTIVE_CHECK_REGISTRY_VERSION);
         assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let path_check = scan.check_coverage.iter()
@@ -1088,7 +1181,7 @@ async fn extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             11, None, None).await.unwrap();
         assert_eq!(scan.probes_sent, 5, "{route}");
-        assert_eq!(scan.check_registry_version, 7);
+        assert_eq!(scan.check_registry_version, ACTIVE_CHECK_REGISTRY_VERSION);
         assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let cors = scan.check_coverage.iter().find(|check|
@@ -1213,7 +1306,7 @@ async fn extended_open_redirect_check_distinguishes_external_targets_from_safe_r
             13, None, None).await.unwrap();
         let expected_probes = if route == "/vuln200" { 9 } else { 5 };
         assert_eq!(scan.probes_sent, expected_probes, "{route}");
-        assert_eq!(scan.check_registry_version, 7);
+        assert_eq!(scan.check_registry_version, ACTIVE_CHECK_REGISTRY_VERSION);
         assert_eq!(scan.check_coverage.len(), 8, "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let redirect = scan.check_coverage.iter().find(|check|
@@ -1316,7 +1409,7 @@ async fn extended_template_expression_check_distinguishes_rendering_from_reflect
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
             15, None, None).await.unwrap();
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
-        assert_eq!(scan.check_registry_version, 7);
+        assert_eq!(scan.check_registry_version, ACTIVE_CHECK_REGISTRY_VERSION);
         assert_eq!(scan.check_coverage.len(), 8);
         let check = scan.check_coverage.iter().find(|check|
             check.check_id == "active.template_arithmetic_expression").unwrap();

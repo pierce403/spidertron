@@ -496,8 +496,8 @@ onMounted(() => {
     <label v-if="quickEngine === 'browser'" class="check-label" title="Run eligible rendered POST form submit handlers and allow their state-changing traffic through the scoped browser request gate; plain forms send one URL-encoded baseline request">
       <input v-model="quickAllowStateChanging" type="checkbox" /> Browser state changes + POST forms
     </label>
-    <label class="check-label" title="Permit active probes of recorded URL-encoded POST forms in selected Site Map audits and direct Active Scan">
-      <input v-model="auditPostForms" type="checkbox" /> Audit POST forms
+    <label class="check-label" title="Permit active probes of recorded URL-encoded POST forms and bounded JSON string values in selected Site Map audits">
+      <input v-model="auditPostForms" type="checkbox" /> Audit POST inputs
     </label>
     <label v-if="quickMode === 'crawl_and_audit'" class="check-label">
       Audit

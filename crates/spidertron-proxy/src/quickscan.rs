@@ -1566,11 +1566,11 @@ impl QuickScanRunner {
             let post_skip = if req.audit_level.includes_active()
                 && exchange.method.eq_ignore_ascii_case("POST")
                 && !req.allow_state_changing {
-                Some("recorded POST form active probes require Audit POST forms opt-in")
+                Some("recorded POST form/JSON active probes require Audit POST inputs opt-in")
             } else if req.audit_level.includes_active()
                 && exchange.method.eq_ignore_ascii_case("POST")
                 && !active_eligible {
-                Some("recorded POST is not a bounded URL-encoded form with an eligible response")
+                Some("recorded POST is not a bounded URL-encoded form or JSON string body with an eligible response")
             } else { None };
             if active_eligible {
                 active_candidates.push((exchange.id.clone(), exchange_url(exchange)));
@@ -2682,7 +2682,9 @@ fn is_active_audit_candidate(
         return allow_state_changing
             && exchange.status_code.is_some_and(|code| (200..300).contains(&code))
             && store.get_exchange(&exchange.project_id, &exchange.id).ok().flatten()
-                .is_some_and(|detail| crate::scanner::form_parameter_names(&detail.req_raw).is_some());
+                .is_some_and(|detail|
+                    crate::scanner::form_parameter_names(&detail.req_raw).is_some()
+                        || crate::scanner_json::json_string_fields(&detail.req_raw).is_some());
     }
     if !exchange.method.eq_ignore_ascii_case("GET") { return false; }
     if exchange.status_code.is_some_and(|code| (200..300).contains(&code)) {

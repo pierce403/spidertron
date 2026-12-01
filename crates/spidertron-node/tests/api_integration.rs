@@ -202,7 +202,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     let (code, body) = http_call(node.api_addr, "GET", "/api/scanner/checks", Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(catalog["version"], 7);
+    assert_eq!(catalog["version"], 8);
     assert_eq!(catalog["checks"].as_array().unwrap().len(), 8);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
@@ -1944,6 +1944,100 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     assert!(direct["check_coverage"].as_array().unwrap().iter().all(|check|
         check["insertion_point"] == "form:item"));
     assert_eq!(requests.lock().unwrap().len(), 12);
+    node.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_probes() {
+    use spidertron_proxy::wire::read_raw_http_request;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
+                let name = json["item"]["name"].as_str().unwrap_or("");
+                let body = if name.starts_with("spdr_ref_") {
+                    format!("<html>{name}</html>")
+                } else { "<html>ready</html>".to_string() };
+                seen.lock().unwrap().push(raw);
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "selected-json-audit";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "selected-json-audit".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scope"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "rule_type": "include", "scheme": "http", "host_pattern": "127.0.0.1",
+            "port": port, "enabled": true
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let json_body = r#"{"item":{"name":"seed","keep":7}}"#;
+    let raw = format!("POST /json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}", json_body.len());
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "use_tls": false,
+            "raw_request_text": raw
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let baseline: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let baseline_id = baseline["exchange"]["id"].as_str().unwrap();
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let node_id = tree["roots"][0]["children"][0]["id"].as_str().unwrap();
+    for (opt_in, expected_requests) in [(false, 0), (true, 3)] {
+        let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+            Some(token), None, None, Some(&serde_json::json!({
+                "node_id": node_id, "audit_level": "basic_active",
+                "allow_state_changing": opt_in, "max_audit_requests": 6
+            }).to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..200 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+                Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{body}");
+            job = serde_json::from_str(&body).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        assert_eq!(job["audit_requests_sent"], expected_requests, "{job}");
+        if opt_in {
+            let checks = job["audit_check_coverage"].as_array().unwrap();
+            assert_eq!(checks.len(), 3, "{job}");
+            assert!(checks.iter().any(|check|
+                check["check_id"] == "active.reflected_html_marker"
+                    && check["insertion_point"].as_str().unwrap().starts_with("json:/item/name@")
+                    && check["baseline_exchange_id"] == baseline_id
+                    && check["finding_ids"].as_array().is_some_and(|ids| ids.len() == 1)));
+        } else {
+            assert!(job["audit_skip_reasons"].as_array().unwrap().iter()
+                .any(|reason| reason.as_str().unwrap().contains("opt-in")));
+        }
+    }
+    assert_eq!(requests.lock().unwrap().len(), 4);
     node.shutdown();
     server.abort();
 }

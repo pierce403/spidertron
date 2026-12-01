@@ -2,6 +2,7 @@ use crate::events::NodeEvent;
 use crate::pools::RequestRateGate;
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION};
+use crate::scanner_json::{json_string_fields, mutate_json_string};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
@@ -724,13 +725,18 @@ pub async fn run_active_scan_with_limits(
         ));
     }
 
-    let form_parameters = if base.summary.method.eq_ignore_ascii_case("GET") {
-        None
+    let (form_parameters, json_fields) = if base.summary.method.eq_ignore_ascii_case("GET") {
+        (None, None)
     } else if base.summary.method.eq_ignore_ascii_case("POST") && req.allow_state_changing {
-        Some(form_parameter_names(&base.req_raw).ok_or_else(||
-            "active POST scan requires a bounded URL-encoded form with one valid Content-Length and no transfer/content encoding".to_string())?)
+        if let Some(fields) = form_parameter_names(&base.req_raw) {
+            (Some(fields), None)
+        } else if let Some(fields) = json_string_fields(&base.req_raw) {
+            (None, Some(fields))
+        } else {
+            return Err("active POST scan requires a bounded URL-encoded form or JSON string field with one valid Content-Length and no transfer/content encoding".into());
+        }
     } else {
-        return Err("active scan supports GET, or recorded POST URL-encoded forms with explicit allow_state_changing opt-in".into());
+        return Err("active scan supports GET, or recorded POST form/JSON values with explicit allow_state_changing opt-in".into());
     };
 
     let use_tls = base.summary.scheme == "https";
@@ -745,6 +751,8 @@ pub async fn run_active_scan_with_limits(
     // Parse query parameters to probe (or inject a synthetic test parameter if none present)
     let mut param_names: Vec<String> = if let Some(ref names) = form_parameters {
         names.clone()
+    } else if let Some(ref fields) = json_fields {
+        fields.iter().map(|field| format!("{}@{}", field.pointer, field.start)).collect()
     } else if base.summary.query.is_empty() {
         vec!["q".to_string()]
     } else {
@@ -755,7 +763,7 @@ pub async fn run_active_scan_with_limits(
             .filter(|k| !k.is_empty())
             .collect()
     };
-    if param_names.is_empty() && form_parameters.is_none() {
+    if param_names.is_empty() && form_parameters.is_none() && json_fields.is_none() {
         param_names.push("q".to_string());
     }
 
@@ -786,7 +794,7 @@ pub async fn run_active_scan_with_limits(
         ),
     ];
 
-    'outer: for param in param_names.iter().take(6) {
+    'outer: for (field_index, param) in param_names.iter().take(6).enumerate() {
         for &(rule_id, title, severity, category, payload, indicator) in probes {
             if probes_sent >= max_probes {
                 stop_reason = Some("request budget exhausted".into());
@@ -850,7 +858,16 @@ pub async fn run_active_scan_with_limits(
                 break 'outer;
             }
 
-            let mutated_raw = if form_parameters.is_some() {
+            let mutated_raw = if json_fields.is_some() {
+                let json_payload = match rule_id {
+                    "active.reflected_html_marker" => "spdr_ref_\"'><probe>",
+                    "active.sql_error_anomaly" => "'\"`",
+                    "active.header_injection_check" => "spdr\r\nX-Spidertron-Probe:1",
+                    _ => payload,
+                };
+                mutate_json_string(&base.req_raw, field_index, json_payload)
+                    .ok_or_else(|| "recorded JSON POST changed during audit".to_string())?
+            } else if form_parameters.is_some() {
                 mutate_form_param(&base.req_raw, param, payload)
                     .ok_or_else(|| "recorded POST form changed during audit".to_string())?
             } else {
@@ -880,7 +897,8 @@ pub async fn run_active_scan_with_limits(
             )
             .await;
 
-            let insertion_point = if form_parameters.is_some() { "form" } else { "query" };
+            let insertion_point = if json_fields.is_some() { "json" }
+                else if form_parameters.is_some() { "form" } else { "query" };
             let mut coverage = ActiveCheckCoverage::new(
                 rule_id, &base.summary.id, &format!("{insertion_point}:{param}"));
             coverage.probe_exchange_ids.push(outcome.exchange.id.clone());
@@ -982,7 +1000,8 @@ pub async fn run_active_scan_with_limits(
     for (param, rule_id) in param_names.iter().take(6)
         .flat_map(|param| probes.iter().map(move |probe| (param, probe.0)))
         .skip(attempted) {
-        let insertion_point = if form_parameters.is_some() { "form" } else { "query" };
+        let insertion_point = if json_fields.is_some() { "json" }
+            else if form_parameters.is_some() { "form" } else { "query" };
         let mut coverage = ActiveCheckCoverage::new(
             rule_id, &base.summary.id, &format!("{insertion_point}:{param}"));
         coverage.reason = Some(stop_reason.clone().unwrap_or_else(|| "not executed".into()));
