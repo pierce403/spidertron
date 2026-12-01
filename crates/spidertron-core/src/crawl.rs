@@ -324,6 +324,8 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     static FORM_RE: OnceLock<Regex> = OnceLock::new();
     static FORM_ATTR_RE: OnceLock<Regex> = OnceLock::new();
     static SENSITIVE_INPUT_RE: OnceLock<Regex> = OnceLock::new();
+    static META_RE: OnceLock<Regex> = OnceLock::new();
+    static META_ATTR_RE: OnceLock<Regex> = OnceLock::new();
     let form_re = FORM_RE.get_or_init(||
         Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form\s*>").expect("valid form regex"));
     let form_attr_re = FORM_ATTR_RE.get_or_init(||
@@ -332,6 +334,11 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     let sensitive_input_re = SENSITIVE_INPUT_RE.get_or_init(||
         Regex::new(r#"(?is)<input\b[^>]*\btype\s*=\s*(?:"(?:password|file)"|'(?:password|file)'|(?:password|file)(?:\s|/|>))"#)
             .expect("valid sensitive input regex"));
+    let meta_re = META_RE.get_or_init(||
+        Regex::new(r"(?is)<meta\b([^>]*)>").expect("valid meta tag regex"));
+    let meta_attr_re = META_ATTR_RE.get_or_init(||
+        Regex::new(r#"(?i)(?:^|\s)(http-equiv|content)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+            .expect("valid meta attribute regex"));
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -368,7 +375,52 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
             }
         }
     }
+    for meta in meta_re.captures_iter(html) {
+        let mut http_equiv = None;
+        let mut content = None;
+        let mut duplicate = false;
+        for attr in meta_attr_re.captures_iter(&meta[1]) {
+            let value = attr.get(2).or_else(|| attr.get(3))
+                .or_else(|| attr.get(4)).map(|value| value.as_str()).unwrap_or("");
+            let slot = if attr[1].eq_ignore_ascii_case("http-equiv") {
+                &mut http_equiv
+            } else {
+                &mut content
+            };
+            if slot.replace(value).is_some() {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate || !http_equiv.is_some_and(|value: &str| value.eq_ignore_ascii_case("refresh")) {
+            continue;
+        }
+        let Some(raw_url) = content.and_then(refresh_redirect_url) else {
+            continue;
+        };
+        if let Some(url) = resolve_url(base, raw_url) {
+            if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
     out
+}
+
+fn refresh_redirect_url(content: &str) -> Option<&str> {
+    let (delay, assignment) = content.split_once(';')?;
+    if delay.trim().is_empty() || !delay.trim().bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (name, raw_url) = assignment.split_once('=')?;
+    if !name.trim().eq_ignore_ascii_case("url") {
+        return None;
+    }
+    let raw_url = raw_url.trim();
+    let url = raw_url.strip_prefix('"').and_then(|part| part.strip_suffix('"'))
+        .or_else(|| raw_url.strip_prefix('\'').and_then(|part| part.strip_suffix('\'')))
+        .unwrap_or(raw_url);
+    (!url.trim().is_empty()).then_some(url.trim())
 }
 
 /// Extract paths and sitemap URLs from `robots.txt`.
@@ -585,6 +637,27 @@ mod tests {
         );
         assert!(resolve_url(&base, "mailto:sec@app.local").is_none());
         assert!(resolve_url(&base, "javascript:void(0)").is_none());
+    }
+
+    #[test]
+    fn html_meta_refresh_discovers_redirect_urls_with_strict_attributes() {
+        let base = parse_quickscan_target("https://app.local/start/index.html").unwrap().url;
+        let html = r#"<head>
+            <meta content="0; URL=../next?a=1&amp;b=2" http-equiv="ReFrEsH">
+            <meta http-equiv='refresh' content='3; url="/quoted"'>
+            <meta http-equiv="refresh" content="10">
+            <meta name="refresh" content="0;url=/wrong-name">
+            <meta data-http-equiv="refresh" content="0;url=/wrong-attribute">
+            <meta http-equiv="refresh" content="soon;url=/invalid-delay">
+            <meta http-equiv="refresh" content="0;url=javascript:alert(1)">
+            <meta http-equiv="refresh" http-equiv="refresh" content="0;url=/duplicate">
+        </head>"#;
+        let links: Vec<_> = extract_html_links(&base, html)
+            .into_iter().map(|url| url.display_url()).collect();
+        assert_eq!(links, vec![
+            "https://app.local/next?a=1&b=2",
+            "https://app.local/quoted",
+        ]);
     }
 
     #[test]

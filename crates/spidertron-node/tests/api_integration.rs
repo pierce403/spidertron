@@ -427,7 +427,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "200 OK",
                         "text/html; charset=utf-8",
                         "Server: TestHTTP/2.4\r\n",
-                        r#"<!doctype html><html><body>
+                        r#"<!doctype html><html><head><meta content="0; URL=/meta-landed" http-equiv="refresh"><meta http-equiv="refresh" content="0;url=http://outofscope.invalid/meta-escape"></head><body>
                             <a href="/about">About</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
@@ -459,6 +459,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/html; charset=utf-8",
                         "",
                         "<html><body>Landed</body></html>",
+                    ),
+                    "/meta-landed" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><body>Meta refresh landing</body></html>",
                     ),
                     "/static/app.js" => (
                         "200 OK",
@@ -629,6 +635,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/about"), "paths={paths:?}");
     assert!(paths.contains(&"/login"), "paths={paths:?}");
     assert!(paths.contains(&"/landed"), "paths={paths:?}");
+    assert!(paths.contains(&"/meta-landed"), "paths={paths:?}");
     assert!(paths.contains(&"/static/app.js"), "paths={paths:?}");
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
