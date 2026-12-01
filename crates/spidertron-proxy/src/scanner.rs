@@ -159,7 +159,7 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 .iter()
                 .filter(|header| header.name.eq_ignore_ascii_case("strict-transport-security"))
                 .collect();
-            if hsts_headers.len() == 1 && hsts_max_age(&hsts_headers[0].value) == Some(0) {
+            if hsts_headers.first().is_some_and(|header| hsts_max_age(&header.value) == Some(0)) {
                 out.push(CandidateFinding {
                     rule_id: "passive.disabled_hsts",
                     title: "HSTS policy disabled by max-age=0",
@@ -169,6 +169,18 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                     description: "HTTPS response sets Strict-Transport-Security: max-age=0, which removes the host's HSTS policy.".into(),
                     evidence: format!("https://{}:{}{} returned HSTS max-age=0", ex.summary.host, ex.summary.port, ex.summary.path),
                     remediation: "Set a positive HSTS max-age after confirming the host and intended subdomains serve HTTPS.",
+                });
+            }
+            if hsts_headers.first().is_some_and(|header| hsts_max_age(&header.value).is_none()) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.invalid_hsts",
+                    title: "Ineffective Strict-Transport-Security policy",
+                    severity: "low",
+                    category: "transport",
+                    confidence: "high",
+                    description: "The first HTTPS Strict-Transport-Security header lacks one valid max-age directive; browsers ignore invalid HSTS policy fields.".into(),
+                    evidence: format!("https://{}:{}{} returned an invalid first HSTS field", ex.summary.host, ex.summary.port, ex.summary.path),
+                    remediation: "Send one Strict-Transport-Security header with one nonnegative decimal max-age directive.",
                 });
             }
         }
@@ -385,6 +397,7 @@ fn is_site_wide_passive_rule(rule_id: &str) -> bool {
         "passive.missing_csp"
             | "passive.missing_hsts"
             | "passive.disabled_hsts"
+            | "passive.invalid_hsts"
             | "passive.missing_x_content_type_options"
             | "passive.missing_clickjacking_protection"
             | "passive.server_version_disclosure"

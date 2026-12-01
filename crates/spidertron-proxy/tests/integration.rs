@@ -118,6 +118,9 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                 let hsts = match path {
                     "/hsts-zero" => "Strict-Transport-Security: max-age=0; includeSubDomains\r\n",
                     "/hsts-good" => "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n",
+                    "/hsts-invalid" => "Strict-Transport-Security: max-age=abc\r\nStrict-Transport-Security: max-age=31536000\r\n",
+                    "/hsts-first-zero" => "Strict-Transport-Security: max-age=0\r\nStrict-Transport-Security: max-age=31536000\r\n",
+                    "/hsts-first-positive" => "Strict-Transport-Security: max-age=31536000\r\nStrict-Transport-Security: max-age=0\r\n",
                     _ => "",
                 };
                 let nosniff = match path {
@@ -217,7 +220,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -249,16 +252,32 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     let https_exchanges = store.list_exchanges(&project_id, &ExchangeFilter::default()).unwrap();
     let zero = https_exchanges.iter().find(|exchange| exchange.path == "/hsts-zero").unwrap();
     let good = https_exchanges.iter().find(|exchange| exchange.path == "/hsts-good").unwrap();
+    let invalid = https_exchanges.iter().find(|exchange| exchange.path == "/hsts-invalid").unwrap();
+    let first_zero = https_exchanges.iter().find(|exchange| exchange.path == "/hsts-first-zero").unwrap();
+    let first_positive = https_exchanges.iter().find(|exchange| exchange.path == "/hsts-first-positive").unwrap();
     let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &zero.id, None);
     let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &good.id, None);
+    for exchange in [invalid, first_zero, first_positive] {
+        let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
+    }
     let hsts_findings = store.list_findings(&project_id).unwrap();
     assert!(hsts_findings.iter().any(|finding|
         finding.rule_id == "passive.disabled_hsts" && finding.exchange_id.as_deref() == Some(&zero.id)),
         "zero-age HSTS was not reported: {hsts_findings:?}");
     assert!(!hsts_findings.iter().any(|finding|
         finding.exchange_id.as_deref() == Some(&good.id)
-            && matches!(finding.rule_id.as_str(), "passive.disabled_hsts" | "passive.missing_hsts")),
+            && matches!(finding.rule_id.as_str(), "passive.disabled_hsts" | "passive.missing_hsts" | "passive.invalid_hsts")),
         "positive HSTS policy was misreported: {hsts_findings:?}");
+    assert!(hsts_findings.iter().any(|finding|
+        finding.rule_id == "passive.invalid_hsts" && finding.exchange_id.as_deref() == Some(&invalid.id)),
+        "invalid first HSTS field was not reported: {hsts_findings:?}");
+    assert!(hsts_findings.iter().any(|finding|
+        finding.rule_id == "passive.disabled_hsts" && finding.exchange_id.as_deref() == Some(&first_zero.id)),
+        "first zero-age HSTS field was not reported: {hsts_findings:?}");
+    assert!(!hsts_findings.iter().any(|finding|
+        finding.exchange_id.as_deref() == Some(&first_positive.id)
+            && matches!(finding.rule_id.as_str(), "passive.disabled_hsts" | "passive.invalid_hsts")),
+        "positive first HSTS field was misreported: {hsts_findings:?}");
     let nosniff_good = https_exchanges.iter().find(|exchange| exchange.path == "/nosniff-good").unwrap();
     let nosniff_bad = https_exchanges.iter().find(|exchange| exchange.path == "/nosniff-bad").unwrap();
     let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &nosniff_good.id, None);
