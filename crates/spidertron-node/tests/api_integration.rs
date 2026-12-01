@@ -982,19 +982,33 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                             const input = document.createElement('input');
                             input.name = 'q'; input.type = type; input.value = value;
                             form.appendChild(input); document.body.appendChild(form);
+                            return form;
                         }}
-                        addForm('/search', 'GET', 'text', 'root');
+                        addForm('/search', 'GET', 'text', 'root').addEventListener('submit', () => {{
+                            fetch('/api/form-handler?q=root');
+                            fetch('/handler-mutate', {{method:'POST', body:'change=1'}});
+                            const link = document.createElement('a');
+                            link.href = '/' + 'handler-only'; link.textContent = 'Handler route';
+                            document.body.appendChild(link);
+                        }});
                         addForm('/mutate', 'POST', 'text', 'unsafe');
                         addForm('/secret-submit', 'POST', 'password', 'secret');
                         addForm('/upload-form', 'POST', 'file', '');
                         addForm('http://127.0.0.1:{outside_port}/leak-form', 'POST', 'text', 'leak');
+                        addForm('http://127.0.0.1:{outside_port}/leak-get', 'GET', 'text', 'leak')
+                            .addEventListener('submit', () => fetch('/api/leak-get-handler'));
                         addForm('/password-search', 'GET', 'password', 'secret');
                         document.getElementById('details').addEventListener('click', () => {{
                             fetch('/api/tab-items');
                             const link = document.createElement('a');
                             link.href = '/tab-only'; link.textContent = 'Tab route';
                             document.body.appendChild(link);
-                            addForm('/search', 'GET', 'text', 'tab');
+                            addForm('/search', 'GET', 'text', 'tab').addEventListener('submit', () => {{
+                                fetch('/api/tab-form-handler?q=tab');
+                                const link = document.createElement('a');
+                                link.href = '/' + 'tab-handler-only'; link.textContent = 'Tab handler route';
+                                document.body.appendChild(link);
+                            }});
                             addForm('/mutate-tab', 'POST', 'text', 'tab');
                         }});
                         document.getElementById('disabled').addEventListener('click', () => fetch('/never-disabled'));
@@ -1009,10 +1023,13 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
                     </script></body></html>"#)),
                     "/js-only" => ("200 OK", "text/html", "<html><body>rendered route</body></html>".into()),
                     "/tab-only" => ("200 OK", "text/html", "<html><body>tab route</body></html>".into()),
+                    "/handler-only" | "/tab-handler-only" => ("200 OK", "text/html", "<html><body>submit handler route</body></html>".into()),
                     "/api/items" => ("200 OK", "application/json", "{\"items\":[]}".into()),
+                    "/api/form-handler?q=root" | "/api/tab-form-handler?q=tab" => ("200 OK", "application/json", "{\"handler\":true}".into()),
                     "/api/tab-items" => ("200 OK", "application/json", "{\"items\":[1]}".into()),
                     "/search?q=root" | "/search?q=tab" => ("200 OK", "text/html", "<html><body>search</body></html>".into()),
                     "/mutate" | "/mutate-tab" => ("200 OK", "text/html", format!("<html>{form_body}</html>")),
+                    "/handler-mutate" => ("200 OK", "text/plain", "changed".into()),
                     "/volatile?nonce=one" => ("200 OK", "text/html", "<html><body>Same view 1700000000000</body></html>".into()),
                     "/volatile?nonce=two" => ("200 OK", "text/html", "<html><body>Same view 1800000000000</body></html>".into()),
                     _ => ("404 Not Found", "text/plain", "missing".into()),
@@ -1046,11 +1063,12 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(job["engine"], "browser");
     assert!(job["browser_requests_sent"].as_u64().unwrap() >= 3, "{job}");
     assert_eq!(job["browser_tabs_activated"], 1, "{job}");
+    assert_eq!(job["browser_get_forms_submitted"], 2, "{job}");
     let graph = &job["browser_coverage"];
     let states = graph["states"].as_array().unwrap();
     let root_url = format!("http://127.0.0.1:{target_port}/");
     assert_eq!(states.iter().filter(|state| state["url_samples"].as_array().unwrap()
-        .iter().any(|sample| sample == &root_url)).count(), 2, "{graph}");
+        .iter().any(|sample| sample == &root_url)).count(), 4, "{graph}");
     let volatile_states: Vec<_> = states.iter().filter(|state|
         state["canonical_url"].as_str().unwrap_or("").ends_with("/volatile?nonce")).collect();
     assert_eq!(volatile_states.len(), 1, "{graph}");
@@ -1059,14 +1077,30 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(volatile_states[0]["dom_sha256_samples"].as_array().unwrap().len(), 2, "{graph}");
     assert!(graph["transitions"].as_array().unwrap().iter().any(|edge|
         edge["action"] == "tab:1" && edge["from_state_id"] != edge["to_state_id"]), "{graph}");
+    let root_form_edge = graph["transitions"].as_array().unwrap().iter().find(|edge|
+        edge["action"] == "get-form:0" && edge["from_state_id"] != edge["to_state_id"])
+        .unwrap_or_else(|| panic!("missing root form transition: {graph}"));
+    let handler_state = &root_form_edge["to_state_id"];
+    assert!(graph["transitions"].as_array().unwrap().iter().any(|edge|
+        edge["action"] == "navigate" && &edge["from_state_id"] == handler_state
+            && edge["url_samples"].as_array().unwrap().iter().any(|sample|
+                sample.as_str().unwrap_or("").ends_with("/handler-only"))), "{graph}");
     assert!(job["browser_requests_blocked"].as_u64().unwrap() >= 2, "{job}");
     let target_hits = hits.lock().unwrap().clone();
     assert!(target_hits.iter().any(|line| line.contains("GET /js-only ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /api/items ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /api/tab-items ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /tab-only ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /api/form-handler?q=root ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /api/tab-form-handler?q=tab ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /handler-only ")), "{target_hits:?}");
+    assert!(target_hits.iter().any(|line| line.contains("GET /tab-handler-only ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /search?q=root ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /search?q=tab ")), "{target_hits:?}");
+    assert_eq!(target_hits.iter().filter(|line| line.contains("GET /search?q=root ")).count(), 1,
+        "GET form must be crawled once through the queue, without native navigation: {target_hits:?}");
+    assert_eq!(target_hits.iter().filter(|line| line.contains("GET /search?q=tab ")).count(), 1,
+        "tab GET form must be crawled once through the queue: {target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=one ")), "{target_hits:?}");
     assert!(target_hits.iter().any(|line| line.contains("GET /volatile?nonce=two ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("/mutate ")), "{target_hits:?}");
@@ -1076,13 +1110,16 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert!(!target_hits.iter().any(|line| line.contains("/password-search ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("GET /never-disabled ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("GET /never-generic ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("GET /api/leak-get-handler ")), "{target_hits:?}");
     assert!(!target_hits.iter().any(|line| line.contains("POST /unsafe ")), "{target_hits:?}");
+    assert!(!target_hits.iter().any(|line| line.contains("POST /handler-mutate ")), "{target_hits:?}");
     assert_eq!(outside_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"), Some(token), None, None, None).await;
     assert_eq!(code, 200);
     let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
     assert!(exchanges.iter().any(|entry| entry["path"] == "/js-only"), "{exchanges:?}");
     assert!(exchanges.iter().any(|entry| entry["path"] == "/api/items"), "{exchanges:?}");
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/api/form-handler" && entry["query"] == "q=root"), "{exchanges:?}");
     assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=one"), "{exchanges:?}");
     assert!(exchanges.iter().any(|entry| entry["path"] == "/volatile" && entry["query"] == "nonce=two"), "{exchanges:?}");
 
@@ -1102,6 +1139,8 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(opted_job["status"], "completed", "{opted_job}");
     assert_eq!(opted_job["browser_forms_attempted"], 2, "{opted_job}");
     assert!(hits.lock().unwrap().iter().any(|line| line.contains("POST /unsafe ")), "opted-in browser POST was not sent: {opted_job}");
+    assert_eq!(hits.lock().unwrap().iter().filter(|line| line.contains("POST /handler-mutate ")).count(), 1,
+        "submit-handler mutation must require opt-in: {opted_job}");
     assert_eq!(hits.lock().unwrap().iter().filter(|line| line.contains("POST /mutate ")).count(), 4, "root form should be sent once then audited with three probes: {opted_job}");
     assert_eq!(hits.lock().unwrap().iter().filter(|line| line.contains("POST /mutate-tab ")).count(), 4, "tab form should be sent once then audited with three probes: {opted_job}");
     assert!(opted_job["audit_check_coverage"].as_array().unwrap().iter().any(|check|
@@ -1147,9 +1186,11 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     }
     assert_eq!(shallow_job["status"], "completed", "{shallow_job}");
     assert_eq!(shallow_job["browser_tabs_activated"], 0, "{shallow_job}");
+    assert_eq!(shallow_job["browser_get_forms_submitted"], 0, "{shallow_job}");
     assert_eq!(shallow_job["browser_forms_attempted"], 0, "{shallow_job}");
     assert_eq!(shallow_job["browser_coverage"]["states"].as_array().unwrap().len(), 1, "{shallow_job}");
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/tab-items ")));
+    assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /api/form-handler?")));
     assert!(!hits.lock().unwrap().iter().any(|line| line.contains("GET /search?")));
     node.shutdown();
     server.abort();

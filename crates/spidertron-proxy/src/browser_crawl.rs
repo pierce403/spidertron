@@ -42,6 +42,12 @@ pub struct BrowserFormRequest {
     pub body: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct BrowserGetForm {
+    pub index: usize,
+    pub url: String,
+}
+
 pub enum BrowserEvent {
     Request(BrowserRequest),
     Load,
@@ -378,37 +384,74 @@ impl BrowserSession {
         Ok(result["result"]["value"].as_bool().unwrap_or(false))
     }
 
-    /// Construct GET form URLs from successful DOM controls without running
-    /// submit handlers. Password and file forms need an explicit operator flow.
-    pub async fn get_form_urls(&self) -> Result<Vec<String>, String> {
+    /// Construct GET form URLs from successful controls. Queue scope checks
+    /// decide where to crawl; handler activation is stricter and same-origin.
+    pub async fn get_forms(&self) -> Result<Vec<BrowserGetForm>, String> {
         let result = self.call("Runtime.evaluate", json!({
-            "expression":r#"Array.from(document.forms).slice(0, 8).flatMap(form => {
+            "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
                 if (form.method.toLowerCase() !== 'get'
                     || form.querySelector('input[type="password"], input[type="file"]')) return [];
                 try {
                     const url = new URL(form.action, document.baseURI);
+                    if (!['http:', 'https:'].includes(url.protocol)) return [];
                     const query = new URLSearchParams(url.search);
                     for (const [name, value] of new FormData(form)) {
-                        if (typeof value === 'string') query.append(name, value);
+                        if (typeof value !== 'string') return [];
+                        query.append(name, value);
                     }
                     url.search = query.toString();
-                    return [url.href];
+                    if (url.href.length > 32768) return [];
+                    return [{index, url:url.href}];
                 } catch (_) { return []; }
-            })"#,
+            }).slice(0, 8)"#,
             "returnByValue":true,
         })).await?;
         if result.get("exceptionDetails").is_some() {
             return Err("Chrome could not inspect GET forms".into());
         }
         Ok(result["result"]["value"].as_array().into_iter().flatten()
-            .filter_map(|url| url.as_str().map(str::to_string)).collect())
+            .filter_map(|form| Some(BrowserGetForm {
+                index: usize::try_from(form["index"].as_u64()?).ok()?,
+                url: form["url"].as_str()?.to_string(),
+            })).collect())
+    }
+
+    /// Run a GET form's submit listeners while suppressing native navigation.
+    /// The captured GET URL is crawled separately through Quickscan's queue.
+    pub async fn submit_get_form(&self, candidate: &BrowserGetForm) -> Result<bool, String> {
+        let expected = serde_json::to_string(&candidate.url).map_err(|e| e.to_string())?;
+        let expression = format!(r#"(() => {{
+            const form = document.forms[{index}];
+            if (!form || form.method.toLowerCase() !== 'get' || !form.getClientRects().length
+                || !form.checkValidity()
+                || form.querySelector('input[type="password"], input[type="file"], [formaction], [formmethod], [formenctype]')) return false;
+            const url = new URL(form.action, document.baseURI);
+            const query = new URLSearchParams(url.search);
+            for (const [name, value] of new FormData(form)) {{
+                if (typeof value !== 'string') return false;
+                query.append(name, value);
+            }}
+            url.search = query.toString();
+            if (url.href !== {expected} || url.origin !== location.origin) return false;
+            form.addEventListener('submit', event => event.preventDefault(), {{capture:true, once:true}});
+            form.requestSubmit();
+            return true;
+        }})()"#, index=candidate.index);
+        let result = self.call("Runtime.evaluate", json!({
+            "expression":expression,
+            "returnByValue":true,
+        })).await?;
+        if result.get("exceptionDetails").is_some() {
+            return Err("Chrome could not activate GET form".into());
+        }
+        Ok(result["result"]["value"].as_bool().unwrap_or(false))
     }
 
     /// Extract bounded successful POST forms from the rendered state. Sending
     /// them is a separate, opt-in step through intercepted browser fetches.
     pub async fn post_form_requests(&self) -> Result<Vec<BrowserFormRequest>, String> {
         let result = self.call("Runtime.evaluate", json!({
-            "expression":r#"Array.from(document.forms).slice(0, 8).flatMap(form => {
+            "expression":r#"Array.from(document.forms).slice(0, 32).flatMap(form => {
                 if (form.method.toLowerCase() !== 'post'
                     || form.enctype.toLowerCase() !== 'application/x-www-form-urlencoded'
                     || !form.getClientRects().length || !form.checkValidity()
@@ -425,7 +468,7 @@ impl BrowserSession {
                     if (!encoded || encoded.length > 32768) return [];
                     return [{url: action.href, body: encoded}];
                 } catch (_) { return []; }
-            })"#,
+            }).slice(0, 8)"#,
             "returnByValue":true,
         })).await?;
         if result.get("exceptionDetails").is_some() {
