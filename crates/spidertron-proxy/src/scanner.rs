@@ -625,6 +625,42 @@ fn exposed_dotenv(body: &str) -> bool {
     false
 }
 
+fn xml_open_tag(body: &str, name: &str) -> bool {
+    let tag = format!("<{name}");
+    body.match_indices(&tag).any(|(index, _)| body.as_bytes().get(index + tag.len())
+        .is_some_and(|byte| *byte == b'>' || *byte == b'/' || byte.is_ascii_whitespace()))
+}
+
+fn exposed_web_config(body: &str) -> bool {
+    if body.len() > 65_536 || body.contains("<!DOCTYPE") || body.contains("<!ENTITY") {
+        return false;
+    }
+    let mut visible = String::with_capacity(body.len());
+    let mut rest = body;
+    while !rest.is_empty() {
+        let comment = rest.find("<!--").map(|index| (index, "<!--", "-->"));
+        let cdata = rest.find("<![CDATA[").map(|index| (index, "<![CDATA[", "]]>"));
+        let next = [comment, cdata].into_iter().flatten().min_by_key(|item| item.0);
+        let Some((index, start, end)) = next else {
+            visible.push_str(rest);
+            break;
+        };
+        visible.push_str(&rest[..index]);
+        let Some(after) = rest[index + start.len()..].find(end) else { return false; };
+        rest = &rest[index + start.len() + after + end.len()..];
+    }
+    let mut body = visible.trim();
+    if let Some(rest) = body.strip_prefix("<?xml") {
+        let Some((_, after_prolog)) = rest.split_once("?>") else { return false; };
+        body = after_prolog.trim();
+    }
+    if !body.starts_with("<configuration>") || !body.ends_with("</configuration>") {
+        return false;
+    }
+    ["appSettings", "connectionStrings", "system.web", "system.webServer"]
+        .iter().any(|section| xml_open_tag(body, section))
+}
+
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
@@ -678,6 +714,23 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root .env endpoint returned assignment-formatted configuration with a sensitive key name.".into(),
                 evidence: "GET /.env returned HTTP 200 with multiple assignments and a sensitive key name; values omitted (see linked exchange)".into(),
                 remediation: "Block web access to .env files, remove exposed configuration from public assets, and rotate any exposed credentials.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/web.config"
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_web_config(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_web_config",
+                title: "ASP.NET web configuration file exposed",
+                severity: "high",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root web.config endpoint returned a recognizable ASP.NET configuration document.".into(),
+                evidence: "GET /web.config returned HTTP 200 with a configuration root and recognized settings section; values omitted (see linked exchange)".into(),
+                remediation: "Block web access to web.config files and review any exposed configuration values or credentials.".into(),
             });
         }
 
@@ -1766,7 +1819,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -1837,6 +1890,19 @@ mod tests {
         assert!(!exposed_git_config("<html><body>SPA fallback for /.git/config</body></html>"));
         assert!(!exposed_git_config("[remote \"origin\"]\nrepositoryformatversion = 0\n"));
         assert!(!exposed_git_config("[core]\nrepositoryformatversion = not-a-version\n"));
+    }
+
+    #[test]
+    fn web_config_requires_structured_configuration_document() {
+        assert!(exposed_web_config("<?xml version=\"1.0\"?><configuration><connectionStrings><add name=\"db\" connectionString=\"synthetic-canary\" /></connectionStrings></configuration>"));
+        assert!(exposed_web_config("<configuration><system.webServer><handlers /></system.webServer></configuration>"));
+        assert!(!exposed_web_config("<html><body><configuration><appSettings /></configuration></body></html>"));
+        assert!(!exposed_web_config("<configuration><connectionStringsFake /></configuration>"));
+        assert!(!exposed_web_config("<configuration><unknown /></configuration>"));
+        assert!(!exposed_web_config("<configuration><!-- <appSettings /> --></configuration>"));
+        assert!(!exposed_web_config("<configuration><![CDATA[<appSettings />]]></configuration>"));
+        assert!(!exposed_web_config("<!DOCTYPE x><configuration><appSettings /></configuration>"));
+        assert!(!exposed_web_config("<configuration><appSettings />"));
     }
 
     #[test]
