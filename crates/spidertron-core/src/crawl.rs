@@ -571,6 +571,14 @@ fn static_get_submitter_query(base_query: Option<&str>, tag: &str, attrs: &str,
     (query.len() <= 1024).then_some(query)
 }
 
+fn resolve_static_form_action(document_url: &CrawlUrl, effective_base: &CrawlUrl,
+    action: Option<&str>) -> Option<CrawlUrl> {
+    match action.map(str::trim) {
+        None | Some("") => Some(document_url.clone()),
+        Some(action) => resolve_url(effective_base, action),
+    }
+}
+
 /// Extract HTTP(S) URLs from HTML links/resources and GET form actions.
 /// Static form query variants use only bounded default-valued simple input controls;
 /// the browser engine handles rendered controls from the live DOM.
@@ -669,7 +677,7 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
         }
         let form_query = static_get_form_query(&form[2]);
         if method.eq_ignore_ascii_case("get") {
-            if let Some(url) = action.and_then(|action| resolve_url(&effective_base, action)) {
+            if let Some(url) = resolve_static_form_action(base, &effective_base, action) {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                     out.push(url);
                 }
@@ -690,7 +698,7 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
             if !(kind.eq_ignore_ascii_case("submit")
                 || (submitter[1].eq_ignore_ascii_case("input") && kind.eq_ignore_ascii_case("image")))
                 || !submitter_method.eq_ignore_ascii_case("get") { continue; }
-            if let Some(url) = submitter_action.and_then(|action| resolve_url(&effective_base, action)) {
+            if let Some(url) = resolve_static_form_action(base, &effective_base, submitter_action) {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                     out.push(url.clone());
                 }
@@ -705,9 +713,8 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
             }
         }
         if method.eq_ignore_ascii_case("get") {
-            if let (Some(action), Some(query)) = (action,
-                form_query.as_ref().filter(|query| !query.is_empty())) {
-                if let Some(mut submitted) = resolve_url(&effective_base, action) {
+            if let Some(query) = form_query.as_ref().filter(|query| !query.is_empty()) {
+                if let Some(mut submitted) = resolve_static_form_action(base, &effective_base, action) {
                     submitted.query = query.clone();
                     if is_crawlable_asset(&submitted.path) && seen.insert(submitted.clone()) {
                         out.push(submitted);
@@ -1417,6 +1424,26 @@ mod tests {
             assert!(!urls.iter().any(|url| url.starts_with(&format!("https://app.local{path}?"))),
                 "{urls:?}");
         }
+    }
+
+    #[test]
+    fn static_get_forms_without_actions_submit_to_document_not_base_href() {
+        let document = parse_quickscan_target("https://app.local/start?page=old").unwrap().url;
+        let html = r#"<base href="https://assets.invalid/forms/">
+          <form method="GET"><input name="section" value="one"></form>
+          <form method="GET" action=""><input name="section" value="two"></form>
+          <form method="POST"><input name="section" value="three">
+            <button formmethod="GET" formaction="">Read</button></form>
+          <form method="GET" action="relative"><input name="section" value="four"></form>"#;
+        let urls: Vec<_> = extract_html_links(&document, html).into_iter()
+            .map(|url| url.display_url()).collect();
+        for expected in ["https://app.local/start?section=one",
+            "https://app.local/start?section=two", "https://app.local/start?section=three",
+            "https://assets.invalid/forms/relative?section=four"] {
+            assert!(urls.contains(&expected.to_string()), "{expected}: {urls:?}");
+        }
+        assert!(!urls.iter().any(|url| url.starts_with("https://assets.invalid/forms/?")),
+            "{urls:?}");
     }
 
     #[test]

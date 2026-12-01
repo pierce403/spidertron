@@ -1031,7 +1031,9 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
                 let path = parts.next().unwrap_or("").to_string();
                 seen.lock().unwrap().push((method, path.clone()));
                 let body = if path == "/start" {
-                    r#"<form method="POST" action="/write">
+                    r#"<base href="/assets/">
+                    <form method="GET"><input name="section" value="one"></form>
+                    <form method="POST" action="/write">
                       <input name="view" value="summary">
                       <button formaction="/read" formmethod="GET">Read</button>
                       <button formaction="/write-other">Write</button>
@@ -1100,7 +1102,7 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
         "/search?q=red+%26+blue", "/alternate?q=red+%26+blue",
         "/actions?view=summary&mode=one", "/actions?view=summary&mode=two",
         "/filters?tag=red&sort=recent", "/select-filter?q=red&category=books",
-        "/notes?body=red+%26+blue"] {
+        "/notes?body=red+%26+blue", "/start?section=one"] {
         assert!(paths.contains(&("GET".into(), path.into())), "{path}: {paths:?}");
     }
     for path in ["/write", "/write-other", "/mutate", "/disabled"] {
