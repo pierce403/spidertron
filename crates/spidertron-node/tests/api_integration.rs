@@ -436,6 +436,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/not-git/config">Unrelated config</a>
                             <a href="/not-git/HEAD">Unrelated HEAD</a>
                             <a href="/not-env">Unrelated environment text</a>
+                            <a href="/not-status?auto">Unrelated status text</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
                             <a href="/excluded/secret">Excluded</a>
@@ -538,6 +539,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/html",
                         "",
                         r#"<!DOCTYPE html><html><head><title>phpinfo()</title></head><body><h1 class="p">PHP Version 8.3.12</h1><table><tr><td class="e">System</td><td class="v">synthetic-private-host</td></tr></table></body></html>"#,
+                    ),
+                    "/server-status?auto" | "/not-status?auto" => (
+                        "200 OK",
+                        "text/plain",
+                        "",
+                        "localhost\nServerVersion: Apache/2.4.59 (Unix) synthetic-private-host\nServerUptimeSeconds: 4321\nBusyWorkers: 1\nIdleWorkers: 3\nScoreboard: _W__\n",
                     ),
                     "/robots.txt" => (
                         "200 OK",
@@ -736,6 +743,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/web.config"), "paths={paths:?}");
     assert!(paths.contains(&"/appsettings.json"), "paths={paths:?}");
     assert!(paths.contains(&"/phpinfo.php"), "paths={paths:?}");
+    assert!(paths.contains(&"/server-status"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-status"), "paths={paths:?}");
     assert!(paths.contains(&"/not-env"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
@@ -812,6 +821,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_phpinfo"), 1);
     let phpinfo = findings.iter().find(|f| f["rule_id"] == "passive.exposed_phpinfo").unwrap();
     assert!(!phpinfo["evidence"].as_str().unwrap().contains("synthetic-private-host"));
+    assert_eq!(count_rule("passive.exposed_apache_server_status"), 1);
+    let status = findings.iter().find(|f| f["rule_id"] == "passive.exposed_apache_server_status").unwrap();
+    assert!(!status["evidence"].as_str().unwrap().contains("synthetic-private-host"));
 
     // Verify quickscan.start audit action was recorded
     let (a_code, a_body) = http_call(
@@ -1875,7 +1887,7 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
             Some(token), None, None, Some(&serde_json::json!({
                 "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
                 "engine": "browser", "allow_state_changing": opt_in,
-                "max_depth": 1, "max_pages": 16,
+                "max_depth": 1, "max_pages": 20,
             }).to_string())).await;
         assert_eq!(code, 200, "{body}");
         let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();

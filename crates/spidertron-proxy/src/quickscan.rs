@@ -782,6 +782,7 @@ impl QuickScanRunner {
                                             response_url.with_path("/web.config"),
                                             response_url.with_path("/appsettings.json"),
                                             response_url.with_path("/phpinfo.php"),
+                                            CrawlUrl { query: "auto".into(), ..response_url.with_path("/server-status") },
                                             response_url.with_path("/openapi.json"),
                                             response_url.with_path("/swagger.json")],
                                             0, max_depth, &target.url.host, target.url.port, include_subdomains,
@@ -2311,6 +2312,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/web.config"),
                     active_seed.with_path("/appsettings.json"),
                     active_seed.with_path("/phpinfo.php"),
+                    CrawlUrl { query: "auto".into(), ..active_seed.with_path("/server-status") },
                     active_seed.with_path("/openapi.json"),
                     active_seed.with_path("/swagger.json"),
                 ];
@@ -2776,7 +2778,8 @@ fn extract_links_from_outcome(
 ) -> Vec<CrawlUrl> {
     // A configured-file probe is a terminal discovery request, even when an
     // application serves its HTML fallback or login redirect at this path.
-    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env" | "/web.config" | "/appsettings.json" | "/phpinfo.php") {
+    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env" | "/web.config" | "/appsettings.json" | "/phpinfo.php")
+        || (url.path == "/server-status" && url.query == "auto") {
         return Vec::new();
     }
     let Ok(parsed) = parse_raw_response(&outcome.raw_response) else {
@@ -2951,6 +2954,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/web.config"
         || path == "/appsettings.json"
         || path == "/phpinfo.php"
+        || (path == "/server-status" && url.query == "auto")
         || is_openapi_json_path(&path)
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")

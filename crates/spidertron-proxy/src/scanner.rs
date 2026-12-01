@@ -737,6 +737,29 @@ fn exposed_phpinfo_html(body: &str) -> bool {
     title.is_match(body) && version.is_match(body) && configuration_row.is_match(body)
 }
 
+fn exposed_apache_server_status(body: &str) -> bool {
+    if body.len() > 64 * 1024 { return false; }
+    let mut version = 0;
+    let mut uptime = 0;
+    let mut busy = 0;
+    let mut idle = 0;
+    let mut scoreboard = 0;
+    for line in body.lines().take(128) {
+        let Some((key, value)) = line.split_once(':') else { continue; };
+        let value = value.trim();
+        match key {
+            "ServerVersion" if value == "Apache" || value.starts_with("Apache/") => version += 1,
+            "ServerUptimeSeconds" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => uptime += 1,
+            "BusyWorkers" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => busy += 1,
+            "IdleWorkers" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => idle += 1,
+            "Scoreboard" if !value.is_empty() && value.len() <= 4096
+                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.".contains(&b)) => scoreboard += 1,
+            _ => {},
+        }
+    }
+    [version, uptime, busy, idle, scoreboard].iter().all(|count| *count == 1)
+}
+
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
@@ -841,6 +864,24 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root phpinfo.php endpoint returned a recognizable PHP runtime configuration page.".into(),
                 evidence: "GET /phpinfo.php returned HTTP 200 with phpinfo title, version heading, and configuration table; values omitted (see linked exchange)".into(),
                 remediation: "Remove public phpinfo pages or restrict access to authorized administrators.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/server-status"
+            && ex.summary.query == "auto"
+            && ex.summary.status_code == Some(200)
+            && ex.summary.content_type.to_ascii_lowercase().contains("text/plain")
+            && exposed_apache_server_status(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_apache_server_status",
+                title: "Apache server status page exposed",
+                severity: "medium",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root server-status?auto endpoint returned a recognizable Apache worker-status report.".into(),
+                evidence: "GET /server-status?auto returned HTTP 200 with Apache status fields; server details omitted (see linked exchange)".into(),
+                remediation: "Restrict the Apache mod_status handler to authorized operators or trusted networks.".into(),
             });
         }
 
@@ -1929,8 +1970,19 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn apache_status_requires_complete_machine_report() {
+        let report = "localhost\nServerVersion: Apache/2.4.59 (Unix)\nServerUptimeSeconds: 4321\nBusyWorkers: 1\nIdleWorkers: 3\nScoreboard: _W__\n";
+        assert!(exposed_apache_server_status(report));
+        assert!(!exposed_apache_server_status(&report.replace("Scoreboard: _W__\n", "")));
+        assert!(!exposed_apache_server_status(&report.replace("BusyWorkers: 1", "BusyWorkers: many")));
+        assert!(!exposed_apache_server_status(&report.replace("ServerVersion: Apache/2.4.59 (Unix)", "ServerVersion: Demo/1.0")));
+        assert!(!exposed_apache_server_status(&format!("{report}BusyWorkers: 1\n")));
+        assert!(!exposed_apache_server_status(&format!("{}\n{report}", " ".repeat(64 * 1024))));
+    }
 
     #[test]
     fn referrer_policy_uses_last_recognized_token_across_fields() {
