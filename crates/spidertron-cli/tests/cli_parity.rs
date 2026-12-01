@@ -149,6 +149,29 @@ async fn par28_authenticated_cli_workflow_parity_end_to_end() {
     assert!(ok, "replay-sessions entries failed: {err}");
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap().as_array().unwrap().len(), 1);
 
+    // A recorded endpoint can be selected from CLI Site Map and crawled with the same branch API.
+    let (ok, map_out, err) = run_cli(&api_url, root_token, &["sitemap"]).await;
+    assert!(ok, "sitemap failed: {err}");
+    let map: Value = serde_json::from_str(&map_out).unwrap();
+    let host_id = map["roots"][0]["id"].as_str().unwrap();
+    let (ok, crawl_out, err) = run_cli(&api_url, root_token, &[
+        "sitemap-crawl", host_id, "--mode", "crawl-and-audit",
+        "--audit-level", "passive", "--max-pages", "2", "--max-depth", "0",
+        "--requests-per-second", "100",
+    ]).await;
+    assert!(ok, "sitemap-crawl failed: {err} {crawl_out}");
+    let crawl: Value = serde_json::from_str(&crawl_out).unwrap();
+    assert_eq!(crawl["status"], "completed", "{crawl}");
+    assert_eq!(crawl["branch_path_prefix"], "/");
+    assert_eq!(crawl["mode"], "crawl_and_audit");
+    assert_eq!(crawl["pages_crawled"], 2);
+    assert_eq!(crawl["audit_requests_sent"], 0);
+    let (ok, _, err) = run_cli(&api_url, root_token, &[
+        "sitemap-crawl", "http://other.invalid:80/", "--no-wait",
+    ]).await;
+    assert!(!ok);
+    assert!(err.contains("404"), "{err}");
+
     // 5. Launch Fuzz job with Idempotency-Key via CLI + verify deduplication + results
     let (ok, out, err) = run_cli(
         &api_url,

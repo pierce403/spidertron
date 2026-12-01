@@ -131,6 +131,25 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         in_scope: bool,
     },
+    /// Crawl a selected Site Map host, directory, or endpoint and its recorded GET descendants
+    SitemapCrawl {
+        /// Exact node ID from `spidertron --json sitemap`
+        node_id: String,
+        #[arg(long, default_value = "crawl", value_parser = ["crawl", "crawl-and-audit"])]
+        mode: String,
+        #[arg(long, default_value = "passive", value_parser = ["passive", "basic-active", "extended-active"])]
+        audit_level: String,
+        #[arg(long, default_value_t = 40)]
+        max_pages: u32,
+        #[arg(long, default_value_t = 3)]
+        max_depth: u32,
+        #[arg(long, default_value_t = 5000)]
+        max_audit_requests: u32,
+        #[arg(long)]
+        requests_per_second: Option<f64>,
+        #[arg(long, default_value_t = false)]
+        no_wait: bool,
+    },
     /// Show full raw request & response for an exchange ID
     Show { exchange_id: String },
     /// Replay a raw HTTP request file or stdin through spidertrond
@@ -1529,6 +1548,51 @@ async fn async_main() -> Result<()> {
                     for root in roots {
                         print_sitemap_node(root, 0);
                     }
+                }
+            }
+        }
+        Commands::SitemapCrawl {
+            node_id, mode, audit_level, max_pages, max_depth,
+            max_audit_requests, requests_per_second, no_wait,
+        } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let mut job = client.request_json(
+                "POST", &format!("/api/projects/{pid}/sitemap/crawl"),
+                Some(json!({
+                    "node_id": node_id,
+                    "mode": mode.replace('-', "_"),
+                    "audit_level": audit_level.replace('-', "_"),
+                    "max_pages": max_pages,
+                    "max_depth": max_depth,
+                    "max_audit_requests": max_audit_requests,
+                    "requests_per_second": requests_per_second,
+                })),
+            ).await?;
+            let jid = job["id"].as_str()
+                .ok_or_else(|| anyhow!("missing Site Map crawl job id"))?.to_string();
+            if !no_wait {
+                while job["status"].as_str() == Some("running") {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    job = client.request_json(
+                        "GET", &format!("/api/projects/{pid}/quickscan/{jid}"), None,
+                    ).await?;
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            } else {
+                println!(
+                    "Site Map crawl {} [{}] {} | pages={}/{} depth={}/{} findings={}",
+                    jid, job["status"].as_str().unwrap_or(""),
+                    job["seed_url"].as_str().unwrap_or(""),
+                    job["pages_crawled"].as_u64().unwrap_or(0),
+                    job["max_pages"].as_u64().unwrap_or(0),
+                    job["depth_reached"].as_u64().unwrap_or(0),
+                    job["max_depth"].as_u64().unwrap_or(0),
+                    job["findings_count"].as_u64().unwrap_or(0),
+                );
+                if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
+                    eprintln!("Error: {err}");
                 }
             }
         }
