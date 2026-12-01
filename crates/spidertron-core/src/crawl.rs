@@ -817,8 +817,16 @@ pub fn extract_refresh_header_url(base: &CrawlUrl, value: &str) -> Option<CrawlU
 }
 
 /// Extract bounded `rel=next` targets from one RFC 8288 Link field value.
-/// Other relation types are left to HTML, sitemap, or browser discovery.
 pub fn extract_next_link_header_urls(base: &CrawlUrl, value: &str) -> Vec<CrawlUrl> {
+    extract_link_header_urls_for_relation(base, value, "next")
+}
+
+/// Extract machine-readable service descriptions advertised by RFC 8631.
+pub fn extract_service_desc_link_header_urls(base: &CrawlUrl, value: &str) -> Vec<CrawlUrl> {
+    extract_link_header_urls_for_relation(base, value, "service-desc")
+}
+
+fn extract_link_header_urls_for_relation(base: &CrawlUrl, value: &str, wanted: &str) -> Vec<CrawlUrl> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for item in split_link_field(value, b',').into_iter().take(32) {
@@ -854,7 +862,7 @@ pub fn extract_next_link_header_urls(base: &CrawlUrl, value: &str) -> Vec<CrawlU
             relation = Some(value);
         }
         if !relation.as_deref().is_some_and(|value|
-            value.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("next"))) {
+            value.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case(wanted))) {
             continue;
         }
         if let Some(url) = resolve_url(base, target.0) {
@@ -1270,6 +1278,18 @@ mod tests {
         assert!(extract_next_link_header_urls(&base, "</no>; rel=prev, </image.png>; rel=next, <javascript:alert(1)>; rel=next").is_empty());
         assert!(extract_next_link_header_urls(&base, "</no>; rel=prev; rel=next").is_empty());
         assert_eq!(extract_next_link_header_urls(&base, "</api/items?page=2>; rel=next, </api/items?page=2>; rel=next").len(), 1);
+    }
+
+    #[test]
+    fn service_desc_link_headers_select_machine_readable_descriptions() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/api/").unwrap().url;
+        let links = extract_service_desc_link_header_urls(&base,
+            "</docs/api.json>; rel=\"service-desc alternate\"; title=\"API, v2\", </skip>; rel=service-doc, <https://other.invalid/spec.json>; rel=service-desc, </docs/api.json>; rel=service-desc");
+        let urls: Vec<_> = links.iter().map(CrawlUrl::display_url).collect();
+        assert_eq!(urls, ["http://127.0.0.1:9000/docs/api.json", "https://other.invalid/spec.json"]);
+        assert!(extract_service_desc_link_header_urls(&base,
+            "</skip>; rel=next, </skip>; rel=service-description, <javascript:alert(1)>; rel=service-desc, </image.png>; rel=service-desc").is_empty());
+        assert!(extract_service_desc_link_header_urls(&base, "</skip>; rel=service-doc; rel=service-desc").is_empty());
     }
 
     #[test]

@@ -1023,6 +1023,74 @@ async fn quickscan_reads_renamed_json_spec_listed_in_sitemap() {
 }
 
 #[tokio::test]
+async fn quickscan_discovers_service_description_from_link_header() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                if n == 0 { return; }
+                let line = String::from_utf8_lossy(&request[..n]).lines().next().unwrap_or("").to_string();
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, content_type, body) = match path {
+                    "/" => ("200 OK", "text/html", "<html>API home</html>"),
+                    "/docs/api.json" => ("200 OK", "application/json", r#"{"openapi":"3.1.0","servers":[{"url":"/api/v5"}],"paths":{"/linked":{"get":{}},"/write":{"post":{}}}}"#),
+                    "/api/v5/linked" => ("200 OK", "application/json", "{\"ok\":true}"),
+                    _ => ("404 Not Found", "text/plain", "missing"),
+                };
+                let link = if path == "/" {
+                    "Link: </skip>; rel=service-doc, </docs/api.json>; rel=\"service-desc\"\r\n"
+                } else { "" };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{link}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "service-desc-crawl";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "service-desc-crawl".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let request = serde_json::json!({
+        "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
+        "engine": "static", "max_depth": 2, "max_pages": 32,
+    });
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&request.to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..100 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["depth_reached"], 2, "{job}");
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/docs/api.json"));
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/api/v5/linked"));
+    assert!(!exchanges.iter().any(|entry| entry["path"] == "/skip" || entry["path"] == "/api/v5/write"));
+    assert!(exchanges.iter().all(|entry| entry["method"] == "GET"));
+    target.abort();
+    node.shutdown();
+}
+
+#[tokio::test]
 async fn static_quickscan_reaches_inline_script_endpoint_at_navigation_depth_one() {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
