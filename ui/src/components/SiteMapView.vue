@@ -44,7 +44,7 @@ const quickMode = ref<"crawl" | "crawl_and_audit">("crawl_and_audit");
 const quickEngine = ref<"static" | "browser">("static");
 const quickAllowStateChanging = ref(false);
 const auditPostForms = ref(false);
-const quickAuditLevel = ref<"passive" | "basic_active" | "extended_active">("passive");
+const quickAuditLevel = ref<"passive" | "basic_active" | "extended_active" | "intrusive_active">("passive");
 const quickRequestsPerSecond = ref(2);
 const quickSubdomains = ref(false);
 const quickBusy = ref(false);
@@ -150,7 +150,7 @@ function onMenuKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") closeNodeMenu();
 }
 
-async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "basic_active" | "extended_active") {
+async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "basic_active" | "extended_active" | "intrusive_active") {
   if (!props.projectId || auditBusy.value) return;
   nodeMenu.value = null;
   auditBusy.value = true;
@@ -561,7 +561,8 @@ onMounted(() => {
       <select v-model="quickAuditLevel" class="select">
         <option value="passive">Passive</option>
         <option value="basic_active">Basic active</option>
-        <option value="extended_active">Extended active (SQL + Unix file read + CORS + redirects)</option>
+        <option value="extended_active">Extended active (bounded server-side checks)</option>
+        <option value="intrusive_active">Intrusive active (+ PostgreSQL timing probes)</option>
       </select>
     </label>
     <label class="check-label" title="Maximum active audit requests for Quickscan or a selected Site Map audit; partial coverage is reported if reached">
@@ -817,6 +818,7 @@ onMounted(() => {
         <button ref="firstMenuAction" type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'passive')">Audit passive</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'basic_active')">Audit basic active</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'extended_active')">Audit extended active</button>
+        <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'intrusive_active')">Audit intrusive active</button>
         <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl')">Crawl branch</button>
         <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl_and_audit')">Crawl + audit branch</button>
       </div>

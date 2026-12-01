@@ -1373,6 +1373,25 @@ pub async fn run_extended_active_scan_with_oast(
     ).await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn run_intrusive_active_scan_with_oast(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+    oast: Option<&OastManager>,
+) -> Result<ActiveScanSummary, String> {
+    let summary = run_extended_active_scan_with_oast(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(40),
+        rate_gate, cancelled, oast,
+    ).await?;
+    crate::scanner_time_sql::run_pg_time_sql_check(
+        store, events, req, max_probes, rate_gate, cancelled, summary,
+    ).await
+}
+
 async fn run_boolean_active_scan_with_limits(
     store: Arc<dyn ProjectStore>,
     events: broadcast::Sender<NodeEvent>,

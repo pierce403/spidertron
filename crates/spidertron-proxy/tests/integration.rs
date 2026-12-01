@@ -3364,6 +3364,118 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
 }
 
 #[tokio::test]
+async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_targets() {
+    use spidertron_proxy::scanner::run_intrusive_active_scan_with_oast;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&seen);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let captured = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let route = path.split('?').next().unwrap_or("/");
+                let duration = if route.ends_with("-vuln") && request.contains("pg_sleep(0.9)") {
+                    900
+                } else if route.ends_with("-slow") { 200 } else { 0 };
+                captured.lock().unwrap().push(raw.clone());
+                if duration > 0 { tokio::time::sleep(Duration::from_millis(duration)).await; }
+                let body = if route.ends_with("-echo") { request.into_owned() } else { "ready".into() };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for (kind, route) in [
+        ("get", "vuln"), ("get", "fixed"), ("get", "slow"), ("get", "echo"),
+        ("form", "vuln"), ("form", "fixed"),
+        ("json", "vuln"), ("json", "fixed"),
+        ("jsonnum", "vuln"), ("jsonnum", "fixed"),
+    ] {
+        let path = format!("/{kind}-{route}");
+        let raw_request = if kind == "get" {
+            format!("GET {path}?id=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes()
+        } else {
+            let (content_type, body) = match kind {
+                "form" => ("application/x-www-form-urlencoded", b"id=1&keep=%ff+raw".to_vec()),
+                "json" => ("application/json", br#"{"item":{"id":"1","keep":"yes"}}"#.to_vec()),
+                _ => ("application/json", br#"{"item":{"id":1},"keep":"yes"}"#.to_vec()),
+            };
+            [format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body].concat()
+        };
+        let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        assert_eq!(baseline.exchange.status_code, Some(200), "{path}");
+        let request = ActiveScanRequest {
+            project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            allow_state_changing: kind != "get",
+        };
+        let scan = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
+            44, None, None, None).await.unwrap();
+        let check = scan.check_coverage.iter().find(|check|
+            check.check_id == "active.pg_time_sqli_numeric").unwrap();
+        assert_eq!(check.status, CheckCoverageStatus::Completed, "{path}: {:?}", scan.skipped_checks);
+        assert_eq!(check.probe_exchange_ids.len(), 4, "{path}");
+        assert_eq!(check.finding_ids.len(), usize::from(route == "vuln"), "{path}");
+        assert!(!scan.incomplete, "{path}: {:?}", scan.skipped_checks);
+        for id in &check.probe_exchange_ids {
+            let detail = store.get_exchange(&project_id, id).unwrap().unwrap();
+            assert_eq!(detail.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+            assert_eq!(detail.summary.source, TrafficSource::Scanner);
+            assert!(detail.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+            if matches!(kind, "get" | "form") {
+                assert!(detail.req_raw.windows(b"%20AND%20".len())
+                    .any(|part| part == b"%20AND%20"), "{path}");
+            }
+            if kind != "get" {
+                let (_, offset, _) = spidertron_core::http::find_header_end(&detail.req_raw).unwrap();
+                let parsed = spidertron_core::http::parse_raw_request(&detail.req_raw).unwrap();
+                assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+                    .parse::<usize>().unwrap(), detail.req_raw.len() - offset);
+                assert!(detail.req_raw.windows(b"keep".len()).any(|part| part == b"keep"));
+            }
+        }
+        if route == "vuln" {
+            let finding = scan.findings.iter().find(|finding|
+                finding.rule_id == "active.pg_time_sqli_numeric").unwrap();
+            assert!(finding.evidence.contains(&baseline.exchange.id));
+            assert!(check.probe_exchange_ids.iter().all(|id| finding.evidence.contains(id)));
+            assert!(!finding.evidence.contains("keep"));
+            let partial = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request,
+                0, None, None, None).await.unwrap();
+            let skipped = partial.check_coverage.iter().find(|check|
+                check.check_id == "active.pg_time_sqli_numeric").unwrap();
+            assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+            assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+            assert!(partial.incomplete);
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
 async fn par01_byte_fidelity_and_failure_complete_capture_across_proxy_intercept_and_replay() {
     use spidertron_proxy::{send_raw_request_with_limits, WireReadLimits};
 

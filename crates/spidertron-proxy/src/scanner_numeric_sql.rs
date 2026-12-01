@@ -12,7 +12,7 @@ use crate::scanner_json::{json_number_fields, json_string_fields, mutate_json_nu
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus};
 use spidertron_core::attribution::{new_id, now_ms};
 use spidertron_core::http::find_header_end;
-use spidertron_store::{FindingRecord, ProjectStore};
+use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -42,44 +42,41 @@ fn numeric_value(value: &str) -> bool {
     at == bytes.len()
 }
 
-fn stop_check(
-    summary: &mut ActiveScanSummary,
-    mut coverage: ActiveCheckCoverage,
-    status: CheckCoverageStatus,
-    reason: impl Into<String>,
-    incomplete: bool,
-) {
-    let reason = reason.into();
-    coverage.status = status;
-    coverage.reason = Some(reason.clone());
-    summary.skipped_checks.push(format!("{CHECK_ID}: {reason}"));
-    summary.incomplete |= incomplete;
-    summary.check_coverage.push(coverage);
+pub(crate) struct NumericInput {
+    pub kind: &'static str,
+    pub param: String,
+    original: String,
+    occurrence: usize,
+    json_index: usize,
 }
 
-pub(crate) async fn run_numeric_boolean_check(
-    store: Arc<dyn ProjectStore>,
-    events: broadcast::Sender<NodeEvent>,
-    req: ActiveScanRequest,
-    max_probes: usize,
-    rate_gate: Option<&RequestRateGate>,
-    cancelled: Option<&AtomicBool>,
-    mut summary: ActiveScanSummary,
-) -> Result<ActiveScanSummary, String> {
-    let base = store.get_exchange(&req.project_id, &req.exchange_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "baseline exchange disappeared during numeric SQL audit".to_string())?;
-    let method = base.summary.method.as_str();
-    let post_opted_in = method.eq_ignore_ascii_case("POST") && req.allow_state_changing;
-    let is_form = post_opted_in && form_parameter_names(&base.req_raw).is_some();
-    let json_fields = if post_opted_in && !is_form { json_string_fields(&base.req_raw) }
-        else { None };
-    let json_numbers = if post_opted_in && !is_form { json_number_fields(&base.req_raw) }
-        else { None };
-    let is_json = json_fields.is_some() || json_numbers.is_some();
-    let kind = if is_json { "json" } else if is_form { "form" } else { "query" };
-    let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, kind);
+impl NumericInput {
+    pub fn insertion_point(&self) -> String { format!("{}:{}", self.kind, self.param) }
+    pub fn auto_content_length(&self) -> bool { self.kind != "query" }
 
+    pub fn mutate(&self, raw: &[u8], sql_suffix: &str) -> Option<Vec<u8>> {
+        let suffix = if matches!(self.kind, "query" | "form") {
+            sql_suffix.replace(' ', "%20")
+        } else {
+            sql_suffix.to_string()
+        };
+        let value = format!("{}{suffix}", self.original);
+        match self.kind {
+            "json_number" => mutate_json_number_to_string(raw, self.json_index, &value),
+            "json" => mutate_json_string(raw, self.json_index, &value),
+            "form" => mutate_form_param_occurrence(raw, &self.param, self.occurrence, &value),
+            _ => mutate_query_param_occurrence(raw, &self.param, self.occurrence, &value, false),
+        }
+    }
+}
+
+pub(crate) fn select_numeric_input(base: &ExchangeDetail, allow_state_changing: bool) -> Option<NumericInput> {
+    let method = base.summary.method.as_str();
+    let post_opted_in = method.eq_ignore_ascii_case("POST") && allow_state_changing;
+    let is_form = post_opted_in && form_parameter_names(&base.req_raw).is_some();
+    let json_fields = if post_opted_in && !is_form { json_string_fields(&base.req_raw) } else { None };
+    let json_numbers = if post_opted_in && !is_form { json_number_fields(&base.req_raw) } else { None };
+    let is_json = json_fields.is_some() || json_numbers.is_some();
     let chosen = if method.eq_ignore_ascii_case("GET") {
         let parts: Vec<_> = base.summary.query.split('&').take(6)
             .filter_map(|part| part.split_once('=')).collect();
@@ -126,13 +123,58 @@ pub(crate) async fn run_numeric_boolean_check(
             (None, None) => None,
         }
     } else { None };
-    let Some((param, original, occurrence, json_index, json_is_number)) = chosen else {
+    let (param, original, occurrence, json_index, json_is_number) = chosen?;
+    let kind = if json_is_number { "json_number" } else if is_json { "json" }
+        else if is_form { "form" } else { "query" };
+    Some(NumericInput { kind, param, original, occurrence, json_index })
+}
+
+fn stop_check(
+    summary: &mut ActiveScanSummary,
+    mut coverage: ActiveCheckCoverage,
+    status: CheckCoverageStatus,
+    reason: impl Into<String>,
+    incomplete: bool,
+) {
+    let reason = reason.into();
+    coverage.status = status;
+    coverage.reason = Some(reason.clone());
+    summary.skipped_checks.push(format!("{CHECK_ID}: {reason}"));
+    summary.incomplete |= incomplete;
+    summary.check_coverage.push(coverage);
+}
+
+pub(crate) async fn run_numeric_boolean_check(
+    store: Arc<dyn ProjectStore>,
+    events: broadcast::Sender<NodeEvent>,
+    req: ActiveScanRequest,
+    max_probes: usize,
+    rate_gate: Option<&RequestRateGate>,
+    cancelled: Option<&AtomicBool>,
+    mut summary: ActiveScanSummary,
+) -> Result<ActiveScanSummary, String> {
+    let base = store.get_exchange(&req.project_id, &req.exchange_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "baseline exchange disappeared during numeric SQL audit".to_string())?;
+    let method = base.summary.method.as_str();
+    let post_opted_in = method.eq_ignore_ascii_case("POST") && req.allow_state_changing;
+    let is_form = post_opted_in && form_parameter_names(&base.req_raw).is_some();
+    let json_fields = if post_opted_in && !is_form { json_string_fields(&base.req_raw) }
+        else { None };
+    let json_numbers = if post_opted_in && !is_form { json_number_fields(&base.req_raw) }
+        else { None };
+    let is_json = json_fields.is_some() || json_numbers.is_some();
+    let kind = if is_json { "json" } else if is_form { "form" } else { "query" };
+    let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, kind);
+
+    let Some(input) = select_numeric_input(&base, req.allow_state_changing) else {
         stop_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
             "no bounded numeric GET query or opted-in validated POST string or JSON number input", false);
         return Ok(summary);
     };
-    let kind = if json_is_number { "json_number" } else { kind };
-    coverage.insertion_point = format!("{kind}:{param}");
+    let kind = input.kind;
+    let param = &input.param;
+    coverage.insertion_point = input.insertion_point();
     if base.summary.status_code != Some(200) {
         stop_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
             "baseline is not a successful response", false);
@@ -169,23 +211,9 @@ pub(crate) async fn run_numeric_boolean_check(
     };
     let mut responses = Vec::with_capacity(4);
     for (label, left, right) in variants {
-        let suffix = if is_json { format!(" AND {left}={right}") }
-            else { format!("%20AND%20{left}={right}") };
-        let value = format!("{original}{suffix}");
-        let raw_request = if json_is_number {
-            mutate_json_number_to_string(&base.req_raw, json_index, &value)
-                .ok_or_else(|| "recorded JSON number changed during numeric SQL audit".to_string())?
-        } else if is_json {
-            mutate_json_string(&base.req_raw, json_index, &value)
-                .ok_or_else(|| "recorded JSON POST changed during numeric SQL audit".to_string())?
-        } else if is_form {
-            mutate_form_param_occurrence(&base.req_raw, &param, occurrence, &value)
-                .ok_or_else(|| "recorded form POST changed during numeric SQL audit".to_string())?
-        } else {
-            mutate_query_param_occurrence(&base.req_raw, &param, occurrence, &value, false)
-                .ok_or_else(|| "recorded GET query changed during numeric SQL audit".to_string())?
-        };
-        let outcome = match dispatcher.send_with_content_length(raw_request, is_form || is_json).await? {
+        let raw_request = input.mutate(&base.req_raw, &format!(" AND {left}={right}"))
+            .ok_or_else(|| "recorded numeric input changed during SQL audit".to_string())?;
+        let outcome = match dispatcher.send_with_content_length(raw_request, input.auto_content_length()).await? {
             ProbeDispatch::Sent(outcome) => outcome,
             ProbeDispatch::Stopped { status, reason, outcome } => {
                 if let Some(outcome) = outcome {

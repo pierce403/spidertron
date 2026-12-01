@@ -5,6 +5,7 @@ use crate::browser_state::{BrowserCoverageGraph, BrowserStateObservation};
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner::{run_active_scan_with_limits, run_extended_active_scan_with_oast,
+    run_intrusive_active_scan_with_oast,
     run_passive_checks_with_dedup, ActiveScanRequest, ActiveScanSummary, PassiveCheckCoverage,
     BASIC_ACTIVE_PER_ITEM_BUDGET};
 use crate::scanner_registry::ActiveCheckCoverage;
@@ -103,6 +104,7 @@ pub enum AuditLevel {
     Passive,
     BasicActive,
     ExtendedActive,
+    IntrusiveActive,
 }
 
 impl AuditLevel {
@@ -113,6 +115,7 @@ impl AuditLevel {
             Self::Passive => 0,
             Self::BasicActive => BASIC_ACTIVE_PER_ITEM_BUDGET,
             Self::ExtendedActive => 40,
+            Self::IntrusiveActive => 44,
         }
     }
 }
@@ -127,7 +130,9 @@ async fn run_audit_candidate(
     cancelled: Option<&AtomicBool>,
     oast: Option<&OastManager>,
 ) -> Result<ActiveScanSummary, String> {
-    if level == AuditLevel::ExtendedActive {
+    if level == AuditLevel::IntrusiveActive {
+        run_intrusive_active_scan_with_oast(store, events, request, max_probes, rate_gate, cancelled, oast).await
+    } else if level == AuditLevel::ExtendedActive {
         run_extended_active_scan_with_oast(store, events, request, max_probes, rate_gate, cancelled, oast).await
     } else {
         run_active_scan_with_limits(store, events, request, max_probes, rate_gate, cancelled).await
@@ -3019,7 +3024,7 @@ fn is_active_audit_candidate(
                 .is_some_and(|detail|
                     crate::scanner::form_parameter_names(&detail.req_raw).is_some()
                         || crate::scanner_json::json_string_fields(&detail.req_raw).is_some()
-                        || level == AuditLevel::ExtendedActive
+                        || matches!(level, AuditLevel::ExtendedActive | AuditLevel::IntrusiveActive)
                             && crate::scanner_json::json_number_fields(&detail.req_raw).is_some());
     }
     if !exchange.method.eq_ignore_ascii_case("GET") { return false; }
@@ -3027,7 +3032,7 @@ fn is_active_audit_candidate(
         return exchange.content_type.to_ascii_lowercase().contains("text/html")
             || !exchange.query.is_empty();
     }
-    level == AuditLevel::ExtendedActive
+    matches!(level, AuditLevel::ExtendedActive | AuditLevel::IntrusiveActive)
         && exchange.status_code.is_some_and(crate::scanner_redirect::is_redirect_status)
         && crate::scanner_redirect::has_destination_parameter(&exchange.query)
 }

@@ -344,7 +344,7 @@ export interface QuickScanJobRecord {
   audit_items_done: number;
   audit_items_skipped: number;
   mode: "crawl" | "crawl_and_audit";
-  audit_level: "passive" | "basic_active" | "extended_active";
+  audit_level: "passive" | "basic_active" | "extended_active" | "intrusive_active";
   requests_per_second: number | null;
   audit_requests_sent: number;
   audit_checks_skipped: number;
