@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_html_links_with_inline_scripts, extract_js_paths, extract_json_next_urls, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_xml_urls,
+    extract_html_links, extract_html_links_with_inline_scripts, extract_js_paths, extract_js_source_map_url, extract_json_next_urls, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -2910,6 +2910,11 @@ fn extract_links_from_outcome(
         decoded.bytes
     };
     let body_text = String::from_utf8_lossy(&body);
+    if path_lower.ends_with(".map") {
+        return if !discovery_truncated && (200..300).contains(&parsed.status_code) && ct.contains("json") {
+            extract_source_map_js_paths(url, &body)
+        } else { Vec::new() };
+    }
     if openapi_document {
         return if !discovery_truncated && ct.contains("json") {
             extract_openapi_get_urls(url, &body)
@@ -2936,6 +2941,15 @@ fn extract_links_from_outcome(
         });
     } else if ct.contains("javascript") || path_lower.ends_with(".js") {
         out.extend(extract_js_paths(url, &body_text));
+        let map_headers: Vec<_> = parsed.headers.iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("sourcemap")).collect();
+        let map_url = if map_headers.is_empty() {
+            (!discovery_truncated).then(|| extract_js_source_map_url(url, &body_text)).flatten()
+        } else if map_headers.len() == 1 {
+            resolve_url(url, &map_headers[0].value)
+                .filter(|candidate| candidate.path.to_ascii_lowercase().ends_with(".map"))
+        } else { None };
+        if let Some(map_url) = map_url { out.push(map_url); }
     }
 
     out
@@ -3015,6 +3029,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")
         || is_text_sitemap_path(&path)
+        || path.ends_with(".map")
 }
 
 fn is_crawl_discovery_metadata(url: &CrawlUrl) -> bool {
@@ -3024,6 +3039,7 @@ fn is_crawl_discovery_metadata(url: &CrawlUrl) -> bool {
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")
         || is_text_sitemap_path(&path)
+        || path.ends_with(".map")
 }
 
 fn assign_browser_queue_origins(

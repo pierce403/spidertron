@@ -307,7 +307,7 @@ pub fn is_crawlable_asset(path: &str) -> bool {
         ".woff", ".woff2", ".ttf", ".eot", ".otf",
         ".mp4", ".webm", ".mp3", ".wav", ".ogg", ".avi", ".mov", ".m4a",
         ".pdf", ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".rar",
-        ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".wasm", ".css", ".map",
+        ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".wasm", ".css",
     ];
     !skip_exts.iter().any(|ext| lower.ends_with(ext))
 }
@@ -1235,6 +1235,50 @@ pub fn extract_js_paths(base: &CrawlUrl, js: &str) -> Vec<CrawlUrl> {
     out
 }
 
+/// Find one external source map advertised by a JavaScript line annotation.
+pub fn extract_js_source_map_url(base: &CrawlUrl, js: &str) -> Option<CrawlUrl> {
+    static SOURCE_MAP_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SOURCE_MAP_RE.get_or_init(|| Regex::new(
+        r"(?m)^[ \t]*//[@#][ \t]*sourceMappingURL[ \t]*=[ \t]*([^\s]+)[ \t]*\r?$"
+    ).expect("valid source map annotation regex"));
+    let mut matches = re.captures_iter(js);
+    let first = matches.next()?.get(1)?.as_str();
+    if matches.next().is_some() || first.len() > 2_048 { return None; }
+    let url = resolve_url(base, first)?;
+    url.path.to_ascii_lowercase().ends_with(".map").then_some(url)
+}
+
+/// Read root-relative endpoint literals from bounded original source embedded in a v3 map.
+pub fn extract_source_map_js_paths(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
+    if body.len() > 512 * 1024 { return Vec::new(); }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    if map.get("version").and_then(serde_json::Value::as_u64) != Some(3)
+        || !map.get("mappings").is_some_and(serde_json::Value::is_string) {
+        return Vec::new();
+    }
+    let (Some(sources), Some(contents)) = (
+        map.get("sources").and_then(serde_json::Value::as_array),
+        map.get("sourcesContent").and_then(serde_json::Value::as_array),
+    ) else { return Vec::new(); };
+    if sources.len() != contents.len() { return Vec::new(); }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (source, content) in sources.iter().zip(contents).take(16) {
+        if !source.is_string() { continue; }
+        let Some(content) = content.as_str() else { continue; };
+        if content.len() > 64 * 1024 { continue; }
+        for url in extract_js_paths(base, content) {
+            if seen.insert(url.clone()) {
+                out.push(url);
+                if out.len() >= 60 { return out; }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1766,6 +1810,25 @@ mod tests {
         ] {
             assert!(extract_sitemap_xml_urls(&base, invalid).is_empty(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn source_map_annotation_and_embedded_sources_reveal_bounded_paths() {
+        let script = parse_quickscan_target("http://127.0.0.1:9000/static/app.js").unwrap().url;
+        let annotated = "console.log('ready');\r\n//# sourceMappingURL=app.js.map\r\n";
+        let map = extract_js_source_map_url(&script, annotated).unwrap();
+        assert_eq!(map.path, "/static/app.js.map");
+        assert!(is_crawlable_asset(&map.path));
+        assert!(extract_js_source_map_url(&script, "const note = 'sourceMappingURL=app.js.map';").is_none());
+        assert!(extract_js_source_map_url(&script, "//# sourceMappingURL=data:application/json,{}").is_none());
+        assert!(extract_js_source_map_url(&script, "//# sourceMappingURL=one.map\n//# sourceMappingURL=two.map").is_none());
+        let body = br#"{"version":3,"mappings":"","sources":["src/app.ts","src/other.ts"],"sourcesContent":["fetch('/api/hidden'); fetch('https://other.invalid/no')","fetch('/api/hidden'); fetch('/api/next')"]}"#;
+        let urls = extract_source_map_js_paths(&map, body);
+        assert_eq!(urls.iter().map(|url| url.path.as_str()).collect::<Vec<_>>(), vec!["/api/hidden", "/api/next"]);
+        let wrong_version = String::from_utf8_lossy(body).replacen("\"version\":3", "\"version\":2", 1);
+        assert!(extract_source_map_js_paths(&map, wrong_version.as_bytes()).is_empty());
+        assert!(extract_source_map_js_paths(&map, br#"{"version":3,"sources":["src/app.ts"],"sourcesContent":["fetch('/api/hidden')"]}"#).is_empty());
+        assert!(extract_source_map_js_paths(&map, &vec![b' '; 512 * 1024 + 1]).is_empty());
     }
 
     #[test]

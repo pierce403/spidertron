@@ -515,6 +515,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/excluded/secret">Excluded</a>
                             <a href="http://outofscope.invalid/escape">External</a>
                             <script src="/static/app.js"></script>
+                            <script src="/static/header.js"></script>
                         </body></html>"#,
                     ),
                     "/about" => (
@@ -569,13 +570,31 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "200 OK",
                         "application/javascript",
                         "",
-                        r#"const endpoint = "/api/v1/health";"#,
+                        "const endpoint = \"/api/v1/health\";\n//# sourceMappingURL=app.js.map\n",
+                    ),
+                    "/static/app.js.map" => (
+                        "200 OK", "application/json", "",
+                        r#"{"version":3,"mappings":"","sources":["src/app.ts"],"sourcesContent":["fetch('/api/from-map')"]}"#,
+                    ),
+                    "/static/header.js" => (
+                        "200 OK", "application/javascript", "sourcemap: header.js.map\r\n",
+                        "console.log('header');\n//# sourceMappingURL=ignored.map\n",
+                    ),
+                    "/static/header.js.map" => (
+                        "200 OK", "application/json", "",
+                        r#"{"version":3,"mappings":"","sources":["src/header.ts"],"sourcesContent":["fetch('/api/from-header-map')"]}"#,
                     ),
                     "/api/v1/health" => (
                         "200 OK",
                         "application/json",
                         "",
                         r#"{"ok":true}"#,
+                    ),
+                    "/api/from-map" => (
+                        "200 OK", "application/json", "", r#"{"map":true}"#,
+                    ),
+                    "/api/from-header-map" => (
+                        "200 OK", "application/json", "", r#"{"headerMap":true}"#,
                     ),
                     "/.git/config" | "/not-git/config" => (
                         "200 OK",
@@ -818,6 +837,11 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/header-landed"), "paths={paths:?}");
     assert!(!paths.contains(&"/duplicate-header"), "duplicate Refresh header was followed: {paths:?}");
     assert!(paths.contains(&"/static/app.js"), "paths={paths:?}");
+    assert!(paths.contains(&"/static/app.js.map"), "paths={paths:?}");
+    assert!(paths.contains(&"/api/from-map"), "paths={paths:?}");
+    assert!(paths.contains(&"/static/header.js.map"), "paths={paths:?}");
+    assert!(paths.contains(&"/api/from-header-map"), "paths={paths:?}");
+    assert!(!paths.contains(&"/static/ignored.map"), "source map header did not override annotation: {paths:?}");
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/HEAD"), "paths={paths:?}");
