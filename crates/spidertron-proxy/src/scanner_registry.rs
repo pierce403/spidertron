@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 25;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 26;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or bounded numeric JSON number scalar, Origin-header, and Host-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and bounded numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. The separately selected intrusive profile adds four bracketed PostgreSQL timing probes on a bounded numeric input, or a bounded string input when no numeric candidate exists, then two Host redirect influence probes on successful GET baselines; ordinary extended audits do not send them. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or bounded numeric JSON number scalar, Origin-header, Host-header, and X-Forwarded-Host-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and bounded numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. The separately selected intrusive profile adds four bracketed PostgreSQL timing probes on a bounded numeric input, or a bounded string input when no numeric candidate exists, then two Host and two X-Forwarded-Host redirect influence probes on successful GET baselines; ordinary extended audits do not send them. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -228,7 +228,18 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 prerequisites: "successful GET baseline, one unambiguous Host header, two additional requests, explicit target scope; marker authorities are never followed",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/stable/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection/",
-                synthetic_fixture: "intrusive_host_redirect_check_requires_two_matching_markers_and_keeps_scope",
+                synthetic_fixture: "intrusive_host_and_forwarded_redirect_checks_require_two_markers_and_keep_scope",
+            },
+            ActiveCheckDescriptor {
+                id: "active.forwarded_host_redirect_influence",
+                status: "implemented",
+                profile: "intrusive_active",
+                insertion_point: "one_unambiguous_http1_x_forwarded_host_header_on_successful_get",
+                evidence_type: "two marked X-Forwarded-Host values produce distinct matching absolute redirect authorities",
+                prerequisites: "successful GET baseline, one unambiguous original Host header, zero or one X-Forwarded-Host header, two additional requests, explicit target scope; marker authorities are never followed",
+                disposition: "heuristic_signal",
+                upstream_reference: "https://wstg.owasp.org/stable/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection/",
+                synthetic_fixture: "intrusive_host_and_forwarded_redirect_checks_require_two_markers_and_keep_scope",
             },
         ],
     }
@@ -242,10 +253,11 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 25);
+        assert_eq!(catalog.version, 26);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
-        assert_eq!(ids.len(), 15);
+        assert_eq!(ids.len(), 16);
         assert!(ids.contains("active.host_header_redirect_influence"));
+        assert!(ids.contains("active.forwarded_host_redirect_influence"));
         assert!(ids.contains("active.pg_time_sqli_numeric"));
         assert!(ids.contains("active.pg_time_sqli_string"));
         assert!(ids.contains("active.http_oast_url_fetch"));

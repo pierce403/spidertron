@@ -1390,7 +1390,10 @@ pub async fn run_intrusive_active_scan_with_oast(
     let summary = crate::scanner_time_sql::run_pg_time_sql_check(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(44), rate_gate, cancelled, summary,
     ).await?;
-    crate::scanner_host::run_host_redirect_check(
+    let summary = crate::scanner_host::run_host_redirect_check(
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(46), rate_gate, cancelled, summary,
+    ).await?;
+    crate::scanner_host::run_forwarded_host_redirect_check(
         store, events, req, max_probes, rate_gate, cancelled, summary,
     ).await
 }

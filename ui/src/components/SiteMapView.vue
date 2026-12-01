@@ -562,7 +562,7 @@ onMounted(() => {
         <option value="passive">Passive</option>
         <option value="basic_active">Basic active</option>
         <option value="extended_active">Extended active (bounded server-side checks)</option>
-        <option value="intrusive_active">Intrusive active (+ PostgreSQL timing and Host probes)</option>
+        <option value="intrusive_active">Intrusive active (+ timing, Host and forwarded Host probes)</option>
       </select>
     </label>
     <label class="check-label" title="Maximum active audit requests for Quickscan or a selected Site Map audit; partial coverage is reported if reached">

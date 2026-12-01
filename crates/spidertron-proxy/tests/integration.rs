@@ -3502,7 +3502,7 @@ async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_tar
 }
 
 #[tokio::test]
-async fn intrusive_host_redirect_check_requires_two_matching_markers_and_keeps_scope() {
+async fn intrusive_host_and_forwarded_redirect_checks_require_two_markers_and_keep_scope() {
     use spidertron_proxy::scanner::run_intrusive_active_scan_with_oast;
     use std::sync::Mutex;
 
@@ -3520,11 +3520,13 @@ async fn intrusive_host_redirect_check_requires_two_matching_markers_and_keeps_s
                 let request = String::from_utf8_lossy(&raw);
                 let route = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
                 let host = request.lines().find_map(|line| line.strip_prefix("Host: ")).unwrap_or("");
+                let forwarded = request.lines().find_map(|line| line.strip_prefix("X-Forwarded-Host: ")).unwrap_or("");
                 captured.lock().unwrap().push(raw.clone());
-                let response = if host.starts_with("spdr-") && route == "/vuln" {
-                    format!("HTTP/1.1 302 Found\r\nLocation: https://{host}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                } else if host.starts_with("spdr-") && route == "/duplicate" {
-                    format!("HTTP/1.1 302 Found\r\nLocation: https://{host}/landing\r\nLocation: https://{host}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                let marker = if route.starts_with("/forward") { forwarded } else { host };
+                let response = if marker.starts_with("spdr-") && matches!(route, "/vuln" | "/forwardvuln") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: https://{marker}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if marker.starts_with("spdr-") && matches!(route, "/duplicate" | "/forwardduplicate") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: https://{marker}/landing\r\nLocation: https://{marker}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 } else {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready".into()
                 };
@@ -3538,7 +3540,7 @@ async fn intrusive_host_redirect_check_requires_two_matching_markers_and_keeps_s
         path_pattern: None, is_regex: false, enabled: true, priority: 0,
     }, "dean").unwrap();
 
-    for route in ["vuln", "fixed", "duplicate"] {
+    for route in ["vuln", "fixed", "duplicate", "forwardvuln", "forwardfixed", "forwardduplicate"] {
         let raw_request = format!("GET /{route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes();
         let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
             project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
@@ -3554,12 +3556,14 @@ async fn intrusive_host_redirect_check_requires_two_matching_markers_and_keeps_s
             allow_state_changing: false,
         };
         let scan = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
-            46, None, None, None).await.unwrap();
+            48, None, None, None).await.unwrap();
+        let check_id = if route.starts_with("forward") { "active.forwarded_host_redirect_influence" }
+            else { "active.host_header_redirect_influence" };
         let check = scan.check_coverage.iter().find(|check|
-            check.check_id == "active.host_header_redirect_influence").unwrap();
+            check.check_id == check_id).unwrap();
         assert_eq!(check.status, CheckCoverageStatus::Completed, "{route}: {:?}", scan.skipped_checks);
         assert_eq!(check.probe_exchange_ids.len(), 2, "{route}");
-        assert_eq!(check.finding_ids.len(), usize::from(route == "vuln"), "{route}");
+        assert_eq!(check.finding_ids.len(), usize::from(route.ends_with("vuln")), "{route}");
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         for id in &check.probe_exchange_ids {
             let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
@@ -3568,25 +3572,32 @@ async fn intrusive_host_redirect_check_requires_two_matching_markers_and_keeps_s
             assert_eq!(probe.summary.host, "127.0.0.1");
             assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
                 .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
-            assert!(probe.req_raw.windows(b"Host: spdr-".len())
-                .any(|part| part == b"Host: spdr-"));
+            if route.starts_with("forward") {
+                assert!(probe.req_raw.windows(b"X-Forwarded-Host: spdr-".len())
+                    .any(|part| part == b"X-Forwarded-Host: spdr-"));
+                assert!(probe.req_raw.windows(format!("Host: 127.0.0.1:{port}").len())
+                    .any(|part| part == format!("Host: 127.0.0.1:{port}").as_bytes()));
+            } else {
+                assert!(probe.req_raw.windows(b"Host: spdr-".len())
+                    .any(|part| part == b"Host: spdr-"));
+            }
         }
-        if route == "vuln" {
+        if route.ends_with("vuln") {
             let finding = scan.findings.iter().find(|finding|
-                finding.rule_id == "active.host_header_redirect_influence").unwrap();
+                finding.rule_id == check_id).unwrap();
             assert!(finding.evidence.contains(&baseline.exchange.id));
             assert!(check.probe_exchange_ids.iter().all(|id| finding.evidence.contains(id)));
             assert!(!finding.evidence.contains("spdr-"));
             let partial = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request,
                 0, None, None, None).await.unwrap();
             let skipped = partial.check_coverage.iter().find(|check|
-                check.check_id == "active.host_header_redirect_influence").unwrap();
+                check.check_id == check_id).unwrap();
             assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
             assert!(skipped.reason.as_deref().unwrap().contains("budget"));
             assert!(partial.incomplete);
         }
     }
-    assert!(seen.lock().unwrap().len() >= 9);
+    assert!(seen.lock().unwrap().len() >= 18);
     target.abort();
 }
 

@@ -115,7 +115,7 @@ impl AuditLevel {
             Self::Passive => 0,
             Self::BasicActive => BASIC_ACTIVE_PER_ITEM_BUDGET,
             Self::ExtendedActive => 40,
-            Self::IntrusiveActive => 46,
+            Self::IntrusiveActive => 48,
         }
     }
 }

@@ -203,7 +203,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(catalog["version"], spidertron_proxy::ACTIVE_CHECK_REGISTRY_VERSION);
-    assert_eq!(catalog["checks"].as_array().unwrap().len(), 15);
+    assert_eq!(catalog["checks"].as_array().unwrap().len(), 16);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
 
@@ -3679,7 +3679,7 @@ async fn intrusive_pg_timing_runs_from_quickscan_and_selected_sitemap_audit() {
 }
 
 #[tokio::test]
-async fn intrusive_host_redirect_runs_from_quickscan_and_selected_sitemap_audit() {
+async fn intrusive_host_and_forwarded_redirects_run_from_quickscan_and_selected_sitemap_audit() {
     use spidertron_proxy::wire::read_raw_http_request;
     use tokio::net::TcpListener;
 
@@ -3701,12 +3701,14 @@ async fn intrusive_host_redirect_runs_from_quickscan_and_selected_sitemap_audit(
                 let request = String::from_utf8_lossy(&raw);
                 let route = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/");
                 let host = request.lines().find_map(|line| line.strip_prefix("Host: ")).unwrap_or("");
-                let response = if route == "/hostvuln" && host.starts_with("spdr-") {
-                    format!("HTTP/1.1 302 Found\r\nLocation: https://{host}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                let forwarded = request.lines().find_map(|line| line.strip_prefix("X-Forwarded-Host: ")).unwrap_or("");
+                let marker = if route.starts_with("/forward") { forwarded } else { host };
+                let response = if matches!(route, "/hostvuln" | "/forwardvuln") && marker.starts_with("spdr-") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: https://{marker}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 } else {
                     let (status, content_type, body) = match route {
-                        "/" => ("200 OK", "text/html", "<html><a href='/hostvuln'>Vulnerable</a><a href='/hostfixed'>Fixed</a></html>"),
-                        "/hostvuln" | "/hostfixed" => ("200 OK", "text/plain", "ready"),
+                        "/" => ("200 OK", "text/html", "<html><a href='/hostvuln'>Vulnerable</a><a href='/hostfixed'>Fixed</a><a href='/forwardvuln'>Forwarded vulnerable</a><a href='/forwardfixed'>Forwarded fixed</a></html>"),
+                        "/hostvuln" | "/hostfixed" | "/forwardvuln" | "/forwardfixed" => ("200 OK", "text/plain", "ready"),
                         _ => ("404 Not Found", "text/plain", "missing"),
                     };
                     format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
@@ -3746,22 +3748,37 @@ async fn intrusive_host_redirect_runs_from_quickscan_and_selected_sitemap_audit(
     let endpoint_id = tree["roots"][0]["children"].as_array().unwrap().iter()
         .find(|entry| entry["path"] == "/hostvuln").unwrap()["id"].as_str().unwrap();
     let selected = wait_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
-        "node_id": endpoint_id, "audit_level": "intrusive_active", "max_audit_requests": 46,
+        "node_id": endpoint_id, "audit_level": "intrusive_active", "max_audit_requests": 48,
     })).await;
     assert!(selected["audit_check_coverage"].as_array().unwrap().iter().any(|check|
         check["check_id"] == "active.host_header_redirect_influence" && check["status"] == "completed"
             && check["probe_exchange_ids"].as_array().unwrap().len() == 2
             && check["finding_ids"].as_array().unwrap().len() == 1), "{selected}");
+    let forwarded_id = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "/forwardvuln").unwrap()["id"].as_str().unwrap();
+    let selected_forwarded = wait_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
+        "node_id": forwarded_id, "audit_level": "intrusive_active", "max_audit_requests": 48,
+    })).await;
+    assert!(selected_forwarded["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["check_id"] == "active.forwarded_host_redirect_influence" && check["status"] == "completed"
+            && check["probe_exchange_ids"].as_array().unwrap().len() == 2
+            && check["finding_ids"].as_array().unwrap().len() == 1), "{selected_forwarded}");
     let audited = wait_job(node.api_addr, &pid, token, "quickscan", serde_json::json!({
         "target": format!("http://127.0.0.1:{port}/"),
         "mode": "crawl_and_audit", "audit_level": "intrusive_active",
-        "max_depth": 1, "max_pages": 30, "max_audit_requests": 100,
+        "max_depth": 1, "max_pages": 30, "max_audit_requests": 120,
     })).await;
     let checks: Vec<_> = audited["audit_check_coverage"].as_array().unwrap().iter()
         .filter(|check| check["check_id"] == "active.host_header_redirect_influence"
             && check["status"] == "completed").collect();
-    assert_eq!(checks.len(), 3, "{audited}");
+    assert_eq!(checks.len(), 5, "{audited}");
     assert_eq!(checks.iter().filter(|check|
+        check["finding_ids"].as_array().unwrap().len() == 1).count(), 1, "{audited}");
+    let forwarded_checks: Vec<_> = audited["audit_check_coverage"].as_array().unwrap().iter()
+        .filter(|check| check["check_id"] == "active.forwarded_host_redirect_influence"
+            && check["status"] == "completed").collect();
+    assert_eq!(forwarded_checks.len(), 5, "{audited}");
+    assert_eq!(forwarded_checks.iter().filter(|check|
         check["finding_ids"].as_array().unwrap().len() == 1).count(), 1, "{audited}");
     node.shutdown();
     target.abort();
