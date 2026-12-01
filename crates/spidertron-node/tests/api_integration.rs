@@ -1966,9 +1966,9 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
                 let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
                 let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
                 let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
-                let name = json["item"]["name"].as_str().unwrap_or("");
-                let body = if name.starts_with("spdr_ref_") {
-                    format!("<html>{name}</html>")
+                let last = json["inputs"][4].as_str().unwrap_or("");
+                let body = if last.starts_with("spdr_ref_") {
+                    format!("<html>{last}</html>")
                 } else { "<html>ready</html>".to_string() };
                 seen.lock().unwrap().push(raw);
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1990,7 +1990,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
             "port": port, "enabled": true
         }).to_string())).await;
     assert_eq!(code, 200, "{body}");
-    let json_body = r#"{"item":{"name":"seed","keep":7}}"#;
+    let json_body = r#"{"item":{"name":"seed","keep":7},"inputs":["a","b","c","d","e"]}"#;
     let raw = format!("POST /json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}", json_body.len());
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
         Some(token), None, None, Some(&serde_json::json!({
@@ -2005,11 +2005,15 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     assert_eq!(code, 200, "{body}");
     let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
     let node_id = tree["roots"][0]["children"][0]["id"].as_str().unwrap();
-    for (opt_in, expected_requests) in [(false, 0), (true, 3)] {
+    for (opt_in, limit, expected_requests, expected_status) in [
+        (false, 18, 0, "completed"),
+        (true, 4, 4, "incomplete"),
+        (true, 18, 18, "completed"),
+    ] {
         let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
             Some(token), None, None, Some(&serde_json::json!({
                 "node_id": node_id, "audit_level": "basic_active",
-                "allow_state_changing": opt_in, "max_audit_requests": 6
+                "allow_state_changing": opt_in, "max_audit_requests": limit
             }).to_string())).await;
         assert_eq!(code, 200, "{body}");
         let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2022,22 +2026,30 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
             assert_eq!(code, 200, "{body}");
             job = serde_json::from_str(&body).unwrap();
         }
-        assert_eq!(job["status"], "completed", "{job}");
+        assert_eq!(job["status"], expected_status, "{job}");
         assert_eq!(job["audit_requests_sent"], expected_requests, "{job}");
         if opt_in {
             let checks = job["audit_check_coverage"].as_array().unwrap();
-            assert_eq!(checks.len(), 3, "{job}");
-            assert!(checks.iter().any(|check|
+            assert_eq!(checks.len(), 18, "{job}");
+            assert_eq!(checks.iter().filter(|check| check["status"] == "completed").count(), expected_requests as usize);
+            let last_field = checks.iter().find(|check|
                 check["check_id"] == "active.reflected_html_marker"
-                    && check["insertion_point"].as_str().unwrap().starts_with("json:/item/name@")
-                    && check["baseline_exchange_id"] == baseline_id
-                    && check["finding_ids"].as_array().is_some_and(|ids| ids.len() == 1)));
+                    && check["insertion_point"].as_str().unwrap().starts_with("json:/inputs/4@")
+                    && check["baseline_exchange_id"] == baseline_id).unwrap();
+            if limit == 18 {
+                assert_eq!(last_field["status"], "completed", "{job}");
+                assert_eq!(last_field["finding_ids"].as_array().unwrap().len(), 1);
+            } else {
+                assert_eq!(last_field["status"], "skipped", "{job}");
+                assert!(last_field["reason"].as_str().unwrap().contains("budget"));
+                assert!(last_field["finding_ids"].as_array().unwrap().is_empty());
+            }
         } else {
             assert!(job["audit_skip_reasons"].as_array().unwrap().iter()
                 .any(|reason| reason.as_str().unwrap().contains("opt-in")));
         }
     }
-    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert_eq!(requests.lock().unwrap().len(), 23);
     node.shutdown();
     server.abort();
 }

@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
+const MAX_BASIC_INSERTION_POINTS: usize = 6;
+pub(crate) const BASIC_ACTIVE_PER_ITEM_BUDGET: usize = MAX_BASIC_INSERTION_POINTS * 3;
+
 #[derive(Debug, Clone)]
 pub struct CandidateFinding {
     pub rule_id: &'static str,
@@ -794,7 +797,7 @@ pub async fn run_active_scan_with_limits(
         ),
     ];
 
-    'outer: for (field_index, param) in param_names.iter().take(6).enumerate() {
+    'outer: for (field_index, param) in param_names.iter().take(MAX_BASIC_INSERTION_POINTS).enumerate() {
         for &(rule_id, title, severity, category, payload, indicator) in probes {
             if probes_sent >= max_probes {
                 stop_reason = Some("request budget exhausted".into());
@@ -997,7 +1000,7 @@ pub async fn run_active_scan_with_limits(
     }
 
     let attempted = check_coverage.len();
-    for (param, rule_id) in param_names.iter().take(6)
+    for (param, rule_id) in param_names.iter().take(MAX_BASIC_INSERTION_POINTS)
         .flat_map(|param| probes.iter().map(move |probe| (param, probe.0)))
         .skip(attempted) {
         let insertion_point = if json_fields.is_some() { "json" }

@@ -4,7 +4,8 @@ use crate::browser_state::{BrowserCoverageGraph, BrowserStateObservation};
 use crate::pools::{global_pool_manager, PoolBlockReason, PoolOutcomeAction, RequestRateGate};
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner::{run_active_scan_with_limits, run_extended_active_scan_with_limits,
-    run_passive_checks_with_dedup, ActiveScanRequest, ActiveScanSummary};
+    run_passive_checks_with_dedup, ActiveScanRequest, ActiveScanSummary,
+    BASIC_ACTIVE_PER_ITEM_BUDGET};
 use crate::scanner_registry::ActiveCheckCoverage;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -105,7 +106,11 @@ impl AuditLevel {
     fn includes_active(self) -> bool { self != Self::Passive }
 
     fn per_item_budget(self) -> usize {
-        if self == Self::ExtendedActive { 15 } else { 3 }
+        match self {
+            Self::Passive => 0,
+            Self::BasicActive => BASIC_ACTIVE_PER_ITEM_BUDGET,
+            Self::ExtendedActive => 15,
+        }
     }
 }
 
