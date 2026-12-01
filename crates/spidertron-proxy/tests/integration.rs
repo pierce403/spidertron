@@ -125,10 +125,19 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     "/nosniff-bad" => "X-Content-Type-Options: x-nosniff-value\r\n",
                     _ => "",
                 };
-                let content_type = if path.starts_with("/nosniff-") { "text/html" } else { "text/plain" };
+                let xfo = match path {
+                    "/xfo-good" => "X-Frame-Options: DENY\r\n",
+                    "/xfo-bad" => "X-Frame-Options: ALLOW-FROM https://example.invalid\r\n",
+                    _ => "",
+                };
+                let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-") {
+                    "text/html"
+                } else {
+                    "text/plain"
+                };
                 let body = format!("TLS-OK:{}", req.len());
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(resp.as_bytes()).await;
@@ -208,7 +217,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/nosniff-good", "/nosniff-bad"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -263,6 +272,19 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         finding.rule_id == "passive.missing_x_content_type_options"
             && finding.exchange_id.as_deref() == Some(&nosniff_good.id)),
         "effective nosniff value was misreported: {nosniff_findings:?}");
+    let xfo_good = https_exchanges.iter().find(|exchange| exchange.path == "/xfo-good").unwrap();
+    let xfo_bad = https_exchanges.iter().find(|exchange| exchange.path == "/xfo-bad").unwrap();
+    let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &xfo_good.id, None);
+    let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &xfo_bad.id, None);
+    let xfo_findings = store.list_findings(&project_id).unwrap();
+    assert!(xfo_findings.iter().any(|finding|
+        finding.rule_id == "passive.missing_clickjacking_protection"
+            && finding.exchange_id.as_deref() == Some(&xfo_bad.id)),
+        "obsolete X-Frame-Options value was not reported: {xfo_findings:?}");
+    assert!(!xfo_findings.iter().any(|finding|
+        finding.rule_id == "passive.missing_clickjacking_protection"
+            && finding.exchange_id.as_deref() == Some(&xfo_good.id)),
+        "effective X-Frame-Options value was misreported: {xfo_findings:?}");
 
     // 3. Live Intercept: hold, mutate raw bytes, forward, verify upstream got modified bytes
     {

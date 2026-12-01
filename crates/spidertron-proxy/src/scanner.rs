@@ -71,6 +71,11 @@ fn effective_nosniff(value: &str) -> bool {
         .is_some_and(|first| first.trim().eq_ignore_ascii_case("nosniff"))
 }
 
+fn effective_x_frame_options(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case("DENY") || value.eq_ignore_ascii_case("SAMEORIGIN")
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
@@ -94,18 +99,21 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         }
 
         if is_html {
-            let has_xfo = header_value(&ex.resp_headers, "x-frame-options").is_some();
+            let xfo_headers: Vec<_> = ex.resp_headers.iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("x-frame-options"))
+                .collect();
+            let has_xfo = xfo_headers.len() == 1 && effective_x_frame_options(&xfo_headers[0].value);
             let has_frame_ancestors = header_value(&ex.resp_headers, "content-security-policy")
                 .map(|v| v.to_ascii_lowercase().contains("frame-ancestors"))
                 .unwrap_or(false);
             if !has_xfo && !has_frame_ancestors {
                 out.push(CandidateFinding {
                     rule_id: "passive.missing_clickjacking_protection",
-                    title: "Missing clickjacking protection (X-Frame-Options / frame-ancestors)",
+                    title: "Missing or ineffective clickjacking protection (X-Frame-Options / frame-ancestors)",
                     severity: "low",
                     category: "headers",
                     confidence: "high",
-                    description: "HTML response omits both X-Frame-Options and CSP frame-ancestors directives.".into(),
+                    description: "HTML response lacks an effective X-Frame-Options value and a CSP frame-ancestors directive.".into(),
                     evidence: format!("{} {} can potentially be framed cross-origin", ex.summary.method, ex.summary.path),
                     remediation: "Set Content-Security-Policy: frame-ancestors 'none' (or 'self') and/or X-Frame-Options: DENY.",
                 });
@@ -1350,8 +1358,17 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, effective_nosniff, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn x_frame_options_requires_one_supported_policy_value() {
+        assert!(effective_x_frame_options("DENY"));
+        assert!(effective_x_frame_options(" sameorigin "));
+        assert!(!effective_x_frame_options("ALLOW-FROM https://example.com"));
+        assert!(!effective_x_frame_options("DENY, SAMEORIGIN"));
+        assert!(!effective_x_frame_options("not-deny"));
+    }
 
     #[test]
     fn nosniff_requires_first_exact_case_insensitive_value() {
