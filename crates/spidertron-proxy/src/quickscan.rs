@@ -808,6 +808,7 @@ impl QuickScanRunner {
                                             response_url.with_path("/.well-known/security.txt"),
                                             response_url.with_path("/.git/config"),
                                             response_url.with_path("/.git/HEAD"),
+                                            response_url.with_path("/.git/index"),
                                             response_url.with_path("/.env"),
                                             response_url.with_path("/web.config"),
                                             response_url.with_path("/appsettings.json"),
@@ -2383,6 +2384,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/.well-known/security.txt"),
                     active_seed.with_path("/.git/config"),
                     active_seed.with_path("/.git/HEAD"),
+                    active_seed.with_path("/.git/index"),
                     active_seed.with_path("/.env"),
                     active_seed.with_path("/web.config"),
                     active_seed.with_path("/appsettings.json"),
@@ -2862,7 +2864,7 @@ fn extract_links_from_outcome(
 ) -> Vec<CrawlUrl> {
     // A configured-file probe is a terminal discovery request, even when an
     // application serves its HTML fallback or login redirect at this path.
-    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env" | "/web.config" | "/appsettings.json" | "/actuator/env" | "/phpinfo.php")
+    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.git/index" | "/.env" | "/web.config" | "/appsettings.json" | "/actuator/env" | "/phpinfo.php")
         || (url.path == "/server-status" && url.query == "auto") {
         return Vec::new();
     }
@@ -3058,6 +3060,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/.well-known/security.txt"
         || path == "/.git/config"
         || path == "/.git/head"
+        || path == "/.git/index"
         || path == "/.env"
         || path == "/web.config"
         || path == "/appsettings.json"

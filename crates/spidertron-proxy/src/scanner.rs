@@ -4,6 +4,8 @@ use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION};
 use crate::scanner_json::{json_number_fields, json_string_fields, mutate_json_string};
 use regex::Regex;
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::http::{decoded_body_view, decoded_body_view_bounded, find_header_end, header_value, parse_raw_request, parse_raw_response};
@@ -32,7 +34,7 @@ pub struct CandidateFinding {
 /// Extensible passive analyzer trait for adding custom checks over recorded traffic.
 pub trait PassiveCheck: Send + Sync {
     fn id(&self) -> &'static str;
-    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding>;
+    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str, decoded_bytes: &[u8]) -> Vec<CandidateFinding>;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -249,7 +251,7 @@ fn has_http_stylesheet_link(html: &str) -> bool {
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn id(&self) -> &'static str { "passive.security_headers" }
-    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
+    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str, _decoded_bytes: &[u8]) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
         let ct = ex.summary.content_type.to_ascii_lowercase();
         let is_html = ct.contains("text/html");
@@ -651,6 +653,28 @@ fn exposed_git_head(body: &str) -> bool {
         && reference.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
 }
 
+fn exposed_git_index(body: &[u8]) -> bool {
+    // Git's network-order index header is DIRC, version 2-4, then entry count.
+    // A checksum rejects SPA fallbacks and arbitrary DIRC-prefixed content.
+    if body.len() < 96 || body.len() > 512 * 1024 || &body[..4] != b"DIRC" {
+        return false;
+    }
+    let version = u32::from_be_bytes(body[4..8].try_into().expect("four-byte version"));
+    let entries = u32::from_be_bytes(body[8..12].try_into().expect("four-byte entry count"));
+    let first_mode = u32::from_be_bytes(body[36..40].try_into().expect("four-byte file mode"));
+    if !(2..=4).contains(&version) || entries == 0 || entries > 100_000
+        || entries as usize > (body.len() - 32) / 62
+        || !matches!(first_mode & 0o170000, 0o100000 | 0o120000 | 0o160000) {
+        return false;
+    }
+    let sha1_payload = body.len() - 20;
+    if Sha1::digest(&body[..sha1_payload])[..] == body[sha1_payload..] {
+        return true;
+    }
+    let sha256_payload = body.len() - 32;
+    Sha256::digest(&body[..sha256_payload])[..] == body[sha256_payload..]
+}
+
 fn exposed_dotenv(body: &str) -> bool {
     let mut assignments = 0usize;
     let mut sensitive_key = false;
@@ -805,7 +829,7 @@ fn exposed_apache_server_status(body: &str) -> bool {
 
 impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
     fn id(&self) -> &'static str { "passive.secrets_and_disclosures" }
-    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str) -> Vec<CandidateFinding> {
+    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str, decoded_bytes: &[u8]) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
 
         if ex.summary.method.eq_ignore_ascii_case("GET")
@@ -840,6 +864,24 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root .git/HEAD endpoint returned a recognizable symbolic branch reference; the response does not by itself prove repository objects are accessible.".into(),
                 evidence: "GET /.git/HEAD returned HTTP 200 with a Git branch reference; reference omitted (see linked exchange)".into(),
                 remediation: "Block web access to the .git directory and remove exposed repository data from public assets.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/.git/index"
+            && ex.summary.query.is_empty()
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_git_index(decoded_bytes)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_git_index",
+                title: "Git index file exposed",
+                severity: "high",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root .git/index endpoint returned a checksummed Git index with at least one entry; repository objects may also be reachable.".into(),
+                evidence: "GET /.git/index returned HTTP 200 with a valid Git index header and checksum; file names and contents omitted (see linked exchange)".into(),
+                remediation: "Block web access to the .git directory and review any exposed repository data.",
             });
         }
         if ex.summary.method.eq_ignore_ascii_case("GET")
@@ -1079,7 +1121,7 @@ pub fn run_passive_checks_with_dedup(
     let mut created = Vec::new();
     for check in checks {
         let before = created.len();
-        for cand in check.inspect(&detail, &decoded_body) {
+        for cand in check.inspect(&detail, &decoded_body, &decoded_bytes) {
             if let Some(ref mut seen) = origin_rule_seen {
                 if is_site_wide_passive_rule(cand.rule_id)
                     && !seen.insert((origin_key.clone(), cand.rule_id.to_string()))
@@ -2044,7 +2086,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2126,6 +2168,37 @@ mod tests {
         assert!(!exposed_git_config("<html><body>SPA fallback for /.git/config</body></html>"));
         assert!(!exposed_git_config("[remote \"origin\"]\nrepositoryformatversion = 0\n"));
         assert!(!exposed_git_config("[core]\nrepositoryformatversion = not-a-version\n"));
+    }
+
+    #[test]
+    fn git_index_requires_valid_header_and_checksum() {
+        use base64::Engine;
+        use sha1::{Digest, Sha1};
+        use sha2::Sha256;
+        let mut index = base64::engine::general_purpose::STANDARD.decode(
+            "RElSQwAAAAIAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACBpAAAAAAAAAAAAAAAAAEBAQEBAQEBAQEBAQEBAQEBAQEBAAFhAONZmTQpKRZCB6gE21iPPHGbNT2b"
+        ).unwrap();
+        assert!(exposed_git_index(&index));
+        let mut sha256_index = index[..index.len() - 20].to_vec();
+        let sha256_hash = Sha256::digest(&sha256_index);
+        sha256_index.extend_from_slice(&sha256_hash);
+        assert!(exposed_git_index(&sha256_index));
+        let mut invalid_mode = index.clone();
+        invalid_mode[36..40].fill(0);
+        let payload_end = invalid_mode.len() - 20;
+        let invalid_hash = Sha1::digest(&invalid_mode[..payload_end]);
+        invalid_mode[payload_end..].copy_from_slice(&invalid_hash);
+        assert!(!exposed_git_index(&invalid_mode));
+        index[40] ^= 1;
+        assert!(!exposed_git_index(&index));
+        index[40] ^= 1;
+        index[7] = 5;
+        let hash = Sha1::digest(&index[..index.len() - 20]);
+        let start = index.len() - 20;
+        index[start..].copy_from_slice(&hash);
+        assert!(!exposed_git_index(&index));
+        assert!(!exposed_git_index(b"<html>DIRC fake Git index</html>"));
+        assert!(!exposed_git_index(&vec![0; 512 * 1024 + 1]));
     }
 
     #[test]

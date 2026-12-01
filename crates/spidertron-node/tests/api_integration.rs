@@ -435,6 +435,7 @@ async fn static_quickscan_reaches_application_page_before_terminal_metadata() {
 
 #[tokio::test]
 async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues() {
+    use base64::Engine;
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write as _;
@@ -496,6 +497,19 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                     return;
                 }
 
+                if path == "/.git/index" || path == "/not-git/index" {
+                    let index = base64::engine::general_purpose::STANDARD.decode(
+                        "RElSQwAAAAIAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACBpAAAAAAAAAAAAAAAAAEBAQEBAQEBAQEBAQEBAQEBAQEBAAFhAONZmTQpKRZCB6gE21iPPHGbNT2b"
+                    ).unwrap();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        index.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&index).await;
+                    return;
+                }
+
                 let (status, ct, extra_hdrs, body) = match path {
                     "/" => (
                         "200 OK",
@@ -506,6 +520,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/base-page">Base page</a>
                             <a href="/not-git/config">Unrelated config</a>
                             <a href="/not-git/HEAD">Unrelated HEAD</a>
+                            <a href="/not-git/index">Unrelated index</a>
                             <a href="/not-env">Unrelated environment text</a>
                             <a href="/not-actuator/env">Unrelated Actuator-shaped JSON</a>
                             <a href="/not-sitemap.xml">HTML sitemap fallback</a>
@@ -874,8 +889,10 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/HEAD"), "paths={paths:?}");
+    assert!(paths.contains(&"/.git/index"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/HEAD"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-git/index"), "paths={paths:?}");
     assert!(paths.contains(&"/.env"), "paths={paths:?}");
     assert!(paths.contains(&"/web.config"), "paths={paths:?}");
     assert!(paths.contains(&"/appsettings.json"), "paths={paths:?}");
@@ -954,6 +971,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_git_head"), 1);
     let head_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_git_head").unwrap();
     assert!(!head_finding["evidence"].as_str().unwrap().contains("synthetic-private-branch"));
+    assert_eq!(count_rule("passive.exposed_git_index"), 1);
+    let index_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_git_index").unwrap();
+    assert!(!index_finding["evidence"].as_str().unwrap().contains("010101"));
     assert_eq!(count_rule("passive.exposed_dotenv"), 1);
     let env_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_dotenv").unwrap();
     assert!(!env_finding["evidence"].as_str().unwrap().contains("synthetic-env-canary"));
@@ -1403,7 +1423,7 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
         job
     }
 
-    let complete = run_job(node.api_addr, &pid, token, target_port, "/", 25).await;
+    let complete = run_job(node.api_addr, &pid, token, target_port, "/", 30).await;
     assert_eq!(complete["status"], "completed", "{complete}");
     assert_eq!(complete["depth_reached"], 2, "{complete}");
     assert_eq!(complete["pages_by_depth"], serde_json::json!([5, 1, 1]), "{complete}");
