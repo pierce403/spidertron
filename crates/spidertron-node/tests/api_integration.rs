@@ -1047,6 +1047,12 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
                       <input name="view" value="summary">
                       <button name="mode" value="one">One</button>
                       <button name="mode" value="two">Two</button>
+                    </form>
+                    <form method="GET" action="/filters">
+                      <input type="checkbox" name="tag" value="red" checked>
+                      <input type="checkbox" name="tag" value="blue">
+                      <input type="radio" name="sort" value="recent" checked>
+                      <input type="radio" name="sort" value="old">
                     </form>"#
                 } else { "<html>ok</html>" };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1084,7 +1090,8 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
     for path in ["/start", "/read", "/image-read", "/search", "/alternate",
         "/read?view=summary", "/image-read?view=summary&x=0&y=0",
         "/search?q=red+%26+blue", "/alternate?q=red+%26+blue",
-        "/actions?view=summary&mode=one", "/actions?view=summary&mode=two"] {
+        "/actions?view=summary&mode=one", "/actions?view=summary&mode=two",
+        "/filters?tag=red&sort=recent"] {
         assert!(paths.contains(&("GET".into(), path.into())), "{path}: {paths:?}");
     }
     for path in ["/write", "/write-other", "/mutate", "/disabled"] {

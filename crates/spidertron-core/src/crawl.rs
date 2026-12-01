@@ -324,24 +324,49 @@ fn encode_form_component(value: &str) -> String {
     out
 }
 
+fn html_has_boolean_attribute(attributes: &str, wanted: &str) -> bool {
+    let bytes = attributes.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
+            index += 1;
+        }
+        let start = index;
+        while index < bytes.len() && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'/' | b'>') {
+            index += 1;
+        }
+        if index == start { index += 1; continue; }
+        let name = &attributes[start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() { index += 1; }
+        if index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() { index += 1; }
+            if index < bytes.len() && matches!(bytes[index], b'\'' | b'"') {
+                let quote = bytes[index];
+                index += 1;
+                while index < bytes.len() && bytes[index] != quote { index += 1; }
+                if index < bytes.len() { index += 1; }
+            } else {
+                while index < bytes.len() && !bytes[index].is_ascii_whitespace()
+                    && bytes[index] != b'>' { index += 1; }
+            }
+        }
+        if name.eq_ignore_ascii_case(wanted) { return true; }
+    }
+    false
+}
+
 /// Build one bounded static GET query from default-valued, simple input controls.
 /// An unsupported named control suppresses the variant instead of sending an incomplete form.
 fn static_get_form_query(form_html: &str) -> Option<String> {
     static INPUT_RE: OnceLock<Regex> = OnceLock::new();
     static ATTR_RE: OnceLock<Regex> = OnceLock::new();
-    static DISABLED_RE: OnceLock<Regex> = OnceLock::new();
-    static REQUIRED_RE: OnceLock<Regex> = OnceLock::new();
     static UNSUPPORTED_RE: OnceLock<Regex> = OnceLock::new();
     let input_re = INPUT_RE.get_or_init(|| Regex::new(r"(?is)<input\b([^>]*)>").expect("valid input regex"));
     let attr_re = ATTR_RE.get_or_init(|| Regex::new(
         r#"(?i)(?:^|\s)(type|name|value)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#
     ).expect("valid input attribute regex"));
-    let disabled_re = DISABLED_RE.get_or_init(|| Regex::new(
-        r"(?i)(?:^|\s)disabled(?:\s|=|/|$)"
-    ).expect("valid disabled regex"));
-    let required_re = REQUIRED_RE.get_or_init(|| Regex::new(
-        r"(?i)(?:^|\s)required(?:\s|=|/|$)"
-    ).expect("valid required regex"));
     let unsupported_re = UNSUPPORTED_RE.get_or_init(|| Regex::new(
         r"(?is)<(?:select|textarea)\b"
     ).expect("valid unsupported control regex"));
@@ -350,7 +375,7 @@ fn static_get_form_query(form_html: &str) -> Option<String> {
     let mut pairs = Vec::new();
     for input in input_re.captures_iter(form_html) {
         let attrs = &input[1];
-        if disabled_re.is_match(attrs) { continue; }
+        if html_has_boolean_attribute(attrs, "disabled") { continue; }
         let mut kind = "text";
         let mut name = None;
         let mut value = None;
@@ -365,7 +390,13 @@ fn static_get_form_query(form_html: &str) -> Option<String> {
         if matches!(kind.to_ascii_lowercase().as_str(), "submit" | "image" | "button" | "reset") {
             continue;
         }
-        if !matches!(kind.to_ascii_lowercase().as_str(),
+        if matches!(kind.to_ascii_lowercase().as_str(), "checkbox" | "radio") {
+            if !html_has_boolean_attribute(attrs, "checked") {
+                if html_has_boolean_attribute(attrs, "required") { return None; }
+                continue;
+            }
+            value.get_or_insert("on");
+        } else if !matches!(kind.to_ascii_lowercase().as_str(),
             "text" | "search" | "hidden" | "email" | "url" | "tel" | "number") {
             return None;
         }
@@ -374,7 +405,7 @@ fn static_get_form_query(form_html: &str) -> Option<String> {
             || value.unwrap_or("").chars().any(char::is_control) {
             return None;
         }
-        if required_re.is_match(attrs) && value.unwrap_or("").is_empty() {
+        if html_has_boolean_attribute(attrs, "required") && value.unwrap_or("").is_empty() {
             return None;
         }
         pairs.push(format!("{}={}", encode_form_component(&decode_basic_html_entities(name)),
@@ -434,7 +465,6 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     static FORM_ATTR_RE: OnceLock<Regex> = OnceLock::new();
     static SUBMITTER_RE: OnceLock<Regex> = OnceLock::new();
     static SUBMITTER_ATTR_RE: OnceLock<Regex> = OnceLock::new();
-    static DISABLED_RE: OnceLock<Regex> = OnceLock::new();
     static SENSITIVE_INPUT_RE: OnceLock<Regex> = OnceLock::new();
     static META_RE: OnceLock<Regex> = OnceLock::new();
     static META_ATTR_RE: OnceLock<Regex> = OnceLock::new();
@@ -450,8 +480,6 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
     let submitter_attr_re = SUBMITTER_ATTR_RE.get_or_init(||
         Regex::new(r#"(?i)(?:^|\s)(type|formaction|formmethod)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
             .expect("valid submitter attribute regex"));
-    let disabled_re = DISABLED_RE.get_or_init(||
-        Regex::new(r"(?i)(?:^|\s)disabled(?:\s|=|/|$)").expect("valid disabled attribute regex"));
     let sensitive_input_re = SENSITIVE_INPUT_RE.get_or_init(||
         Regex::new(r#"(?is)<input\b[^>]*\btype\s*=\s*(?:"(?:password|file)"|'(?:password|file)'|(?:password|file)(?:\s|/|>))"#)
             .expect("valid sensitive input regex"));
@@ -529,7 +557,7 @@ pub fn extract_html_links(base: &CrawlUrl, html: &str) -> Vec<CrawlUrl> {
             }
         }
         for submitter in submitter_re.captures_iter(&form[2]).take(32) {
-            if disabled_re.is_match(&submitter[2]) { continue; }
+            if html_has_boolean_attribute(&submitter[2], "disabled") { continue; }
             let mut kind = if submitter[1].eq_ignore_ascii_case("button") { "submit" } else { "text" };
             let mut submitter_method = method;
             let mut submitter_action = action;
@@ -1184,6 +1212,29 @@ mod tests {
         }
         assert!(!urls.iter().any(|url| url.contains("skip=no") || url.contains("/write?")),
             "{urls:?}");
+    }
+
+    #[test]
+    fn static_html_get_forms_include_only_checked_choice_controls() {
+        let base = parse_quickscan_target("https://app.local/start").unwrap().url;
+        let html = r#"<form method="GET" action="/filter">
+            <input type="checkbox" name="tag" value="red" checked>
+            <input type="checkbox" name="tag" value="blue">
+            <input type="radio" name="sort" value="recent" checked="false">
+            <input type="radio" name="sort" value="old">
+            <input type="checkbox" name="notify" checked>
+            <input type="checkbox" name="skip" value="x" checked disabled>
+            <input type="text" name="note" value="looks disabled required checked">
+          </form>
+          <form method="GET" action="/blocked">
+            <input type="checkbox" name="agree" required>
+          </form>"#;
+        let urls: Vec<_> = extract_html_links(&base, html).into_iter()
+            .map(|url| url.display_url()).collect();
+        assert!(urls.contains(&"https://app.local/filter?tag=red&sort=recent&notify=on&note=looks+disabled+required+checked".to_string()), "{urls:?}");
+        assert!(urls.contains(&"https://app.local/blocked".to_string()));
+        assert!(!urls.iter().any(|url| url.contains("tag=blue") || url.contains("sort=old")
+            || url.contains("skip=x") || url.contains("/blocked?")), "{urls:?}");
     }
 
     #[test]
