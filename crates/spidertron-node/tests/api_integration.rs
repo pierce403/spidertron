@@ -1268,6 +1268,14 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
                           <button type="submit" value="shadow-one">Shadow one</button>
                           <button type="submit" value="shadow-two">Shadow two</button>
                         </form>
+                        <form action="/validation-submit" method="POST">
+                          <input name="q" required value="">
+                          <button type="submit" name="action" value="bypass" formnovalidate>Bypass</button>
+                          <button type="submit" name="action" value="blocked">Blocked</button>
+                        </form>
+                        <form action="/form-novalidate" method="POST" novalidate>
+                          <input name="q" required value="">
+                        </form>
                         <script>
                         EventTarget.prototype.addEventListener.call(document.getElementById('handlers'), 'submit', event => {
                           document.getElementById('second-step').style.display = 'block';
@@ -1277,7 +1285,8 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
                 } else if path.starts_with("/api/") {
                     ("200 OK", "application/json", "{}")
                 } else if path.starts_with("/safe") || path == "/submit"
-                    || path == "/alternate" || path == "/handler-base" || path == "/step-two" {
+                    || path == "/alternate" || path == "/handler-base" || path == "/step-two"
+                    || path == "/validation-submit" || path == "/form-novalidate" {
                     ("200 OK", "text/html", "<html>result</html>")
                 } else { ("404 Not Found", "text/plain", "missing") };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
@@ -1320,18 +1329,22 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
                 || line.contains("/api/shadow-")), "{paths:?}");
             continue;
         }
-        assert_eq!(job["browser_forms_attempted"], 5, "{job}");
+        assert_eq!(job["browser_forms_attempted"], 7, "{job}");
         for request in ["POST /submit HTTP/1.1|q=term&action=one",
             "POST /alternate HTTP/1.1|q=term&action=two",
             "POST /step-two HTTP/1.1|step=two",
+            "POST /validation-submit HTTP/1.1|q=&action=bypass",
+            "POST /form-novalidate HTTP/1.1|q=",
             "GET /api/shadow-one HTTP/1.1|", "GET /api/shadow-two HTTP/1.1|"] {
             assert_eq!(paths.iter().filter(|line| line == &&request.to_string()).count(), 1,
                 "{request}: {paths:?}");
         }
         assert!(!paths.iter().any(|line| line.starts_with("POST /handler-base ")
-            || line.contains("action=disabled") || line.contains("action=multipart")), "{paths:?}");
+            || line.contains("action=disabled") || line.contains("action=multipart")
+            || line.contains("action=blocked")), "{paths:?}");
         let transitions = job["browser_coverage"]["transitions"].as_array().unwrap();
-        for action in ["post-form:0:0", "post-form:0:1", "post-form:1", "post-form:2:0", "post-form:2:1"] {
+        for action in ["post-form:0:0", "post-form:0:1", "post-form:1", "post-form:2:0", "post-form:2:1",
+            "post-form:3:0", "post-form:4"] {
             assert!(transitions.iter().any(|edge| edge["action"] == action), "{action}: {job}");
         }
     }
@@ -1381,6 +1394,11 @@ async fn browser_quickscan_follows_distinct_get_submitters_without_post_override
                           <input name="q" value="safe">
                           <button type="submit" name="go" value="safe" formmethod="GET" formaction="/safe">Safe</button>
                         </form>
+                        <form id="validation-get" action="/validation-get" method="GET">
+                          <input name="q" required value="">
+                          <button type="submit" name="mode" value="bypass" formnovalidate>Bypass</button>
+                          <button type="submit" name="mode" value="blocked">Blocked</button>
+                        </form>
                         <script>
                         EventTarget.prototype.addEventListener.call(document.getElementById('multi'), 'submit', event => {
                           fetch('/api/' + event.submitter.value);
@@ -1388,11 +1406,14 @@ async fn browser_quickscan_follows_distinct_get_submitters_without_post_override
                         document.getElementById('override').addEventListener('submit', () => {
                           fetch('/api/safe-handler');
                         });
+                        document.getElementById('validation-get').addEventListener('submit', event => {
+                          fetch('/api/get-' + event.submitter.value);
+                        });
                         </script></body></html>"#)
                 } else if path.starts_with("/api/") {
                     ("200 OK", "application/json", "{}")
                 } else if path.starts_with("/search?") || path.starts_with("/alternate?")
-                    || path.starts_with("/safe?") {
+                    || path.starts_with("/safe?") || path.starts_with("/validation-get?") {
                     ("200 OK", "text/html", "<html>result</html>")
                 } else { ("404 Not Found", "text/plain", "missing") };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1411,7 +1432,7 @@ async fn browser_quickscan_follows_distinct_get_submitters_without_post_override
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
         Some(token), None, None, Some(&serde_json::json!({
             "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
-            "engine": "browser", "max_depth": 1, "max_pages": 16,
+            "engine": "browser", "max_depth": 1, "max_pages": 32,
         }).to_string())).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1425,20 +1446,20 @@ async fn browser_quickscan_follows_distinct_get_submitters_without_post_override
         job = serde_json::from_str(&body).unwrap();
     }
     assert_eq!(job["status"], "completed", "{job}");
-    assert_eq!(job["browser_get_forms_submitted"], 6, "{job}");
+    assert_eq!(job["browser_get_forms_submitted"], 7, "{job}");
     let paths = hits.lock().unwrap().clone();
     for path in ["/search?q=term&mode=one", "/search?q=term&mode=two",
         "/alternate?q=term&mode=alt", "/safe?q=safe&go=safe", "/search?q=term",
         "/api/one", "/api/two", "/api/alt", "/api/shadow-one", "/api/shadow-two",
-        "/api/safe-handler"] {
+        "/api/safe-handler", "/api/get-bypass"] {
         assert_eq!(paths.iter().filter(|line| line == &&format!("GET {path} HTTP/1.1")).count(), 1,
             "{path}: {paths:?}");
     }
     assert!(!paths.iter().any(|line| line.contains("/mutate") || line.contains("/api/post")
-        || line.contains("/api/disabled")), "{paths:?}");
+        || line.contains("/api/disabled") || line.contains("/api/get-blocked")), "{paths:?}");
     let transitions = job["browser_coverage"]["transitions"].as_array().unwrap();
     for action in ["get-form:0:0", "get-form:0:1", "get-form:0:2",
-        "get-form:0:4", "get-form:0:5", "get-form:1:0"] {
+        "get-form:0:4", "get-form:0:5", "get-form:1:0", "get-form:2:0"] {
         assert!(transitions.iter().any(|edge| edge["action"] == action), "{action}: {job}");
     }
     node.shutdown();

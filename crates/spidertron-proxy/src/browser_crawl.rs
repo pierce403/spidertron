@@ -480,7 +480,8 @@ impl BrowserSession {
                 || !submitter.getClientRects().length
                 || getComputedStyle(submitter).visibility === 'hidden')) return false;
             if ((submitter?.hasAttribute('formmethod') ? submitter.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'get'
-                || (!submitter?.formNoValidate && !HTMLFormElement.prototype.checkValidity.call(form))) return false;
+                || (!Reflect.get(HTMLFormElement.prototype, 'noValidate', form)
+                    && !submitter?.formNoValidate && !HTMLFormElement.prototype.checkValidity.call(form))) return false;
             const url = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
             const query = new URLSearchParams(url.search);
             for (const [name, value] of new FormData(form, submitter || undefined)) {{
@@ -508,7 +509,7 @@ impl BrowserSession {
     pub async fn post_form_requests(&self) -> Result<Vec<BrowserPostForm>, String> {
         let result = self.call("Runtime.evaluate", json!({
             "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
-                if (!Element.prototype.getClientRects.call(form).length || !HTMLFormElement.prototype.checkValidity.call(form)
+                if (!Element.prototype.getClientRects.call(form).length
                     || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return [];
                 const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
                     el.type === 'submit' && el.form === form);
@@ -517,6 +518,8 @@ impl BrowserSession {
                 return choices.flatMap(({el, submitterIndex}) => {
                     if (el && (el.disabled || !el.getClientRects().length
                         || getComputedStyle(el).visibility === 'hidden')) return [];
+                    if (!Reflect.get(HTMLFormElement.prototype, 'noValidate', form)
+                        && !el?.formNoValidate && !HTMLFormElement.prototype.checkValidity.call(form)) return [];
                     if ((el?.hasAttribute('formmethod') ? el.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'post'
                         || (el?.hasAttribute('formenctype') ? el.formEnctype : Reflect.get(HTMLFormElement.prototype, 'enctype', form)).toLowerCase()
                             !== 'application/x-www-form-urlencoded') return [];
@@ -559,7 +562,7 @@ impl BrowserSession {
         let submitter_index = candidate.submitter_index.map_or("null".to_string(), |index| index.to_string());
         let expression = format!(r#"(() => {{
             const form = document.forms[{index}];
-            if (!form || !Element.prototype.getClientRects.call(form).length || !HTMLFormElement.prototype.checkValidity.call(form)
+            if (!form || !Element.prototype.getClientRects.call(form).length
                 || Element.prototype.querySelector.call(form, 'input[type="password"], input[type="file"]')) return false;
             const buttons = Array.from(Reflect.get(HTMLFormElement.prototype, 'elements', form)).filter(el =>
                 el.type === 'submit' && el.form === form);
@@ -571,7 +574,9 @@ impl BrowserSession {
                 || getComputedStyle(submitter).visibility === 'hidden')) return false;
             if ((submitter?.hasAttribute('formmethod') ? submitter.formMethod : Reflect.get(HTMLFormElement.prototype, 'method', form)).toLowerCase() !== 'post'
                 || (submitter?.hasAttribute('formenctype') ? submitter.formEnctype : Reflect.get(HTMLFormElement.prototype, 'enctype', form)).toLowerCase()
-                    !== 'application/x-www-form-urlencoded') return false;
+                    !== 'application/x-www-form-urlencoded'
+                || (!Reflect.get(HTMLFormElement.prototype, 'noValidate', form)
+                    && !submitter?.formNoValidate && !HTMLFormElement.prototype.checkValidity.call(form))) return false;
             const action = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : Reflect.get(HTMLFormElement.prototype, 'action', form), document.baseURI);
             if (action.href !== {expected_url} || action.origin !== location.origin) return false;
             const body = new URLSearchParams();
