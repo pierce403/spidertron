@@ -417,25 +417,36 @@ impl QuickScanRunner {
                 break;
             }
             pages_crawled += 1;
+            self.update_job(store.as_ref(), &events, &job_id, |job| job.pages_crawled = pages_crawled);
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-            let mut loaded_at = None;
+            let mut load_seen = false;
+            let mut main_response_seen = false;
+            let mut last_activity = tokio::time::Instant::now();
             loop {
                 if ctrl.cancelled.load(Ordering::SeqCst) { break; }
-                let until = loaded_at.map(|time: tokio::time::Instant| time + std::time::Duration::from_millis(350))
-                    .unwrap_or(deadline).min(deadline);
+                // Some Chrome builds never emit Page.loadEventFired after a
+                // failed cross-origin dependency. A captured main response and
+                // quiet network period are sufficient to inspect the DOM.
+                let quiet_period = if load_seen { 500 } else { 900 };
+                let until = if main_response_seen {
+                    (last_activity + std::time::Duration::from_millis(quiet_period)).min(deadline)
+                } else { deadline };
                 let event = tokio::select! {
                     _ = cancel_rx.changed() => { continue; }
                     result = tokio::time::timeout_at(until, browser.next_event()) => result,
                 };
                 match event {
                     Err(_) => {
-                        if loaded_at.is_none() {
+                        if !main_response_seen || tokio::time::Instant::now() >= deadline {
                             incomplete_reason = Some(format!("browser page timed out: {current}"));
                         }
                         break;
                     }
                     Ok(Err(error)) => { fatal_error = Some(error); break; }
-                    Ok(Ok(BrowserEvent::Load)) => { loaded_at = Some(tokio::time::Instant::now()); }
+                    Ok(Ok(BrowserEvent::Load)) => {
+                        load_seen = true;
+                        last_activity = tokio::time::Instant::now();
+                    }
                     Ok(Ok(BrowserEvent::Request(request))) => {
                         if requests_sent >= request_limit {
                             let _ = browser.fail_request(&request.id).await;
@@ -449,6 +460,7 @@ impl QuickScanRunner {
                                 requests_sent += 1;
                                 if let Some(reason) = pr { pause_reason = Some(reason); }
                                 if !outcome.raw_response.is_empty() {
+                                    if response_url == url { main_response_seen = true; }
                                     if mode == QuickScanMode::CrawlAndAudit {
                                         let found = run_passive_checks_with_dedup(
                                             Arc::clone(&store), events.clone(), &project_id,
@@ -484,6 +496,7 @@ impl QuickScanRunner {
                             job.urls_discovered = visited.len() as u32;
                             job.findings_count = findings_count;
                         });
+                        last_activity = tokio::time::Instant::now();
                     }
                 }
             }

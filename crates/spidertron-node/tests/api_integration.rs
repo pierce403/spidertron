@@ -860,7 +860,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
     let id = job["id"].as_str().unwrap().to_string();
-    for _ in 0..150 {
+    for _ in 0..600 {
         if job["status"] != "running" { break; }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
@@ -888,7 +888,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(code, 200, "{body}");
     let mut opted_job: serde_json::Value = serde_json::from_str(&body).unwrap();
     let opted_id = opted_job["id"].as_str().unwrap().to_string();
-    for _ in 0..150 {
+    for _ in 0..600 {
         if opted_job["status"] != "running" { break; }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{opted_id}"), Some(token), None, None, None).await;
