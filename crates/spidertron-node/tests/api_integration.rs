@@ -439,17 +439,25 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write as _;
+    use std::sync::Arc;
     use tokio::net::TcpListener;
     use tokio::io::AsyncReadExt;
 
     // Spin up a local loopback target site with HTML links, robots.txt, sitemap.xml, JS routes, redirect, and seeded hygiene issues.
     let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_port = target_listener.local_addr().unwrap().port();
+    let db_path = std::env::temp_dir().join(format!("spidertron-scan-sqlite-{}.db", spidertron_core::attribution::new_id()));
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES ('synthetic-db-canary');").unwrap();
+    drop(db);
+    let sqlite_body = Arc::new(std::fs::read(&db_path).unwrap());
+    std::fs::remove_file(&db_path).unwrap();
     let server_handle = tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = target_listener.accept().await else {
                 break;
             };
+            let sqlite_body = Arc::clone(&sqlite_body);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -510,6 +518,18 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                     return;
                 }
 
+                if path == "/downloads/sample.db" || path == "/downloads/fake.db" {
+                    let mut body = sqlite_body.as_ref().clone();
+                    if path == "/downloads/fake.db" { body[21] = 63; }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    return;
+                }
+
                 let (status, ct, extra_hdrs, body) = match path {
                     "/" => (
                         "200 OK",
@@ -521,6 +541,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/not-git/config">Unrelated config</a>
                             <a href="/not-git/HEAD">Unrelated HEAD</a>
                             <a href="/not-git/index">Unrelated index</a>
+                            <a href="/downloads/sample.db">SQLite sample</a>
+                            <a href="/downloads/fake.db">Invalid SQLite sample</a>
                             <a href="/not-env">Unrelated environment text</a>
                             <a href="/not-actuator/env">Unrelated Actuator-shaped JSON</a>
                             <a href="/not-sitemap.xml">HTML sitemap fallback</a>
@@ -893,6 +915,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/not-git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/HEAD"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/index"), "paths={paths:?}");
+    assert!(paths.contains(&"/downloads/sample.db"), "paths={paths:?}");
+    assert!(paths.contains(&"/downloads/fake.db"), "paths={paths:?}");
     assert!(paths.contains(&"/.env"), "paths={paths:?}");
     assert!(paths.contains(&"/web.config"), "paths={paths:?}");
     assert!(paths.contains(&"/appsettings.json"), "paths={paths:?}");
@@ -974,6 +998,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_git_index"), 1);
     let index_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_git_index").unwrap();
     assert!(!index_finding["evidence"].as_str().unwrap().contains("010101"));
+    assert_eq!(count_rule("passive.exposed_sqlite_database"), 1);
+    let db_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_sqlite_database").unwrap();
+    assert!(!db_finding["evidence"].as_str().unwrap().contains("synthetic-db-canary"));
     assert_eq!(count_rule("passive.exposed_dotenv"), 1);
     let env_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_dotenv").unwrap();
     assert!(!env_finding["evidence"].as_str().unwrap().contains("synthetic-env-canary"));

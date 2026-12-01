@@ -1784,6 +1784,7 @@ dependencies = [
  "futures-util",
  "hex",
  "rand 0.8.8",
+ "rusqlite",
  "serde",
  "serde_json",
  "spidertron-core",

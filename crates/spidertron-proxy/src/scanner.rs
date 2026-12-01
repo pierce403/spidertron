@@ -675,6 +675,27 @@ fn exposed_git_index(body: &[u8]) -> bool {
     Sha256::digest(&body[..sha256_payload])[..] == body[sha256_payload..]
 }
 
+fn exposed_sqlite_database(body: &[u8]) -> bool {
+    if body.len() < 512 || !body.starts_with(b"SQLite format 3\0") {
+        return false;
+    }
+    let encoded_page_size = u16::from_be_bytes([body[16], body[17]]) as usize;
+    let page_size = if encoded_page_size == 1 { 65_536 } else { encoded_page_size };
+    if !page_size.is_power_of_two() || !(512..=65_536).contains(&page_size)
+        || body.len() % page_size != 0
+        || !matches!(body[18], 1 | 2)
+        || !matches!(body[19], 1 | 2)
+        || page_size.saturating_sub(body[20] as usize) < 480
+        || body[21..24] != [64, 32, 32]
+        || body[72..92].iter().any(|byte| *byte != 0)
+        || !matches!(body[100], 0x05 | 0x0d) {
+        return false;
+    }
+    let schema_format = u32::from_be_bytes(body[44..48].try_into().expect("four-byte schema format"));
+    let text_encoding = u32::from_be_bytes(body[56..60].try_into().expect("four-byte text encoding"));
+    (1..=4).contains(&schema_format) && (1..=3).contains(&text_encoding)
+}
+
 fn exposed_dotenv(body: &str) -> bool {
     let mut assignments = 0usize;
     let mut sensitive_key = false;
@@ -882,6 +903,22 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root .git/index endpoint returned a checksummed Git index with at least one entry; repository objects may also be reachable.".into(),
                 evidence: "GET /.git/index returned HTTP 200 with a valid Git index header and checksum; file names and contents omitted (see linked exchange)".into(),
                 remediation: "Block web access to the .git directory and review any exposed repository data.",
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_sqlite_database(decoded_bytes)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_sqlite_database",
+                title: "SQLite database file exposed",
+                severity: "medium",
+                category: "disclosure",
+                confidence: "high",
+                description: "A GET response returned a complete SQLite database file. The scanner has not inspected its tables for sensitive records.".into(),
+                evidence: "HTTP 200 response has a SQLite database header and whole-page body; table names and contents omitted (see linked exchange)".into(),
+                remediation: "Remove unintended public database downloads and review the file for sensitive data.",
             });
         }
         if ex.summary.method.eq_ignore_ascii_case("GET")
@@ -2086,7 +2123,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_phpinfo_html, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, has_http_stylesheet_link, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_phpinfo_html, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2199,6 +2236,25 @@ mod tests {
         assert!(!exposed_git_index(&index));
         assert!(!exposed_git_index(b"<html>DIRC fake Git index</html>"));
         assert!(!exposed_git_index(&vec![0; 512 * 1024 + 1]));
+    }
+
+    #[test]
+    fn sqlite_database_requires_complete_pages_and_header() {
+        let path = std::env::temp_dir().join(format!("spidertron-sqlite-fixture-{}.db", spidertron_core::attribution::new_id()));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES ('synthetic-only');").unwrap();
+        drop(db);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(exposed_sqlite_database(&bytes));
+        let mut invalid = bytes.clone();
+        invalid[21] = 63;
+        assert!(!exposed_sqlite_database(&invalid));
+        let mut invalid = bytes.clone();
+        invalid[100] = 0;
+        assert!(!exposed_sqlite_database(&invalid));
+        assert!(!exposed_sqlite_database(&bytes[..bytes.len() - 1]));
+        assert!(!exposed_sqlite_database(b"<html>SQLite format 3</html>"));
     }
 
     #[test]
