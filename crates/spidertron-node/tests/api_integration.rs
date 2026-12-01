@@ -753,8 +753,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "200 OK",
                         "text/html; charset=utf-8",
                         "",
-                        "<html><head><title>Index of /files/</title></head><body><h1>Index of /files/</h1></body></html>",
+                        "<html><head><title>Index of /files/</title></head><body><h1>Index of /files/</h1><pre><a href=\"../\">../</a><a href=\"sample.txt\">sample.txt</a></pre></body></html>",
                     ),
+                    "/files/sample.txt" => ("200 OK", "text/plain", "", "synthetic file"),
                     "/http-encoded/" => (
                         "200 OK",
                         "text/html; charset=utf-8",
@@ -899,6 +900,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
         .collect();
     assert!(paths.contains(&"/"), "paths={paths:?}");
     assert!(paths.contains(&"/about"), "paths={paths:?}");
+    assert!(paths.contains(&"/files/sample.txt"), "directory index link was not crawled: {paths:?}");
     assert!(paths.contains(&"/base-page"), "paths={paths:?}");
     assert!(paths.contains(&"/base-area/only-via-base"), "paths={paths:?}");
     assert!(!paths.contains(&"/only-via-base"), "relative link ignored the document base: {paths:?}");

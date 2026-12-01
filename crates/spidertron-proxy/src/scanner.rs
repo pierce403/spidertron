@@ -248,6 +248,32 @@ fn has_http_stylesheet_link(html: &str) -> bool {
     found
 }
 
+fn directory_listing_signature(body: &str, request_path: &str) -> bool {
+    if body.len() > 256 * 1024 { return false; }
+    let heading = |tag: &str| -> Option<String> {
+        let pattern = format!(r"(?is)<{tag}\b[^>]*>\s*index of\s+([^<]+)</{tag}\s*>");
+        let capture = Regex::new(&pattern).ok()?.captures(body)?;
+        let path = capture.get(1)?.as_str().trim();
+        (path.starts_with('/') && path.len() <= 2048).then(|| path.to_string())
+    };
+    let Some(title_path) = heading("title") else { return false; };
+    if heading("h1").as_deref() != Some(title_path.as_str()) { return false; }
+    if title_path.trim_end_matches('/') != request_path.trim_end_matches('/') { return false; }
+    let listing = Regex::new(r"(?is)<pre\b[^>]*>(.*?)</pre\s*>|<table\b[^>]*>(.*?)</table\s*>")
+        .expect("listing container regex");
+    let link = Regex::new(r#"(?is)<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')"#)
+        .expect("listing link regex");
+    let found = listing.captures_iter(body).any(|container| {
+        let Some(content) = container.get(1).or_else(|| container.get(2)) else { return false; };
+        link.captures_iter(content.as_str()).any(|anchor| {
+            let href = anchor.get(1).or_else(|| anchor.get(2)).map(|value| value.as_str()).unwrap_or("");
+            !href.is_empty() && !href.starts_with(['/', '?', '#']) && href != "../"
+                && !href.contains(':') && !href.contains('\\')
+        })
+    });
+    found
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn id(&self) -> &'static str { "passive.security_headers" }
@@ -596,20 +622,18 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         }
 
         // Check directory listing exposure
-        if is_html && (200..300).contains(&status) {
-            let lower_body = decoded_body.to_ascii_lowercase();
-            if lower_body.contains("<title>index of /") || lower_body.contains("<h1>index of /") {
-                out.push(CandidateFinding {
-                    rule_id: "passive.directory_listing",
-                    title: "Directory listing enabled",
-                    severity: "medium",
-                    category: "misconfiguration",
-                    confidence: "high",
-                    description: "Web server returned an auto-generated directory index listing files.".into(),
-                    evidence: format!("{} {} returned 'Index of /'", ex.summary.method, ex.summary.path),
-                    remediation: "Disable autoindex / directory browsing on web servers.",
-                });
-            }
+        if ex.summary.method.eq_ignore_ascii_case("GET") && is_html
+            && status == 200 && directory_listing_signature(decoded_body, &ex.summary.path) {
+            out.push(CandidateFinding {
+                rule_id: "passive.directory_listing",
+                title: "Directory listing enabled",
+                severity: "medium",
+                category: "misconfiguration",
+                confidence: "high",
+                description: "Response has matching directory-index title and heading plus a file link inside a listing container.".into(),
+                evidence: "GET returned HTTP 200 with a directory-index title, heading, and file link; filenames omitted (see linked exchange)".into(),
+                remediation: "Disable autoindex / directory browsing on web servers.",
+            });
         }
 
         out

@@ -223,6 +223,61 @@ fn setup_ctx() -> (Arc<SqliteStore>, Arc<ProxyContext>, String, String) {
 }
 
 #[tokio::test]
+async fn directory_listing_requires_matching_index_structure_on_loopback_target() {
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let first_line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, content_type, body) = match path {
+                    "/files/" => ("200 OK", "text/html", "<html><head><title>Index of /files/</title></head><body><h1>Index of /files/</h1><pre><a href=\"../\">../</a><a href=\"synthetic-private.db\">synthetic-private.db</a></pre></body></html>"),
+                    "/fancy/" => ("200 OK", "text/html", "<html><title>Index of /fancy/</title><h1>Index of /fancy/</h1><table><tr><td><a href='report.txt'>report.txt</a></td></tr></table></html>"),
+                    "/quoted/" => ("200 OK", "text/html", "<html><title>Index of /quoted/</title><h1>Docs</h1><p>Example: Index of /quoted/</p><a href='report.txt'>report.txt</a></html>"),
+                    "/mismatch/" => ("200 OK", "text/html", "<html><title>Index of /other/</title><h1>Index of /other/</h1><pre><a href='report.txt'>report.txt</a></pre></html>"),
+                    "/parent/" => ("200 OK", "text/html", "<html><title>Index of /parent/</title><h1>Index of /parent/</h1><pre><a href='../'>../</a></pre></html>"),
+                    "/plain/" => ("200 OK", "text/plain", "<html><title>Index of /plain/</title><h1>Index of /plain/</h1><pre><a href='report.txt'>report.txt</a></pre></html>"),
+                    "/missing/" => ("404 Not Found", "text/html", "<html><title>Index of /missing/</title><h1>Index of /missing/</h1><pre><a href='report.txt'>report.txt</a></pre></html>"),
+                    _ => ("200 OK", "text/html", "<html><title>Index of /post/</title><h1>Index of /post/</h1><pre><a href='report.txt'>report.txt</a></pre></html>"),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    for (method, path, expected) in [
+        ("GET", "/files/", true), ("GET", "/fancy/", true),
+        ("GET", "/quoted/", false), ("GET", "/mismatch/", false),
+        ("GET", "/parent/", false), ("GET", "/plain/", false),
+        ("GET", "/missing/", false), ("POST", "/post/", false),
+    ] {
+        let raw_request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes();
+        let outcome = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let findings = run_passive_checks(store.clone(), ctx.events.clone(), &project_id,
+            &outcome.exchange.id, None);
+        let matching: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.directory_listing").collect();
+        assert_eq!(matching.len(), usize::from(expected), "{method} {path}: {findings:?}");
+        for finding in matching {
+            assert_eq!(finding.exchange_id.as_deref(), Some(outcome.exchange.id.as_str()));
+            assert!(!finding.evidence.contains("synthetic-private.db"));
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn authenticated_shared_cache_policy_marks_only_explicit_unblocked_responses() {
     let (store, ctx, project_id, task_id) = setup_ctx();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
