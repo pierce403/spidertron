@@ -847,6 +847,21 @@ pub fn extract_service_desc_link_header_urls(base: &CrawlUrl, value: &str) -> Ve
     extract_link_header_urls_for_relation(base, value, "service-desc")
 }
 
+/// A bounded site-provided `rel=sitemap` hint. This relation is not part of
+/// the Sitemap protocol, so only sitemap-shaped document paths are admitted.
+pub fn extract_sitemap_link_header_urls(base: &CrawlUrl, value: &str) -> Vec<CrawlUrl> {
+    extract_link_header_urls_for_relation(base, value, "sitemap")
+        .into_iter()
+        .filter(|url| {
+            let path = url.path.to_ascii_lowercase();
+            path.ends_with(".xml") || path.ends_with(".xml.gz") || {
+                let name = path.rsplit('/').next().unwrap_or("");
+                name.starts_with("sitemap") && name.ends_with(".txt")
+            }
+        })
+        .collect()
+}
+
 fn extract_link_header_urls_for_relation(base: &CrawlUrl, value: &str, wanted: &str) -> Vec<CrawlUrl> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1471,6 +1486,21 @@ mod tests {
         assert!(extract_service_desc_link_header_urls(&base,
             "</skip>; rel=next, </skip>; rel=service-description, <javascript:alert(1)>; rel=service-desc, </image.png>; rel=service-desc").is_empty());
         assert!(extract_service_desc_link_header_urls(&base, "</skip>; rel=service-doc; rel=service-desc").is_empty());
+    }
+
+    #[test]
+    fn sitemap_link_header_hint_accepts_only_sitemap_shaped_documents() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/start").unwrap().url;
+        let links = extract_sitemap_link_header_urls(&base,
+            "</custom/catalog.xml>; rel=\"alternate sitemap\", </sitemap-pages.txt>; rel=sitemap, </nested/map.xml.gz>; rel=sitemap, </skip.xml>; rel=next, </feed.json>; rel=sitemap, <javascript:alert(1)>; rel=sitemap, </custom/catalog.xml>; rel=sitemap");
+        let urls: Vec<_> = links.iter().map(CrawlUrl::display_url).collect();
+        assert_eq!(urls, [
+            "http://127.0.0.1:9000/custom/catalog.xml",
+            "http://127.0.0.1:9000/sitemap-pages.txt",
+            "http://127.0.0.1:9000/nested/map.xml.gz",
+        ]);
+        assert!(extract_sitemap_link_header_urls(&base,
+            "</skip.xml>; rel=next, </duplicate.xml>; rel=next; rel=sitemap").is_empty());
     }
 
     #[test]

@@ -1727,7 +1727,7 @@ async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = Arc::clone(&hits);
-    let page_one_links = format!("Link: </api/items?page=2>; rel=\"next\"; title=\"a,b\", </skip>; rel=prev\r\nLink: <http://127.0.0.1:{outside_port}/escape>; rel=next\r\n");
+    let page_one_links = format!("Link: </api/items?page=2>; rel=\"next\"; title=\"a,b\", </skip>; rel=prev\r\nLink: </custom/catalog.xml>; rel=\"alternate sitemap\", </bad.xml>; rel=canonical, </feed.json>; rel=sitemap\r\nLink: <http://127.0.0.1:{outside_port}/escape.xml>; rel=sitemap\r\n");
     let server = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let seen = Arc::clone(&seen);
@@ -1739,12 +1739,16 @@ async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
                 let path = String::from_utf8_lossy(&raw[..n]).lines().next().unwrap_or("")
                     .split_whitespace().nth(1).unwrap_or("/").to_string();
                 seen.lock().unwrap().push(path.clone());
-                let (status, headers, body) = if path == "/api/items?page=1" {
-                    ("200 OK", page_one_links.as_str(), "{\"items\":[1]}")
+                let (status, content_type, headers, body) = if path == "/api/items?page=1" {
+                    ("200 OK", "application/json", page_one_links.as_str(), "{\"items\":[1]}")
                 } else if path == "/api/items?page=2" {
-                    ("200 OK", "", "{\"items\":[2]}")
-                } else { ("404 Not Found", "", "missing") };
-                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    ("200 OK", "application/json", "", "{\"items\":[2]}")
+                } else if path == "/custom/catalog.xml" {
+                    ("200 OK", "application/xml", "", "<urlset><url><loc>/hidden</loc></url></urlset>")
+                } else if path == "/hidden" {
+                    ("200 OK", "text/html", "", "<html>Hidden sitemap page</html>")
+                } else { ("404 Not Found", "text/plain", "", "missing") };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = socket.write_all(response.as_bytes()).await;
             });
         }
@@ -1762,7 +1766,7 @@ async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
         let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
             Some(token), None, None, Some(&serde_json::json!({
                 "target": format!("http://127.0.0.1:{port}/api/items?page=1"),
-                "mode": "crawl", "max_depth": depth, "max_pages": 20,
+                "mode": "crawl", "max_depth": depth, "max_pages": 30,
             }).to_string())).await;
         assert_eq!(code, 200, "{body}");
         let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1779,6 +1783,10 @@ async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
         let paths = hits.lock().unwrap().clone();
         assert!(paths.contains(&"/api/items?page=1".to_string()), "{paths:?}");
         assert_eq!(paths.contains(&"/api/items?page=2".to_string()), depth == 1, "{paths:?}");
+        assert_eq!(paths.contains(&"/custom/catalog.xml".to_string()), depth == 1, "{paths:?}");
+        assert_eq!(paths.contains(&"/hidden".to_string()), depth == 1, "{paths:?}");
+        assert!(!paths.contains(&"/bad.xml".to_string()), "{paths:?}");
+        assert!(!paths.contains(&"/feed.json".to_string()), "{paths:?}");
         assert!(!paths.contains(&"/skip".to_string()), "{paths:?}");
         assert_eq!(job["depth_reached"], depth, "{job}");
         assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
