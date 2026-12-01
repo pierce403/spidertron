@@ -933,7 +933,7 @@ async fn extended_template_expression_probes_opted_in_recorded_post_forms() {
         let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in.clone(),
             15, None, None).await.unwrap();
-        assert_eq!(scan.probes_sent, 8, "{route}: {:?}", scan.skipped_checks);
+        assert_eq!(scan.probes_sent, 12, "{route}: {:?}", scan.skipped_checks);
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let check = scan.check_coverage.iter().find(|check|
             check.check_id == "active.template_arithmetic_expression").unwrap();
@@ -1041,7 +1041,7 @@ async fn extended_template_expression_probes_opted_in_recorded_json_strings() {
         let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in.clone(),
             15, None, None).await.unwrap();
-        assert_eq!(scan.probes_sent, 5, "{route}: {:?}", scan.skipped_checks);
+        assert_eq!(scan.probes_sent, 9, "{route}: {:?}", scan.skipped_checks);
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
         let check = scan.check_coverage.iter().find(|check|
             check.check_id == "active.template_arithmetic_expression").unwrap();
@@ -1068,7 +1068,7 @@ async fn extended_template_expression_probes_opted_in_recorded_json_strings() {
             assert_eq!(json["flag"], true);
             assert!(json["item"]["name"].as_str().unwrap().contains("{{"));
         }
-        assert_eq!(received.lock().unwrap().len(), before + 5);
+        assert_eq!(received.lock().unwrap().len(), before + 9);
         if route == "/json-vulnerable" {
             let finding = scan.findings.iter().find(|finding|
                 finding.rule_id == "active.template_arithmetic_expression").unwrap();
@@ -1082,6 +1082,163 @@ async fn extended_template_expression_probes_opted_in_recorded_json_strings() {
             assert!(skipped.reason.as_deref().unwrap().contains("budget"));
             assert!(skipped.probe_exchange_ids.is_empty());
             assert!(partial.incomplete);
+        }
+    }
+    target.abort();
+}
+
+#[tokio::test]
+async fn extended_boolean_sql_audits_opted_in_recorded_post_form_and_json_values() {
+    use spidertron_proxy::scanner::run_extended_active_scan_with_limits;
+    use std::sync::Mutex;
+
+    fn decode_form_value(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
+                    if let Ok(decoded) = u8::from_str_radix(hex, 16) {
+                        out.push(decoded);
+                        index += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(if bytes[index] == b'+' { b' ' } else { bytes[index] });
+            index += 1;
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen = Arc::clone(&received);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let route = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
+                let input = if route.starts_with("/json-") {
+                    let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
+                    json["item"].as_str().unwrap_or("").to_string()
+                } else {
+                    let body = std::str::from_utf8(&raw[offset..]).unwrap();
+                    decode_form_value(body.split('&').filter_map(|part|
+                        part.strip_prefix("item=")).find(|value| !value.is_empty()).unwrap_or(""))
+                };
+                let conn = rusqlite::Connection::open_in_memory().unwrap();
+                conn.execute_batch("CREATE TABLE items(name TEXT); INSERT INTO items VALUES ('alpha');").unwrap();
+                let selected = if route.ends_with("fixed") {
+                    conn.query_row("SELECT name FROM items WHERE name = ?1", [&input],
+                        |row| row.get::<_, String>(0)).unwrap_or_else(|_| "none".into())
+                } else {
+                    let query = format!("SELECT name FROM items WHERE name = '{input}'");
+                    conn.query_row(&query, [], |row| row.get::<_, String>(0))
+                        .unwrap_or_else(|_| "none".into())
+                };
+                let body = if route.ends_with("echo") { input } else { selected };
+                seen.lock().unwrap().push(raw);
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for kind in ["form", "form-duplicate", "json"] {
+        for route in ["vuln", "fixed", "echo"] {
+            let path = format!("/{kind}-{route}");
+            let (content_type, body): (&str, Vec<u8>) = if kind == "json" {
+                ("application/problem+json", br#" {"item":"alpha","keep":"still","flag":true} "#.to_vec())
+            } else {
+                ("application/x-www-form-urlencoded", if kind == "form-duplicate" {
+                    b"item=&item=alpha".to_vec()
+                } else { b"item=alpha&keep=still".to_vec() })
+            };
+            let raw_request = [format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body].concat();
+            let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+                project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+                use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+                attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+                parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+                protocol: Default::default(), raw_h2_headers: None, session_id: None,
+                protected_fields: Vec::new(),
+            }).await;
+            assert_eq!(baseline.exchange.status_code, Some(200));
+            let request = ActiveScanRequest {
+                project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+                allow_state_changing: false,
+            };
+            let before = received.lock().unwrap().len();
+            assert!(run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), request.clone(),
+                15, None, None).await.unwrap_err().contains("explicit allow_state_changing"));
+            assert_eq!(received.lock().unwrap().len(), before);
+            let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
+            let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in.clone(),
+                15, None, None).await.unwrap();
+            assert_eq!(scan.probes_sent, 12, "{path}: {:?}", scan.skipped_checks);
+            assert!(!scan.incomplete, "{path}: {:?}", scan.skipped_checks);
+            let check = scan.check_coverage.iter().find(|check|
+                check.check_id == "active.boolean_sqli_string").unwrap();
+            assert_eq!(check.status, CheckCoverageStatus::Completed);
+            assert!(check.insertion_point.starts_with(if kind == "json" { "json:/item@" } else { "form:item" }));
+            assert_eq!(check.probe_exchange_ids.len(), 4);
+            assert_eq!(check.finding_ids.len(), usize::from(route == "vuln"));
+            for id in &check.probe_exchange_ids {
+                let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+                assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+                assert_eq!(probe.summary.source, TrafficSource::Scanner);
+                assert!(probe.req_raw.starts_with(format!("POST {path} HTTP/1.1\r\n").as_bytes()));
+                assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                    .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+                let parsed = spidertron_core::http::parse_raw_request(&probe.req_raw).unwrap();
+                let (_, offset, _) = spidertron_core::http::find_header_end(&probe.req_raw).unwrap();
+                assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+                    .parse::<usize>().unwrap(), probe.req_raw.len() - offset);
+                if kind == "json" {
+                    let bytes = &probe.req_raw[offset..];
+                    assert!(bytes.starts_with(b" {\"item\":"));
+                    assert!(bytes.ends_with(b",\"keep\":\"still\",\"flag\":true} "));
+                    let json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    assert!(json["item"].as_str().unwrap().contains("' AND '"));
+                } else {
+                    assert!(probe.req_raw[offset..].windows(b"%27%20AND%20".len())
+                        .any(|part| part == b"%27%20AND%20"));
+                    if kind == "form-duplicate" {
+                        assert!(probe.req_raw[offset..].starts_with(b"item=&item=alpha%27"));
+                    } else {
+                        assert!(probe.req_raw[offset..].ends_with(b"&keep=still"));
+                    }
+                }
+            }
+            assert_eq!(received.lock().unwrap().len(), before + 12);
+            if route == "vuln" {
+                let finding = scan.findings.iter().find(|finding|
+                    finding.rule_id == "active.boolean_sqli_string").unwrap();
+                assert!(finding.evidence.contains(&baseline.exchange.id));
+                assert!(check.probe_exchange_ids.iter().all(|id| finding.evidence.contains(id)));
+                let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in,
+                    7, None, None).await.unwrap();
+                let skipped = partial.check_coverage.iter().find(|check|
+                    check.check_id == "active.boolean_sqli_string").unwrap();
+                assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+                assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+                assert!(skipped.probe_exchange_ids.is_empty());
+                assert!(partial.incomplete);
+            }
         }
     }
     target.abort();

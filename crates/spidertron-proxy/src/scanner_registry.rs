@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 10;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 11;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value or JSON string-value, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in JSON strings support the three basic signals and paired template arithmetic only. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value or JSON string-value, and Origin-header signal checks execute. Basic checks address repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired Boolean SQL differential, and paired template arithmetic. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -102,12 +102,12 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.boolean_sqli_string",
                 status: "implemented",
                 profile: "extended_active",
-                insertion_point: "first_valued_query_parameter",
+                insertion_point: "first_valued_query_parameter_or_opted_in_post_form_or_json_string_value",
                 evidence_type: "two stable true/false string-context response pairs",
-                prerequisites: "bounded status-200 GET baseline, valued query parameter, four additional requests",
+                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded/JSON POST baseline, valued parameter, four additional requests",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
-                synthetic_fixture: "extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite",
+                synthetic_fixture: "extended_audit_confirms_stable_boolean_sql_differentials_on_real_sqlite; extended_boolean_sql_audits_opted_in_recorded_post_form_and_json_values",
             },
             ActiveCheckDescriptor {
                 id: "active.unix_path_traversal_read",
@@ -165,10 +165,13 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 10);
+        assert_eq!(catalog.version, 11);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 8);
         assert!(ids.contains("active.boolean_sqli_string"));
+        let boolean = catalog.checks.iter().find(|check|
+            check.id == "active.boolean_sqli_string").unwrap();
+        assert!(boolean.insertion_point.contains("json_string_value"));
         assert!(ids.contains("active.unix_path_traversal_read"));
         assert!(ids.contains("active.cors_arbitrary_origin_credentials"));
         assert!(ids.contains("active.server_side_open_redirect"));

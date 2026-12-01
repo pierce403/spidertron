@@ -459,7 +459,7 @@ pub async fn run_extended_active_scan_with_limits(
     cancelled: Option<&AtomicBool>,
 ) -> Result<ActiveScanSummary, String> {
     let summary = run_boolean_active_scan_with_limits(
-        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(7),
+        Arc::clone(&store), events.clone(), req.clone(), max_probes.min(10),
         rate_gate, cancelled,
     ).await?;
     let summary = crate::scanner_path_traversal::run_path_traversal_check(
@@ -490,48 +490,80 @@ async fn run_boolean_active_scan_with_limits(
     let base = store.get_exchange(&req.project_id, &req.exchange_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
-    // Extended POST audits can run the basic profile on two form values before
-    // the new two-probe template check. Other extended families still require GET.
+    // Extended POST audits can run the basic profile on two body values before
+    // four Boolean probes and two template probes. Other families require GET.
     let basic_cap = if base.summary.method.eq_ignore_ascii_case("POST") { 6 } else { 3 };
     let mut summary = run_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(basic_cap), rate_gate, cancelled,
     ).await?;
-    let mut coverage = ActiveCheckCoverage::new("active.boolean_sqli_string", &req.exchange_id, "query");
-    if !base.summary.method.eq_ignore_ascii_case("GET") {
+    let post_opted_in = base.summary.method.eq_ignore_ascii_case("POST") && req.allow_state_changing;
+    let form_names = post_opted_in.then(|| form_parameter_names(&base.req_raw)).flatten();
+    let json_fields = if post_opted_in && form_names.is_none() {
+        json_string_fields(&base.req_raw)
+    } else { None };
+    let is_post_form = form_names.is_some();
+    let is_post_json = json_fields.is_some();
+    let insertion_kind = if is_post_json { "json" }
+        else if is_post_form { "form" } else { "query" };
+    let mut coverage = ActiveCheckCoverage::new("active.boolean_sqli_string", &req.exchange_id, insertion_kind);
+    let chosen = if base.summary.method.eq_ignore_ascii_case("GET") {
+        let parts: Vec<_> = base.summary.query.split('&').take(6)
+            .filter_map(|part| part.split_once('=')).collect();
+        parts.iter().position(|(name, value)| !name.is_empty() && !value.is_empty())
+            .map(|index| {
+                let (name, value) = parts[index];
+                let occurrence = parts[..index].iter().filter(|(prior, _)| *prior == name).count();
+                (name.to_string(), value.to_string(), occurrence)
+            })
+    } else if is_post_form {
+        find_header_end(&base.req_raw)
+            .and_then(|(_, offset, _)| base.req_raw.get(offset..))
+            .and_then(|body| {
+                let parts: Vec<_> = body.split(|byte| *byte == b'&').take(6)
+                    .filter_map(|part| {
+                        let equal = part.iter().position(|byte| *byte == b'=')?;
+                        Some((std::str::from_utf8(&part[..equal]).ok()?, &part[equal + 1..]))
+                    }).collect();
+                parts.iter().position(|(name, value)| !name.is_empty() && !value.is_empty()
+                    && std::str::from_utf8(value).is_ok()).map(|index| {
+                    let (name, value) = parts[index];
+                    let occurrence = parts[..index].iter().filter(|(prior, _)| *prior == name).count();
+                    (name.to_string(), std::str::from_utf8(value).unwrap().to_string(), occurrence)
+                })
+            })
+    } else if is_post_json {
+        json_fields.as_ref().and_then(|fields| fields.first()).and_then(|field| {
+            let original = serde_json::from_slice::<String>(&base.req_raw[field.start..field.end]).ok()?;
+            Some((format!("{}@{}", field.pointer, field.start), original, 0))
+        })
+    } else { None };
+    let Some((param, original_value, occurrence)) = chosen else {
         stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
-            "baseline is not a GET response", false);
-        return Ok(summary);
-    }
-    let Some((param, original_value)) = base.summary.query.split('&')
-        .filter_map(|part| part.split_once('='))
-        .find(|(name, value)| !name.is_empty() && !value.is_empty())
-    else {
-        stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
-            "no valued query parameter", false);
+            "no valued query parameter or opted-in validated POST string value", false);
         return Ok(summary);
     };
-    coverage.insertion_point = format!("query:{param}");
+    coverage.insertion_point = format!("{insertion_kind}:{param}");
     if summary.probes_sent < 3 || max_probes.saturating_sub(summary.probes_sent) < 4 {
         stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
             "four-request budget unavailable", true);
         return Ok(summary);
     }
     let baseline_body = bounded_text_body(&base.resp_raw);
-    if base.summary.method != "GET" || base.summary.status_code != Some(200)
+    if base.summary.status_code != Some(200)
         || baseline_body.as_deref().is_none_or(str::is_empty) {
         stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
-            "baseline is not a bounded successful GET response", false);
+            "baseline is not a bounded successful response", false);
         return Ok(summary);
     }
 
     let variants = [
-        ("true-1", "%27%20AND%20%271%27=%271"),
-        ("false-1", "%27%20AND%20%271%27=%272"),
-        ("true-2", "%27%20AND%20%272%27=%272"),
-        ("false-2", "%27%20AND%20%272%27=%273"),
+        ("true-1", "%27%20AND%20%271%27=%271", "' AND '1'='1"),
+        ("false-1", "%27%20AND%20%271%27=%272", "' AND '1'='2"),
+        ("true-2", "%27%20AND%20%272%27=%272", "' AND '2'='2"),
+        ("false-2", "%27%20AND%20%272%27=%273", "' AND '2'='3"),
     ];
     let mut responses = Vec::with_capacity(4);
-    for (label, suffix) in variants {
+    for (label, encoded_suffix, raw_suffix) in variants {
         if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             stop_boolean_check(&mut summary, coverage, CheckCoverageStatus::Incomplete,
                 "cancelled", true);
@@ -593,12 +625,22 @@ async fn run_boolean_active_scan_with_limits(
                 "scope revoked", true);
             return Ok(summary);
         }
-        let payload = format!("{original_value}{suffix}");
+        let payload = format!("{original_value}{}", if is_post_json { raw_suffix } else { encoded_suffix });
+        let raw_request = if is_post_json {
+            mutate_json_string(&base.req_raw, 0, &payload)
+                .ok_or_else(|| "recorded JSON POST changed during Boolean audit".to_string())?
+        } else if is_post_form {
+            mutate_form_param_occurrence(&base.req_raw, &param, occurrence, &payload)
+                .ok_or_else(|| "recorded form POST changed during Boolean audit".to_string())?
+        } else {
+            mutate_query_param_occurrence(&base.req_raw, &param, occurrence, &payload, false)
+                .ok_or_else(|| "recorded GET query changed during Boolean audit".to_string())?
+        };
         let outcome = send_raw_request(Arc::clone(&store), events.clone(), ReplayRequestParams {
             project_id: req.project_id.clone(), target_host: base.summary.host.clone(),
             target_port: base.summary.port, use_tls: base.summary.scheme == "https",
-            raw_request: mutate_query_param(&base.req_raw, param, &payload),
-            auto_content_length: false, source: TrafficSource::Scanner,
+            raw_request,
+            auto_content_length: is_post_form || is_post_json, source: TrafficSource::Scanner,
             attribution: req.attribution.clone(), parent_exchange_id: Some(base.summary.id.clone()),
             run_passive: false, connect_ip: None, sni_override: None,
             protocol: Default::default(), raw_h2_headers: None, session_id: None,
