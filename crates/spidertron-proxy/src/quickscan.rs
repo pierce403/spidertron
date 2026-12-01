@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_html_links_with_inline_scripts, extract_js_paths, extract_js_source_map_url, extract_json_next_urls, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
+    extract_html_links, extract_html_links_with_inline_scripts, extract_inline_source_map_js_paths, extract_js_paths, extract_js_source_map_reference, extract_json_next_urls, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -2972,13 +2972,23 @@ fn extract_links_from_outcome(
         out.extend(extract_js_paths(url, &body_text));
         let map_headers: Vec<_> = parsed.headers.iter()
             .filter(|header| header.name.eq_ignore_ascii_case("sourcemap")).collect();
-        let map_url = if map_headers.is_empty() {
-            (!discovery_truncated).then(|| extract_js_source_map_url(url, &body_text)).flatten()
+        let map_reference = if map_headers.is_empty() {
+            (!discovery_truncated).then(|| extract_js_source_map_reference(&body_text)).flatten()
         } else if map_headers.len() == 1 {
-            resolve_url(url, &map_headers[0].value)
-                .filter(|candidate| candidate.path.to_ascii_lowercase().ends_with(".map"))
+            Some(map_headers[0].value.as_str())
         } else { None };
-        if let Some(map_url) = map_url { out.push(map_url); }
+        if let Some(reference) = map_reference {
+            if reference.starts_with("data:") {
+                if !discovery_truncated {
+                    out.extend(extract_inline_source_map_js_paths(url, reference));
+                }
+            } else if reference.len() <= 2_048 {
+                if let Some(map_url) = resolve_url(url, reference)
+                    .filter(|candidate| candidate.path.to_ascii_lowercase().ends_with(".map")) {
+                    out.push(map_url);
+                }
+            }
+        }
     }
 
     out

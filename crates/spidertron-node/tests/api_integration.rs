@@ -517,6 +517,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="http://outofscope.invalid/escape">External</a>
                             <script src="/static/app.js"></script>
                             <script src="/static/header.js"></script>
+                            <script src="/static/inline.js"></script>
+                            <script src="/static/inline-header.js"></script>
                         </body></html>"#,
                     ),
                     "/about" => (
@@ -585,6 +587,15 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "200 OK", "application/json", "",
                         r#"{"version":3,"mappings":"","sources":["src/header.ts"],"sourcesContent":["fetch('/api/from-header-map')"]}"#,
                     ),
+                    "/static/inline.js" => (
+                        "200 OK", "application/javascript", "",
+                        "console.log('inline');\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozLCJtYXBwaW5ncyI6IiIsInNvdXJjZXMiOlsic3JjL2lubGluZS50cyJdLCJzb3VyY2VzQ29udGVudCI6WyJmZXRjaCgnL2FwaS9mcm9tLWlubGluZS1tYXAnKSJdfQ==\n",
+                    ),
+                    "/static/inline-header.js" => (
+                        "200 OK", "application/javascript",
+                        "sourcemap: data:application/json;base64,eyJ2ZXJzaW9uIjozLCJtYXBwaW5ncyI6IiIsInNvdXJjZXMiOlsic3JjL2lubGluZS50cyJdLCJzb3VyY2VzQ29udGVudCI6WyJmZXRjaCgnL2FwaS9mcm9tLWlubGluZS1oZWFkZXItbWFwJykiXX0=\r\n",
+                        "console.log('inline header');\n//# sourceMappingURL=ignored-inline.map\n",
+                    ),
                     "/api/v1/health" => (
                         "200 OK",
                         "application/json",
@@ -596,6 +607,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                     ),
                     "/api/from-header-map" => (
                         "200 OK", "application/json", "", r#"{"headerMap":true}"#,
+                    ),
+                    "/api/from-inline-map" | "/api/from-inline-header-map" => (
+                        "200 OK", "application/json", "", r#"{"inlineMap":true}"#,
                     ),
                     "/.git/config" | "/not-git/config" => (
                         "200 OK",
@@ -853,7 +867,10 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/api/from-map"), "paths={paths:?}");
     assert!(paths.contains(&"/static/header.js.map"), "paths={paths:?}");
     assert!(paths.contains(&"/api/from-header-map"), "paths={paths:?}");
+    assert!(paths.contains(&"/api/from-inline-map"), "paths={paths:?}");
+    assert!(paths.contains(&"/api/from-inline-header-map"), "paths={paths:?}");
     assert!(!paths.contains(&"/static/ignored.map"), "source map header did not override annotation: {paths:?}");
+    assert!(!paths.contains(&"/static/ignored-inline.map"), "inline source map header did not override annotation: {paths:?}");
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/config"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/HEAD"), "paths={paths:?}");

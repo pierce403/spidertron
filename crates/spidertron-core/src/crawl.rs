@@ -1,3 +1,4 @@
+use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1257,17 +1258,42 @@ pub fn extract_js_paths(base: &CrawlUrl, js: &str) -> Vec<CrawlUrl> {
     out
 }
 
-/// Find one external source map advertised by a JavaScript line annotation.
-pub fn extract_js_source_map_url(base: &CrawlUrl, js: &str) -> Option<CrawlUrl> {
+/// Return one source-map annotation; ambiguous multiple annotations are skipped.
+pub fn extract_js_source_map_reference(js: &str) -> Option<&str> {
     static SOURCE_MAP_RE: OnceLock<Regex> = OnceLock::new();
     let re = SOURCE_MAP_RE.get_or_init(|| Regex::new(
         r"(?m)^[ \t]*//[@#][ \t]*sourceMappingURL[ \t]*=[ \t]*([^\s]+)[ \t]*\r?$"
     ).expect("valid source map annotation regex"));
     let mut matches = re.captures_iter(js);
     let first = matches.next()?.get(1)?.as_str();
-    if matches.next().is_some() || first.len() > 2_048 { return None; }
+    if matches.next().is_some() { return None; }
+    Some(first)
+}
+
+/// Find one external source map advertised by a JavaScript line annotation.
+pub fn extract_js_source_map_url(base: &CrawlUrl, js: &str) -> Option<CrawlUrl> {
+    let first = extract_js_source_map_reference(js)?;
+    if first.len() > 2_048 { return None; }
     let url = resolve_url(base, first)?;
     url.path.to_ascii_lowercase().ends_with(".map").then_some(url)
+}
+
+/// Decode an inline JSON source map without sending a network request.
+pub fn extract_inline_source_map_js_paths(base: &CrawlUrl, reference: &str) -> Vec<CrawlUrl> {
+    let Some((metadata, encoded)) = reference.split_once(',') else { return Vec::new(); };
+    if encoded.len() > 700 * 1024 { return Vec::new(); }
+    let mut parts = metadata.split(';');
+    if !parts.next().is_some_and(|media| media.eq_ignore_ascii_case("data:application/json")) {
+        return Vec::new();
+    }
+    let mut is_base64 = false;
+    for part in parts {
+        if part.eq_ignore_ascii_case("base64") { is_base64 = true; }
+        else if !part.eq_ignore_ascii_case("charset=utf-8") { return Vec::new(); }
+    }
+    if !is_base64 { return Vec::new(); }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else { return Vec::new(); };
+    extract_source_map_js_paths(base, &bytes)
 }
 
 /// Read root-relative endpoint literals from bounded original source embedded in a v3 map.
@@ -1862,6 +1888,24 @@ mod tests {
         assert!(extract_source_map_js_paths(&map, wrong_version.as_bytes()).is_empty());
         assert!(extract_source_map_js_paths(&map, br#"{"version":3,"sources":["src/app.ts"],"sourcesContent":["fetch('/api/hidden')"]}"#).is_empty());
         assert!(extract_source_map_js_paths(&map, &vec![b' '; 512 * 1024 + 1]).is_empty());
+    }
+
+    #[test]
+    fn inline_source_map_data_uri_reveals_paths_without_fetching_a_map() {
+        use base64::Engine;
+        let script = parse_quickscan_target("http://127.0.0.1:9000/static/inline.js").unwrap().url;
+        let map = br#"{"version":3,"mappings":"","sources":["src/inline.ts"],"sourcesContent":["fetch('/api/from-inline-map')"]}"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(map);
+        let reference = format!("data:application/json;charset=utf-8;base64,{encoded}");
+        let annotation = format!("console.log('ready');\n//# sourceMappingURL={reference}\n");
+        let extracted = extract_js_source_map_reference(&annotation).unwrap();
+        assert_eq!(extract_inline_source_map_js_paths(&script, extracted).iter()
+            .map(|url| url.path.as_str()).collect::<Vec<_>>(), vec!["/api/from-inline-map"]);
+        assert!(extract_js_source_map_url(&script, &annotation).is_none());
+        assert!(extract_inline_source_map_js_paths(&script, &reference.replace("application/json", "text/html")).is_empty());
+        assert!(extract_inline_source_map_js_paths(&script, "data:application/json;base64,not-base64!").is_empty());
+        assert!(extract_inline_source_map_js_paths(&script, &format!("data:application/json;base64,{}", "A".repeat(700 * 1024 + 1))).is_empty());
+        assert!(extract_js_source_map_reference(&format!("{annotation}//# sourceMappingURL=other.map\n")).is_none());
     }
 
     #[test]
