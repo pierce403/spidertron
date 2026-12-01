@@ -1058,6 +1058,9 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
                       <input name="q" value="red">
                       <select name="category"><option value="all">All</option>
                         <option value="books" selected>Books</option></select>
+                    </form>
+                    <form method="GET" action="/notes">
+                      <textarea name="body">red &amp; blue</textarea>
                     </form>"#
                 } else { "<html>ok</html>" };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1096,7 +1099,8 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
         "/read?view=summary", "/image-read?view=summary&x=0&y=0",
         "/search?q=red+%26+blue", "/alternate?q=red+%26+blue",
         "/actions?view=summary&mode=one", "/actions?view=summary&mode=two",
-        "/filters?tag=red&sort=recent", "/select-filter?q=red&category=books"] {
+        "/filters?tag=red&sort=recent", "/select-filter?q=red&category=books",
+        "/notes?body=red+%26+blue"] {
         assert!(paths.contains(&("GET".into(), path.into())), "{path}: {paths:?}");
     }
     for path in ["/write", "/write-other", "/mutate", "/disabled"] {

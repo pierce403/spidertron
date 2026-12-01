@@ -366,13 +366,19 @@ fn html_has_boolean_attribute(attributes: &str, wanted: &str) -> bool {
     html_attribute(attributes, wanted).is_some()
 }
 
-fn push_static_form_pair(pairs: &mut Vec<String>, name: &str, value: &str) -> Option<()> {
+fn push_static_form_pair(pairs: &mut Vec<String>, name: &str, value: &str,
+    multiline: bool) -> Option<()> {
+    let name = decode_basic_html_entities(name);
+    let value = decode_basic_html_entities(value);
+    let value = if multiline {
+        value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
+    } else { value };
     if pairs.len() == 16 || name.len() > 64 || value.len() > 256
-        || name.chars().any(char::is_control) || value.chars().any(char::is_control) {
+        || name.chars().any(char::is_control)
+        || value.chars().any(|c| c.is_control() && !(multiline && matches!(c, '\r' | '\n'))) {
         return None;
     }
-    pairs.push(format!("{}={}", encode_form_component(&decode_basic_html_entities(name)),
-        encode_form_component(&decode_basic_html_entities(value))));
+    pairs.push(format!("{}={}", encode_form_component(&name), encode_form_component(&value)));
     Some(())
 }
 
@@ -431,42 +437,67 @@ fn static_select_values(attrs: &str, body: &str) -> Option<Vec<(String, String)>
 /// Build one bounded static GET query from default-valued, simple input controls.
 /// An unsupported named control suppresses the variant instead of sending an incomplete form.
 fn static_get_form_query(form_html: &str) -> Option<String> {
+    #[derive(PartialEq, Eq)]
+    enum ControlKind { Input, Select, Textarea }
     static INPUT_RE: OnceLock<Regex> = OnceLock::new();
     static SELECT_RE: OnceLock<Regex> = OnceLock::new();
     static SELECT_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static TEXTAREA_RE: OnceLock<Regex> = OnceLock::new();
+    static TEXTAREA_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static ATTR_RE: OnceLock<Regex> = OnceLock::new();
-    static UNSUPPORTED_RE: OnceLock<Regex> = OnceLock::new();
     let input_re = INPUT_RE.get_or_init(|| Regex::new(r"(?is)<input\b([^>]*)>").expect("valid input regex"));
     let select_re = SELECT_RE.get_or_init(|| Regex::new(r"(?is)<select\b([^>]*)>(.*?)</select\s*>")
         .expect("valid select regex"));
     let select_tag_re = SELECT_TAG_RE.get_or_init(|| Regex::new(r"(?is)<select\b")
         .expect("valid select tag regex"));
+    let textarea_re = TEXTAREA_RE.get_or_init(|| Regex::new(r"(?is)<textarea\b([^>]*)>(.*?)</textarea\s*>")
+        .expect("valid textarea regex"));
+    let textarea_tag_re = TEXTAREA_TAG_RE.get_or_init(|| Regex::new(r"(?is)<textarea\b")
+        .expect("valid textarea tag regex"));
     let attr_re = ATTR_RE.get_or_init(|| Regex::new(
         r#"(?i)(?:^|\s)(type|name|value)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#
     ).expect("valid input attribute regex"));
-    let unsupported_re = UNSUPPORTED_RE.get_or_init(|| Regex::new(
-        r"(?is)<textarea\b"
-    ).expect("valid unsupported control regex"));
-    if unsupported_re.is_match(form_html) { return None; }
     if select_tag_re.find_iter(form_html).count() != select_re.find_iter(form_html).count() {
+        return None;
+    }
+    if textarea_tag_re.find_iter(form_html).count() != textarea_re.find_iter(form_html).count() {
         return None;
     }
 
     let mut pairs = Vec::new();
     let mut controls = Vec::new();
     for input in input_re.captures_iter(form_html) {
-        controls.push((input.get(0)?.start(), false, input.get(1)?.as_str(), ""));
+        controls.push((input.get(0)?.start(), ControlKind::Input, input.get(1)?.as_str(), ""));
     }
     for select in select_re.captures_iter(form_html) {
-        controls.push((select.get(0)?.start(), true, select.get(1)?.as_str(),
+        controls.push((select.get(0)?.start(), ControlKind::Select, select.get(1)?.as_str(),
             select.get(2)?.as_str()));
     }
+    for textarea in textarea_re.captures_iter(form_html) {
+        controls.push((textarea.get(0)?.start(), ControlKind::Textarea, textarea.get(1)?.as_str(),
+            textarea.get(2)?.as_str()));
+    }
     controls.sort_by_key(|control| control.0);
-    for (_, is_select, attrs, body) in controls {
-        if is_select {
+    for (_, kind, attrs, body) in controls {
+        if kind == ControlKind::Select {
             for (name, value) in static_select_values(attrs, body)? {
-                push_static_form_pair(&mut pairs, &name, &value)?;
+                push_static_form_pair(&mut pairs, &name, &value, false)?;
             }
+            continue;
+        }
+        if kind == ControlKind::Textarea {
+            if html_has_boolean_attribute(attrs, "disabled") { continue; }
+            let Some(name) = html_attribute(attrs, "name").flatten().filter(|name| !name.is_empty())
+                else { continue; };
+            if html_attribute(attrs, "wrap").flatten()
+                .is_some_and(|wrap| wrap.eq_ignore_ascii_case("hard"))
+                || html_attribute(attrs, "dirname").is_some() {
+                return None;
+            }
+            let value = body.strip_prefix("\r\n").or_else(|| body.strip_prefix('\n'))
+                .or_else(|| body.strip_prefix('\r')).unwrap_or(body);
+            if html_has_boolean_attribute(attrs, "required") && value.is_empty() { return None; }
+            push_static_form_pair(&mut pairs, name, value, true)?;
             continue;
         }
         if html_has_boolean_attribute(attrs, "disabled") { continue; }
@@ -497,7 +528,7 @@ fn static_get_form_query(form_html: &str) -> Option<String> {
         if html_has_boolean_attribute(attrs, "required") && value.unwrap_or("").is_empty() {
             return None;
         }
-        push_static_form_pair(&mut pairs, name, value.unwrap_or(""))?;
+        push_static_form_pair(&mut pairs, name, value.unwrap_or(""), false)?;
     }
     let query = pairs.join("&");
     (query.len() <= 1024).then_some(query)
@@ -1251,7 +1282,7 @@ mod tests {
             <button formmethod="GET" formaction="/read">Read</button>
           </form>
           <form method="GET" action="/unsupported">
-            <input name="q" value="partial"><textarea name="sort">recent</textarea>
+            <input name="q" value="partial"><textarea name="sort" wrap="hard">recent</textarea>
           </form>
           <form method="GET" action="/invalid">
             <input name="q" required>
@@ -1361,6 +1392,27 @@ mod tests {
         assert!(urls.contains(&"https://app.local/browse?q=red&category=books&page=1&tag=a&tag=c".to_string()), "{urls:?}");
         assert!(urls.contains(&"https://app.local/defaults?view=grid&label=Deep+Blue".to_string()), "{urls:?}");
         for path in ["/required", "/grouped", "/disabled-picked", "/unclosed"] {
+            assert!(urls.contains(&format!("https://app.local{path}")), "{urls:?}");
+            assert!(!urls.iter().any(|url| url.starts_with(&format!("https://app.local{path}?"))),
+                "{urls:?}");
+        }
+    }
+
+    #[test]
+    fn static_html_get_forms_serialize_bounded_textarea_defaults() {
+        let base = parse_quickscan_target("https://app.local/start").unwrap().url;
+        let html = "<form method=GET action=/note><input name=page value=1>\
+            <textarea name=comment>\nHello &amp; world\nnext</textarea>\
+            <input name=mode value=full><textarea name=skip disabled>private</textarea></form>\
+            <form method=GET action=/invalid><input name=q value=partial>\
+            <textarea name=comment required></textarea></form>\
+            <form method=GET action=/hard><textarea name=comment wrap=hard>text</textarea></form>\
+            <form method=GET action=/unclosed><input name=q value=partial>\
+            <textarea name=comment>text</form>";
+        let urls: Vec<_> = extract_html_links(&base, html).into_iter()
+            .map(|url| url.display_url()).collect();
+        assert!(urls.contains(&"https://app.local/note?page=1&comment=Hello+%26+world%0D%0Anext&mode=full".to_string()), "{urls:?}");
+        for path in ["/invalid", "/hard", "/unclosed"] {
             assert!(urls.contains(&format!("https://app.local{path}")), "{urls:?}");
             assert!(!urls.iter().any(|url| url.starts_with(&format!("https://app.local{path}?"))),
                 "{urls:?}");
