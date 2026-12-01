@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 21;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 22;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or digit-valued JSON number scalar, and Origin-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and digit-valued numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or bounded numeric JSON number scalar, and Origin-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and bounded numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -179,9 +179,9 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 id: "active.boolean_sqli_numeric",
                 status: "implemented",
                 profile: "extended_active",
-                insertion_point: "first_digit_valued_query_parameter_or_opted_in_post_form_or_json_string_value_or_json_number_value",
+                insertion_point: "first_bounded_numeric_query_parameter_or_opted_in_post_form_or_json_string_value_or_json_number_value",
                 evidence_type: "two stable numeric-context true/false response pairs",
-                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded/JSON POST baseline, short digit-valued string or JSON number, four additional requests; JSON number is converted to a JSON string in each probe",
+                prerequisites: "bounded status-200 GET query or opted-in validated URL-encoded/JSON POST baseline, bounded signed, decimal, or exponent numeric string or JSON number, four additional requests; JSON number is converted to a JSON string in each probe",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/11-Injection/04-SQL_Injection/",
                 synthetic_fixture: "extended_numeric_sql_differential_on_real_sqlite_get_form_and_json; selected_sitemap_json_post_audit_requires_opt_in_and_records_field_probes",
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 21);
+        assert_eq!(catalog.version, 22);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 12);
         assert!(ids.contains("active.http_oast_url_fetch"));

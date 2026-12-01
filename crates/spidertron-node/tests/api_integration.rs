@@ -3911,7 +3911,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     assert_eq!(template["finding_ids"].as_array().unwrap().len(), 1);
     assert_eq!(requests.lock().unwrap().len(), 53);
 
-    let number_body = r#"{"item":{"id":1},"flag":true}"#;
+    let number_body = r#"{"item":{"id":1e0},"flag":true}"#;
     let number_raw = format!("POST /jsonnum HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{number_body}", number_body.len());
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
         Some(token), None, None, Some(&serde_json::json!({

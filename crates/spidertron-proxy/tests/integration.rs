@@ -3171,7 +3171,7 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
                     let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
                     let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
                     json["item"]["id"].as_str().map(str::to_string)
-                        .or_else(|| json["item"]["id"].as_i64().map(|value| value.to_string()))
+                        .or_else(|| json["item"]["id"].as_number().map(ToString::to_string))
                         .unwrap_or_default()
                 } else if kind == "/form" {
                     let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
@@ -3183,7 +3183,7 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
                 };
                 let selected = {
                     let conn = rusqlite::Connection::open_in_memory().unwrap();
-                    conn.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'alpha');").unwrap();
+                    conn.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'alpha'), (-1, 'alpha');").unwrap();
                     if route.ends_with("fixed") {
                         conn.query_row("SELECT name FROM items WHERE id = ?1", [&input],
                             |row| row.get::<_, String>(0)).unwrap_or_else(|_| "none".into())
@@ -3311,6 +3311,52 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
                 assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
                 assert!(skipped.reason.as_deref().unwrap().contains("budget"));
                 assert!(partial.incomplete);
+            }
+        }
+    }
+    for (kind, value) in [
+        ("get", "-1"), ("get", "1.0"), ("get", "1e0"),
+        ("form", "1.0"), ("json", "-1"), ("jsonnum", "1e0"),
+    ] {
+        for route in ["vuln", "fixed"] {
+            let path = format!("/{kind}-{route}");
+            let raw_request = if kind == "get" {
+                format!("GET {path}?id={value} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes()
+            } else {
+                let (content_type, body) = if kind == "form" {
+                    ("application/x-www-form-urlencoded", format!("id={value}&keep=%ff+raw").into_bytes())
+                } else if kind == "json" {
+                    ("application/json", format!(r#"{{"item":{{"id":"{value}","keep":"yes"}},"flag":true}}"#).into_bytes())
+                } else {
+                    ("application/json", format!(r#"{{"item":{{"id":{value}}},"flag":true}}"#).into_bytes())
+                };
+                [format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body].concat()
+            };
+            let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+                project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+                use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+                attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+                parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+                protocol: Default::default(), raw_h2_headers: None, session_id: None,
+                protected_fields: Vec::new(),
+            }).await;
+            assert_eq!(baseline.exchange.status_code, Some(200), "{kind} {value} {route}");
+            let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
+                ActiveScanRequest {
+                    project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+                    attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+                    allow_state_changing: kind != "get",
+                }, 21, None, None).await.unwrap();
+            let numeric = scan.check_coverage.iter().find(|check|
+                check.check_id == "active.boolean_sqli_numeric").unwrap();
+            assert_eq!(numeric.status, CheckCoverageStatus::Completed, "{kind} {value} {route}");
+            assert_eq!(numeric.probe_exchange_ids.len(), 4);
+            assert_eq!(numeric.finding_ids.len(), usize::from(route == "vuln"), "{kind} {value} {route}");
+            for id in &numeric.probe_exchange_ids {
+                let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+                assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+                assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                    .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
             }
         }
     }

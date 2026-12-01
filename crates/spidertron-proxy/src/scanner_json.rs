@@ -134,7 +134,7 @@ impl JsonSpanParser<'_> {
                 }
                 let token = &self.bytes[start..self.pos];
                 if !token.is_empty()
-                    && token.iter().all(u8::is_ascii_digit)
+                    && serde_json::from_slice::<serde_json::Number>(token).is_ok()
                     && self.numbers.len() < MAX_FIELDS
                 {
                     self.numbers.push(JsonNumberField {
@@ -256,10 +256,10 @@ mod tests {
 
     #[test]
     fn numeric_scalar_mutation_preserves_other_json_and_wire_bytes() {
-        let body = br#" {"item":{"id":1,"keep":"yes"},"values":[true,0,1.5,-2]} "#;
+        let body = br#" {"item":{"id":1,"keep":"yes"},"values":[true,0,1.5,-2,1e2]} "#;
         let raw = [format!("POST /api HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\n\r\n", body.len()).into_bytes(), body.to_vec()].concat();
         let fields = json_number_fields(&raw).unwrap();
-        assert_eq!(fields.iter().map(|field| field.pointer.as_str()).collect::<Vec<_>>(), vec!["/item/id", "/values/1"]);
+        assert_eq!(fields.iter().map(|field| field.pointer.as_str()).collect::<Vec<_>>(), vec!["/item/id", "/values/1", "/values/2", "/values/3", "/values/4"]);
         let changed = mutate_json_number_to_string(&raw, 0, "1 AND 123=123").unwrap();
         assert!(changed.starts_with(&raw[..fields[0].start]));
         assert!(changed.ends_with(&raw[fields[0].end..]));
@@ -267,7 +267,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&changed[offset..]).unwrap();
         assert_eq!(parsed["item"]["id"], "1 AND 123=123");
         assert_eq!(parsed["item"]["keep"], "yes");
-        assert_eq!(parsed["values"], serde_json::json!([true, 0, 1.5, -2]));
+        assert_eq!(parsed["values"], serde_json::json!([true, 0, 1.5, -2, 1e2]));
         assert!(json_number_fields(b"POST /api HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"id\":1}").is_none());
     }
 

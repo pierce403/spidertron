@@ -20,7 +20,26 @@ use tokio::sync::broadcast;
 const CHECK_ID: &str = "active.boolean_sqli_numeric";
 
 fn numeric_value(value: &str) -> bool {
-    (1..=12).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+    let bytes = value.as_bytes();
+    if !(1..=24).contains(&bytes.len()) { return false; }
+    let mut at = usize::from(bytes[0] == b'-');
+    let integer_start = at;
+    while bytes.get(at).is_some_and(u8::is_ascii_digit) { at += 1; }
+    if at == integer_start { return false; }
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        let fraction_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) { at += 1; }
+        if at == fraction_start { return false; }
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) { at += 1; }
+        let exponent_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) { at += 1; }
+        if at == exponent_start { return false; }
+    }
+    at == bytes.len()
 }
 
 fn stop_check(
@@ -109,7 +128,7 @@ pub(crate) async fn run_numeric_boolean_check(
     } else { None };
     let Some((param, original, occurrence, json_index, json_is_number)) = chosen else {
         stop_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
-            "no digit-valued GET query or opted-in validated POST string or JSON number input", false);
+            "no bounded numeric GET query or opted-in validated POST string or JSON number input", false);
         return Ok(summary);
     };
     let kind = if json_is_number { "json_number" } else { kind };
@@ -242,9 +261,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numeric_inputs_require_short_ascii_digits() {
-        for value in ["1", "0", "000123", "123456789012"] { assert!(numeric_value(value)); }
-        for value in ["", "-1", "+1", "1.0", "1%32", "１２", "1234567890123"] {
+    fn numeric_inputs_require_bounded_ascii_sql_number_lexemes() {
+        for value in ["1", "0", "000123", "123456789012", "-1", "1.0", "0.25", "1e0", "1E-2", "1e+2"] {
+            assert!(numeric_value(value), "{value}");
+        }
+        for value in ["", "-", "+1", ".5", "1.", "1e", "1e--2", "1%32", "１２", "1234567890123456789012345"] {
             assert!(!numeric_value(value));
         }
     }
