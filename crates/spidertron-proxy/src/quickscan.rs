@@ -473,7 +473,7 @@ async fn drain_browser_interaction(
 }
 
 struct BrowserGetFormRun {
-    index: usize,
+    action: String,
     outcomes: Vec<(CrawlUrl, crate::replay::ReplaySendOutcome)>,
     observation: BrowserStateObservation,
 }
@@ -508,7 +508,7 @@ async fn dispatch_get_form_handlers(
         // Reinspect after each submission: a handler can reveal the next form
         // without navigating, and the form indices can change with the DOM.
         let Some(candidate) = browser.get_forms().await?.into_iter()
-            .find(|form| !seen.contains(&form.url) && !rejected.contains(&form.url))
+            .find(|form| !seen.contains(&form.key()) && !rejected.contains(&form.key()))
         else { break; };
         if result.forms_submitted >= remaining_forms {
             result.form_limit_reached = true;
@@ -519,13 +519,13 @@ async fn dispatch_get_form_handlers(
             break;
         }
         if !browser.submit_get_form(&candidate).await? {
-            rejected.insert(candidate.url);
+            rejected.insert(candidate.key());
             continue;
         }
         // A prior candidate may have been hidden or invalid until this
         // handler changed the DOM; it can be reconsidered in the new state.
         rejected.clear();
-        seen.insert(candidate.url.clone());
+        seen.insert(candidate.key());
         result.forms_submitted += 1;
         let drain = drain_browser_interaction(browser, context,
             remaining_requests.saturating_sub(result.requests_sent), ctrl, cancel_rx).await?;
@@ -535,7 +535,7 @@ async fn dispatch_get_form_handlers(
         if drain.pause_reason.is_some() { result.pause_reason = drain.pause_reason; }
         let observation = browser.state_observation().await?;
         result.runs.push(BrowserGetFormRun {
-            index: candidate.index, outcomes: drain.outcomes, observation,
+            action: candidate.action(), outcomes: drain.outcomes, observation,
         });
         if result.request_limit_reached { break; }
     }
@@ -801,7 +801,7 @@ impl QuickScanRunner {
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         let urls = forms.into_iter().filter_map(|form|
                             parse_quickscan_target(&form.url).ok().map(|target| target.url)).collect();
-                        enqueue_candidates(urls, depth + 1, max_depth, &target.url.host,
+                        enqueue_browser_form_candidates(urls, depth + 1, max_depth, &target.url.host,
                             target.url.port,
                             include_subdomains, &live_rules, &mut visited, &mut query_counts,
                             &mut queue);
@@ -857,7 +857,7 @@ impl QuickScanRunner {
                     let html = run.observation.html.clone();
                     current_state_id = browser_coverage.observe(
                         run.observation, depth, current_state_id.as_deref(),
-                        &format!("get-form:{}", run.index));
+                        &run.action);
                     if let Ok(document) = parse_quickscan_target(&document_url) {
                         let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                         enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
@@ -1062,7 +1062,7 @@ impl QuickScanRunner {
                             let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                             let urls = forms.into_iter().filter_map(|form|
                                 parse_quickscan_target(&form.url).ok().map(|target| target.url)).collect();
-                            enqueue_candidates(urls, depth + 1, max_depth, &target.url.host,
+                            enqueue_browser_form_candidates(urls, depth + 1, max_depth, &target.url.host,
                                 target.url.port,
                                 include_subdomains, &live_rules, &mut visited, &mut query_counts,
                                 &mut queue);
@@ -1117,7 +1117,7 @@ impl QuickScanRunner {
                             let html = run.observation.html.clone();
                             current_state_id = browser_coverage.observe(
                                 run.observation, depth, current_state_id.as_deref(),
-                                &format!("get-form:{}", run.index));
+                                &run.action);
                             if let Ok(document) = parse_quickscan_target(&document_url) {
                                 let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
                                 enqueue_candidates(extract_html_links(&document.url, &html), depth + 1,
@@ -2868,6 +2868,41 @@ fn enqueue_candidates(
     path_query_counts: &mut HashMap<String, usize>,
     queue: &mut VecDeque<(CrawlUrl, u32)>,
 ) {
+    enqueue_candidates_with_variant_limit(candidates, depth, max_depth, target_host,
+        target_port, include_subdomains, scope_rules, visited, path_query_counts, queue, 3);
+}
+
+fn enqueue_browser_form_candidates(
+    candidates: Vec<CrawlUrl>,
+    depth: u32,
+    max_depth: u32,
+    target_host: &str,
+    target_port: u16,
+    include_subdomains: bool,
+    scope_rules: &[ScopeRule],
+    visited: &mut HashMap<CrawlUrl, u32>,
+    path_query_counts: &mut HashMap<String, usize>,
+    queue: &mut VecDeque<(CrawlUrl, u32)>,
+) {
+    // A form may expose several intentional variants on one action path.
+    // Keep the general link cap intact and bound this explicit set to eight.
+    enqueue_candidates_with_variant_limit(candidates, depth, max_depth, target_host,
+        target_port, include_subdomains, scope_rules, visited, path_query_counts, queue, 8);
+}
+
+fn enqueue_candidates_with_variant_limit(
+    candidates: Vec<CrawlUrl>,
+    depth: u32,
+    max_depth: u32,
+    target_host: &str,
+    target_port: u16,
+    include_subdomains: bool,
+    scope_rules: &[ScopeRule],
+    visited: &mut HashMap<CrawlUrl, u32>,
+    path_query_counts: &mut HashMap<String, usize>,
+    queue: &mut VecDeque<(CrawlUrl, u32)>,
+    variant_limit: usize,
+) {
     if depth > max_depth {
         return;
     }
@@ -2901,7 +2936,7 @@ fn enqueue_candidates(
         } else {
             let pk = cand.path_key();
             let q_count = path_query_counts.entry(pk).or_insert(0);
-            if *q_count >= 3 {
+            if *q_count >= variant_limit {
                 continue;
             }
             *q_count += 1;

@@ -1222,6 +1222,108 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_quickscan_follows_distinct_get_submitters_without_post_override() {
+    use std::sync::{Arc, Mutex};
+    use spidertron_proxy::wire::read_raw_http_request;
+    use tokio::net::TcpListener;
+
+    if !["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+        .iter().any(|path| std::path::Path::new(path).is_file()) { return; }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                seen.lock().unwrap().push(line.clone());
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, kind, body) = if path == "/" {
+                    ("200 OK", "text/html", r#"<html><body>
+                        <form id="multi" action="/search" method="GET">
+                          <input name="q" value="term">
+                          <button type="submit" name="mode" value="one">One</button>
+                          <button type="submit" name="mode" value="two">Two</button>
+                          <button type="submit" name="mode" value="alt" formaction="/alternate">Alt</button>
+                          <button type="submit" name="mode" value="post" formmethod="POST">Post</button>
+                          <button type="submit" value="shadow-one">Shadow one</button>
+                          <button type="submit" value="shadow-two">Shadow two</button>
+                          <button type="submit" value="disabled" disabled>Disabled</button>
+                        </form>
+                        <form id="override" action="/mutate" method="POST">
+                          <input name="q" value="safe">
+                          <button type="submit" name="go" value="safe" formmethod="GET" formaction="/safe">Safe</button>
+                        </form>
+                        <script>
+                        document.getElementById('multi').addEventListener('submit', event => {
+                          fetch('/api/' + event.submitter.value);
+                        });
+                        document.getElementById('override').addEventListener('submit', () => {
+                          fetch('/api/safe-handler');
+                        });
+                        </script></body></html>"#)
+                } else if path.starts_with("/api/") {
+                    ("200 OK", "application/json", "{}")
+                } else if path.starts_with("/search?") || path.starts_with("/alternate?")
+                    || path.starts_with("/safe?") {
+                    ("200 OK", "text/html", "<html>result</html>")
+                } else { ("404 Not Found", "text/plain", "missing") };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "get-submitters-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "get-submitters-test".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
+            "engine": "browser", "max_depth": 1, "max_pages": 16,
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..600 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["browser_get_forms_submitted"], 6, "{job}");
+    let paths = hits.lock().unwrap().clone();
+    for path in ["/search?q=term&mode=one", "/search?q=term&mode=two",
+        "/alternate?q=term&mode=alt", "/safe?q=safe&go=safe", "/search?q=term",
+        "/api/one", "/api/two", "/api/alt", "/api/shadow-one", "/api/shadow-two",
+        "/api/safe-handler"] {
+        assert_eq!(paths.iter().filter(|line| line == &&format!("GET {path} HTTP/1.1")).count(), 1,
+            "{path}: {paths:?}");
+    }
+    assert!(!paths.iter().any(|line| line.contains("/mutate") || line.contains("/api/post")
+        || line.contains("/api/disabled")), "{paths:?}");
+    let transitions = job["browser_coverage"]["transitions"].as_array().unwrap();
+    for action in ["get-form:0:0", "get-form:0:1", "get-form:0:2",
+        "get-form:0:4", "get-form:0:5", "get-form:1:0"] {
+        assert!(transitions.iter().any(|edge| edge["action"] == action), "{action}: {job}");
+    }
+    node.shutdown();
+    server.abort();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_quickscan_revisits_form_after_a_handler_reveals_it() {
     use std::sync::{Arc, Mutex};
     use spidertron_proxy::wire::read_raw_http_request;

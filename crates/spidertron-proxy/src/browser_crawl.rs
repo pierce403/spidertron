@@ -51,7 +51,21 @@ pub struct BrowserPostForm {
 #[derive(Debug, Clone)]
 pub struct BrowserGetForm {
     pub index: usize,
+    pub submitter_index: Option<usize>,
     pub url: String,
+}
+
+impl BrowserGetForm {
+    pub fn key(&self) -> String {
+        format!("{}\0{}\0{:?}", self.url, self.index, self.submitter_index)
+    }
+
+    pub fn action(&self) -> String {
+        match self.submitter_index {
+            Some(index) => format!("get-form:{}:{}", self.index, index),
+            None => format!("get-form:{}", self.index),
+        }
+    }
 }
 
 pub enum BrowserEvent {
@@ -395,20 +409,28 @@ impl BrowserSession {
     pub async fn get_forms(&self) -> Result<Vec<BrowserGetForm>, String> {
         let result = self.call("Runtime.evaluate", json!({
             "expression":r#"Array.from(document.forms).slice(0, 32).flatMap((form, index) => {
-                if (form.method.toLowerCase() !== 'get'
-                    || form.querySelector('input[type="password"], input[type="file"]')) return [];
-                try {
-                    const url = new URL(form.action, document.baseURI);
-                    if (!['http:', 'https:'].includes(url.protocol)) return [];
-                    const query = new URLSearchParams(url.search);
-                    for (const [name, value] of new FormData(form)) {
-                        if (typeof value !== 'string') return [];
-                        query.append(name, value);
-                    }
-                    url.search = query.toString();
-                    if (url.href.length > 32768) return [];
-                    return [{index, url:url.href}];
-                } catch (_) { return []; }
+                if (form.querySelector('input[type="password"], input[type="file"]')) return [];
+                const buttons = Array.from(form.elements).filter(el =>
+                    el.type === 'submit' && el.form === form);
+                const choices = buttons.length ? buttons.map((el, submitterIndex) =>
+                    ({el, submitterIndex})) : [{el:null, submitterIndex:null}];
+                return choices.flatMap(({el, submitterIndex}) => {
+                    if (el && (el.disabled || !el.getClientRects().length
+                        || getComputedStyle(el).visibility === 'hidden')) return [];
+                    if ((el?.hasAttribute('formmethod') ? el.formMethod : form.method).toLowerCase() !== 'get') return [];
+                    try {
+                        const url = new URL(el?.hasAttribute('formaction') ? el.formAction : form.action, document.baseURI);
+                        if (!['http:', 'https:'].includes(url.protocol)) return [];
+                        const query = new URLSearchParams(url.search);
+                        for (const [name, value] of new FormData(form, el || undefined)) {
+                            if (typeof value !== 'string') return [];
+                            query.append(name, value);
+                        }
+                        url.search = query.toString();
+                        if (url.href.length > 32768) return [];
+                        return [{index, submitterIndex, url:url.href}];
+                    } catch (_) { return []; }
+                });
             }).slice(0, 8)"#,
             "returnByValue":true,
         })).await?;
@@ -418,6 +440,8 @@ impl BrowserSession {
         Ok(result["result"]["value"].as_array().into_iter().flatten()
             .filter_map(|form| Some(BrowserGetForm {
                 index: usize::try_from(form["index"].as_u64()?).ok()?,
+                submitter_index: form["submitterIndex"].as_u64()
+                    .and_then(|index| usize::try_from(index).ok()),
                 url: form["url"].as_str()?.to_string(),
             })).collect())
     }
@@ -426,21 +450,31 @@ impl BrowserSession {
     /// The captured GET URL is crawled separately through Quickscan's queue.
     pub async fn submit_get_form(&self, candidate: &BrowserGetForm) -> Result<bool, String> {
         let expected = serde_json::to_string(&candidate.url).map_err(|e| e.to_string())?;
+        let submitter_index = candidate.submitter_index.map_or("null".to_string(), |index| index.to_string());
         let expression = format!(r#"(() => {{
             const form = document.forms[{index}];
-            if (!form || form.method.toLowerCase() !== 'get' || !form.getClientRects().length
-                || !form.checkValidity()
-                || form.querySelector('input[type="password"], input[type="file"], [formaction], [formmethod], [formenctype]')) return false;
-            const url = new URL(form.action, document.baseURI);
+            if (!form || !form.getClientRects().length
+                || form.querySelector('input[type="password"], input[type="file"]')) return false;
+            const buttons = Array.from(form.elements).filter(el =>
+                el.type === 'submit' && el.form === form);
+            const submitterIndex = {submitter_index};
+            if (submitterIndex === null && buttons.length) return false;
+            const submitter = submitterIndex === null ? null : buttons[submitterIndex];
+            if (submitterIndex !== null && (!submitter || submitter.disabled
+                || !submitter.getClientRects().length
+                || getComputedStyle(submitter).visibility === 'hidden')) return false;
+            if ((submitter?.hasAttribute('formmethod') ? submitter.formMethod : form.method).toLowerCase() !== 'get'
+                || (!submitter?.formNoValidate && !form.checkValidity())) return false;
+            const url = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : form.action, document.baseURI);
             const query = new URLSearchParams(url.search);
-            for (const [name, value] of new FormData(form)) {{
+            for (const [name, value] of new FormData(form, submitter || undefined)) {{
                 if (typeof value !== 'string') return false;
                 query.append(name, value);
             }}
             url.search = query.toString();
             if (url.href !== {expected} || url.origin !== location.origin) return false;
             form.addEventListener('submit', event => event.preventDefault(), {{capture:true, once:true}});
-            form.requestSubmit();
+            form.requestSubmit(submitter || undefined);
             return true;
         }})()"#, index=candidate.index);
         let result = self.call("Runtime.evaluate", json!({
