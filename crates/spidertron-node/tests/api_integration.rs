@@ -728,9 +728,10 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
                     "/" => ("text/html", "<html><body><a href='/catalog/'>Catalog</a></body></html>"),
                     "/robots.txt" => ("text/plain", "Sitemap: /sitemap.xml"),
                     "/sitemap.xml" => ("application/xml", "<sitemapindex><sitemap><loc>/nested-index.xml</loc></sitemap></sitemapindex>"),
-                    "/nested-index.xml" => ("application/xml", "<sitemapindex><sitemap><loc>/deep-index.xml</loc></sitemap></sitemapindex>"),
-                    "/deep-index.xml" => ("application/xml", "<urlset><url><loc>/catalog/</loc></url><url><loc>http://outofscope.invalid/escape</loc></url></urlset>"),
+                    "/nested-index.xml" => ("application/xml", "<sm:sitemapindex xmlns:sm='http://www.sitemaps.org/schemas/sitemap/0.9'><sm:sitemap><sm:loc>/deep-index.xml</sm:loc></sm:sitemap></sm:sitemapindex>"),
+                    "/deep-index.xml" => ("application/xml", "<sm:urlset xmlns:sm='http://www.sitemaps.org/schemas/sitemap/0.9' xmlns:image='http://www.google.com/schemas/sitemap-image/1.1'><sm:url><sm:loc>/catalog/</sm:loc></sm:url><sm:url><sm:loc>/catalog/query?one=1&amp;two=2</sm:loc></sm:url><sm:url><image:loc>/image-extension-without-suffix</image:loc></sm:url><sm:url><sm:loc>http://outofscope.invalid/escape</sm:loc></sm:url></sm:urlset>"),
                     "/catalog/" => ("text/html", "<html><a href='/catalog/one'>One</a></html>"),
+                    "/catalog/query?one=1&two=2" => ("text/html", "<html>Query target</html>"),
                     "/catalog/one" => ("text/html", "<html><a href='/catalog/two'>Two</a></html>"),
                     "/catalog/two" => ("text/html", "<html><a href='/catalog/three'>Three</a></html>"),
                     "/catalog/three" => ("text/html", "<html>Too deep</html>"),
@@ -778,24 +779,26 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
     let complete = run_job(node.api_addr, &pid, token, target_port, "/", 20).await;
     assert_eq!(complete["status"], "completed", "{complete}");
     assert_eq!(complete["depth_reached"], 2, "{complete}");
-    assert_eq!(complete["pages_by_depth"], serde_json::json!([2, 1, 1]), "{complete}");
+    assert_eq!(complete["pages_by_depth"], serde_json::json!([3, 1, 1]), "{complete}");
     let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?source=crawler&limit=100"), Some(token), None, None, None).await;
     assert_eq!(code, 200);
     let exchanges: Vec<serde_json::Value> = serde_json::from_str(&response).unwrap();
     let paths: Vec<&str> = exchanges.iter().filter_map(|exchange| exchange["path"].as_str()).collect();
-    for expected in ["/sitemap.xml", "/nested-index.xml", "/deep-index.xml", "/catalog/", "/catalog/one", "/catalog/two"] {
+    for expected in ["/sitemap.xml", "/nested-index.xml", "/deep-index.xml", "/catalog/", "/catalog/query", "/catalog/one", "/catalog/two"] {
         assert!(paths.contains(&expected), "missing {expected}: {paths:?}");
     }
     assert_eq!(paths.iter().filter(|path| **path == "/catalog/").count(), 1, "duplicate fetch after sitemap depth promotion: {paths:?}");
     assert!(!paths.contains(&"/catalog/three"), "depth limit ignored: {paths:?}");
+    assert!(!paths.contains(&"/image-extension-without-suffix"), "image extension treated as page: {paths:?}");
     assert!(exchanges.iter().all(|exchange| exchange["host"] == "127.0.0.1"));
 
     hits.lock().unwrap().clear();
     let direct = run_job(node.api_addr, &pid, token, target_port, "/sitemap.xml", 20).await;
     assert_eq!(direct["status"], "completed", "{direct}");
     assert_eq!(direct["depth_reached"], 2, "{direct}");
-    assert_eq!(direct["pages_by_depth"], serde_json::json!([1, 1, 1]), "{direct}");
+    assert_eq!(direct["pages_by_depth"], serde_json::json!([2, 1, 1]), "{direct}");
     let direct_paths = hits.lock().unwrap().clone();
+    assert!(direct_paths.iter().any(|path| path == "/catalog/query?one=1&two=2"), "namespaced query location was not fetched: {direct_paths:?}");
     assert!(direct_paths.iter().any(|path| path == "/catalog/two"), "direct sitemap seed lost crawl depth: {direct_paths:?}");
     assert!(!direct_paths.iter().any(|path| path == "/catalog/three"), "direct sitemap seed exceeded depth: {direct_paths:?}");
 

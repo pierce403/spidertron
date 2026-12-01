@@ -411,16 +411,34 @@ pub fn extract_robots_urls(base: &CrawlUrl, body: &str) -> Vec<CrawlUrl> {
     out
 }
 
-/// Extract all `<loc>...</loc>` URLs from an XML sitemap.
+/// Extract unprefixed or namespace-prefixed `<loc>` URLs from an XML sitemap.
 pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
     static LOC_RE: OnceLock<Regex> = OnceLock::new();
+    static NAMESPACE_RE: OnceLock<Regex> = OnceLock::new();
     let re = LOC_RE.get_or_init(|| {
-        Regex::new(r"(?is)<loc>\s*([^<\s]+)\s*</loc>").expect("valid sitemap loc regex")
+        Regex::new(r"(?is)<(?:(?P<open>[a-z_][a-z0-9_.-]*):)?loc\s*>\s*(?P<url>[^<\s]+)\s*</(?:(?P<close>[a-z_][a-z0-9_.-]*):)?loc\s*>")
+            .expect("valid sitemap loc regex")
     });
+    let namespace_re = NAMESPACE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)\bxmlns:([a-z_][a-z0-9_.-]*)\s*=\s*(?:"([^"]+)"|'([^']+)')"#)
+            .expect("valid sitemap namespace regex")
+    });
+    let sitemap_prefixes: HashSet<&str> = namespace_re.captures_iter(xml).filter_map(|caps| {
+        let namespace = caps.get(2).or_else(|| caps.get(3))?.as_str();
+        matches!(namespace,
+            "http://www.sitemaps.org/schemas/sitemap/0.9"
+                | "https://www.sitemaps.org/schemas/sitemap/0.9")
+            .then(|| caps.get(1).map(|prefix| prefix.as_str())).flatten()
+    }).collect();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for caps in re.captures_iter(xml) {
-        if let Some(m) = caps.get(1) {
+        let open = caps.name("open").map(|prefix| prefix.as_str());
+        let close = caps.name("close").map(|prefix| prefix.as_str());
+        if open != close || open.is_some_and(|prefix| !sitemap_prefixes.contains(prefix)) {
+            continue;
+        }
+        if let Some(m) = caps.name("url") {
             if let Some(url) = resolve_url(base, m.as_str()) {
                 if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
                     out.push(url);
@@ -572,5 +590,23 @@ mod tests {
         let urls = extract_sitemap_xml_urls(&base, &xml);
         assert_eq!(urls.len(), 260);
         assert_eq!(urls[259].path, "/entry/259");
+    }
+
+    #[test]
+    fn sitemap_parser_follows_namespaced_locations_and_decodes_query_separators() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/sitemap.xml").unwrap().url;
+        let xml = r#"<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9"
+            xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+            <sm:url><sm:loc>/search?one=1&amp;two=2</sm:loc></sm:url>
+            <sm:url><image:loc>/extension-without-image-suffix</image:loc></sm:url>
+            <sm:url><sm:loc>/mismatched</image:loc></sm:url>
+            <sm:url><sm:location>/not-a-location</sm:location></sm:url>
+            <sm:url><loc>/plain</loc></sm:url>
+        </sm:urlset>"#;
+        let urls = extract_sitemap_xml_urls(&base, xml);
+        assert_eq!(urls.iter().map(CrawlUrl::display_url).collect::<Vec<_>>(), vec![
+            "http://127.0.0.1:9000/search?one=1&two=2",
+            "http://127.0.0.1:9000/plain",
+        ]);
     }
 }
