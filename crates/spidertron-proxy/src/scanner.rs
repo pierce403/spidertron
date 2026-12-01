@@ -678,14 +678,8 @@ pub async fn run_extended_active_scan_with_limits(
     rate_gate: Option<&RequestRateGate>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ActiveScanSummary, String> {
-    let is_post = store
-        .get_exchange(&req.project_id, &req.exchange_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?
-        .summary.method.eq_ignore_ascii_case("POST");
     let (boolean_cap, traversal_cap, cors_cap, redirect_cap, template_cap, shell_cap) =
-        if is_post { (22, 24, 24, 26, 28, 30) }
-        else { (22, 24, 26, 28, 30, 32) };
+        (22, 24, 26, 28, 30, 32);
     let summary = run_boolean_active_scan_with_limits(
         Arc::clone(&store), events.clone(), req.clone(), max_probes.min(boolean_cap),
         rate_gate, cancelled,

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 18;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -126,10 +126,10 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 profile: "extended_active",
                 insertion_point: "origin_request_header",
                 evidence_type: "two distinct synthetic origins each receive matching ACAO and exact ACAC true",
-                prerequisites: "successful GET baseline, two additional requests, explicit scope",
+                prerequisites: "successful GET or opted-in validated POST baseline, two additional requests, explicit scope",
                 disposition: "heuristic_signal",
                 upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/11-Client-side/07-Cross_Origin_Resource_Sharing/",
-                synthetic_fixture: "extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_and_invalid_headers",
+                synthetic_fixture: "extended_cors_check_distinguishes_arbitrary_reflection_from_allowlists_and_invalid_headers; extended_cors_audits_opted_in_recorded_post_forms_and_json",
             },
             ActiveCheckDescriptor {
                 id: "active.server_side_open_redirect",
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 18);
+        assert_eq!(catalog.version, 19);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
         assert_eq!(ids.len(), 10);
         assert!(ids.contains("active.boolean_sqli_string"));

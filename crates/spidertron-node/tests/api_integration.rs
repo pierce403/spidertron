@@ -2022,6 +2022,8 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
                 let (_, offset, _) = find_header_end(&raw).unwrap();
                 let path = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
                     .split_whitespace().nth(1).unwrap_or("/").to_string();
+                let origin = String::from_utf8_lossy(&raw).lines()
+                    .find_map(|line| line.strip_prefix("Origin: ").map(str::to_string));
                 let body = raw[offset..].to_vec();
                 seen.lock().unwrap().push(raw);
                 let item = body.strip_prefix(b"item=").unwrap_or_default();
@@ -2049,6 +2051,11 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
                 let (status, headers) = if let Some(destination) = destination {
                     ("302 Found", format!("Location: {destination}\r\n"))
                 } else { ("200 OK", String::new()) };
+                let headers = if path == "/cors-form" {
+                    if let Some(origin) = origin {
+                        format!("{headers}Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\n")
+                    } else { headers }
+                } else { headers };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
                 let _ = socket.write_all(response.as_bytes()).await;
             });
@@ -2124,7 +2131,7 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     assert_eq!(extended_skipped["audit_requests_sent"], 0);
     assert_eq!(requests.lock().unwrap().len(), 4);
     let extended = audit(node.api_addr, &pid, token, node_id, "extended_active", true).await;
-    assert_eq!(extended["audit_requests_sent"], 9, "{extended}");
+    assert_eq!(extended["audit_requests_sent"], 11, "{extended}");
     let boolean = extended["audit_check_coverage"].as_array().unwrap().iter()
         .find(|check| check["check_id"] == "active.boolean_sqli_string").unwrap();
     assert_eq!(boolean["insertion_point"], "form:item");
@@ -2137,11 +2144,11 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     assert_eq!(template["status"], "completed", "{extended}");
     assert_eq!(template["probe_exchange_ids"].as_array().unwrap().len(), 2);
     assert_eq!(template["finding_ids"].as_array().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap().len(), 13);
+    assert_eq!(requests.lock().unwrap().len(), 15);
     let (direct_code, direct_body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/active"),
         Some(token), None, None, Some(&serde_json::json!({"exchange_id": baseline_id}).to_string())).await;
     assert_eq!(direct_code, 403, "{direct_body}");
-    assert_eq!(requests.lock().unwrap().len(), 13);
+    assert_eq!(requests.lock().unwrap().len(), 15);
     let (direct_code, direct_body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/active"),
         Some(token), None, None, Some(&serde_json::json!({
             "exchange_id": baseline_id, "allow_state_changing": true
@@ -2151,7 +2158,7 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     assert_eq!(direct["probes_sent"], 3);
     assert!(direct["check_coverage"].as_array().unwrap().iter().all(|check|
         check["insertion_point"] == "form:item"));
-    assert_eq!(requests.lock().unwrap().len(), 16);
+    assert_eq!(requests.lock().unwrap().len(), 18);
 
     let path_body = "file=readme.txt&keep=unchanged";
     let path_raw = format!("POST /pathfile HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path_body}", path_body.len());
@@ -2240,6 +2247,45 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
         let parsed = spidertron_core::http::parse_raw_request(&raw).unwrap();
         assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
             .parse::<usize>().unwrap(), raw.len() - offset);
+    }
+    let cors_body = "item=seed&keep=unchanged";
+    let cors_raw = format!("POST /cors-form HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cors_body}", cors_body.len());
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "use_tls": false,
+            "raw_request_text": cors_raw
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let cors_baseline: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let cors_node_id = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|node| node["path"] == "/cors-form").unwrap()["id"].as_str().unwrap();
+    let before_cors_audit = requests.lock().unwrap().len();
+    let no_opt_in = audit(node.api_addr, &pid, token, cors_node_id, "extended_active", false).await;
+    assert_eq!(no_opt_in["audit_requests_sent"], 0);
+    assert_eq!(requests.lock().unwrap().len(), before_cors_audit);
+    let cors_audit = audit(node.api_addr, &pid, token, cors_node_id, "extended_active", true).await;
+    let cors_check = cors_audit["audit_check_coverage"].as_array().unwrap().iter()
+        .find(|check| check["check_id"] == "active.cors_arbitrary_origin_credentials").unwrap();
+    assert_eq!(cors_check["baseline_exchange_id"], cors_baseline["exchange"]["id"]);
+    assert_eq!(cors_check["insertion_point"], "header:Origin");
+    assert_eq!(cors_check["status"], "completed", "{cors_audit}");
+    assert_eq!(cors_check["probe_exchange_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(cors_check["finding_ids"].as_array().unwrap().len(), 1);
+    let cors_requests: Vec<Vec<u8>> = requests.lock().unwrap().iter()
+        .skip(before_cors_audit).filter(|raw| raw.starts_with(b"POST /cors-form "))
+        .filter(|raw| raw.windows(b"Origin: https://".len()).any(|part| part == b"Origin: https://"))
+        .cloned().collect();
+    assert_eq!(cors_requests.len(), 2);
+    for raw in cors_requests {
+        let (_, offset, _) = find_header_end(&raw).unwrap();
+        assert_eq!(&raw[offset..], cors_body.as_bytes());
+        let parsed = spidertron_core::http::parse_raw_request(&raw).unwrap();
+        assert_eq!(spidertron_core::http::header_value(&parsed.headers, "content-length").unwrap()
+            .parse::<usize>().unwrap(), cors_body.len());
     }
     node.shutdown();
     server.abort();
@@ -2360,7 +2406,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
         Some(token), None, None, Some(&serde_json::json!({
             "node_id": node_id, "audit_level": "extended_active",
-            "allow_state_changing": true, "max_audit_requests": 28
+            "allow_state_changing": true, "max_audit_requests": 30
         }).to_string())).await;
     assert_eq!(code, 200, "{body}");
     let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2374,7 +2420,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
         job = serde_json::from_str(&body).unwrap();
     }
     assert_eq!(job["status"], "completed", "{job}");
-    assert_eq!(job["audit_requests_sent"], 28, "{job}");
+    assert_eq!(job["audit_requests_sent"], 30, "{job}");
     let last_field = job["audit_check_coverage"].as_array().unwrap().iter()
         .find(|check| check["check_id"] == "active.reflected_html_marker"
             && check["insertion_point"].as_str().unwrap().starts_with("json:/inputs/4@")).unwrap();
@@ -2392,7 +2438,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     assert_eq!(template["status"], "completed", "{job}");
     assert_eq!(template["probe_exchange_ids"].as_array().unwrap().len(), 2);
     assert_eq!(template["finding_ids"].as_array().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap().len(), 51);
+    assert_eq!(requests.lock().unwrap().len(), 53);
 
     let number_body = r#"{"item":{"id":1},"flag":true}"#;
     let number_raw = format!("POST /jsonnum HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{number_body}", number_body.len());
@@ -2412,7 +2458,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     for (level, opt_in, expected_requests) in [
         ("basic_active", true, 0),
         ("extended_active", false, 0),
-        ("extended_active", true, 4),
+        ("extended_active", true, 6),
     ] {
         let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
             Some(token), None, None, Some(&serde_json::json!({
@@ -2432,7 +2478,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
         }
         assert_eq!(numeric_job["status"], "completed", "{numeric_job}");
         assert_eq!(numeric_job["audit_requests_sent"], expected_requests, "{numeric_job}");
-        if expected_requests == 4 {
+        if expected_requests == 6 {
             let checks = numeric_job["audit_check_coverage"].as_array().unwrap();
             let numeric = checks.iter().find(|check| check["check_id"] == "active.boolean_sqli_numeric").unwrap();
             assert_eq!(numeric["baseline_exchange_id"], numeric_baseline["exchange"]["id"]);

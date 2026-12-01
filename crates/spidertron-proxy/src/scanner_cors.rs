@@ -105,7 +105,9 @@ pub(crate) async fn run_cors_origin_check(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "baseline exchange disappeared during audit".to_string())?;
     let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, "header:Origin");
-    if base.summary.method != "GET"
+    let eligible_method = base.summary.method.eq_ignore_ascii_case("GET")
+        || (base.summary.method.eq_ignore_ascii_case("POST") && req.allow_state_changing);
+    if !eligible_method
         || !base
             .summary
             .status_code
@@ -115,7 +117,7 @@ pub(crate) async fn run_cors_origin_check(
             &mut summary,
             coverage,
             CheckCoverageStatus::Skipped,
-            "baseline is not a successful GET response",
+            "baseline is not a successful GET or opted-in validated POST response",
             false,
         );
         return Ok(summary);
