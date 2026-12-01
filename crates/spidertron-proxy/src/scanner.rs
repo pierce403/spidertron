@@ -2,7 +2,7 @@ use crate::events::NodeEvent;
 use crate::pools::RequestRateGate;
 use crate::replay::{send_raw_request, ReplayRequestParams};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION};
-use crate::scanner_json::{json_string_fields, mutate_json_string};
+use crate::scanner_json::{json_number_fields, json_string_fields, mutate_json_string};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
@@ -964,6 +964,36 @@ pub async fn run_active_scan_with_limits(
             "active scan refused: {}://{}:{}{} is not explicitly in project scope",
             base.summary.scheme, base.summary.host, base.summary.port, base.summary.path
         ));
+    }
+
+    // The basic profile has no meaningful mutation for a JSON number. Keep
+    // the baseline eligible for the extended numeric differential without
+    // silently treating this POST as a query-parameter request.
+    if base.summary.method.eq_ignore_ascii_case("POST")
+        && req.allow_state_changing
+        && form_parameter_names(&base.req_raw).is_none()
+        && json_string_fields(&base.req_raw).is_none()
+        && json_number_fields(&base.req_raw).is_some()
+    {
+        let reason = "basic checks do not probe JSON number scalars";
+        let check_ids = [
+            "active.reflected_html_marker",
+            "active.sql_error_anomaly",
+            "active.header_injection_check",
+        ];
+        let check_coverage = check_ids.iter().map(|id| {
+            let mut coverage = ActiveCheckCoverage::new(id, &base.summary.id, "json_number");
+            coverage.reason = Some(reason.into());
+            coverage
+        }).collect();
+        return Ok(ActiveScanSummary {
+            check_registry_version: ACTIVE_CHECK_REGISTRY_VERSION,
+            probes_sent: 0,
+            findings: Vec::new(),
+            check_coverage,
+            skipped_checks: check_ids.iter().map(|id| format!("{id}: {reason}")).collect(),
+            incomplete: false,
+        });
     }
 
     let (form_parameters, json_fields) = if base.summary.method.eq_ignore_ascii_case("GET") {

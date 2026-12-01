@@ -8,7 +8,7 @@ use crate::scanner::{
     mutate_query_param_occurrence, sql_error_signature, ActiveScanRequest, ActiveScanSummary,
 };
 use crate::scanner_dispatch::{ActiveProbeDispatcher, ProbeDispatch};
-use crate::scanner_json::{json_string_fields, mutate_json_string};
+use crate::scanner_json::{json_number_fields, json_string_fields, mutate_json_number_to_string, mutate_json_string};
 use crate::scanner_registry::{ActiveCheckCoverage, CheckCoverageStatus};
 use spidertron_core::attribution::{new_id, now_ms};
 use spidertron_core::http::find_header_end;
@@ -55,7 +55,9 @@ pub(crate) async fn run_numeric_boolean_check(
     let is_form = post_opted_in && form_parameter_names(&base.req_raw).is_some();
     let json_fields = if post_opted_in && !is_form { json_string_fields(&base.req_raw) }
         else { None };
-    let is_json = json_fields.is_some();
+    let json_numbers = if post_opted_in && !is_form { json_number_fields(&base.req_raw) }
+        else { None };
+    let is_json = json_fields.is_some() || json_numbers.is_some();
     let kind = if is_json { "json" } else if is_form { "form" } else { "query" };
     let mut coverage = ActiveCheckCoverage::new(CHECK_ID, &base.summary.id, kind);
 
@@ -66,7 +68,7 @@ pub(crate) async fn run_numeric_boolean_check(
             .map(|index| {
                 let (name, value) = parts[index];
                 let occurrence = parts[..index].iter().filter(|(prior, _)| *prior == name).count();
-                (name.to_string(), value.to_string(), occurrence, 0)
+                (name.to_string(), value.to_string(), occurrence, 0, false)
             })
     } else if is_form {
         find_header_end(&base.req_raw)
@@ -82,22 +84,35 @@ pub(crate) async fn run_numeric_boolean_check(
                     .map(|index| {
                         let (name, value) = parts[index];
                         let occurrence = parts[..index].iter().filter(|(prior, _)| *prior == name).count();
-                        (name.to_string(), std::str::from_utf8(value).unwrap().to_string(), occurrence, 0)
+                        (name.to_string(), std::str::from_utf8(value).unwrap().to_string(), occurrence, 0, false)
                     })
             })
     } else if is_json {
-        json_fields.as_ref().and_then(|fields| fields.iter().take(6).enumerate()
+        let string_choice = json_fields.as_ref().and_then(|fields| fields.iter().take(6).enumerate()
             .find_map(|(index, field)| {
                 let value = serde_json::from_slice::<String>(&base.req_raw[field.start..field.end]).ok()?;
                 numeric_value(&value).then(||
-                    (format!("{}@{}", field.pointer, field.start), value, 0, index))
-            }))
+                    (field.start, (format!("{}@{}", field.pointer, field.start), value, 0, index, false)))
+            }));
+        let number_choice = json_numbers.as_ref().and_then(|fields| fields.iter().take(6).enumerate()
+            .find_map(|(index, field)| {
+                let value = std::str::from_utf8(&base.req_raw[field.start..field.end]).ok()?;
+                numeric_value(value).then(||
+                    (field.start, (format!("{}@{}", field.pointer, field.start), value.to_string(), 0, index, true)))
+            }));
+        match (string_choice, number_choice) {
+            (Some(string), Some(number)) => Some(if string.0 <= number.0 { string.1 } else { number.1 }),
+            (Some(string), None) => Some(string.1),
+            (None, Some(number)) => Some(number.1),
+            (None, None) => None,
+        }
     } else { None };
-    let Some((param, original, occurrence, json_index)) = chosen else {
+    let Some((param, original, occurrence, json_index, json_is_number)) = chosen else {
         stop_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
-            "no digit-valued GET query or opted-in validated POST string input", false);
+            "no digit-valued GET query or opted-in validated POST string or JSON number input", false);
         return Ok(summary);
     };
+    let kind = if json_is_number { "json_number" } else { kind };
     coverage.insertion_point = format!("{kind}:{param}");
     if base.summary.status_code != Some(200) {
         stop_check(&mut summary, coverage, CheckCoverageStatus::Skipped,
@@ -138,7 +153,10 @@ pub(crate) async fn run_numeric_boolean_check(
         let suffix = if is_json { format!(" AND {left}={right}") }
             else { format!("%20AND%20{left}={right}") };
         let value = format!("{original}{suffix}");
-        let raw_request = if is_json {
+        let raw_request = if json_is_number {
+            mutate_json_number_to_string(&base.req_raw, json_index, &value)
+                .ok_or_else(|| "recorded JSON number changed during numeric SQL audit".to_string())?
+        } else if is_json {
             mutate_json_string(&base.req_raw, json_index, &value)
                 .ok_or_else(|| "recorded JSON POST changed during numeric SQL audit".to_string())?
         } else if is_form {

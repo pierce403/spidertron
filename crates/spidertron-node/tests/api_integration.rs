@@ -202,7 +202,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     let (code, body) = http_call(node.api_addr, "GET", "/api/scanner/checks", Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(catalog["version"], 13);
+    assert_eq!(catalog["version"], spidertron_proxy::ACTIVE_CHECK_REGISTRY_VERSION);
     assert_eq!(catalog["checks"].as_array().unwrap().len(), 10);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
@@ -2271,6 +2271,56 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
     assert_eq!(template["probe_exchange_ids"].as_array().unwrap().len(), 2);
     assert_eq!(template["finding_ids"].as_array().unwrap().len(), 1);
     assert_eq!(requests.lock().unwrap().len(), 35);
+
+    let number_body = r#"{"item":{"id":1},"flag":true}"#;
+    let number_raw = format!("POST /jsonnum HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{number_body}", number_body.len());
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "use_tls": false,
+            "raw_request_text": number_raw
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let numeric_baseline: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let number_node_id = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|child| child["path"] == "/jsonnum").unwrap()["id"].as_str().unwrap();
+    for (level, opt_in, expected_requests) in [
+        ("basic_active", true, 0),
+        ("extended_active", false, 0),
+        ("extended_active", true, 4),
+    ] {
+        let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+            Some(token), None, None, Some(&serde_json::json!({
+                "node_id": number_node_id, "audit_level": level,
+                "allow_state_changing": opt_in, "max_audit_requests": 8
+            }).to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        let mut numeric_job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = numeric_job["id"].as_str().unwrap().to_string();
+        for _ in 0..200 {
+            if numeric_job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+                Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{body}");
+            numeric_job = serde_json::from_str(&body).unwrap();
+        }
+        assert_eq!(numeric_job["status"], "completed", "{numeric_job}");
+        assert_eq!(numeric_job["audit_requests_sent"], expected_requests, "{numeric_job}");
+        if expected_requests == 4 {
+            let checks = numeric_job["audit_check_coverage"].as_array().unwrap();
+            let numeric = checks.iter().find(|check| check["check_id"] == "active.boolean_sqli_numeric").unwrap();
+            assert_eq!(numeric["baseline_exchange_id"], numeric_baseline["exchange"]["id"]);
+            assert!(numeric["insertion_point"].as_str().unwrap().starts_with("json_number:/item/id@"));
+            assert_eq!(numeric["status"], "completed");
+            assert_eq!(numeric["probe_exchange_ids"].as_array().unwrap().len(), 4);
+            assert!(checks.iter().filter(|check| check["check_id"] == "active.reflected_html_marker")
+                .all(|check| check["status"] == "skipped"));
+        }
+    }
     node.shutdown();
     server.abort();
 }

@@ -2759,7 +2759,9 @@ fn is_active_audit_candidate(
             && store.get_exchange(&exchange.project_id, &exchange.id).ok().flatten()
                 .is_some_and(|detail|
                     crate::scanner::form_parameter_names(&detail.req_raw).is_some()
-                        || crate::scanner_json::json_string_fields(&detail.req_raw).is_some());
+                        || crate::scanner_json::json_string_fields(&detail.req_raw).is_some()
+                        || level == AuditLevel::ExtendedActive
+                            && crate::scanner_json::json_number_fields(&detail.req_raw).is_some());
     }
     if !exchange.method.eq_ignore_ascii_case("GET") { return false; }
     if exchange.status_code.is_some_and(|code| (200..300).contains(&code)) {

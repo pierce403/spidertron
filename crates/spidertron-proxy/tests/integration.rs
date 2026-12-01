@@ -1155,8 +1155,14 @@ async fn extended_template_expression_probes_opted_in_recorded_json_strings() {
         let opted_in = ActiveScanRequest { allow_state_changing: true, ..request };
         let scan = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(), opted_in.clone(),
             15, None, None).await.unwrap();
-        assert_eq!(scan.probes_sent, 9, "{route}: {:?}", scan.skipped_checks);
+        assert_eq!(scan.probes_sent, 13, "{route}: {:?}", scan.skipped_checks);
         assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
+        let numeric = scan.check_coverage.iter().find(|check|
+            check.check_id == "active.boolean_sqli_numeric").unwrap();
+        assert_eq!(numeric.status, CheckCoverageStatus::Completed);
+        assert!(numeric.insertion_point.starts_with("json_number:/item/keep@"));
+        assert_eq!(numeric.probe_exchange_ids.len(), 4);
+        assert!(numeric.finding_ids.is_empty());
         let check = scan.check_coverage.iter().find(|check|
             check.check_id == "active.template_arithmetic_expression").unwrap();
         assert!(check.insertion_point.starts_with("json:/item/name@"));
@@ -1182,7 +1188,7 @@ async fn extended_template_expression_probes_opted_in_recorded_json_strings() {
             assert_eq!(json["flag"], true);
             assert!(json["item"]["name"].as_str().unwrap().contains("{{"));
         }
-        assert_eq!(received.lock().unwrap().len(), before + 9);
+        assert_eq!(received.lock().unwrap().len(), before + 13);
         if route == "/json-vulnerable" {
             let finding = scan.findings.iter().find(|finding|
                 finding.rule_id == "active.template_arithmetic_expression").unwrap();
@@ -2140,10 +2146,12 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
                 let path = line.split_whitespace().nth(1).unwrap_or("/");
                 let route = path.split('?').next().unwrap_or("/");
                 let kind = route.split('-').nth(0).unwrap_or("");
-                let input = if kind == "/json" {
+                let input = if matches!(kind, "/json" | "/jsonnum" | "/jsonmix") {
                     let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
                     let json: serde_json::Value = serde_json::from_slice(&raw[offset..]).unwrap();
-                    json["item"]["id"].as_str().unwrap_or("").to_string()
+                    json["item"]["id"].as_str().map(str::to_string)
+                        .or_else(|| json["item"]["id"].as_i64().map(|value| value.to_string()))
+                        .unwrap_or_default()
                 } else if kind == "/form" {
                     let (_, offset, _) = spidertron_core::http::find_header_end(&raw).unwrap();
                     let body = std::str::from_utf8(&raw[offset..]).unwrap();
@@ -2186,7 +2194,7 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
         path_pattern: None, is_regex: false, enabled: true, priority: 0,
     }, "dean").unwrap();
 
-    for kind in ["get", "form", "json"] {
+    for kind in ["get", "form", "json", "jsonnum", "jsonmix"] {
         let routes: &[&str] = if kind == "get" {
             &["vuln", "fixed", "echo", "noisy", "existing-error", "status", "type"]
         } else { &["vuln", "fixed", "echo"] };
@@ -2197,6 +2205,10 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
             } else {
                 let (content_type, body): (&str, Vec<u8>) = if kind == "json" {
                     ("application/json", br#" {"item":{"id":"1","keep":"yes"},"flag":true} "#.to_vec())
+                } else if kind == "jsonnum" {
+                    ("application/json", br#" {"item":{"id":1},"flag":true} "#.to_vec())
+                } else if kind == "jsonmix" {
+                    ("application/json", br#" {"item":{"id":1},"later":"2","flag":true} "#.to_vec())
                 } else {
                     ("application/x-www-form-urlencoded", b"id=1&keep=%ff+raw".to_vec())
                 };
@@ -2233,9 +2245,9 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
             assert_eq!(numeric.probe_exchange_ids.len(), if *route == "existing-error" { 0 } else { 4 });
             assert_eq!(numeric.finding_ids.len(), usize::from(*route == "vuln"), "{path}");
             assert!(numeric.insertion_point.starts_with(match kind {
-                "get" => "query:id", "form" => "form:id", _ => "json:/item/id@",
+                "get" => "query:id", "form" => "form:id", "jsonnum" | "jsonmix" => "json_number:/item/id@", _ => "json:/item/id@",
             }));
-            assert_eq!(scan.check_coverage.len(), if kind == "get" { 10 } else { 13 });
+            assert_eq!(scan.check_coverage.len(), if kind == "form" || kind == "json" { 13 } else { 10 });
             for id in &numeric.probe_exchange_ids {
                 let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
                 assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
@@ -2251,7 +2263,14 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
                         assert!(probe.req_raw[offset..].ends_with(b"&keep=%ff+raw"));
                     } else {
                         let json: serde_json::Value = serde_json::from_slice(&probe.req_raw[offset..]).unwrap();
-                        assert_eq!(json["item"]["keep"], "yes");
+                        if kind == "json" {
+                            assert_eq!(json["item"]["keep"], "yes");
+                        } else {
+                            assert!(json["item"]["id"].as_str().unwrap().starts_with("1 AND "));
+                            if kind == "jsonmix" {
+                                assert_eq!(json["later"], "2");
+                            }
+                        }
                         assert_eq!(json["flag"], true);
                     }
                 }
@@ -2264,7 +2283,8 @@ async fn extended_numeric_sql_differential_on_real_sqlite_get_form_and_json() {
                 assert!(numeric.probe_exchange_ids.iter().all(|id| finding.evidence.contains(id)));
                 assert!(!finding.evidence.contains("keep=%ff+raw"));
                 let partial = run_extended_active_scan_with_limits(store.clone(), ctx.events.clone(),
-                    request, if kind == "get" { 14 } else { 15 }, None, None).await.unwrap();
+                    request, if kind == "get" { 14 } else if kind == "jsonnum" { 3 }
+                        else if kind == "jsonmix" { 12 } else { 15 }, None, None).await.unwrap();
                 let skipped = partial.check_coverage.iter().find(|check|
                     check.check_id == "active.boolean_sqli_numeric").unwrap();
                 assert_eq!(skipped.status, CheckCoverageStatus::Skipped);

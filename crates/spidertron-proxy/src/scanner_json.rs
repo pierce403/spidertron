@@ -14,11 +14,19 @@ pub(crate) struct JsonStringField {
     pub end: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct JsonNumberField {
+    pub pointer: String,
+    pub start: usize,
+    pub end: usize,
+}
+
 struct JsonSpanParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     body_offset: usize,
     fields: Vec<JsonStringField>,
+    numbers: Vec<JsonNumberField>,
 }
 
 impl JsonSpanParser<'_> {
@@ -117,11 +125,23 @@ impl JsonSpanParser<'_> {
                 }
             }
             _ => {
+                let start = self.pos;
                 while let Some(&byte) = self.bytes.get(self.pos) {
                     if byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}') {
                         break;
                     }
                     self.pos += 1;
+                }
+                let token = &self.bytes[start..self.pos];
+                if !token.is_empty()
+                    && token.iter().all(u8::is_ascii_digit)
+                    && self.numbers.len() < MAX_FIELDS
+                {
+                    self.numbers.push(JsonNumberField {
+                        pointer: pointer.to_string(),
+                        start: self.body_offset + start,
+                        end: self.body_offset + self.pos,
+                    });
                 }
             }
         }
@@ -129,7 +149,7 @@ impl JsonSpanParser<'_> {
     }
 }
 
-pub(crate) fn json_string_fields(raw: &[u8]) -> Option<Vec<JsonStringField>> {
+fn json_value_fields(raw: &[u8]) -> Option<(Vec<JsonStringField>, Vec<JsonNumberField>)> {
     let request = parse_raw_request(raw).ok()?;
     if !request.method.eq_ignore_ascii_case("POST") {
         return None;
@@ -184,13 +204,24 @@ pub(crate) fn json_string_fields(raw: &[u8]) -> Option<Vec<JsonStringField>> {
         pos: 0,
         body_offset: offset,
         fields: Vec::new(),
+        numbers: Vec::new(),
     };
     parser.value("", 0)?;
     parser.whitespace();
-    if parser.pos != body.len() || parser.fields.is_empty() {
+    if parser.pos != body.len() {
         return None;
     }
-    Some(parser.fields)
+    Some((parser.fields, parser.numbers))
+}
+
+pub(crate) fn json_string_fields(raw: &[u8]) -> Option<Vec<JsonStringField>> {
+    let (fields, _) = json_value_fields(raw)?;
+    (!fields.is_empty()).then_some(fields)
+}
+
+pub(crate) fn json_number_fields(raw: &[u8]) -> Option<Vec<JsonNumberField>> {
+    let (_, fields) = json_value_fields(raw)?;
+    (!fields.is_empty()).then_some(fields)
 }
 
 pub(crate) fn mutate_json_string(raw: &[u8], field_index: usize, value: &str) -> Option<Vec<u8>> {
@@ -204,9 +235,41 @@ pub(crate) fn mutate_json_string(raw: &[u8], field_index: usize, value: &str) ->
     Some(changed)
 }
 
+/// Replace a numeric JSON scalar with a JSON string containing a predicate.
+/// This deliberately changes the selected value's type while leaving every
+/// other original wire byte untouched; true/false baseline comparison guards
+/// against treating ordinary type-coercion differences as a SQL signal.
+pub(crate) fn mutate_json_number_to_string(raw: &[u8], field_index: usize, value: &str) -> Option<Vec<u8>> {
+    let fields = json_number_fields(raw)?;
+    let field = fields.get(field_index)?;
+    let encoded = serde_json::to_vec(value).ok()?;
+    let mut changed = Vec::with_capacity(raw.len() + encoded.len());
+    changed.extend_from_slice(&raw[..field.start]);
+    changed.extend_from_slice(&encoded);
+    changed.extend_from_slice(&raw[field.end..]);
+    Some(changed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{json_string_fields, mutate_json_string};
+    use super::{json_number_fields, json_string_fields, mutate_json_number_to_string, mutate_json_string};
+
+    #[test]
+    fn numeric_scalar_mutation_preserves_other_json_and_wire_bytes() {
+        let body = br#" {"item":{"id":1,"keep":"yes"},"values":[true,0,1.5,-2]} "#;
+        let raw = [format!("POST /api HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Dup: one\r\nX-Dup: two\r\n\r\n", body.len()).into_bytes(), body.to_vec()].concat();
+        let fields = json_number_fields(&raw).unwrap();
+        assert_eq!(fields.iter().map(|field| field.pointer.as_str()).collect::<Vec<_>>(), vec!["/item/id", "/values/1"]);
+        let changed = mutate_json_number_to_string(&raw, 0, "1 AND 123=123").unwrap();
+        assert!(changed.starts_with(&raw[..fields[0].start]));
+        assert!(changed.ends_with(&raw[fields[0].end..]));
+        let (_, offset, _) = spidertron_core::http::find_header_end(&changed).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&changed[offset..]).unwrap();
+        assert_eq!(parsed["item"]["id"], "1 AND 123=123");
+        assert_eq!(parsed["item"]["keep"], "yes");
+        assert_eq!(parsed["values"], serde_json::json!([true, 0, 1.5, -2]));
+        assert!(json_number_fields(b"POST /api HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"id\":1}").is_none());
+    }
 
     #[test]
     fn nested_string_mutation_preserves_wire_bytes_and_rejects_ambiguous_json() {
