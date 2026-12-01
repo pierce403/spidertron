@@ -1074,7 +1074,10 @@ pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
     static NAMESPACE_RE: OnceLock<Regex> = OnceLock::new();
     static ALTERNATE_LINK_RE: OnceLock<Regex> = OnceLock::new();
     static LINK_ATTRIBUTE_RE: OnceLock<Regex> = OnceLock::new();
-    let mut xml = xml.trim_start_matches('\u{feff}').trim();
+    // The lightweight tag matcher must not treat examples inside comments or
+    // CDATA as live sitemap entries or namespace declarations.
+    let Some(cleaned) = strip_sitemap_non_markup(xml) else { return Vec::new(); };
+    let mut xml = cleaned.trim_start_matches('\u{feff}').trim();
     if let Some(after) = xml.strip_prefix("<?xml") {
         let Some(end) = after.find("?>") else { return Vec::new(); };
         xml = after[end + 2..].trim_start();
@@ -1184,6 +1187,25 @@ pub fn extract_sitemap_xml_urls(base: &CrawlUrl, xml: &str) -> Vec<CrawlUrl> {
         }
     }
     out
+}
+
+fn strip_sitemap_non_markup(xml: &str) -> Option<String> {
+    let mut clean = String::with_capacity(xml.len());
+    let mut remaining = xml;
+    loop {
+        let next = [
+            remaining.find("<!--").map(|start| (start, 4, "-->")),
+            remaining.find("<![CDATA[").map(|start| (start, 9, "]]>")),
+        ].into_iter().flatten().min_by_key(|item| item.0);
+        let Some((start, marker_len, end_marker)) = next else { break; };
+        clean.push_str(&remaining[..start]);
+        let after_marker = &remaining[start + marker_len..];
+        let end = after_marker.find(end_marker)?;
+        remaining = &after_marker[end + end_marker.len()..];
+        clean.push(' ');
+    }
+    clean.push_str(remaining);
+    Some(clean)
 }
 
 /// Plain-text sitemaps contain one absolute HTTP(S) URL per line.
@@ -1810,6 +1832,17 @@ mod tests {
         ] {
             assert!(extract_sitemap_xml_urls(&base, invalid).is_empty(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn sitemap_parser_ignores_comment_and_cdata_locations() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/sitemap.xml").unwrap().url;
+        let xml = "<urlset><url><loc>/real</loc></url><!-- <url><loc>/comment-only</loc></url> --><![CDATA[<url><loc>/cdata-only</loc></url>]]></urlset>";
+        let urls = extract_sitemap_xml_urls(&base, xml);
+        assert_eq!(urls.iter().map(|url| url.path.as_str()).collect::<Vec<_>>(), vec!["/real"]);
+        let fake_namespace = "<urlset><!-- xmlns:fake='http://www.sitemaps.org/schemas/sitemap/0.9' --><fake:loc>/fake-prefix</fake:loc></urlset>";
+        assert!(extract_sitemap_xml_urls(&base, fake_namespace).is_empty());
+        assert!(extract_sitemap_xml_urls(&base, "<urlset><!-- <loc>/unterminated</loc></urlset>").is_empty());
     }
 
     #[test]

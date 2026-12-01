@@ -509,6 +509,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/not-env">Unrelated environment text</a>
                             <a href="/not-actuator/env">Unrelated Actuator-shaped JSON</a>
                             <a href="/not-sitemap.xml">HTML sitemap fallback</a>
+                            <a href="/commented-sitemap.xml">Sitemap with commented locations</a>
                             <a href="/not-status?auto">Unrelated status text</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
@@ -636,6 +637,11 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "200 OK", "text/html", "",
                         "<html><body><loc>/phantom-from-html</loc></body></html>",
                     ),
+                    "/commented-sitemap.xml" => (
+                        "200 OK", "application/xml", "",
+                        "<urlset><url><loc>/commented-real</loc></url><!-- <loc>/phantom-from-comment</loc> --><![CDATA[<loc>/phantom-from-cdata</loc>]]></urlset>",
+                    ),
+                    "/commented-real" => ("200 OK", "text/html", "", "<html>real sitemap page</html>"),
                     "/phpinfo.php" => (
                         "200 OK",
                         "text/html",
@@ -854,6 +860,10 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/not-actuator/env"), "paths={paths:?}");
     assert!(paths.contains(&"/not-sitemap.xml"), "paths={paths:?}");
     assert!(!paths.contains(&"/phantom-from-html"), "paths={paths:?}");
+    assert!(paths.contains(&"/commented-sitemap.xml"), "paths={paths:?}");
+    assert!(paths.contains(&"/commented-real"), "paths={paths:?}");
+    assert!(!paths.contains(&"/phantom-from-comment"), "paths={paths:?}");
+    assert!(!paths.contains(&"/phantom-from-cdata"), "paths={paths:?}");
     assert!(paths.contains(&"/phpinfo.php"), "paths={paths:?}");
     assert!(paths.contains(&"/server-status"), "paths={paths:?}");
     assert!(paths.contains(&"/not-status"), "paths={paths:?}");
