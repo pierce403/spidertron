@@ -203,7 +203,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(catalog["version"], spidertron_proxy::ACTIVE_CHECK_REGISTRY_VERSION);
-    assert_eq!(catalog["checks"].as_array().unwrap().len(), 14);
+    assert_eq!(catalog["checks"].as_array().unwrap().len(), 15);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
 
@@ -3673,6 +3673,95 @@ async fn intrusive_pg_timing_runs_from_quickscan_and_selected_sitemap_audit() {
             && check["status"] == "completed").collect();
     assert_eq!(string_checks.len(), 2, "{audited}");
     assert_eq!(string_checks.iter().filter(|check|
+        check["finding_ids"].as_array().unwrap().len() == 1).count(), 1, "{audited}");
+    node.shutdown();
+    target.abort();
+}
+
+#[tokio::test]
+async fn intrusive_host_redirect_runs_from_quickscan_and_selected_sitemap_audit() {
+    use spidertron_proxy::wire::read_raw_http_request;
+    use tokio::net::TcpListener;
+
+    let token = "host-redirect-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "host-redirect".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let route = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/");
+                let host = request.lines().find_map(|line| line.strip_prefix("Host: ")).unwrap_or("");
+                let response = if route == "/hostvuln" && host.starts_with("spdr-") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: https://{host}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else {
+                    let (status, content_type, body) = match route {
+                        "/" => ("200 OK", "text/html", "<html><a href='/hostvuln'>Vulnerable</a><a href='/hostfixed'>Fixed</a></html>"),
+                        "/hostvuln" | "/hostfixed" => ("200 OK", "text/plain", "ready"),
+                        _ => ("404 Not Found", "text/plain", "missing"),
+                    };
+                    format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    async fn wait_job(addr: std::net::SocketAddr, pid: &str, token: &str,
+        route: &str, request: serde_json::Value) -> serde_json::Value {
+        let (code, body) = http_call(addr, "POST", &format!("/api/projects/{pid}/{route}"),
+            Some(token), None, None, Some(&request.to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..600 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, body) = http_call(addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+                Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{body}");
+            job = serde_json::from_str(&body).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        job
+    }
+
+    let crawl = wait_job(node.api_addr, &pid, token, "quickscan", serde_json::json!({
+        "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
+        "max_depth": 1, "max_pages": 30,
+    })).await;
+    assert_eq!(crawl["audit_requests_sent"], 0);
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let endpoint_id = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "/hostvuln").unwrap()["id"].as_str().unwrap();
+    let selected = wait_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
+        "node_id": endpoint_id, "audit_level": "intrusive_active", "max_audit_requests": 46,
+    })).await;
+    assert!(selected["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["check_id"] == "active.host_header_redirect_influence" && check["status"] == "completed"
+            && check["probe_exchange_ids"].as_array().unwrap().len() == 2
+            && check["finding_ids"].as_array().unwrap().len() == 1), "{selected}");
+    let audited = wait_job(node.api_addr, &pid, token, "quickscan", serde_json::json!({
+        "target": format!("http://127.0.0.1:{port}/"),
+        "mode": "crawl_and_audit", "audit_level": "intrusive_active",
+        "max_depth": 1, "max_pages": 30, "max_audit_requests": 100,
+    })).await;
+    let checks: Vec<_> = audited["audit_check_coverage"].as_array().unwrap().iter()
+        .filter(|check| check["check_id"] == "active.host_header_redirect_influence"
+            && check["status"] == "completed").collect();
+    assert_eq!(checks.len(), 3, "{audited}");
+    assert_eq!(checks.iter().filter(|check|
         check["finding_ids"].as_array().unwrap().len() == 1).count(), 1, "{audited}");
     node.shutdown();
     target.abort();

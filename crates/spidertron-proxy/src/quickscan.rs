@@ -115,7 +115,7 @@ impl AuditLevel {
             Self::Passive => 0,
             Self::BasicActive => BASIC_ACTIVE_PER_ITEM_BUDGET,
             Self::ExtendedActive => 40,
-            Self::IntrusiveActive => 44,
+            Self::IntrusiveActive => 46,
         }
     }
 }
@@ -3039,7 +3039,8 @@ fn is_active_audit_candidate(
     }
     if !exchange.method.eq_ignore_ascii_case("GET") { return false; }
     if exchange.status_code.is_some_and(|code| (200..300).contains(&code)) {
-        return exchange.content_type.to_ascii_lowercase().contains("text/html")
+        return level == AuditLevel::IntrusiveActive
+            || exchange.content_type.to_ascii_lowercase().contains("text/html")
             || !exchange.query.is_empty();
     }
     matches!(level, AuditLevel::ExtendedActive | AuditLevel::IntrusiveActive)

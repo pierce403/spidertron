@@ -3502,6 +3502,95 @@ async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_tar
 }
 
 #[tokio::test]
+async fn intrusive_host_redirect_check_requires_two_matching_markers_and_keeps_scope() {
+    use spidertron_proxy::scanner::run_intrusive_active_scan_with_oast;
+    use std::sync::Mutex;
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&seen);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let captured = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let route = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let host = request.lines().find_map(|line| line.strip_prefix("Host: ")).unwrap_or("");
+                captured.lock().unwrap().push(raw.clone());
+                let response = if host.starts_with("spdr-") && route == "/vuln" {
+                    format!("HTTP/1.1 302 Found\r\nLocation: https://{host}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if host.starts_with("spdr-") && route == "/duplicate" {
+                    format!("HTTP/1.1 302 Found\r\nLocation: https://{host}/landing\r\nLocation: https://{host}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready".into()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    for route in ["vuln", "fixed", "duplicate"] {
+        let raw_request = format!("GET /{route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n").into_bytes();
+        let baseline = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false, raw_request, auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        let request = ActiveScanRequest {
+            project_id: project_id.clone(), exchange_id: baseline.exchange.id.clone(),
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            allow_state_changing: false,
+        };
+        let scan = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
+            46, None, None, None).await.unwrap();
+        let check = scan.check_coverage.iter().find(|check|
+            check.check_id == "active.host_header_redirect_influence").unwrap();
+        assert_eq!(check.status, CheckCoverageStatus::Completed, "{route}: {:?}", scan.skipped_checks);
+        assert_eq!(check.probe_exchange_ids.len(), 2, "{route}");
+        assert_eq!(check.finding_ids.len(), usize::from(route == "vuln"), "{route}");
+        assert!(!scan.incomplete, "{route}: {:?}", scan.skipped_checks);
+        for id in &check.probe_exchange_ids {
+            let probe = store.get_exchange(&project_id, id).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(baseline.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+            assert_eq!(probe.summary.host, "127.0.0.1");
+            assert!(probe.req_raw.windows(b"X-Dup: one\r\nX-Dup: two".len())
+                .any(|part| part == b"X-Dup: one\r\nX-Dup: two"));
+            assert!(probe.req_raw.windows(b"Host: spdr-".len())
+                .any(|part| part == b"Host: spdr-"));
+        }
+        if route == "vuln" {
+            let finding = scan.findings.iter().find(|finding|
+                finding.rule_id == "active.host_header_redirect_influence").unwrap();
+            assert!(finding.evidence.contains(&baseline.exchange.id));
+            assert!(check.probe_exchange_ids.iter().all(|id| finding.evidence.contains(id)));
+            assert!(!finding.evidence.contains("spdr-"));
+            let partial = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request,
+                0, None, None, None).await.unwrap();
+            let skipped = partial.check_coverage.iter().find(|check|
+                check.check_id == "active.host_header_redirect_influence").unwrap();
+            assert_eq!(skipped.status, CheckCoverageStatus::Skipped);
+            assert!(skipped.reason.as_deref().unwrap().contains("budget"));
+            assert!(partial.incomplete);
+        }
+    }
+    assert!(seen.lock().unwrap().len() >= 9);
+    target.abort();
+}
+
+#[tokio::test]
 async fn par01_byte_fidelity_and_failure_complete_capture_across_proxy_intercept_and_replay() {
     use spidertron_proxy::{send_raw_request_with_limits, WireReadLimits};
 
