@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_js_paths, extract_robots_urls, extract_sitemap_xml_urls,
+    extract_html_links, extract_js_paths, extract_refresh_header_url, extract_robots_urls, extract_sitemap_xml_urls,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -2672,6 +2672,16 @@ fn extract_links_from_outcome(
                 if is_crawlable_asset(&target.path) {
                     out.push(target);
                 }
+            }
+        }
+    }
+    if (200..300).contains(&parsed.status_code) {
+        let refresh_headers: Vec<_> = parsed.headers.iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("refresh"))
+            .collect();
+        if refresh_headers.len() == 1 {
+            if let Some(target) = extract_refresh_header_url(url, &refresh_headers[0].value) {
+                out.push(target);
             }
         }
     }

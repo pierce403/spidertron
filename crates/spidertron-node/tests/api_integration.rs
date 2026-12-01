@@ -426,7 +426,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                     "/" => (
                         "200 OK",
                         "text/html; charset=utf-8",
-                        "Server: TestHTTP/2.4\r\n",
+                        "Server: TestHTTP/2.4\r\nRefresh: 0; url=/header-landed\r\n",
                         r#"<!doctype html><html><head><meta content="0; URL=/meta-landed" http-equiv="refresh"><meta http-equiv="refresh" content="0;url=http://outofscope.invalid/meta-escape"></head><body>
                             <a href="/about">About</a>
                             <a href="/login">Login</a>
@@ -439,7 +439,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                     "/about" => (
                         "200 OK",
                         "text/html; charset=utf-8",
-                        "Server: TestHTTP/2.4\r\n",
+                        "Server: TestHTTP/2.4\r\nRefresh: 0;url=/duplicate-header\r\nRefresh: 0;url=/duplicate-header\r\n",
                         "<html><body><h1>About</h1></body></html>",
                     ),
                     "/login" => (
@@ -465,6 +465,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/html; charset=utf-8",
                         "",
                         "<html><body>Meta refresh landing</body></html>",
+                    ),
+                    "/header-landed" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "",
+                        "<html><body>Header refresh landing</body></html>",
                     ),
                     "/static/app.js" => (
                         "200 OK",
@@ -636,6 +642,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/login"), "paths={paths:?}");
     assert!(paths.contains(&"/landed"), "paths={paths:?}");
     assert!(paths.contains(&"/meta-landed"), "paths={paths:?}");
+    assert!(paths.contains(&"/header-landed"), "paths={paths:?}");
+    assert!(!paths.contains(&"/duplicate-header"), "duplicate Refresh header was followed: {paths:?}");
     assert!(paths.contains(&"/static/app.js"), "paths={paths:?}");
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");

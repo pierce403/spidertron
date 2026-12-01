@@ -423,6 +423,13 @@ fn refresh_redirect_url(content: &str) -> Option<&str> {
     (!url.trim().is_empty()).then_some(url.trim())
 }
 
+/// Extract the redirect URL from an HTTP Refresh response header.
+pub fn extract_refresh_header_url(base: &CrawlUrl, value: &str) -> Option<CrawlUrl> {
+    let raw_url = refresh_redirect_url(value)?;
+    let url = resolve_url(base, raw_url)?;
+    is_crawlable_asset(&url.path).then_some(url)
+}
+
 /// Extract paths and sitemap URLs from `robots.txt`.
 pub fn extract_robots_urls(base: &CrawlUrl, body: &str) -> Vec<CrawlUrl> {
     let mut out = Vec::new();
@@ -658,6 +665,20 @@ mod tests {
             "https://app.local/next?a=1&b=2",
             "https://app.local/quoted",
         ]);
+    }
+
+    #[test]
+    fn refresh_response_header_uses_same_url_parser() {
+        let base = parse_quickscan_target("https://app.local/start/").unwrap().url;
+        assert_eq!(
+            extract_refresh_header_url(&base, "0; URL=../next?a=1&amp;b=2")
+                .unwrap().display_url(),
+            "https://app.local/next?a=1&b=2"
+        );
+        assert!(extract_refresh_header_url(&base, "0").is_none());
+        assert!(extract_refresh_header_url(&base, "soon;url=/skip").is_none());
+        assert!(extract_refresh_header_url(&base, "0;url=javascript:alert(1)").is_none());
+        assert!(extract_refresh_header_url(&base, "0;url=/image.png").is_none());
     }
 
     #[test]
