@@ -2813,6 +2813,7 @@ fn extract_links_from_outcome(
     } else if is_text_sitemap && (200..300).contains(&parsed.status_code) {
         out.extend(extract_text_sitemap_urls(&body_text));
     } else if ct.contains("json") && !discovery_truncated && (200..300).contains(&parsed.status_code) {
+        out.extend(extract_openapi_get_urls(url, &body));
         out.extend(extract_json_next_urls(url, &body));
     } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
     {
