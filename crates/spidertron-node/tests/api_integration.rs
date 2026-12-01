@@ -434,6 +434,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/about">About</a>
                             <a href="/base-page">Base page</a>
                             <a href="/not-git/config">Unrelated config</a>
+                            <a href="/not-git/HEAD">Unrelated HEAD</a>
                             <a href="/not-env">Unrelated environment text</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
@@ -507,6 +508,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/plain",
                         "",
                         "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://private.invalid/synthetic-canary\n",
+                    ),
+                    "/.git/HEAD" | "/not-git/HEAD" => (
+                        "200 OK",
+                        "text/plain",
+                        "",
+                        "ref: refs/heads/synthetic-private-branch\n",
                     ),
                     "/.env" | "/not-env" => (
                         "200 OK",
@@ -704,7 +711,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/static/app.js"), "paths={paths:?}");
     assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
     assert!(paths.contains(&"/.git/config"), "paths={paths:?}");
+    assert!(paths.contains(&"/.git/HEAD"), "paths={paths:?}");
     assert!(paths.contains(&"/not-git/config"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-git/HEAD"), "paths={paths:?}");
     assert!(paths.contains(&"/.env"), "paths={paths:?}");
     assert!(paths.contains(&"/not-env"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
@@ -767,6 +776,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_git_config"), 1);
     let git_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_git_config").unwrap();
     assert!(!git_finding["evidence"].as_str().unwrap().contains("synthetic-canary"));
+    assert_eq!(count_rule("passive.exposed_git_head"), 1);
+    let head_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_git_head").unwrap();
+    assert!(!head_finding["evidence"].as_str().unwrap().contains("synthetic-private-branch"));
     assert_eq!(count_rule("passive.exposed_dotenv"), 1);
     let env_finding = findings.iter().find(|f| f["rule_id"] == "passive.exposed_dotenv").unwrap();
     assert!(!env_finding["evidence"].as_str().unwrap().contains("synthetic-env-canary"));

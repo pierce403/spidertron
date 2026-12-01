@@ -355,6 +355,21 @@ fn exposed_git_config(body: &str) -> bool {
     false
 }
 
+fn exposed_git_head(body: &str) -> bool {
+    let body = body.trim_end_matches(['\r', '\n']);
+    let Some(reference) = body.strip_prefix("ref: refs/heads/") else {
+        return false;
+    };
+    !reference.is_empty()
+        && reference.len() <= 255
+        && !reference.starts_with('.')
+        && !reference.ends_with('/')
+        && !reference.contains("..")
+        && !reference.contains("//")
+        && !reference.contains('@')
+        && reference.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
+}
+
 fn exposed_dotenv(body: &str) -> bool {
     let mut assignments = 0usize;
     let mut sensitive_key = false;
@@ -406,6 +421,23 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root .git/config endpoint returned a recognizable Git repository configuration file.".into(),
                 evidence: "GET /.git/config returned HTTP 200 with [core] repositoryformatversion; file contents omitted (see linked exchange)".into(),
                 remediation: "Block web access to the .git directory and remove any exposed repository data from public assets.".into(),
+            });
+        }
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/.git/HEAD"
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_git_head(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_git_head",
+                title: "Git HEAD file exposed",
+                severity: "medium",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root .git/HEAD endpoint returned a recognizable symbolic branch reference; the response does not by itself prove repository objects are accessible.".into(),
+                evidence: "GET /.git/HEAD returned HTTP 200 with a Git branch reference; reference omitted (see linked exchange)".into(),
+                remediation: "Block web access to the .git directory and remove exposed repository data from public assets.".into(),
             });
         }
         if ex.summary.method.eq_ignore_ascii_case("GET")
@@ -1506,7 +1538,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -1524,6 +1556,16 @@ mod tests {
         assert!(!exposed_git_config("<html><body>SPA fallback for /.git/config</body></html>"));
         assert!(!exposed_git_config("[remote \"origin\"]\nrepositoryformatversion = 0\n"));
         assert!(!exposed_git_config("[core]\nrepositoryformatversion = not-a-version\n"));
+    }
+
+    #[test]
+    fn git_head_requires_single_symbolic_branch_reference() {
+        assert!(exposed_git_head("ref: refs/heads/main\n"));
+        assert!(exposed_git_head("ref: refs/heads/release/v1.2\r\n"));
+        assert!(!exposed_git_head("<html>ref: refs/heads/main</html>"));
+        assert!(!exposed_git_head("ref: refs/heads/main\nextra"));
+        assert!(!exposed_git_head("ref: refs/heads/../config"));
+        assert!(!exposed_git_head("ref: refs/remotes/origin/main"));
     }
 
     #[test]

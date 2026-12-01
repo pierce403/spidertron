@@ -747,6 +747,7 @@ impl QuickScanRunner {
                                             response_url.with_path("/sitemap.xml.gz"),
                                             response_url.with_path("/.well-known/security.txt"),
                                             response_url.with_path("/.git/config"),
+                                            response_url.with_path("/.git/HEAD"),
                                             response_url.with_path("/.env")],
                                             0, max_depth, &target.url.host, include_subdomains,
                                             &live_rules, &mut visited, &mut query_counts, &mut queue);
@@ -2213,6 +2214,7 @@ impl QuickScanRunner {
                     active_seed.with_path("/sitemap.xml.gz"),
                     active_seed.with_path("/.well-known/security.txt"),
                     active_seed.with_path("/.git/config"),
+                    active_seed.with_path("/.git/HEAD"),
                     active_seed.with_path("/.env"),
                 ];
                 enqueue_candidates(
@@ -2671,7 +2673,7 @@ fn extract_links_from_outcome(
 ) -> Vec<CrawlUrl> {
     // A configured-file probe is a terminal discovery request, even when an
     // application serves its HTML fallback or login redirect at this path.
-    if matches!(url.path.as_str(), "/.git/config" | "/.env") {
+    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.env") {
         return Vec::new();
     }
     let Ok(parsed) = parse_raw_response(&outcome.raw_response) else {
@@ -2807,6 +2809,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
     path == "/robots.txt"
         || path == "/.well-known/security.txt"
         || path == "/.git/config"
+        || path == "/.git/head"
         || path == "/.env"
         || path.ends_with(".xml")
         || path.ends_with(".xml.gz")
