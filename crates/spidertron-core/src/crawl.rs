@@ -942,6 +942,17 @@ pub fn extract_json_next_urls(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl> {
     out
 }
 
+/// Read one same-origin application entry URL from a bounded web app manifest.
+/// A relative `start_url` uses the manifest URL as its base.
+pub fn extract_manifest_start_url(base: &CrawlUrl, body: &[u8]) -> Option<CrawlUrl> {
+    if body.len() > 512 * 1024 { return None; }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let raw = value.as_object()?.get("start_url")?.as_str()?.trim();
+    if raw.is_empty() || raw.len() > 2048 { return None; }
+    let url = resolve_url(base, raw)?;
+    (url.origin_key() == base.origin_key() && is_crawlable_asset(&url.path)).then_some(url)
+}
+
 /// Read concrete GET paths from a bounded OpenAPI 3 or Swagger 2 JSON document.
 /// The declared server must resolve to this origin; templated paths and
 /// overrides are left for the explicit importer, which can request input.
@@ -1518,6 +1529,26 @@ mod tests {
         assert!(extract_json_next_urls(&base, br#"{"next":"/image.png"}"#).is_empty());
         assert!(extract_json_next_urls(&base, b"not json").is_empty());
         assert!(extract_json_next_urls(&base, &vec![b' '; 512 * 1024 + 1]).is_empty());
+    }
+
+    #[test]
+    fn manifest_start_url_resolves_against_manifest_and_stays_on_origin() {
+        let base = parse_quickscan_target("https://app.local/assets/app.webmanifest").unwrap().url;
+        assert_eq!(extract_manifest_start_url(&base,
+            br#"{"name":"App","start_url":"../dashboard?view=main"}"#)
+                .unwrap().display_url(), "https://app.local/dashboard?view=main");
+        for body in [
+            br#"{"start_url":"https://outside.invalid/escape"}"#.as_slice(),
+            br#"{"start_url":"javascript:alert(1)"}"#,
+            br#"{"start_url":"/image.png"}"#,
+            br#"{"start_url":""}"#,
+            br#"{"start_url":123}"#,
+            br#"{"nested":{"start_url":"/skip"}}"#,
+            b"<html>fallback</html>",
+        ] {
+            assert!(extract_manifest_start_url(&base, body).is_none());
+        }
+        assert!(extract_manifest_start_url(&base, &vec![b' '; 512 * 1024 + 1]).is_none());
     }
 
     #[test]

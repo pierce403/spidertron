@@ -1797,6 +1797,88 @@ async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
 }
 
 #[tokio::test]
+async fn quickscan_follows_web_manifest_start_url_with_depth_and_scope() {
+    use spidertron_proxy::wire::read_raw_http_request;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    let outside = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let outside_port = outside.local_addr().unwrap().port();
+    let outside_hits = Arc::new(AtomicUsize::new(0));
+    let outside_seen = Arc::clone(&outside_hits);
+    let outside_server = tokio::spawn(async move {
+        while let Ok((_socket, _)) = outside.accept().await {
+            outside_seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&hits);
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let path = String::from_utf8_lossy(&raw).lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (status, content_type, body) = match path.as_str() {
+                    "/" => ("200 OK", "text/html", "<html><link rel='manifest' href='/assets/app.webmanifest'><link rel='manifest' href='/assets/bad.webmanifest'><a href='/data.json'>Data</a></html>".to_string()),
+                    "/assets/app.webmanifest" => ("200 OK", "application/manifest+json", r#"{"start_url":"../dashboard?view=main"}"#.to_string()),
+                    "/assets/bad.webmanifest" => ("200 OK", "application/manifest+json", format!(r#"{{"start_url":"http://127.0.0.1:{outside_port}/escape"}}"#)),
+                    "/data.json" => ("200 OK", "application/json", r#"{"start_url":"/phantom"}"#.to_string()),
+                    "/dashboard?view=main" => ("200 OK", "text/html", "<html>Manifest entry page</html>".to_string()),
+                    _ => ("404 Not Found", "text/plain", "missing".to_string()),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "manifest-start-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "manifest-start-test".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    for depth in [1, 2] {
+        hits.lock().unwrap().clear();
+        let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+            Some(token), None, None, Some(&serde_json::json!({
+                "target": format!("http://127.0.0.1:{port}/"),
+                "mode": "crawl", "max_depth": depth, "max_pages": 30,
+            }).to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..200 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+                Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{body}");
+            job = serde_json::from_str(&body).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        let paths = hits.lock().unwrap().clone();
+        assert!(paths.contains(&"/assets/app.webmanifest".to_string()), "{paths:?}");
+        assert!(paths.contains(&"/assets/bad.webmanifest".to_string()), "{paths:?}");
+        assert!(paths.contains(&"/data.json".to_string()), "{paths:?}");
+        assert_eq!(paths.contains(&"/dashboard?view=main".to_string()), depth == 2, "{paths:?}");
+        assert!(!paths.contains(&"/phantom".to_string()), "{paths:?}");
+        assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
+    }
+    node.shutdown();
+    target.abort();
+    outside_server.abort();
+}
+
+#[tokio::test]
 async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};

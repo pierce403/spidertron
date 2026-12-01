@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_html_links_with_inline_scripts, extract_inline_source_map_js_paths, extract_js_paths, extract_js_source_map_reference, extract_json_next_urls, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
+    extract_html_links, extract_html_links_with_inline_scripts, extract_inline_source_map_js_paths, extract_js_paths, extract_js_source_map_reference, extract_json_next_urls, extract_manifest_start_url, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -2981,6 +2981,14 @@ fn extract_links_from_outcome(
     } else if ct.contains("json") && !discovery_truncated && (200..300).contains(&parsed.status_code) {
         out.extend(extract_openapi_get_urls(url, &body));
         out.extend(extract_json_next_urls(url, &body));
+        if matches!(path_lower.rsplit('/').next().unwrap_or(""), "manifest.json")
+            || path_lower.ends_with(".webmanifest")
+            || ct.contains("manifest+json")
+        {
+            if let Some(start) = extract_manifest_start_url(url, &body) {
+                out.push(start);
+            }
+        }
     } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
     {
         out.extend(if include_inline_scripts {
