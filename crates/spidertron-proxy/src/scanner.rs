@@ -41,6 +41,46 @@ fn cookie_has_flag(set_cookie: &str, flag: &str) -> bool {
     })
 }
 
+fn cookie_attribute_value<'a>(set_cookie: &'a str, name: &str) -> Option<&'a str> {
+    set_cookie.split(';').skip(1).filter_map(|attribute| {
+        let (attribute_name, value) = attribute.trim().split_once('=')?;
+        attribute_name.trim().eq_ignore_ascii_case(name).then_some(value.trim())
+    }).last()
+}
+
+fn cookie_has_nonempty_attribute(set_cookie: &str, name: &str) -> bool {
+    set_cookie.split(';').skip(1).any(|attribute| {
+        attribute.trim().split_once('=').is_some_and(|(attribute_name, value)|
+            attribute_name.trim().eq_ignore_ascii_case(name) && !value.trim().is_empty())
+    })
+}
+
+fn rejected_cookie_attributes(set_cookie: &str) -> Vec<&'static str> {
+    let Some((name, _)) = set_cookie.split(';').next().and_then(|pair| pair.split_once('=')) else {
+        return Vec::new();
+    };
+    let name = name.trim();
+    let secure = cookie_has_flag(set_cookie, "Secure");
+    let mut reasons = Vec::new();
+    if cookie_attribute_value(set_cookie, "SameSite")
+        .is_some_and(|value| value.eq_ignore_ascii_case("None")) && !secure {
+        reasons.push("SameSite=None without Secure");
+    }
+    if name.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("__Secure-")) && !secure {
+        reasons.push("__Secure- prefix without Secure");
+    }
+    if name.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("__Host-")) {
+        if !secure { reasons.push("__Host- prefix without Secure"); }
+        if cookie_attribute_value(set_cookie, "Path") != Some("/") {
+            reasons.push("__Host- prefix without Path=/");
+        }
+        if cookie_has_nonempty_attribute(set_cookie, "Domain") {
+            reasons.push("__Host- prefix with Domain");
+        }
+    }
+    reasons
+}
+
 fn authenticated_shared_cache_directive(values: &[&str]) -> Option<&'static str> {
     let mut public = false;
     let mut shared_age = false;
@@ -348,6 +388,24 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                     remediation: "Use Cache-Control: private or no-store for user-specific authenticated responses, and avoid shared-cache directives on them.",
                 });
             }
+        }
+
+        // Report attribute combinations that conformant browsers reject.
+        for (index, hdr) in ex.resp_headers.iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("set-cookie")).enumerate() {
+            let reasons = rejected_cookie_attributes(&hdr.value);
+            if reasons.is_empty() { continue; }
+            out.push(CandidateFinding {
+                rule_id: "passive.rejected_cookie_attributes",
+                title: "Cookie attributes conflict with browser acceptance rules",
+                severity: "medium",
+                category: "session",
+                confidence: "high",
+                description: "A Set-Cookie field has SameSite or name-prefix attributes that conformant browsers reject. Browser storage was not directly observed.".into(),
+                evidence: format!("Set-Cookie header #{}: {}", index + 1, reasons.join(", ")),
+                remediation: "Set Secure for SameSite=None and prefixed cookies; set Path=/ and omit Domain for __Host- cookies.",
+            });
+            break;
         }
 
         // Check Set-Cookie flags
@@ -1606,8 +1664,28 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, rejected_cookie_attributes, effective_nosniff, effective_x_frame_options, exposed_dotenv, exposed_git_config, exposed_git_head, has_restrictive_frame_ancestors, hsts_max_age, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn cookie_acceptance_rules_follow_effective_attributes_without_leaking_values() {
+        assert_eq!(rejected_cookie_attributes("sid=synthetic-secret; SameSite=None"),
+            vec!["SameSite=None without Secure"]);
+        assert!(rejected_cookie_attributes("sid=synthetic-secret; SameSite=None; Secure").is_empty());
+        assert!(rejected_cookie_attributes("sid=synthetic-secret; SameSite=None; SameSite=Lax").is_empty());
+        assert_eq!(rejected_cookie_attributes("sid=synthetic-secret; SameSite=Lax; SameSite=None"),
+            vec!["SameSite=None without Secure"]);
+        assert_eq!(rejected_cookie_attributes("__secure-sid=synthetic-secret"),
+            vec!["__Secure- prefix without Secure"]);
+        assert!(rejected_cookie_attributes("__Host-sid=synthetic-secret; Secure; Path=/").is_empty());
+        assert_eq!(rejected_cookie_attributes("__Host-sid=synthetic-secret; Secure; Path=/; Domain=example.invalid"),
+            vec!["__Host- prefix with Domain"]);
+        assert_eq!(rejected_cookie_attributes("__Host-sid=synthetic-secret; Secure; Path=/; Domain=example.invalid; Domain="),
+            vec!["__Host- prefix with Domain"]);
+        assert_eq!(rejected_cookie_attributes("__Host-sid=synthetic-secret; Secure; Path=/child"),
+            vec!["__Host- prefix without Path=/"]);
+        assert!(rejected_cookie_attributes("malformed-cookie").is_empty());
+    }
 
     #[test]
     fn authenticated_cache_policy_requires_exact_unblocked_shared_directive() {

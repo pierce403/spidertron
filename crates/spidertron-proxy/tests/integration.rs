@@ -139,6 +139,14 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     "/csp-open" => "Content-Security-Policy: frame-ancestors *\r\n",
                     _ => "",
                 };
+                let cookie = match path {
+                    "/cookie-none-bad" => "Set-Cookie: sid=synthetic-cookie-value; HttpOnly; SameSite=None\r\n",
+                    "/cookie-none-good" => "Set-Cookie: sid=synthetic-cookie-value; HttpOnly; SameSite=None; Secure\r\n",
+                    "/cookie-secure-bad" => "Set-Cookie: __Secure-sid=synthetic-cookie-value; HttpOnly\r\n",
+                    "/cookie-host-bad" => "Set-Cookie: __Host-sid=synthetic-cookie-value; Secure; HttpOnly; Domain=example.invalid; Path=/nested\r\n",
+                    "/cookie-host-good" => "Set-Cookie: __Host-sid=synthetic-cookie-value; Secure; HttpOnly; Path=/\r\n",
+                    _ => "",
+                };
                 let content_type = if path.starts_with("/nosniff-") || path.starts_with("/xfo-") || path.starts_with("/csp-") {
                     "text/html"
                 } else {
@@ -146,7 +154,7 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                 };
                 let body = format!("TLS-OK:{}", req.len());
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}{csp}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{hsts}{nosniff}{xfo}{csp}{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(resp.as_bytes()).await;
@@ -284,7 +292,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -385,6 +393,24 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         finding.rule_id == "passive.missing_clickjacking_protection"
             && finding.exchange_id.as_deref() == Some(&csp_good.id)),
         "restrictive CSP frame-ancestors was misreported: {csp_findings:?}");
+
+    for (path, rejected) in [
+        ("/cookie-none-bad", true), ("/cookie-none-good", false),
+        ("/cookie-secure-bad", true), ("/cookie-host-bad", true),
+        ("/cookie-host-good", false),
+    ] {
+        let exchange = https_exchanges.iter().find(|exchange| exchange.path == path).unwrap();
+        let _ = run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &exchange.id, None);
+        let findings = store.list_findings(&project_id).unwrap();
+        let matching: Vec<_> = findings.iter().filter(|finding|
+            finding.rule_id == "passive.rejected_cookie_attributes"
+                && finding.exchange_id.as_deref() == Some(exchange.id.as_str())).collect();
+        assert_eq!(!matching.is_empty(), rejected, "{path}: {findings:?}");
+        for finding in matching {
+            assert_eq!(finding.exchange_id.as_deref(), Some(exchange.id.as_str()));
+            assert!(!finding.evidence.contains("synthetic-cookie-value"), "{finding:?}");
+        }
+    }
 
     // 3. Live Intercept: hold, mutate raw bytes, forward, verify upstream got modified bytes
     {
