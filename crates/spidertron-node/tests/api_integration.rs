@@ -1948,6 +1948,112 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
     server.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sitemap_retains_old_endpoint_past_snapshot_limit_and_audits_it() {
+    use spidertron_core::attribution::{now_ms, ActorAttribution, ActorKind, TrafficSource};
+    use spidertron_proxy::wire::read_raw_http_request;
+    use spidertron_store::NewExchange;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let first_line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = format!("<html>{path}</html>");
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "old-sitemap-endpoint";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "old-sitemap-endpoint".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scope"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "rule_type": "include", "scheme": "http", "host_pattern": "127.0.0.1",
+            "port": port, "enabled": true
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+
+    let raw_request = format!("GET /old-unique?q=seed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "use_tls": false,
+            "raw_request_text": raw_request
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let baseline: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let baseline_id = baseline["exchange"]["id"].as_str().unwrap().to_string();
+
+    // The old 25,000-summary snapshot hid this real, reachable endpoint.
+    let attribution = ActorAttribution::new("synthetic", ActorKind::Engine, None);
+    for index in 0..25_000 {
+        node.runtime.store.insert_exchange(&NewExchange {
+            id: format!("sitemap-filler-{index}"), project_id: pid.clone(),
+            scheme: "http".into(), host: "127.0.0.1".into(), port,
+            method: "GET".into(), path: "/noise".into(), query: String::new(),
+            http_version: "HTTP/1.1".into(), status_code: Some(200),
+            content_type: "text/plain".into(), duration_ms: 1,
+            req_raw: Vec::new(), resp_raw: Vec::new(),
+            req_original_raw: Vec::new(), resp_original_raw: Vec::new(),
+            interim_responses_raw: Vec::new(), req_headers: vec![], resp_headers: vec![],
+            source: TrafficSource::Proxy, attribution: attribution.clone(),
+            parent_exchange_id: None, in_scope: true, intercepted: false,
+            modified: false, is_websocket: false, tags: vec![], notes: String::new(),
+            error_text: String::new(), attempt_state: "completed".into(),
+            failure_stage: String::new(), transforms: Vec::new(), truncated: false,
+            created_at_ms: now_ms(),
+        }).unwrap();
+    }
+    assert!(!node.runtime.store.list_exchange_summaries(&pid, 25_000).unwrap()
+        .iter().any(|exchange| exchange.id == baseline_id));
+
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tree["total_exchanges"], 25_001, "{tree}");
+    let endpoint = tree["roots"][0]["children"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "/old-unique")
+        .unwrap_or_else(|| panic!("older endpoint missing from paged Site Map: {tree}"));
+    assert_eq!(endpoint["request_count"], 1);
+    assert_eq!(endpoint["latest_exchange_id"], baseline_id);
+    let node_id = endpoint["id"].as_str().unwrap();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "node_id": node_id, "audit_level": "basic_active"
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (code, body) = http_call(node.api_addr, "GET",
+            &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["audit_requests_sent"], 3, "{job}");
+    assert!(job["audit_check_coverage"].as_array().unwrap().iter().any(|check|
+        check["check_id"] == "active.reflected_html_marker"
+        && check["baseline_exchange_id"] == baseline_id
+        && check["finding_ids"].as_array().is_some_and(|ids| !ids.is_empty())), "{job}");
+    node.shutdown();
+    target.abort();
+}
+
 #[tokio::test]
 async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
     use std::sync::{Arc, Mutex};

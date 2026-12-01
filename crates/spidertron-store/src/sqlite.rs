@@ -569,6 +569,26 @@ impl ProjectStore for SqliteStore {
         Ok(rows)
     }
 
+    fn list_project_exchange_summaries_page(&self, project_id: &str, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        let conn = self.lock()?;
+        let cap = limit.clamp(1, 1000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
+                    status_code, content_type, req_len, resp_len, duration_ms,
+                    source, actor_name, actor_kind, task_id, parent_exchange_id,
+                    in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
+                    attempt_state, failure_stage, transforms_json, truncated
+             FROM exchanges
+             WHERE project_id = ?1 AND (?2 IS NULL OR sequence_num < ?2)
+             ORDER BY sequence_num DESC LIMIT ?3"
+        ).map_err(map_db)?;
+        let rows = stmt.query_map(params![project_id, before_sequence, cap], row_to_exchange_summary)
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
     fn list_origin_exchange_summaries_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
         let conn = self.lock()?;
         let cap = limit.clamp(1, 1000) as i64;
@@ -1578,6 +1598,20 @@ mod tests {
         }
         assert!(!store.list_exchange_summaries(&project.id, 25_000).unwrap()
             .iter().any(|exchange| exchange.id == "fixture-1"));
+        let mut before_sequence = None;
+        let mut paged_ids = Vec::new();
+        loop {
+            let page = store.list_project_exchange_summaries_page(
+                &project.id, before_sequence, 1000,
+            ).unwrap();
+            if page.is_empty() { break; }
+            before_sequence = page.last().map(|exchange| exchange.sequence_num);
+            paged_ids.extend(page.into_iter().map(|exchange| exchange.id));
+        }
+        assert_eq!(paged_ids.len(), 25_003);
+        assert_eq!(paged_ids.first().map(String::as_str), Some("fixture-25003"));
+        assert_eq!(paged_ids.last().map(String::as_str), Some("fixture-1"));
+        assert_eq!(paged_ids.iter().collect::<std::collections::HashSet<_>>().len(), 25_003);
         let newest = store.list_origin_exchange_summaries_page(
             &project.id, "https", "target.local", 443, None, 1,
         ).unwrap();

@@ -58,7 +58,7 @@ use spidertron_core::sequencer::{
 };
 use spidertron_core::sessions::{extract_token_from_response, CookieJar, SessionWorkspace, TokenExtractor};
 use spidertron_core::sitemap::{
-    build_site_map, SiteMapExchangeInput, SiteMapFindingInput, SiteMapNode, SiteMapOptions, SiteMapTree,
+    SiteMapBuilder, SiteMapExchangeInput, SiteMapFindingInput, SiteMapNode, SiteMapOptions, SiteMapTree,
 };
 use spidertron_core::specs::{
     import_graphql_introspection_json, import_openapi_json, import_postman_collection_json,
@@ -1651,10 +1651,6 @@ struct SiteMapQuery {
 }
 
 fn compute_site_map(rt: &NodeRuntime, pid: &str, opts: &SiteMapOptions) -> Result<SiteMapTree, ApiErr> {
-    let summaries = rt
-        .store
-        .list_exchange_summaries(pid, 25_000)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let findings = rt
         .store
         .list_findings(pid)
@@ -1664,25 +1660,6 @@ fn compute_site_map(rt: &NodeRuntime, pid: &str, opts: &SiteMapOptions) -> Resul
         .list_scope_rules(pid)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let ex_inputs: Vec<SiteMapExchangeInput> = summaries
-        .into_iter()
-        .map(|s| SiteMapExchangeInput {
-            id: s.id,
-            sequence_num: s.sequence_num,
-            scheme: s.scheme,
-            host: s.host,
-            port: s.port,
-            method: s.method,
-            path: s.path,
-            query: s.query,
-            status_code: s.status_code,
-            content_type: s.content_type,
-            resp_len: s.resp_len,
-            in_scope: s.in_scope,
-            is_websocket: s.is_websocket,
-            created_at_ms: s.created_at_ms,
-        })
-        .collect();
     let finding_inputs: Vec<SiteMapFindingInput> = findings
         .into_iter()
         .map(|f| SiteMapFindingInput {
@@ -1691,8 +1668,36 @@ fn compute_site_map(rt: &NodeRuntime, pid: &str, opts: &SiteMapOptions) -> Resul
             status: f.status,
         })
         .collect();
-
-    Ok(build_site_map(&ex_inputs, &finding_inputs, &scope_rules, opts))
+    let mut builder = SiteMapBuilder::new(&finding_inputs, &scope_rules, opts);
+    let mut before_sequence = None;
+    const PAGE_SIZE: usize = 1000;
+    loop {
+        let page = rt.store
+            .list_project_exchange_summaries_page(pid, before_sequence, PAGE_SIZE)
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let page_len = page.len();
+        for s in page {
+            before_sequence = Some(s.sequence_num);
+            builder.record_exchange(&SiteMapExchangeInput {
+                id: s.id,
+                sequence_num: s.sequence_num,
+                scheme: s.scheme,
+                host: s.host,
+                port: s.port,
+                method: s.method,
+                path: s.path,
+                query: s.query,
+                status_code: s.status_code,
+                content_type: s.content_type,
+                resp_len: s.resp_len,
+                in_scope: s.in_scope,
+                is_websocket: s.is_websocket,
+                created_at_ms: s.created_at_ms,
+            });
+        }
+        if page_len < PAGE_SIZE { break; }
+    }
+    Ok(builder.finish())
 }
 
 async fn get_site_map(

@@ -317,79 +317,93 @@ impl NodeBuilder {
     }
 }
 
-/// Build a hierarchical host -> directory -> endpoint Site Map tree from project exchanges,
-/// active findings, and live scope rules.
-pub fn build_site_map(
-    exchanges: &[SiteMapExchangeInput],
-    findings: &[SiteMapFindingInput],
-    scope_rules: &[ScopeRule],
-    opts: &SiteMapOptions,
-) -> SiteMapTree {
-    let mut findings_by_exchange: HashMap<&str, (usize, Option<String>)> = HashMap::new();
-    for f in findings {
-        if matches!(
-            f.status.trim().to_ascii_lowercase().as_str(),
-            "false_positive" | "fixed"
-        ) {
-            continue;
+/// Incremental tree builder. Its memory grows with distinct Site Map nodes and
+/// linked findings, rather than with the number of recorded exchanges.
+pub struct SiteMapBuilder<'a> {
+    findings_by_exchange: HashMap<&'a str, (usize, Option<String>)>,
+    scope_rules: &'a [ScopeRule],
+    in_scope_only: bool,
+    host_filter_lower: Option<String>,
+    has_include_rules: bool,
+    has_any_enabled_rules: bool,
+    roots_map: BTreeMap<(String, u16, String), NodeBuilder>,
+}
+
+impl<'a> SiteMapBuilder<'a> {
+    pub fn new(
+        findings: &'a [SiteMapFindingInput],
+        scope_rules: &'a [ScopeRule],
+        opts: &SiteMapOptions,
+    ) -> Self {
+        let mut findings_by_exchange: HashMap<&str, (usize, Option<String>)> = HashMap::new();
+        for f in findings {
+            if matches!(
+                f.status.trim().to_ascii_lowercase().as_str(),
+                "false_positive" | "fixed"
+            ) {
+                continue;
+            }
+            let Some(ref eid) = f.exchange_id else {
+                continue;
+            };
+            let entry = findings_by_exchange
+                .entry(eid.as_str())
+                .or_insert_with(|| (0, None));
+            entry.0 += 1;
+            entry.1 = max_severity(entry.1.clone(), Some(f.severity.to_ascii_lowercase()));
         }
-        let Some(ref eid) = f.exchange_id else {
-            continue;
-        };
-        let entry = findings_by_exchange
-            .entry(eid.as_str())
-            .or_insert_with(|| (0, None));
-        entry.0 += 1;
-        entry.1 = max_severity(entry.1.clone(), Some(f.severity.to_ascii_lowercase()));
+        Self {
+            findings_by_exchange,
+            scope_rules,
+            in_scope_only: opts.in_scope_only,
+            host_filter_lower: opts
+                .host_filter
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+            has_include_rules: scope_rules
+                .iter()
+                .any(|r| r.enabled && r.rule_type == ScopeRuleType::Include),
+            has_any_enabled_rules: scope_rules.iter().any(|r| r.enabled),
+            roots_map: BTreeMap::new(),
+        }
     }
 
-    let has_include_rules = scope_rules
-        .iter()
-        .any(|r| r.enabled && r.rule_type == ScopeRuleType::Include);
-    let has_any_enabled_rules = scope_rules.iter().any(|r| r.enabled);
-    let host_filter_lower = opts
-        .host_filter
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    let mut roots_map: BTreeMap<(String, u16, String), NodeBuilder> = BTreeMap::new();
-
-    for ex in exchanges {
+    pub fn record_exchange(&mut self, ex: &SiteMapExchangeInput) {
         let scheme = ex.scheme.to_ascii_lowercase();
         let host = ex.host.trim().to_ascii_lowercase();
         if host.is_empty() {
-            continue;
+            return;
         }
-        if let Some(ref hf) = host_filter_lower {
+        if let Some(ref hf) = self.host_filter_lower {
             if !host.contains(hf) {
-                continue;
+                return;
             }
         }
 
         let norm_path = normalize_sitemap_path(&ex.path);
-        let live_in_scope = if has_include_rules {
-            is_in_scope(scope_rules, &scheme, &host, ex.port, &norm_path, false)
-        } else if has_any_enabled_rules {
-            is_in_scope(scope_rules, &scheme, &host, ex.port, &norm_path, true)
+        let live_in_scope = if self.has_include_rules {
+            is_in_scope(self.scope_rules, &scheme, &host, ex.port, &norm_path, false)
+        } else if self.has_any_enabled_rules {
+            is_in_scope(self.scope_rules, &scheme, &host, ex.port, &norm_path, true)
         } else {
             false
         };
 
-        if opts.in_scope_only && !live_in_scope {
-            continue;
+        if self.in_scope_only && !live_in_scope {
+            return;
         }
 
-        let root_in_scope = if has_include_rules {
-            is_in_scope(scope_rules, &scheme, &host, ex.port, "/", false)
-        } else if has_any_enabled_rules {
-            is_in_scope(scope_rules, &scheme, &host, ex.port, "/", true)
+        let root_in_scope = if self.has_include_rules {
+            is_in_scope(self.scope_rules, &scheme, &host, ex.port, "/", false)
+        } else if self.has_any_enabled_rules {
+            is_in_scope(self.scope_rules, &scheme, &host, ex.port, "/", true)
         } else {
             false
         };
 
         let root_key = (host.clone(), ex.port, scheme.clone());
-        let root = roots_map.entry(root_key).or_insert_with(|| {
+        let root = self.roots_map.entry(root_key).or_insert_with(|| {
             NodeBuilder::new(
                 SiteMapNodeKind::Host,
                 format_origin_label(&scheme, &host, ex.port),
@@ -401,7 +415,7 @@ pub fn build_site_map(
             )
         });
 
-        let ex_findings = findings_by_exchange.get(ex.id.as_str());
+        let ex_findings = self.findings_by_exchange.get(ex.id.as_str());
         let segments: Vec<&str> = norm_path
             .trim_start_matches('/')
             .split('/')
@@ -417,10 +431,10 @@ pub fn build_site_map(
                 running_path.push('/');
                 running_path.push_str(seg);
                 let is_last = idx + 1 == segments.len();
-                let seg_in_scope = if has_include_rules {
-                    is_in_scope(scope_rules, &scheme, &host, ex.port, &running_path, false)
-                } else if has_any_enabled_rules {
-                    is_in_scope(scope_rules, &scheme, &host, ex.port, &running_path, true)
+                let seg_in_scope = if self.has_include_rules {
+                    is_in_scope(self.scope_rules, &scheme, &host, ex.port, &running_path, false)
+                } else if self.has_any_enabled_rules {
+                    is_in_scope(self.scope_rules, &scheme, &host, ex.port, &running_path, true)
                 } else {
                     false
                 };
@@ -450,35 +464,52 @@ pub fn build_site_map(
         }
     }
 
-    let mut roots = Vec::with_capacity(roots_map.len());
-    let mut total_nodes = 0usize;
-    let mut total_exchanges = 0usize;
-    let mut total_findings = 0usize;
+    pub fn finish(self) -> SiteMapTree {
+        let mut roots = Vec::with_capacity(self.roots_map.len());
+        let mut total_nodes = 0usize;
+        let mut total_exchanges = 0usize;
+        let mut total_findings = 0usize;
 
-    for (_, builder) in roots_map {
-        let (node, count) = builder.finalize();
-        total_nodes += count;
-        total_exchanges += node.subtree_exchange_count;
-        total_findings += node.subtree_finding_count;
-        roots.push(node);
+        for (_, builder) in self.roots_map {
+            let (node, count) = builder.finalize();
+            total_nodes += count;
+            total_exchanges += node.subtree_exchange_count;
+            total_findings += node.subtree_finding_count;
+            roots.push(node);
+        }
+
+        // Sort in-scope hosts first, then alphabetically by host/port/scheme.
+        roots.sort_by(|a, b| {
+            b.in_scope
+                .cmp(&a.in_scope)
+                .then_with(|| a.host.cmp(&b.host))
+                .then_with(|| a.port.cmp(&b.port))
+                .then_with(|| a.scheme.cmp(&b.scheme))
+        });
+
+        SiteMapTree {
+            total_hosts: roots.len(),
+            total_nodes,
+            total_exchanges,
+            total_findings,
+            roots,
+        }
     }
+}
 
-    // Sort in-scope hosts first, then alphabetically by host/port/scheme.
-    roots.sort_by(|a, b| {
-        b.in_scope
-            .cmp(&a.in_scope)
-            .then_with(|| a.host.cmp(&b.host))
-            .then_with(|| a.port.cmp(&b.port))
-            .then_with(|| a.scheme.cmp(&b.scheme))
-    });
-
-    SiteMapTree {
-        total_hosts: roots.len(),
-        total_nodes,
-        total_exchanges,
-        total_findings,
-        roots,
+/// Build a hierarchical host -> directory -> endpoint Site Map tree from project exchanges,
+/// active findings, and live scope rules.
+pub fn build_site_map(
+    exchanges: &[SiteMapExchangeInput],
+    findings: &[SiteMapFindingInput],
+    scope_rules: &[ScopeRule],
+    opts: &SiteMapOptions,
+) -> SiteMapTree {
+    let mut builder = SiteMapBuilder::new(findings, scope_rules, opts);
+    for exchange in exchanges {
+        builder.record_exchange(exchange);
     }
+    builder.finish()
 }
 
 #[cfg(test)]
@@ -527,6 +558,30 @@ mod tests {
             enabled: true,
             priority: 0,
         }
+    }
+
+    #[test]
+    fn incremental_pages_match_one_shot_tree_with_findings_and_scope() {
+        let exchanges = vec![
+            ex("old", 1, "https", "app.example.local", 443, "GET", "/deep/older", "q=1", Some(200)),
+            ex("new", 2, "https", "app.example.local", 443, "POST", "/deep/newer", "", Some(201)),
+            ex("other", 3, "https", "other.local", 443, "GET", "/outside", "", Some(200)),
+        ];
+        let findings = vec![SiteMapFindingInput {
+            exchange_id: Some("old".into()), severity: "high".into(), status: "open".into(),
+        }];
+        let rules = vec![scope_rule(ScopeRuleType::Include, "app.example.local", None)];
+        let opts = SiteMapOptions { in_scope_only: true, host_filter: None };
+        let expected = build_site_map(&exchanges, &findings, &rules, &opts);
+        let mut builder = SiteMapBuilder::new(&findings, &rules, &opts);
+        for page in exchanges.rchunks(2) {
+            for exchange in page.iter().rev() {
+                builder.record_exchange(exchange);
+            }
+        }
+        assert_eq!(builder.finish(), expected);
+        assert_eq!(expected.total_exchanges, 2);
+        assert_eq!(expected.total_findings, 1);
     }
 
     #[test]
