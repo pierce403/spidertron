@@ -1116,8 +1116,9 @@ async fn static_quickscan_reaches_inline_script_endpoint_at_navigation_depth_one
                 let line = String::from_utf8_lossy(&request[..n]).lines().next().unwrap_or("").to_string();
                 let path = line.split_whitespace().nth(1).unwrap_or("/");
                 let (status, content_type, body) = match path {
-                    "/" => ("200 OK", "text/html", "<html><script>fetch('/api/inline-only')</script><script type='application/json'>{\"next\":\"/api/data-only\"}</script></html>"),
+                    "/" => ("200 OK", "text/html", "<html><script>fetch('/api/inline-only')</script><script type='application/json'>{\"next\":\"/api/data-only\"}</script><button hx-get='/partials/htmx-only'>Load</button><button data-hx-get='/partials/data-hx-only'>Load</button><button hx-post='/api/mutate'>Write</button></html>"),
                     "/api/inline-only" => ("200 OK", "application/json", "{\"ok\":true}"),
+                    "/partials/htmx-only" | "/partials/data-hx-only" => ("200 OK", "text/html", "<p>Part</p>"),
                     _ => ("404 Not Found", "text/plain", "missing"),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1135,7 +1136,7 @@ async fn static_quickscan_reaches_inline_script_endpoint_at_navigation_depth_one
     let pid = node.runtime.proxy_ctx.current_project_id();
     let request = serde_json::json!({
         "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
-        "engine": "static", "max_depth": 1, "max_pages": 20,
+        "engine": "static", "max_depth": 1, "max_pages": 24,
     });
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
         Some(token), None, None, Some(&request.to_string())).await;
@@ -1157,7 +1158,11 @@ async fn static_quickscan_reaches_inline_script_endpoint_at_navigation_depth_one
     assert_eq!(code, 200, "{body}");
     let exchanges: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
     assert!(exchanges.iter().any(|entry| entry["path"] == "/api/inline-only"));
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/partials/htmx-only"));
+    assert!(exchanges.iter().any(|entry| entry["path"] == "/partials/data-hx-only"));
     assert!(!exchanges.iter().any(|entry| entry["path"] == "/api/data-only"));
+    assert!(!exchanges.iter().any(|entry| entry["path"] == "/api/mutate"));
+    assert!(exchanges.iter().all(|entry| entry["method"] == "GET"));
     target.abort();
     node.shutdown();
 }

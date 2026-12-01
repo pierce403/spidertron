@@ -607,6 +607,7 @@ fn extract_html_links_impl(base: &CrawlUrl, html: &str, include_inline_scripts: 
     static BASE_RE: OnceLock<Regex> = OnceLock::new();
     static BASE_HREF_RE: OnceLock<Regex> = OnceLock::new();
     static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+    static HTMX_TAG_RE: OnceLock<Regex> = OnceLock::new();
     let form_re = FORM_RE.get_or_init(||
         Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form\s*>").expect("valid form regex"));
     let form_attr_re = FORM_ATTR_RE.get_or_init(||
@@ -632,6 +633,8 @@ fn extract_html_links_impl(base: &CrawlUrl, html: &str, include_inline_scripts: 
             .expect("valid base href regex"));
     let script_re = SCRIPT_RE.get_or_init(||
         Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script\s*>").expect("valid inline script regex"));
+    let htmx_tag_re = HTMX_TAG_RE.get_or_init(||
+        Regex::new(r"(?is)<[a-z][a-z0-9:-]*\b([^<>]*)>").expect("valid htmx tag regex"));
 
     let base_tags: Vec<_> = base_re.captures_iter(html).collect();
     let mut effective_base = base.clone();
@@ -678,6 +681,23 @@ fn extract_html_links_impl(base: &CrawlUrl, html: &str, include_inline_scripts: 
     // there is no external .js file for Quickscan to fetch. Data blocks are
     // deliberately excluded; they are not executable JavaScript.
     if include_inline_scripts {
+        let mut htmx_paths = 0;
+        for tag in htmx_tag_re.captures_iter(html).take(500) {
+            let attrs = &tag[1];
+            if html_has_boolean_attribute(attrs, "disabled") { continue; }
+            let Some(raw) = html_attribute(attrs, "hx-get")
+                .or_else(|| html_attribute(attrs, "data-hx-get"))
+                .flatten().filter(|raw| !raw.is_empty() && raw.len() <= 2048
+                    && !raw.contains(['{', '}'])) else { continue; };
+            let raw = decode_basic_html_entities(raw);
+            if let Some(url) = resolve_url(&effective_base, &raw) {
+                if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
+                    out.push(url);
+                    htmx_paths += 1;
+                    if htmx_paths == 60 { break; }
+                }
+            }
+        }
         let mut inline_paths = 0;
         for script in script_re.captures_iter(html).take(16) {
             if html_attribute(&script[1], "src").is_some() || script[2].len() > 65_536 {
@@ -1396,6 +1416,32 @@ mod tests {
         }
         let browser_urls: Vec<_> = extract_html_links(&base, html).into_iter().map(|url| url.display_url()).collect();
         assert!(!browser_urls.contains(&"http://127.0.0.1:9000/api/inline-one".to_string()));
+    }
+
+    #[test]
+    fn static_html_discovers_only_htmx_get_targets() {
+        let base = parse_quickscan_target("http://127.0.0.1:9000/home").unwrap().url;
+        let html = r#"<html><head><base href="/ui/"></head><body>
+            <button hx-get="partials/orders?view=1&amp;sort=asc">Orders</button>
+            <div data-hx-get='/partials/data'>Data</div>
+            <button hx-get='/preferred' data-hx-get='/ignored'>Preferred</button>
+            <button hx-post='/mutate'>Mutate</button>
+            <button data-hx-delete='/delete'>Delete</button>
+            <button hx-get='/disabled' disabled>Disabled</button>
+            <button title="hx-get=/fake">Fake</button>
+            <button hx-get='/orders/{id}'>Template</button>
+        </body></html>"#;
+        let urls: Vec<_> = extract_html_links_with_inline_scripts(&base, html)
+            .iter().map(CrawlUrl::display_url).collect();
+        for path in ["/ui/partials/orders?view=1&sort=asc", "/partials/data", "/preferred"] {
+            assert!(urls.contains(&format!("http://127.0.0.1:9000{path}")), "{urls:?}");
+        }
+        for path in ["/ignored", "/mutate", "/delete", "/disabled", "/fake", "/orders/{id}"] {
+            assert!(!urls.contains(&format!("http://127.0.0.1:9000{path}")), "{urls:?}");
+        }
+        let browser_urls: Vec<_> = extract_html_links(&base, html)
+            .iter().map(CrawlUrl::display_url).collect();
+        assert!(!browser_urls.contains(&"http://127.0.0.1:9000/partials/data".to_string()));
     }
 
     #[test]
