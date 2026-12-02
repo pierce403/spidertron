@@ -14,3 +14,7 @@ serde_json.workspace = true
 spidertron-core.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# Observe real query work/body access without timing-dependent CI assertions.
+rusqlite = { workspace = true, features = ["hooks"] }

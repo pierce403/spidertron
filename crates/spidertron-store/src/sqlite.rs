@@ -572,17 +572,24 @@ impl ProjectStore for SqliteStore {
     fn list_project_exchange_summaries_page(&self, project_id: &str, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
         let conn = self.lock()?;
         let cap = limit.clamp(1, 1000) as i64;
-        let mut stmt = conn.prepare(
+        // Keep the cursor as a direct range predicate. An optional-cursor OR
+        // makes SQLite rescan the project's newer rows on every deep page.
+        let cursor_clause = if before_sequence.is_some() { "AND sequence_num < ?3" } else { "" };
+        let sql = format!(
             "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
                     status_code, content_type, req_len, resp_len, duration_ms,
                     source, actor_name, actor_kind, task_id, parent_exchange_id,
                     in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
                     attempt_state, failure_stage, transforms_json, truncated
              FROM exchanges
-             WHERE project_id = ?1 AND (?2 IS NULL OR sequence_num < ?2)
-             ORDER BY sequence_num DESC LIMIT ?3"
-        ).map_err(map_db)?;
-        let rows = stmt.query_map(params![project_id, before_sequence, cap], row_to_exchange_summary)
+             WHERE project_id = ?1 {cursor_clause}
+             ORDER BY sequence_num DESC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_db)?;
+        let rows = match before_sequence {
+            Some(before) => stmt.query_map(params![project_id, cap, before], row_to_exchange_summary),
+            None => stmt.query_map(params![project_id, cap], row_to_exchange_summary),
+        }
             .map_err(map_db)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_db)?;
@@ -592,7 +599,8 @@ impl ProjectStore for SqliteStore {
     fn list_origin_exchange_summaries_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
         let conn = self.lock()?;
         let cap = limit.clamp(1, 1000) as i64;
-        let mut stmt = conn.prepare(
+        let cursor_clause = if before_sequence.is_some() { "AND sequence_num < ?6" } else { "" };
+        let sql = format!(
             "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
                     status_code, content_type, req_len, resp_len, duration_ms,
                     source, actor_name, actor_kind, task_id, parent_exchange_id,
@@ -600,10 +608,14 @@ impl ProjectStore for SqliteStore {
                     attempt_state, failure_stage, transforms_json, truncated
              FROM exchanges
              WHERE project_id = ?1 AND scheme = ?2 AND host = ?3 AND port = ?4
-                   AND (?5 IS NULL OR sequence_num < ?5)
-             ORDER BY sequence_num DESC LIMIT ?6"
-        ).map_err(map_db)?;
-        let rows = stmt.query_map(params![project_id, scheme, host, port as i64, before_sequence, cap], row_to_exchange_summary)
+                   {cursor_clause}
+             ORDER BY sequence_num DESC LIMIT ?5"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_db)?;
+        let rows = match before_sequence {
+            Some(before) => stmt.query_map(params![project_id, scheme, host, port as i64, cap, before], row_to_exchange_summary),
+            None => stmt.query_map(params![project_id, scheme, host, port as i64, cap], row_to_exchange_summary),
+        }
             .map_err(map_db)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_db)?;
@@ -1617,6 +1629,10 @@ fn matches_filter(
     }
     true
 }
+
+#[cfg(test)]
+#[path = "sqlite_performance_tests.rs"]
+mod performance_tests;
 
 #[cfg(test)]
 mod tests {

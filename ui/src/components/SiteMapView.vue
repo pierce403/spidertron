@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import { createCoalescedRefresh } from "../coalescedRefresh";
 import type {
   ExchangeDetail,
   ExchangeSummary,
@@ -176,7 +177,13 @@ const reqTab = ref<"raw" | "hex">("raw");
 const respTab = ref<"raw" | "hex">("raw");
 const artifactJson = ref("");
 
-let refreshTimer: number | undefined;
+let treeLoadVersion = 0;
+let exchangesLoadVersion = 0;
+let detailLoadVersion = 0;
+let disposed = false;
+const treeRefresh = createCoalescedRefresh(refreshTree, 350, (err) => {
+  emit("notify", `Site Map load failed: ${String(err)}`);
+});
 
 function collectAllExpandable(nodes: SiteMapNode[], out: Set<string>) {
   for (const n of nodes) {
@@ -249,17 +256,29 @@ function collapseAll() {
   expandedIds.value = new Set();
 }
 
-async function loadTree() {
-  if (!props.projectId) return;
+function loadTree() {
+  treeLoadVersion += 1;
+  return treeRefresh.flush();
+}
+
+async function refreshTree() {
+  const projectId = props.projectId;
+  const version = treeLoadVersion;
+  const host = hostFilter.value.trim();
+  const scoped = inScopeOnly.value;
+  const isCurrent = () => !disposed && projectId === props.projectId && version === treeLoadVersion
+    && host === hostFilter.value.trim() && scoped === inScopeOnly.value;
+  if (!projectId) return;
   loadingTree.value = true;
   try {
     const qs = new URLSearchParams();
-    if (hostFilter.value.trim()) qs.set("host", hostFilter.value.trim());
-    if (inScopeOnly.value) qs.set("in_scope_only", "true");
+    if (host) qs.set("host", host);
+    if (scoped) qs.set("in_scope_only", "true");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const data = await props.client.get<SiteMapTree>(
-      `/api/projects/${props.projectId}/sitemap${suffix}`
+      `/api/projects/${projectId}/sitemap${suffix}`
     );
+    if (!isCurrent()) return;
     tree.value = data;
 
     if (!hasInitializedExpansion.value && data.roots.length > 0) {
@@ -288,13 +307,18 @@ async function loadTree() {
       exchangeDetail.value = null;
     }
   } catch (err) {
-    emit("notify", `Site Map load failed: ${String(err)}`);
+    if (isCurrent()) emit("notify", `Site Map load failed: ${String(err)}`);
   } finally {
-    loadingTree.value = false;
+    if (version === treeLoadVersion && !disposed) loadingTree.value = false;
   }
 }
 
 async function selectNode(node: SiteMapNode) {
+  if (selectedNodeId.value !== node.id) {
+    detailLoadVersion += 1;
+    selectedExchangeId.value = null;
+    exchangeDetail.value = null;
+  }
   selectedNodeId.value = node.id;
   selectedNode.value = node;
   artifactJson.value = "";
@@ -338,7 +362,10 @@ async function loadNodeFindings(node: SiteMapNode, append = false) {
 
 async function loadNodeExchanges(node: SiteMapNode) {
   if (!props.projectId) return;
+  const version = ++exchangesLoadVersion;
   const projectId = props.projectId;
+  const isCurrent = () => !disposed && version === exchangesLoadVersion
+    && selectedNodeId.value === node.id && props.projectId === projectId;
   try {
     const qs = new URLSearchParams({
       scheme: node.scheme,
@@ -350,7 +377,7 @@ async function loadNodeExchanges(node: SiteMapNode) {
     const list = await props.client.get<ExchangeSummary[]>(
       `/api/projects/${projectId}/exchanges?${qs.toString()}`
     );
-    if (selectedNodeId.value !== node.id || props.projectId !== projectId) return;
+    if (!isCurrent()) return;
     nodeExchanges.value = list;
     if (list.length > 0) {
       const stillPresent = list.find((x) => x.id === selectedExchangeId.value);
@@ -361,11 +388,12 @@ async function loadNodeExchanges(node: SiteMapNode) {
       exchangeDetail.value = null;
     }
   } catch (err) {
-    emit("notify", `Failed to load node exchanges: ${String(err)}`);
+    if (isCurrent()) emit("notify", `Failed to load node exchanges: ${String(err)}`);
   }
 }
 
 async function selectExchange(eid: string) {
+  const version = ++detailLoadVersion;
   selectedExchangeId.value = eid;
   artifactJson.value = "";
   const projectId = props.projectId;
@@ -373,13 +401,15 @@ async function selectExchange(eid: string) {
     const detail = await props.client.get<ExchangeDetail>(
       `/api/projects/${projectId}/exchanges/${eid}`
     );
-    if (selectedExchangeId.value !== eid || props.projectId !== projectId) return;
+    if (disposed || version !== detailLoadVersion || selectedExchangeId.value !== eid || props.projectId !== projectId) return;
     exchangeDetail.value = detail;
     if (!nodeExchanges.value.some((exchange) => exchange.id === eid)) {
       nodeExchanges.value = [detail.summary, ...nodeExchanges.value].slice(0, 250);
     }
   } catch (err) {
-    emit("notify", `Failed to load exchange detail: ${String(err)}`);
+    if (!disposed && version === detailLoadVersion && props.projectId === projectId) {
+      emit("notify", `Failed to load exchange detail: ${String(err)}`);
+    }
   }
 }
 
@@ -417,6 +447,10 @@ async function exportGraphArtifact() {
 watch(
   () => props.projectId,
   () => {
+    treeRefresh.cancel();
+    findingsLoadVersion += 1;
+    exchangesLoadVersion += 1;
+    detailLoadVersion += 1;
     hasInitializedExpansion.value = false;
     selectedNodeId.value = null;
     selectedNode.value = null;
@@ -427,16 +461,13 @@ watch(
 
 watch(
   () => props.refreshTick,
-  () => {
-    if (refreshTimer) window.clearTimeout(refreshTimer);
-    refreshTimer = window.setTimeout(() => {
-      loadTree();
-    }, 350);
-  }
+  () => treeRefresh.schedule()
 );
 
 onBeforeUnmount(() => {
-  if (refreshTimer) window.clearTimeout(refreshTimer);
+  disposed = true;
+  findingsLoadVersion += 1;
+  treeRefresh.dispose();
   window.removeEventListener("pointerdown", closeNodeMenu);
   window.removeEventListener("keydown", onMenuKeydown);
 });

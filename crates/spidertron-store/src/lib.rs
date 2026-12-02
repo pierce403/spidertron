@@ -96,6 +96,23 @@ mod compliance_tests {
         assert_eq!(detail.summary.task_id.as_deref(), Some(task.id.as_str()));
         assert!(store.list_exchanges(&p2.id, &ExchangeFilter::default()).unwrap().is_empty());
 
+        // Exercise both cursor SQL shapes on every configured backend. Cursor
+        // bounds are exclusive and the origin key includes scheme and port.
+        for cursor in [None, Some(ex.sequence_num + 1)] {
+            let project_page = store.list_project_exchange_summaries_page(&p1.id, cursor, 1).unwrap();
+            assert_eq!(project_page.len(), 1);
+            assert_eq!(project_page[0].id, ex.id);
+            let origin_page = store.list_origin_exchange_summaries_page(
+                &p1.id, "https", "demo.local", 443, cursor, 1,
+            ).unwrap();
+            assert_eq!(origin_page.len(), 1);
+            assert_eq!(origin_page[0].id, ex.id);
+        }
+        assert!(store.list_project_exchange_summaries_page(&p1.id, Some(ex.sequence_num), 1).unwrap().is_empty());
+        assert!(store.list_origin_exchange_summaries_page(&p1.id, "https", "demo.local", 443, Some(ex.sequence_num), 1).unwrap().is_empty());
+        assert!(store.list_origin_exchange_summaries_page(&p1.id, "https", "demo.local", 8443, None, 1).unwrap().is_empty());
+        assert!(store.list_project_exchange_summaries_page(&p2.id, None, 1).unwrap().is_empty());
+
         let finding = store.insert_finding(&FindingRecord {
             id: new_id(), project_id: p1.id.clone(), exchange_id: Some(ex.id.clone()),
             rule_id: "fixture.branch".into(), title: "Branch finding".into(),

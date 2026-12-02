@@ -99,7 +99,12 @@ cargo build --bins
 
 # Frontend UI (MANDATORY: pnpm only, never npm/yarn)
 cd ui && pnpm install --frozen-lockfile && pnpm build
+cd ui && pnpm test:performance
 cd ui && pnpm dev
+
+# Database performance guards; optional release-only measurements
+cargo test --locked -p spidertron-store performance -- --nocapture
+cargo test --locked --release -p spidertron-store profile_summary_pages_and_site_map -- --ignored --nocapture --test-threads=1
 
 # Native Tauri v2 desktop binary (embeds local spidertron-node by default)
 cd ui && pnpm build && cd ..
@@ -135,6 +140,10 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 - **Git Hygiene:** Keep commits small, focused, and descriptive; avoid unrelated churn.
 
 ## Known Issues & Solutions
+
+- **Performance guards and profiling (2026-12-01):** See `docs/PERFORMANCE.md` and PERF-01–06. Continuous events can starve trailing debounce timers; use the shared fixed-deadline, single-flight `createCoalescedRefresh` and reject obsolete response context. `ui/tests/performance.test.mjs` mounts actual Vue components with Node 24 and existing compilers. SQLite optional-cursor `OR` predicates caused deep-page index rescans: keep separate first-page/direct-range SQL shapes. `sqlite_performance_tests.rs` calls production store methods, counts VM work, and forbids raw-body reads; both work guards fail with the old predicates. Keep deterministic resource guards in CI and opt-in release timing samples separate; elapsed time on shared runners is not a portable performance budget. Modified cursor SQL also passed live PostgreSQL 17.12 compliance; large-scale PostgreSQL performance remains open.
+- **Pinned pnpm on managed runners (2026-12-01):** A global `pnpm` may be newer than `ui/package.json` and attempt an `allowBuilds` migration. Use `corepack pnpm` to select the declared 10.34.1 when that happens; `CI=true corepack pnpm install --frozen-lockfile` can recreate incompatible modules without a TTY. Preserve the reviewed `onlyBuiltDependencies: [esbuild]`; do not commit host-generated policy placeholders.
+- **Managed runtime socket limits (2026-12-01):** This runtime allows loopback TCP but rejects Unix-domain socket creation. A temporary PostgreSQL server works with `-h 127.0.0.1 -c unix_socket_directories=`; Chrome's process singleton still requires a Unix socket and cannot launch. Do not weaken or skip browser fixtures in CI to hide that local environment limitation. A present `/usr/bin/chromium` launcher can also point to a missing real executable; verify `--version` and an actual launch separately.
 
 - **Rendered browser POST form discovery (verified 2026-11-30):** With `allow_state_changing`, browser Quickscan can extract visible, valid same-origin URL-encoded POST forms from each rendered root/tab state. Keep their requests behind the existing DevTools pause, deny-all proxy, live scope, resource-pool, per-job rate, and request-budget gates; never send directly from DOM evaluation. Do not await a fetch promise inside `Runtime.evaluate`, because the paused request needs the Quickscan event loop to dispatch it. Deduplicate action plus encoded body per job and reject password/file/multipart forms. The synthetic Chrome fixture verifies root and tab forms, opt-in, raw recorded body, active finding lineage, excluded controls, and depth zero.
 - **Opted-in POST submit handlers (verified 2026-12-01):** Dispatch `requestSubmit()` on the already eligible rendered POST form with a one-shot capturing `preventDefault()` listener, then drain intercepted requests before observing the resulting DOM. If the handler issued any request, do not send an additional baseline POST; a plain form with no handler request gets exactly one URL-encoded fetch fallback. This avoids a routine double mutation while preserving recorded-form audit coverage. Revalidate action and encoded body immediately before submission because earlier controls may have changed the DOM. Keep handler outcomes in passive/active audit and link extraction, and attribute new routes to the post-form state. The synthetic root handler and plain tab form fixture verify both paths, an active reflected-form finding, default opt-out, and no duplicate baseline. Handlers that schedule a request after the bounded quiet window, use a different body, or call native `form.submit()` need further workflow modeling.

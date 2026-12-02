@@ -38,6 +38,7 @@ jobs:
         run: |
           cd ui
           pnpm install --frozen-lockfile
+          pnpm test:performance
           pnpm build
 
       - name: Upload built UI dist artifact

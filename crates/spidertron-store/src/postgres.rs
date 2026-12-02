@@ -529,17 +529,21 @@ impl ProjectStore for PostgresStore {
     fn list_project_exchange_summaries_page(&self, project_id: &str, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
         let mut c = self.lock()?;
         let cap = limit.clamp(1, 1000) as i64;
-        let rows = c.query(
+        let cursor_clause = if before_sequence.is_some() { "AND sequence_num < $3" } else { "" };
+        let sql = format!(
             "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
                     status_code, content_type, req_len, resp_len, duration_ms,
                     source, actor_name, actor_kind, task_id, parent_exchange_id,
                     in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
                     attempt_state, failure_stage, transforms_json, truncated
              FROM exchanges
-             WHERE project_id = $1 AND ($2::bigint IS NULL OR sequence_num < $2)
-             ORDER BY sequence_num DESC LIMIT $3",
-            &[&project_id, &before_sequence, &cap],
-        ).map_err(map_pg)?;
+             WHERE project_id = $1 {cursor_clause}
+             ORDER BY sequence_num DESC LIMIT $2"
+        );
+        let rows = match before_sequence {
+            Some(before) => c.query(&sql, &[&project_id, &cap, &before]),
+            None => c.query(&sql, &[&project_id, &cap]),
+        }.map_err(map_pg)?;
         Ok(rows.iter().map(pg_row_exchange_summary).collect())
     }
 
@@ -547,7 +551,8 @@ impl ProjectStore for PostgresStore {
         let mut c = self.lock()?;
         let cap = limit.clamp(1, 1000) as i64;
         let port_i32 = port as i32;
-        let rows = c.query(
+        let cursor_clause = if before_sequence.is_some() { "AND sequence_num < $6" } else { "" };
+        let sql = format!(
             "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
                     status_code, content_type, req_len, resp_len, duration_ms,
                     source, actor_name, actor_kind, task_id, parent_exchange_id,
@@ -555,10 +560,13 @@ impl ProjectStore for PostgresStore {
                     attempt_state, failure_stage, transforms_json, truncated
              FROM exchanges
              WHERE project_id = $1 AND scheme = $2 AND host = $3 AND port = $4
-                   AND ($5::bigint IS NULL OR sequence_num < $5)
-             ORDER BY sequence_num DESC LIMIT $6",
-            &[&project_id, &scheme, &host, &port_i32, &before_sequence, &cap],
-        ).map_err(map_pg)?;
+                   {cursor_clause}
+             ORDER BY sequence_num DESC LIMIT $5"
+        );
+        let rows = match before_sequence {
+            Some(before) => c.query(&sql, &[&project_id, &scheme, &host, &port_i32, &cap, &before]),
+            None => c.query(&sql, &[&project_id, &scheme, &host, &port_i32, &cap]),
+        }.map_err(map_pg)?;
         Ok(rows.iter().map(pg_row_exchange_summary).collect())
     }
 

@@ -22,6 +22,8 @@ Research snapshot: **2026-11-29**, against Spidertron commit **75a19eb3d56430f9f
 
 Priorities are sequencing guidance, not dates or claims of equal implementation cost. Work in small verified slices. Browser crawling, scanner families, and extension support can proceed independently once their dependencies are available.
 
+**Performance work:** [PERF-01–06](#perf-01) break PAR-30 into profiling, query, runtime, live-workbench, job-progress, and large-message work. See [Performance investigation and optimization plan](docs/PERFORMANCE.md) for source evidence, fixtures, measurement boundaries, and implementation order. Initial regression guards cover live refresh scheduling and summary cursor work; broader responsiveness and scalability remain unverified.
+
 **Acceptance rules for every numbered requirement:**
 
 - Distinguish original bytes, intentionally transformed bytes, parsed views, incomplete captures, and transport errors. Never silently replace unavailable data with successful-looking output.
@@ -324,6 +326,7 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 - **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store, Scope & Match/Replace Engine, Passive & Active Scanner + Extensible Harness
 - **Properties**:
   - Builds a deterministic host/directory/endpoint tree from lightweight `list_project_exchange_summaries_page` queries (indexed by project and sequence, without loading raw request/response blobs) on SQLite and PostgreSQL backends. A bounded page is merged into the tree before the next page; the original 25,000-summary snapshot cutoff no longer applies.
+  - Summary pages use a direct exclusive sequence range when a cursor is present. Live desktop refreshes coalesce events without postponing their first deadline, allow at most one active refresh, and discard obsolete project/filter results (PERF-02/PERF-04).
   - Evaluates live project scope rules per node, rolls up subtree exchange counts and highest active finding severity (`critical` > `high` > `medium` > `low` > `info`, excluding `false_positive`/`fixed`), and supports `in_scope_only` and `host` filters
   - Supports exact origin + segment-boundary `path_prefix` filtering on `/api/projects/{pid}/exchanges`, one-click `+ Scope` host pinning, raw request/response inspection, Replay/Automate/Active Scan handoff, host/directory/endpoint context-menu selected audit (`POST /api/projects/{pid}/sitemap/audit`), and content-addressed `endpoint_graph` `ScanArtifactEnvelope` export (`/api/projects/{pid}/sitemap/artifact`)
   - Filters `/api/projects/{pid}/findings` by exact origin and normalized path branch when all four location parameters are supplied; a bounded exclusive `(created_at_ms, id)` cursor pages linked findings without changing the unfiltered Findings workbench response.
@@ -863,17 +866,112 @@ These requirements extend the implemented baselines above. Their market evidence
 - **Properties**:
   - Cross-platform 6-target build, packaging, installer, and self-updater matrix (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`) spanning `spidertron`, `spidertrond`, and native Tauri v2 `spidertron-desktop` (`crates/spidertron-core/src/updater.rs`, `crates/spidertron-core/src/build_info.rs`, `tools/package-release.py`, `tools/release-smoke.py`, `site/install.sh`, `site/install.ps1`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`).
   - Deterministic POSIX ustar `.tar.gz` (Linux/macOS) and `.zip` (Windows) packaging with binary header architecture verification (ELF/Mach-O/PE), per-user Linux XDG / macOS `~/Applications/Spidertron.app` / Windows Start Menu launchers, and pure-Rust hardened `.tar.gz` + `.zip` built-in self-updater.
-  - Remaining for `stable`: reproducible performance benchmarks on named hardware, large-store query/index profiling, live PostgreSQL compliance & disk-pressure verification, container images, and managed browser packaging.
+  - Remaining for `stable`: controlled performance baselines across the full workload matrix, large-store query/index profiling, live PostgreSQL migration & disk-pressure verification, container images, and managed browser packaging. Summary paging now has an informational benchmark and live PostgreSQL functional coverage (PERF-01–02).
+  - [Performance investigation and optimization plan](docs/PERFORMANCE.md) defines the source-backed PERF-01–06 work, synthetic workload matrix, local profiling boundaries, deterministic CI guards, and controlled timing-baseline policy. Initial changes fix live refresh starvation/overlap and avoid rescanning newer SQLite rows on deep summary pages.
 - **Test Criteria**:
   - [x] Each advertised platform (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`) passes CI build, installer smoke, live daemon/CLI check, and built-in self-updater smoke using its produced artifacts (verified green on native GitHub Actions runners in `CI — Build & Verify` run `46342967190` and `Release — Build, Verify & Publish` dry-run `46342967308`).
-  - [ ] A checked-in benchmark recipe/dataset yields recorded resource measurements; large-store pagination/query tests prove completeness or explicit limits.
-  - [ ] Live PostgreSQL compliance, migration, disk-pressure, and bounded-memory tests pass before scalability claims are marked stable.
+  - [ ] Controlled benchmark artifacts cover the complete workload matrix; large-store History/body-query tests prove completeness or explicit limits beyond the implemented summary-page guards.
+  - [ ] Live PostgreSQL migration, disk-pressure, scale, and bounded-memory tests pass before scalability claims are marked stable; basic live compliance is verified in PERF-02.
+
+<a id="perf-01"></a>
+### PERF-01 — Reproducible Profiling and Performance Regression Gates
+
+- **Stability**: in-progress
+- **Priority**: P1; establishes evidence for PERF-02–06
+- **Dependencies**: PAR-30, existing CI/release pipeline
+- **Properties**:
+  - Keep synthetic scenarios, exact commands, source observations, and measurement limitations in [docs/PERFORMANCE.md](docs/PERFORMANCE.md). Record commit, build profile, hardware/OS, browser/WebView, database, corpus dimensions, cache state, warmup, and sample count with measurements.
+  - Run deterministic work/resource regressions in ordinary CI: production refresh scheduling under a fake clock and real SQLite summary queries with VM-work and raw-column-read guards. Reuse the existing lazy billion-case fuzz-space and correctness fixtures.
+  - Provide an opt-in optimized-build measurement test for first/deep summary pages and paged Site Map construction, with machine-readable median/p95 results. Keep shared-runner wall-clock time out of normal pass/fail assertions.
+  - Add opt-in local correlation spans for UI scheduling, admission, lock wait, SQL, CPU/body work, serialization, response parse/render, and transport stages. Record durations/counts/sizes without target bodies, credentials, or raw query content; no automatic telemetry.
+  - Establish controlled baseline/candidate latency, throughput, peak-memory, and interaction budgets from measurements. Require a reproducible relative and absolute regression before failing timing gates; retain diagnostics and explain budget changes.
+- **Test Criteria**:
+  - [x] UI performance guards run in CI and release preparation through `cd ui && pnpm test:performance`; SQLite guards run in every platform's `cargo test --locked --workspace`. Tests exercise production scheduler/components and store methods rather than source-string snapshots.
+  - [x] Both SQLite deep-page work tests reject the previous nullable-cursor `OR` query; a negative control rejects raw-body detail reads while metadata summary methods pass (`sqlite_performance_tests.rs`).
+  - [x] The release-only `profile_summary_pages_and_site_map` fixture emits ten JSON timing records for 10k/100k rows, 128 endpoints, two warmups, and eleven samples. An informational managed-Linux run is recorded in [docs/PERFORMANCE.md](docs/PERFORMANCE.md); it does not define portable latency budgets.
+  - [ ] Named-hardware baseline and candidate artifacts cover the complete workload matrix, including native UI interaction, memory, contention, and live PostgreSQL; calibrated budgets are enforced by a controlled runner.
+  - [ ] Correlated local traces attribute an induced UI pause to queue/lock/SQL/CPU/render work without recording sensitive fixture contents; opt-out disables instrumentation.
+
+<a id="perf-02"></a>
+### PERF-02 — Indexed History Queries and Body-on-Demand Retrieval
+
+- **Stability**: in-progress
+- **Priority**: P1; first database optimization after profiling
+- **Dependencies**: PAR-01, PAR-04, PERF-01
+- **Properties**:
+  - Project and exact-origin summary pages use separate first-page and direct cursor-range SQL shapes on SQLite/PostgreSQL, preserve descending sequence order and exclusive boundaries, and do not select raw bodies.
+  - Extend metadata-only projection, indexed predicate/order/limit pushdown, and cursor paging to ordinary History. PostgreSQL must not materialize an entire project's raw bodies before enforcing a page limit.
+  - Plan HTTPQL/body/regex search separately: bounded candidate batches and lazy detail hydration with correct matches, cancellation, explicit incompleteness if a budget applies, and no hidden 5,000-row correctness cutoff.
+  - Compare rare/common/absent filters and early/deep pages at 1k/10k/100k rows on SQLite and live PostgreSQL; report rows scanned, bytes read, lock duration, and latency.
+- **Test Criteria**:
+  - [x] Public SQLite project/origin page methods stay within a bounded VM-work budget on 20,000 synthetic rows, including deep cursors; first-page, exclusive-cursor, page cap, project/origin isolation, and raw-body-read controls are covered (`sqlite_performance_tests.rs`, store compliance fixtures).
+  - [ ] Ordinary History metadata queries read zero raw-body bytes, rare-match/body-search results remain complete past 5,000 rows, and irrelevant body size does not increase metadata allocations.
+  - [x] Shared store compliance passes on a temporary live PostgreSQL 17.12 server, including both cursor parameter branches, exclusive boundaries, project isolation, and exact-origin port isolation (`postgres_compliance_when_url_configured` with `SPIDERTRON_TEST_PG_URL` set).
+  - [ ] Real PostgreSQL large-dataset tests cover query plans, rare filters, bounded result materialization, and concurrent inserts; functional compliance and SQLite measurements do not establish PostgreSQL performance.
+
+<a id="perf-03"></a>
+### PERF-03 — Responsive Runtime During Database and CPU Work
+
+- **Stability**: planned
+- **Priority**: P1
+- **Dependencies**: PERF-01–02, PAR-01, PAR-10
+- **Properties**:
+  - Measure synchronous store mutex wait, SQL, passive scan, HTTPQL, Site Map, inspector/comparer, and serialization work separately from network and intentional rate-limit wait.
+  - Move demonstrated blocking work off Tokio executor workers through bounded database/CPU admission. `tokio::spawn(async { synchronous_work() })` does not isolate blocking work; `spawn_blocking` also needs concurrency/queue limits and cancellation checkpoints.
+  - Preserve capture durability, event order, project isolation, raw-byte fidelity, request budgets, and graceful shutdown. Do not replace one bottleneck with an unbounded worker queue.
+- **Test Criteria**:
+  - [ ] A loopback fixture runs capture, expensive search/Site Map, and a scan concurrently while independent status/events and cancellation continue progressing with bounded queues.
+  - [ ] Cancellation and shutdown during queued/running blocking work leave truthful job state and complete captured evidence; no started blocking task is assumed abortable.
+  - [ ] Controlled before/after profiles show improved user-visible latency and bounded memory at the same workload and concurrency.
+
+<a id="perf-04"></a>
+### PERF-04 — Scalable Site Map and Responsive Live Workbench
+
+- **Stability**: in-progress
+- **Priority**: P1
+- **Dependencies**: PAR-04, PAR-27–28, PERF-01–02
+- **Properties**:
+  - Coalesce live filtered History and Site Map refreshes using a fixed first deadline, at most one active refresh, and one pending refresh. Continuous events must not postpone refresh indefinitely. Dispose timers on unmount and reject stale project/filter results.
+  - Add revision-aware incremental Site Map aggregation/cache invalidation and lazy subtree delivery; preserve old endpoints, complete counts, finding rollups, scope changes, selection, and resync behavior.
+  - Profile and bound DOM rows and reactive work through virtualized lists/trees, immutable shallow snapshots where appropriate, cached detail/hex views, and obsolete detail/inspector request cancellation or result rejection.
+- **Test Criteria**:
+  - [x] Ten fake-clock/component tests exercise sustained event traffic, burst coalescing, slow-refresh backpressure, error recovery/disposal, stale project/filter protection, and delayed branch/page/detail responses through the production scheduler and actual Vue components (`ui/tests/performance.test.mjs`, `ui/src/coalescedRefresh.ts`).
+  - [ ] A 100k-row/high-cardinality fixture renders only a viewport-sized row set and keeps keyboard/selection behavior correct; browser and native WebView traces record interaction-to-paint and heap recovery.
+  - [ ] Incremental/lazy Site Map agrees with a full rebuild after exchange/finding/scope changes and resync, including old endpoints and project switches, without rebuilding all history for every progress event.
+
+<a id="perf-05"></a>
+### PERF-05 — Bounded Job Progress and Durable Checkpoints
+
+- **Stability**: planned
+- **Priority**: P1
+- **Dependencies**: PAR-10, PAR-13, PAR-28, PERF-01, PERF-03
+- **Properties**:
+  - Separate compact live progress from detailed audit/browser ledgers. Avoid cloning/serializing every retained job and emitting the whole growing job on each progress tick.
+  - Use bounded checkpoints with immediate terminal/cancel persistence; detailed evidence remains retrievable and restart recovery stays complete. Keep event cursors and UI resync semantics explicit.
+- **Test Criteria**:
+  - [ ] At 1k/10k/50k audit records and 1/50 retained jobs, progress-update bytes and work are bounded independently of total detailed ledger size.
+  - [ ] Crash/restart, cancellation, terminal-state, and reconnect tests preserve evidence and correct job status; checkpoint batching never silently drops required captures or findings.
+
+<a id="perf-06"></a>
+### PERF-06 — Bounded Large-Message Work and Reusable Hot-Path Setup
+
+- **Stability**: planned
+- **Priority**: P1 for inspector/comparer allocations; later for caches justified by profiles
+- **Dependencies**: PAR-01, PAR-05, PERF-01, PERF-03
+- **Properties**:
+  - Separate internal raw exchange access from base64/text API views; fetch/compute previews, hex, decoded bodies, and inspector results only when needed.
+  - Bound comparer token production before allocation, including byte/word/line modes. Preserve immutable originals, whole-input hashes/lengths, exact byte behavior, and visible truncation.
+  - Profile scope/rewrite/passive regex compilation and TLS/connection setup before adding caches. Any cache has bounded growth, explicit revision invalidation, and identity/routing isolation; deliberate raw/race traffic retains its connection semantics.
+- **Test Criteria**:
+  - [ ] 1 KiB/1 MiB/16 MiB text/binary fixtures prove bounded token/allocation work and peak memory, retain original hashes/bytes, and report output truncation honestly.
+  - [ ] Repeated unchanged views avoid decoding/copying entire bodies; stale inspector responses cannot replace a newly selected message.
+  - [ ] Warm-cache work improves in profiles while scope/rule/CA/session changes invalidate immediately, distinct identities remain isolated, and eviction limits hold under many hosts/rules.
 
 ## Features — Phase 2+: Distributed Node Network & Scan Data Economy
 
 ### PostgreSQL Storage Backend Driver
 - **Stability**: in-progress
-- **Description**: Native `PostgresStore` implementation of `ProjectStore` (`postgres://...`) using the PostgreSQL-compatible SQL schema, plus `migrate_store` SQLite-to-PostgreSQL migration via `spidertrond --migrate-to-postgres`. Large-dataset performance and live-server compliance remain unverified; PAR-30 defines the measurement gate.
+- **Description**: Native `PostgresStore` implementation of `ProjectStore` (`postgres://...`) using the PostgreSQL-compatible SQL schema, plus `migrate_store` SQLite-to-PostgreSQL migration via `spidertrond --migrate-to-postgres`. The shared compliance fixture passes on live PostgreSQL 17.12; large-dataset performance and live-destination migration remain unverified under PAR-30/PERF-02.
 - **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store
 - **Properties**:
   - Connects via `StorageConfig::Postgres` (`--database-url` / `SPIDERTRON_DATABASE_URL`) and applies `migration_statements(SqlDialect::Postgres)` (`BYTEA` raw blobs)
@@ -882,7 +980,7 @@ These requirements extend the implemented baselines above. Their market evidence
 - **Test Criteria**:
   - [x] `PostgresStore` and `spidertrond --database-url` / `--migrate-to-postgres` compile cleanly across workspace and Tauri desktop builds
   - [x] SQLite → SQLite `migrate_store` roundtrip preserves node identity, binary request/response bytes, actor attributions, tasks, and scope rules (`sqlite_compliance_and_lossless_migration_roundtrip`); this does not verify a live PostgreSQL destination
-  - [ ] `SPIDERTRON_TEST_PG_URL` compliance suite verified against a live PostgreSQL server instance
+  - [x] `SPIDERTRON_TEST_PG_URL` compliance suite verified against a temporary live PostgreSQL 17.12 instance, including first/deep project and exact-origin summary pages, cursor exclusivity, and isolation (`postgres_compliance_when_url_configured`, 2026-12-01).
 
 ### Hybrid libp2p Node Discovery & Crawling
 - **Stability**: planned

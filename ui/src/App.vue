@@ -19,6 +19,7 @@ import ScopeView from "./components/ScopeView.vue";
 import SiteMapView from "./components/SiteMapView.vue";
 import TasksAuditView from "./components/TasksAuditView.vue";
 import WebSocketsView from "./components/WebSocketsView.vue";
+import { createCoalescedRefresh } from "./coalescedRefresh";
 import type {
   ComparerSeed,
   ExchangeDetail,
@@ -158,7 +159,11 @@ const toastMsg = ref("");
 let toastTimer: number | undefined;
 let disconnectWs: (() => void) | null = null;
 let lastHistoryQuery: Record<string, string> = {};
-let historyRefetchTimer: number | undefined;
+let historyQueryVersion = 0;
+let disposed = false;
+const historyRefresh = createCoalescedRefresh(loadHistory, 250, (err) => {
+  notify(`History query error: ${String(err)}`);
+});
 
 const newProjectDialog = ref<HTMLDialogElement | null>(null);
 const newProjectName = ref("");
@@ -179,6 +184,8 @@ function notify(msg: string) {
 }
 
 async function bootstrap() {
+  historyQueryVersion += 1;
+  historyRefresh.cancel();
   const hydrated = await hydrateFromTauriIfAvailable({ ...settings });
   Object.assign(settings, hydrated);
   saveConnectionSettings(settings);
@@ -200,7 +207,11 @@ async function refreshAll() {
     ]);
     status.value = st;
     projects.value = projResp.projects;
-    activeProjectId.value = projResp.active_project_id;
+    if (activeProjectId.value !== projResp.active_project_id) {
+      historyQueryVersion += 1;
+      historyRefresh.cancel();
+      activeProjectId.value = projResp.active_project_id;
+    }
     settings.taskId = st.active_task_id ?? "";
     if (upd) updateInfo.value = upd;
     await refreshProjectData();
@@ -308,8 +319,8 @@ function formatBytes(n: number): string {
 async function refreshProjectData() {
   const pid = activeProjectId.value;
   if (!pid) return;
-  const [exList, taskList, qList, repList, findList, qsList, scopes, sessWs, pools] = await Promise.all([
-    fetchExchanges(lastHistoryQuery),
+  const [, taskList, qList, repList, findList, qsList, scopes, sessWs, pools] = await Promise.all([
+    historyRefresh.flush(),
     client.get<TaskRecord[]>(`/api/projects/${pid}/tasks`),
     client.get<PendingInterceptView[]>(`/api/projects/${pid}/intercept`),
     client.get<ReplaySession[]>(`/api/projects/${pid}/replay`),
@@ -319,7 +330,7 @@ async function refreshProjectData() {
     client.get<{ sessions?: unknown[] }>(`/api/projects/${pid}/sessions/workspace`).catch(() => ({ sessions: [] })),
     client.get<unknown[]>(`/api/projects/${pid}/pools`).catch(() => []),
   ]);
-  exchanges.value = exList;
+  if (disposed || activeProjectId.value !== pid) return;
   tasks.value = taskList;
   interceptQueue.value = qList;
   replaySessions.value = repList;
@@ -333,19 +344,29 @@ async function refreshProjectData() {
   poolsCount.value = Array.isArray(pools) ? pools.length : 0;
 }
 
-async function fetchExchanges(query: Record<string, string>): Promise<ExchangeSummary[]> {
-  lastHistoryQuery = query;
+async function fetchExchanges(query: Record<string, string>, projectId: string): Promise<ExchangeSummary[]> {
   const qs = new URLSearchParams(query);
   return client.get<ExchangeSummary[]>(
-    `/api/projects/${activeProjectId.value}/exchanges?${qs.toString()}`
+    `/api/projects/${projectId}/exchanges?${qs.toString()}`
   );
 }
 
 async function refreshHistory(query: Record<string, string>) {
+  lastHistoryQuery = { ...query };
+  historyQueryVersion += 1;
+  await historyRefresh.flush();
+}
+
+async function loadHistory() {
+  const projectId = activeProjectId.value;
+  const version = historyQueryVersion;
+  if (!projectId) return;
+  const isCurrent = () => !disposed && projectId === activeProjectId.value && version === historyQueryVersion;
   try {
-    exchanges.value = await fetchExchanges(query);
+    const list = await fetchExchanges(lastHistoryQuery, projectId);
+    if (isCurrent()) exchanges.value = list;
   } catch (err) {
-    notify(`History query error: ${String(err)}`);
+    if (isCurrent()) notify(`History query error: ${String(err)}`);
   }
 }
 
@@ -367,10 +388,7 @@ function onNodeEvent(ev: NodeEvent) {
       sitemapRefreshTick.value += 1;
       if (lastHistoryQuery.search || lastHistoryQuery.httpql) {
         // Raw body/header & HTTPQL queries must be evaluated identically against stored bytes on the server.
-        if (historyRefetchTimer) window.clearTimeout(historyRefetchTimer);
-        historyRefetchTimer = window.setTimeout(() => {
-          refreshHistory(lastHistoryQuery).catch(() => {});
-        }, 250);
+        historyRefresh.schedule();
       } else if (matchesActiveHistoryFilter(ex, lastHistoryQuery)) {
         exchanges.value = [ex, ...exchanges.value.filter((x) => x.id !== ex.id)].slice(0, 1000);
       }
@@ -408,6 +426,8 @@ function onNodeEvent(ev: NodeEvent) {
 
 async function switchProject(pid: string) {
   await client.post("/api/projects/active", { project_id: pid });
+  historyQueryVersion += 1;
+  historyRefresh.cancel();
   activeProjectId.value = pid;
   selectedExchangeId.value = null;
   activeReplaySessionId.value = null;
@@ -426,6 +446,8 @@ async function createProject() {
     newProjectName.value = "";
     newProjectDesc.value = "";
     newProjectDialog.value?.close();
+    historyQueryVersion += 1;
+    historyRefresh.cancel();
     activeProjectId.value = created.id;
     await refreshAll();
     notify(`Created & activated project '${created.name}'`);
@@ -721,10 +743,11 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  historyRefresh.dispose();
   window.removeEventListener("keydown", onGlobalKeydown);
   if (disconnectWs) disconnectWs();
   if (updatePollTimer) window.clearInterval(updatePollTimer);
-  if (historyRefetchTimer) window.clearTimeout(historyRefetchTimer);
 });
 </script>
 
