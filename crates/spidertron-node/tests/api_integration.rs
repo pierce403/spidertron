@@ -4148,14 +4148,14 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
         assert_eq!(code, 200, "{response}");
         let mut job: serde_json::Value = serde_json::from_str(&response).unwrap();
         let id = job["id"].as_str().unwrap().to_string();
-        for _ in 0..1000 {
-            if job["status"] != "running" { break; }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while job["status"] == "running" && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
             assert_eq!(code, 200, "{response}");
             job = serde_json::from_str(&response).unwrap();
         }
-        assert_eq!(job["status"], "completed", "{job}");
+        assert_eq!(job["status"], "completed", "branch crawl exceeded 90-second deadline or failed: {job}");
         job
     }
     for path in ["/area/one", "/area/two"] {
