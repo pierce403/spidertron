@@ -5237,7 +5237,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         QuickScanRunner, ResourcePoolConfig, StartQuickScanRequest,
     };
     use spidertron_store::{FuzzJobRecord, FuzzResultRecord};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -5247,6 +5247,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     let peak_in_flight = Arc::new(AtomicUsize::new(0));
     let total_hits = Arc::new(AtomicUsize::new(0));
     let seen_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let scope_revocation_hold = Arc::new(AtomicBool::new(false));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app_port = listener.local_addr().unwrap().port();
@@ -5255,6 +5256,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         let peak = Arc::clone(&peak_in_flight);
         let hits = Arc::clone(&total_hits);
         let paths = Arc::clone(&seen_paths);
+        let hold = Arc::clone(&scope_revocation_hold);
         tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = listener.accept().await else {
@@ -5264,6 +5266,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
                 let peak = Arc::clone(&peak);
                 let hits = Arc::clone(&hits);
                 let paths = Arc::clone(&paths);
+                let hold = Arc::clone(&hold);
                 tokio::spawn(async move {
                     let now_in = cur.fetch_add(1, Ordering::SeqCst) + 1;
                     let mut p = peak.load(Ordering::SeqCst);
@@ -5280,6 +5283,18 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
                     let path = first_line.split_whitespace().nth(1).unwrap_or("/").to_string();
                     hits.fetch_add(1, Ordering::SeqCst);
                     paths.lock().unwrap().push(path.clone());
+
+                    // Hold the first discovery request and one Automate
+                    // response while later sitemap requests remain queued.
+                    if hold.load(Ordering::SeqCst)
+                        && (path == "/robots.txt"
+                            || path.starts_with("/rev?i=")) {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                            while hold.load(Ordering::SeqCst) {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                        }).await;
+                    }
 
                     // Small delay so concurrent tools overlap visibly
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -5577,6 +5592,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
 
     // --- 3. Live scope revocation mid-job stops Automate AND Quickscan immediately ---
     seen_paths.lock().unwrap().clear();
+    scope_revocation_hold.store(true, Ordering::SeqCst);
     let scope_fuzz = runner
         .start_job(
             Arc::clone(&store),
@@ -5632,8 +5648,24 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         )
         .unwrap();
 
-    // Wait for first request to land, then REVOKE scope live via an Exclude rule!
-    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    // Observe the first discovery request and a fuzz request in flight before
+    // revocation, independent of CI scheduling latency.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let (fuzz_seen, crawl_seen) = {
+                let paths = seen_paths.lock().unwrap();
+                (paths.iter().any(|path| path.starts_with("/rev?i=")),
+                    paths.iter().any(|path| path == "/robots.txt"))
+            };
+            if fuzz_seen && crawl_seen { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("both jobs must send before scope revocation: paths={:?}, fuzz={:?}, quickscan={:?}",
+        seen_paths.lock().unwrap().clone(),
+        store.get_fuzz_job(&pid, &scope_fuzz.id).unwrap().unwrap().status,
+        qs.get_job(&pid, &scope_qs.id).unwrap().status));
+    assert_eq!(store.get_fuzz_job(&pid, &scope_fuzz.id).unwrap().unwrap().status, "running");
+    assert_eq!(qs.get_job(&pid, &scope_qs.id).unwrap().status, "running");
     let excl_rule = store
         .upsert_scope_rule(
             &ScopeRule {
@@ -5651,6 +5683,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
             "fabian",
         )
         .unwrap();
+    scope_revocation_hold.store(false, Ordering::SeqCst);
 
     for _ in 0..100 {
         let fj = store.get_fuzz_job(&pid, &scope_fuzz.id).unwrap().unwrap();
