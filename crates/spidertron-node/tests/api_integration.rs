@@ -4103,23 +4103,44 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
     assert_eq!(audit_job["audit_requests_sent"], 0);
     assert!(hits.lock().unwrap().iter().all(|hit| hit.starts_with("/area")));
 
-    run_job(&node, &pid, token, "quickscan", serde_json::json!({
-        "target": format!("http://127.0.0.1:{target_port}/area/js"),
-        "mode": "crawl", "max_pages": 1, "max_depth": 0,
-    })).await;
-    hits.lock().unwrap().clear();
-    let browser_job = run_job(&node, &pid, token, "sitemap/crawl", serde_json::json!({
-        "node_id": directory_id, "mode": "crawl_and_audit", "engine": "browser",
-        "audit_level": "passive", "max_pages": 10, "max_depth": 2,
-        "requests_per_second": 100.0,
-    })).await;
-    assert_eq!(browser_job["engine"], "browser");
-    assert!(browser_job["passive_responses_submitted"].as_u64().unwrap() > 0);
-    assert!(browser_job["browser_requests_blocked"].as_u64().unwrap() > 0);
-    let browser_hits = hits.lock().unwrap().clone();
-    assert!(browser_hits.iter().any(|hit| hit == "/area/js"), "{browser_hits:?}");
-    assert!(browser_hits.iter().any(|hit| hit == "/area/dynamic"), "{browser_hits:?}");
-    assert!(browser_hits.iter().all(|hit| hit.starts_with("/area")), "{browser_hits:?}");
+    // Browser coverage requires a local Chrome executable. Match the
+    // production resolver so Linux ARM64 release runners without Chrome still
+    // exercise the static branch and API validation below.
+    let chrome_available = if let Some(path) = std::env::var_os("SPIDERTRON_CHROME") {
+        std::path::PathBuf::from(path).is_file()
+    } else {
+        let names: &[&str] = if cfg!(windows) { &["chrome.exe", "chromium.exe"] }
+            else { &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] };
+        let in_path = std::env::var_os("PATH").is_some_and(|path|
+            std::env::split_paths(&path).any(|dir|
+                names.iter().any(|name| dir.join(name).is_file())));
+        let known: &[&str] = if cfg!(target_os = "macos") {
+            &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+        } else if cfg!(windows) {
+            &["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+              "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"]
+        } else { &[] };
+        in_path || known.iter().any(|path| std::path::Path::new(path).is_file())
+    };
+    if chrome_available {
+        run_job(&node, &pid, token, "quickscan", serde_json::json!({
+            "target": format!("http://127.0.0.1:{target_port}/area/js"),
+            "mode": "crawl", "max_pages": 1, "max_depth": 0,
+        })).await;
+        hits.lock().unwrap().clear();
+        let browser_job = run_job(&node, &pid, token, "sitemap/crawl", serde_json::json!({
+            "node_id": directory_id, "mode": "crawl_and_audit", "engine": "browser",
+            "audit_level": "passive", "max_pages": 10, "max_depth": 2,
+            "requests_per_second": 100.0,
+        })).await;
+        assert_eq!(browser_job["engine"], "browser");
+        assert!(browser_job["passive_responses_submitted"].as_u64().unwrap() > 0);
+        assert!(browser_job["browser_requests_blocked"].as_u64().unwrap() > 0);
+        let browser_hits = hits.lock().unwrap().clone();
+        assert!(browser_hits.iter().any(|hit| hit == "/area/js"), "{browser_hits:?}");
+        assert!(browser_hits.iter().any(|hit| hit == "/area/dynamic"), "{browser_hits:?}");
+        assert!(browser_hits.iter().all(|hit| hit.starts_with("/area")), "{browser_hits:?}");
+    }
 
     let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/crawl"),
         Some(token), None, None, Some(&serde_json::json!({"node_id":"http://other.invalid:80/"}).to_string())).await;
