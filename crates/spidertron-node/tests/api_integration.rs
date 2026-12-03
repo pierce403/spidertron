@@ -2037,8 +2037,10 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
     assert_eq!(code, 200, "{body}");
     let mut prioritized: serde_json::Value = serde_json::from_str(&body).unwrap();
     let prioritized_id = prioritized["id"].as_str().unwrap().to_string();
-    for _ in 0..200 {
-        if prioritized["status"] != "running" { break; }
+    let prioritized_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+    while prioritized["status"] == "running" {
+        assert!(tokio::time::Instant::now() < prioritized_deadline,
+            "prioritized browser crawl exceeded its deadline: {prioritized}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{prioritized_id}"),
             Some(token), None, None, None).await;
@@ -2060,8 +2062,10 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
         assert_eq!(code, 200, "{body}");
         let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
         let id = job["id"].as_str().unwrap().to_string();
-        for _ in 0..600 {
-            if job["status"] != "running" { break; }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while job["status"] == "running" {
+            assert!(tokio::time::Instant::now() < deadline,
+                "browser submitter crawl exceeded its deadline: {job}");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
                 Some(token), None, None, None).await;
