@@ -348,6 +348,70 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
 
+async def check_exchange_findings(tab, project, token, target, hits, empty_project_id):
+    path = "/repeat-response"
+    def capture():
+        job = request(project + "/quickscan", token, {"target": target + path, "mode": "crawl",
+                      "max_depth": 0, "max_pages": 1})
+        url = project + "/quickscan/" + job["id"]
+        wait_for(lambda: request(url, token)["status"] == "completed", "capture repeated URL")
+        return request(url, token)["page_samples_by_depth"][0][0]
+
+    first = capture()
+    async with site_map(tab) as (evaluate, until):
+        node = """document.querySelector('.tree-label[title$="/repeat-response"]')"""
+        await until(f"Boolean({node})", "repeated URL in the Site Map")
+        await evaluate(f"{node}.closest('.tree-row').click()")
+        response_tab = """[...document.querySelectorAll('.split-h .panel:last-child .tab-chip')].find(b => b.textContent.startsWith('Findings'))"""
+        await until(f"Boolean({response_tab})", "Findings tab on the selected response")
+        await evaluate(f"{response_tab}.click()")
+        pane = "document.querySelector('.response-findings')"
+        await until(f"{pane}?.innerText.includes('No stored findings')", "empty before audit")
+        before = list(hits)
+        job = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
+        url = project + "/quickscan/" + job["id"]
+        wait_for(lambda: request(url, token)["status"] == "completed", "passive response findings")
+        await until(f"{pane}?.querySelector('code')?.textContent === 'passive.missing_x_content_type_options'", "live linked finding")
+        expected = [f for f in request(project + "/findings", token) if f["exchange_id"] == first["exchange_id"]]
+        finding, = expected
+        await evaluate(f"{pane}.querySelector('summary').click()")
+        text = await evaluate(f"{pane}.innerText")
+        for key in ("title", "severity", "status", "confidence", "description", "evidence", "remediation"):
+            assert finding[key] in text, (key, text)
+        assert hits == before
+        second = capture()
+        before = list(hits)
+        repeat = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
+        repeat_url = project + "/quickscan/" + repeat["id"]
+        wait_for(lambda: request(repeat_url, token)["status"] == "completed", "audit newer capture")
+        result = request(repeat_url, token)
+        row = next(row for row in result["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+        sample, = row["recent_responses"]
+        assert sample["exchange_id"] == second["exchange_id"] and sample["signals_detected"] == 0
+
+        async def select_sample(sample):
+            seq = sample["sequence_num"]
+            row = f"[...document.querySelectorAll('tr')].find(row => row.cells[1]?.textContent.trim() === 'GET' && row.cells[0]?.textContent.trim().replace(/^#/, '') === '{seq}')"
+            await until(f"Boolean({row})", f"saved exchange {seq} in the tree inspector")
+            await evaluate(f"{row}.click()")
+            await until(f"document.querySelector('.split-h')?.innerText.includes('Request #{seq}')", "selected saved response")
+        await select_sample(second)
+        await until(f"{pane}?.innerText.includes('No stored findings')", "second capture of the same URL is clean")
+        await select_sample(first)
+        await until(f"{pane}?.querySelectorAll('details').length === 1", "older response retains its finding")
+        projects = """document.querySelector('select[aria-label="Active Project"]')"""
+        original = await evaluate(f"{projects}.value")
+        for pid in (empty_project_id, original):
+            await evaluate(f"(() => {{ const el = {projects}; el.value = {json.dumps(pid)}; "
+                           "el.dispatchEvent(new Event('change')); })()")
+            if pid == empty_project_id:
+                await until("!document.querySelector('.tree-row') && !document.querySelector('.response-findings')",
+                            "empty project clears the prior response and its findings")
+            else:
+                await until(f"Boolean({node})", "original project restored")
+        assert hits == before
+    print("Site Map displayed the exact finding, evidence and remediation for the older of two captures at one URL. The newer capture showed no findings, and switching between them sent no target requests.")
+
 def check_passive_media(project, token, target, hits):
     # Each case uses the same bytes. Only the declared media type changes.
     cases = {
@@ -521,6 +585,15 @@ def exercise(binary, chrome, cli=None):
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
+            if self.path == "/repeat-response":
+                self.send_response_only(200)
+                self.send_header("Content-Type", "application/json")
+                if hits.count(self.path) > 1:
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
             if self.path.startswith("/media-fixture/"):
                 media_types = {"html": "Text/HTML; charset=utf-8",
                                "binary-with-parameter": 'application/octet-stream; profile="text/html"',
@@ -674,6 +747,7 @@ def exercise(binary, chrome, cli=None):
         assert result["browser_requests_sent"] > sum(result["pages_by_depth"]) + sum(result["metadata_responses"].values())
         print("Static and browser jobs each captured four navigation pages, six discovery metadata responses and eleven other metadata responses. The browser also fetched a metadata-like subresource outside those counts.")
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
+        asyncio.run(check_exchange_findings(tab, project, token, target, hits, empty_project["id"]))
         check_passive_media(project, token, target, hits)
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))

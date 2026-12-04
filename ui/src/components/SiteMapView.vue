@@ -21,6 +21,7 @@ interface FlatTreeRow {
 const props = defineProps<{
   client: SpidertronClient;
   projectId: string;
+  projectFindings: FindingRecord[] | null;
   quickscanJobs: QuickScanJobRecord[];
   refreshTick: number;
 }>();
@@ -222,7 +223,12 @@ let findingsLoadVersion = 0;
 const selectedExchangeId = ref<string | null>(null);
 const exchangeDetail = ref<ExchangeDetail | null>(null);
 const reqTab = ref<"raw" | "hex">("raw");
-const respTab = ref<"raw" | "hex">("raw");
+const respTab = ref<"raw" | "hex" | "findings">("raw");
+const responseFindings = computed(() => {
+  const exchange = exchangeDetail.value?.summary;
+  if (!exchange || exchange.project_id !== props.projectId || !props.projectFindings) return null;
+  return props.projectFindings.filter(f => f.project_id === exchange.project_id && f.exchange_id === exchange.id);
+});
 const artifactJson = ref("");
 
 let treeLoadVersion = 0;
@@ -443,6 +449,7 @@ async function loadNodeExchanges(node: SiteMapNode) {
 
 async function selectExchange(eid: string) {
   const version = ++detailLoadVersion;
+  if (exchangeDetail.value?.summary.id !== eid) exchangeDetail.value = null;
   selectedExchangeId.value = eid;
   artifactJson.value = "";
   const projectId = props.projectId;
@@ -504,6 +511,10 @@ watch(
     expandedIds.value = new Set();
     selectedNodeId.value = null;
     selectedNode.value = null;
+    selectedExchangeId.value = null;
+    exchangeDetail.value = null;
+    nodeExchanges.value = [];
+    nodeFindings.value = [];
     loadTree();
   },
   { immediate: true }
@@ -1070,11 +1081,23 @@ onMounted(() => {
             <div class="tabs-row">
               <button type="button" class="tab-chip" :class="{ active: respTab === 'raw' }" @click="respTab = 'raw'">Raw</button>
               <button type="button" class="tab-chip" :class="{ active: respTab === 'hex' }" @click="respTab = 'hex'">Hex</button>
+              <button type="button" class="tab-chip" :class="{ active: respTab === 'findings' }" @click="respTab = 'findings'">Findings<span v-if="responseFindings"> ({{ responseFindings.length }})</span></button>
               <button type="button" class="btn" @click="emit('open-exchange', exchangeDetail.summary.id)">History</button>
             </div>
           </div>
           <pre v-if="respTab === 'raw'" class="code-view">{{ exchangeDetail.resp_text || exchangeDetail.summary.error_text || "(empty response)" }}</pre>
-          <pre v-else class="code-view">{{ base64ToHexdump(exchangeDetail.resp_raw_base64) }}</pre>
+          <pre v-else-if="respTab === 'hex'" class="code-view">{{ base64ToHexdump(exchangeDetail.resp_raw_base64) }}</pre>
+          <div v-else class="response-findings" aria-label="Findings linked to this exchange">
+            <p v-if="!responseFindings">Project findings are unavailable.</p>
+            <p v-else-if="!responseFindings.length">No stored findings are linked to this exchange.</p>
+            <details v-for="f in responseFindings" :key="f.id">
+              <summary>{{ f.title }} · {{ f.severity }} · {{ f.status }}</summary>
+              <p><code>{{ f.rule_id }}</code> · {{ f.confidence }} confidence</p>
+              <p v-if="f.description">{{ f.description }}</p>
+              <p v-if="f.evidence"><strong>Evidence</strong><br>{{ f.evidence }}</p>
+              <p v-if="f.remediation"><strong>Remediation</strong><br>{{ f.remediation }}</p>
+            </details>
+          </div>
         </div>
       </section>
 
@@ -1086,6 +1109,15 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.response-findings {
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 0.5rem;
+}
+.response-findings details { margin-bottom: 0.5rem; }
+.response-findings summary { cursor: pointer; }
+.response-findings p { white-space: pre-wrap; }
+
 .sitemap-context-menu {
   position: fixed;
   z-index: 1000;

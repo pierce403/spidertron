@@ -105,7 +105,7 @@ function siteMapFixture(t) {
   const requests = [];
   const notifications = [];
   const props = reactive({
-    projectId: "project-a", refreshTick: 0, quickscanJobs: [],
+    projectId: "project-a", refreshTick: 0, quickscanJobs: [], projectFindings: null,
     client: { get(path) { const response = deferred(); requests.push({ path, ...response }); return response.promise; } },
     onNotify: (msg) => notifications.push(msg),
   });

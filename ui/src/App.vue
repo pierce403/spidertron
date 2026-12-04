@@ -143,7 +143,6 @@ const status = ref<NodeStatus | null>(null);
 const projects = ref<Project[]>([]);
 const activeProjectId = ref("");
 const siteMapReportId = ref("");
-watch(activeProjectId, () => { siteMapReportId.value = ""; });
 const tasks = ref<TaskRecord[]>([]);
 const exchanges = ref<ExchangeSummary[]>([]);
 const selectedExchangeId = ref<string | null>(null);
@@ -151,8 +150,13 @@ const interceptQueue = ref<PendingInterceptView[]>([]);
 const replaySessions = ref<ReplaySession[]>([]);
 const activeReplaySessionId = ref<string | null>(null);
 const findings = ref<FindingRecord[]>([]);
+const findingsProjectId = ref<string | null>(null);
+watch(activeProjectId, () => {
+  siteMapReportId.value = "";
+  findingsProjectId.value = null;
+});
 const quickscanJobs = ref<QuickScanJobRecord[]>([]);
-let quickscanRefreshVersion = 0;
+let projectRefreshVersion = 0;
 const sitemapRefreshTick = ref(0);
 const automateDraft = ref<{ host: string; port: number; useTls: boolean; raw: string } | null>(null);
 const comparerLeftSeed = ref<ComparerSeed | null>(null);
@@ -322,7 +326,8 @@ function formatBytes(n: number): string {
 async function refreshProjectData() {
   const pid = activeProjectId.value;
   if (!pid) return;
-  const refreshVersion = ++quickscanRefreshVersion;
+  const refreshVersion = ++projectRefreshVersion;
+  const findingsAtStart = findings.value;
   const jobsAtStart = new Map(quickscanJobs.value.map(job => [job.id, job]));
   const [, taskList, qList, repList, findList, qsList, scopes, sessWs, pools] = await Promise.all([
     historyRefresh.flush(),
@@ -342,8 +347,15 @@ async function refreshProjectData() {
   if (!activeReplaySessionId.value && repList.length) {
     activeReplaySessionId.value = repList[0].id;
   }
-  findings.value = findList;
-  if (refreshVersion === quickscanRefreshVersion) {
+  if (refreshVersion === projectRefreshVersion) {
+    if (findings.value === findingsAtStart) {
+      findings.value = findList;
+    } else {
+      const known = new Set([...findingsAtStart, ...findList].map(finding => finding.id));
+      const arrived = findings.value.filter(finding => finding.project_id === pid && !known.has(finding.id));
+      findings.value = [...arrived, ...findList];
+    }
+    findingsProjectId.value = pid;
     const snapshot = new Map(qsList.map(job => [job.id, job]));
     // A job may finish over WebSocket while the other project requests are still loading.
     const updates = quickscanJobs.value.filter(job => {
@@ -421,7 +433,7 @@ function onNodeEvent(ev: NodeEvent) {
     if (status.value) status.value.intercept_enabled = enabled;
   } else if (ev.type === "finding_recorded") {
     const f = ev.data as FindingRecord;
-    if (f.project_id === activeProjectId.value) {
+    if (f.project_id === activeProjectId.value && !findings.value.some(saved => saved.id === f.id && saved.project_id === f.project_id)) {
       findings.value = [f, ...findings.value];
       sitemapRefreshTick.value += 1;
     }
@@ -953,6 +965,7 @@ onBeforeUnmount(() => {
           v-if="activeView === 'sitemap'"
           :client="client"
           :project-id="activeProjectId"
+          :project-findings="findingsProjectId === activeProjectId ? findings : null"
           v-model:report-job-id="siteMapReportId"
           :quickscan-jobs="quickscanJobs"
           :refresh-tick="sitemapRefreshTick"

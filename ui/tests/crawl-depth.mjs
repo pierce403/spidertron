@@ -11,7 +11,7 @@ const server = await createServer({
 try {
   const { default: SiteMapView } = await server.ssrLoadModule("/src/components/SiteMapView.vue");
   const render = (job, extraJobs = []) => renderToString(createSSRApp(SiteMapView, {
-    client: {}, projectId: "test", refreshTick: 0,
+    client: {}, projectId: "test", projectFindings: null, refreshTick: 0,
     quickscanJobs: [...extraJobs, { id: "first", project_id: "test", created_at_ms: 0, operation: "crawl", mode: "crawl", engine: "static",
       audit_level: "passive", status: "completed", max_depth: 3, depth_reached: 2,
       passive_check_coverage: [], ...job }],
