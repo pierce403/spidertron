@@ -36,8 +36,8 @@ def request(url, token="", payload=None):
         return json.load(response)
 
 
-def wait_for(read, description):
-    until = time.monotonic() + 20
+def wait_for(read, description, timeout=20):
+    until = time.monotonic() + timeout
     while time.monotonic() < until:
         value = read()
         if value:
@@ -839,7 +839,7 @@ async def check_partitioned_cookie(tab, project, token, target, hits):
         assert "chip_accepted" in names and "chip_rejected" not in names, names
     print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit identified header #2 without contacting the target.")
 
-async def check_empty_depth_report(tab, job_id, message):
+async def check_empty_depth_report(tab, job_id, message, missing):
     async with site_map(tab) as (evaluate, until):
         selector = "document.querySelector('.toolbar.mono label select')"
         await until(f"[...({selector}?.options ?? [])].some(o => o.value === {json.dumps(job_id)})", "saved crawl in report selector")
@@ -847,7 +847,8 @@ async def check_empty_depth_report(tab, job_id, message):
         panel = "document.querySelector('.crawl-depth-report')"
         await until(f"{panel}?.textContent.includes({json.dumps(message)})", "empty depth explanation for the selected crawl")
         await evaluate(f"{panel}.open = true")
-        assert message in await evaluate(f"{panel}.innerText")
+        content = await evaluate(f"{panel}.innerText")
+        assert message in content and f"Navigation attempts without a captured response: {missing}" in content, content
         assert not await evaluate(f"Boolean({panel}.querySelector('tbody tr'))")
 
 
@@ -967,6 +968,13 @@ def exercise(binary, chrome, cli=None):
             pages = {"/": b"<script>fetch(['render-only','metadata.xml'].join('-'))</script>", "/sitemap.xml": b"<urlset><url><loc>/mapped</loc></url></urlset>",
                      "/mapped": b'<a href="/child">child</a>', "/child": b'<a href="/grandchild">grandchild</a>',
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
+            for prefix in ("/gap-static", "/gap-browser"):
+                pages[prefix] = f'<a href="{prefix}/closed">Closed</a><a href="{prefix}/denied">Denied</a>'.encode()
+            if self.path in ("/gap-static/denied", "/gap-browser/denied"):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             pages.update({"/depth-report": b'<a href="/depth-report/child">Child</a>',
                           "/depth-report/child": b'<a href="/depth-report/grandchild">Grandchild</a>',
                           "/depth-report/grandchild": b"Done"})
@@ -1128,6 +1136,7 @@ def exercise(binary, chrome, cli=None):
         audits = sorted((job for job in jobs if job["operation"] == "selected_audit"),
                        key=lambda job: job["created_at_ms"])
         assert len(audits) == 2
+        assert all("navigation_responses_missing" not in audit for audit in audits)
         samples = []
         for audit in audits:
             assert audit["passive_responses_submitted"] == 1 and audit["audit_requests_sent"] == 0
@@ -1194,9 +1203,31 @@ def exercise(binary, chrome, cli=None):
         failed_url = project + "/quickscan/" + failed["id"]
         wait_for(lambda: request(failed_url, token)["status"] != "running", "response-less navigation")
         failed = request(failed_url, token)
+        assert failed["status"] == "failed" and failed["navigation_responses_missing"] == 1
         assert failed["pages_crawled"] == 1 and not failed["pages_by_depth"]
         assert failed["metadata_responses"] == {"discovery": 0, "other": 0}
-        asyncio.run(check_empty_depth_report(tab, failed["id"], "No navigation page response has been captured."))
+        asyncio.run(check_empty_depth_report(tab, failed["id"], "No navigation page response has been captured.", 1))
+        # Each engine starts with only its root recorded in the Site Map.
+        for engine in ("static", "browser"):
+            prefix = "/gap-" + engine
+            seed = request(project + "/quickscan", token, {"target": target + prefix,
+                           "mode": "crawl", "max_depth": 0, "max_pages": 1})
+            wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] != "running", "capture gap fixture seed")
+            before = len(hits)
+            job = request(project + "/sitemap/crawl", token, {"node_id": target + prefix, "mode": "crawl",
+                          "engine": engine, "max_depth": 1, "max_pages": 80, "requests_per_second": 50})
+            url = project + "/quickscan/" + job["id"]
+            wait_for(lambda: request(url, token)["status"] != "running", f"{engine} partial response capture", timeout=45)
+            gap = request(url, token)
+            assert gap["status"] == "incomplete" and gap["navigation_responses_missing"] == 1, gap
+            assert gap["pages_by_depth"] == [1, 1] and gap["http_status_counts_by_depth"] == [{"200": 1}, {"403": 1}], gap["http_status_counts_by_depth"]
+            assert prefix + "/closed" in hits[before:] and prefix + "/denied" in hits[before:]
+            if cli:
+                before_report = list(hits)
+                report = subprocess.run([str(cli), "--api-url", api, "--token", token, "scan-report", job["id"]],
+                                        cwd=work, text=True, capture_output=True, timeout=10, check=True)
+                assert "Navigation attempts without a captured response: 1" in report.stdout and hits == before_report
+        print("Static and browser branch reports counted one missing child response and retained the HTTP 403 at depth one.")
         if cli:
             def cli_crawl(operation, path, depth, pages):
                 result = subprocess.run([str(cli), "--api-url", api, "--token", token, operation,
@@ -1211,7 +1242,7 @@ def exercise(binary, chrome, cli=None):
                 assert "HTTP responses at depth" not in output, output
                 assert "observed_depth=none depth_limit=0" in output and "Navigation pages by depth:" not in output, output
             metadata_job = re.search(r"Site Map crawl (\S+) \[", output).group(1)
-            asyncio.run(check_empty_depth_report(tab, metadata_job, "Only metadata responses have been captured."))
+            asyncio.run(check_empty_depth_report(tab, metadata_job, "Only metadata responses have been captured.", 0))
             limited_output, reason = cli_crawl("quickscan", "/depth-report", 2, 1)
             assert "[incomplete]" in limited_output and "depth=0/2" in limited_output and "page limit" in reason, (limited_output, reason)
             assert "Navigation pages by depth: 0=1" in limited_output, limited_output
@@ -1246,6 +1277,7 @@ def exercise(binary, chrome, cli=None):
             stale = dict(latest, id="interrupted-report", status="running", phase="crawl",
                          error_text="existing stop detail", fixture_extension=True)
             stale.pop("metadata_responses", None)
+            stale.pop("navigation_responses_missing", None)
             with sqlite3.connect(work / "test.db") as db:
                 reports = json.loads(db.execute("SELECT value FROM node_meta WHERE key=?", (key,)).fetchone()[0])
                 historical = dict(latest, id="unlinked-report", findings_count=1, passive_check_coverage=[], audit_check_coverage=[])
@@ -1267,6 +1299,7 @@ def exercise(binary, chrome, cli=None):
                 assert {job["id"] for job in jobs} == expected_ids
                 assert {job["id"]: job for job in jobs if job["id"] in reviewed_policies} == reviewed_policies
                 interrupted = next(job for job in jobs if job["id"] == stale["id"])
+                assert "navigation_responses_missing" not in interrupted
                 assert interrupted["phase"] == interrupted["status"] == "interrupted"
                 assert interrupted["error_text"] == stale["error_text"]
                 assert request(base + empty_project["id"] + "/quickscan", token) == []

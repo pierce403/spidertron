@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- A successful seed can hide a child that closed without returning HTTP bytes. Exercise a branch with both a closed child and an HTTP 403 when checking crawl completion. Count the selected seed after scheme fallback, and keep browser subresources out of navigation counts.
+
 - **Job-scoped report exports:** Keep the job ID in a dedicated Control API route. Older daemons accept unrecognized fields on the project export payload and an empty finding ID list means the entire project. Resolve the job in its own project and preserve an explicitly empty selection. The loopback CLI fixture verifies four formats, two daemon restarts, zero findings, incomplete links and wrong-project IDs.
 
 - **Findings opened from scan reports:** Use the IDs of successfully stored findings. An exchange can be audited multiple times, and matching by exchange or rule alone can assign an earlier finding to a later job. Keep passive finding IDs on the analyzer total so evicting a response sample preserves the link. The export API interprets an empty ID list as the entire project, so scoped views with zero linked findings disable export.

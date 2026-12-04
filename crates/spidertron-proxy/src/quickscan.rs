@@ -255,6 +255,8 @@ pub struct QuickScanJobRecord {
     pub pages_crawled: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_responses: Option<CrawlMetadataResponses>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_responses_missing: Option<u32>,
     #[serde(default)]
     pub depth_reached: u32,
     #[serde(default)]
@@ -292,6 +294,7 @@ pub struct CrawlMetadataResponses {
 
 #[derive(Default)]
 struct CrawlDepthReport {
+    navigation_responses_missing: u32,
     metadata: CrawlMetadataResponses,
     counts: Vec<u32>,
     statuses: Vec<BTreeMap<String, u32>>,
@@ -327,7 +330,14 @@ impl CrawlDepthReport {
         }
     }
 
+    fn record_missing(&mut self, url: &CrawlUrl) {
+        if !is_crawl_metadata(url) {
+            self.navigation_responses_missing += 1;
+        }
+    }
+
     fn write_to(&self, job: &mut QuickScanJobRecord) {
+        job.navigation_responses_missing = Some(self.navigation_responses_missing);
         job.metadata_responses = Some(self.metadata);
         job.depth_reached = self.counts.len().saturating_sub(1) as u32;
         job.pages_by_depth.clone_from(&self.counts);
@@ -911,6 +921,10 @@ impl QuickScanRunner {
                 }
             }
             if fatal_error.is_some() || ctrl.cancelled.load(Ordering::SeqCst) { break; }
+            if !main_page_counted {
+                depth_report.record_missing(&url);
+                self.update_job(store.as_ref(), &events, &job_id, |job| depth_report.write_to(job));
+            }
             let observation = match browser.state_observation().await {
                 Ok(observation) => observation,
                 Err(error) => { fatal_error = Some(error); break; }
@@ -1746,6 +1760,7 @@ impl QuickScanRunner {
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             metadata_responses: None,
+            navigation_responses_missing: None,
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
@@ -2169,6 +2184,7 @@ impl QuickScanRunner {
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             metadata_responses: Some(CrawlMetadataResponses::default()),
+            navigation_responses_missing: Some(0),
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
@@ -2443,6 +2459,11 @@ impl QuickScanRunner {
             }
         }
 
+        // Report the selected seed after automatic scheme fallback has settled.
+        if first_outcome.raw_response.is_empty() {
+            depth_report.record_missing(&active_seed);
+            self.update_job(store.as_ref(), &events, &job_id, |job| depth_report.write_to(job));
+        }
         // Analyze seed response + enqueue discovered links and well-known discovery endpoints
         if !first_outcome.raw_response.is_empty() {
             depth_report.record(&active_seed, 0, &first_outcome.exchange);
@@ -2654,7 +2675,9 @@ impl QuickScanRunner {
                             set.abort_all();
                         }
 
-                        if !outcome.raw_response.is_empty() {
+                        if outcome.raw_response.is_empty() {
+                            depth_report.record_missing(&url);
+                        } else {
                             depth_report.record(&url, depth, &outcome.exchange);
                             if mode == QuickScanMode::CrawlAndAudit {
                                 let found = run_passive_checks_with_dedup(
@@ -2809,8 +2832,11 @@ impl QuickScanRunner {
                 reason,
                 None,
             );
-        } else if audit_limit_reached || crawl_limit_reason.is_some() {
+        } else if audit_limit_reached || crawl_limit_reason.is_some() || depth_report.navigation_responses_missing > 0 {
             let mut reasons: Vec<_> = crawl_limit_reason.into_iter().collect();
+            if depth_report.navigation_responses_missing > 0 {
+                reasons.push(format!("Navigation attempts without a captured response: {}", depth_report.navigation_responses_missing));
+            }
             if audit_limit_reached {
                 if self.get_job(&project_id, &job_id)
                     .is_some_and(|job| job.audit_requests_sent < audit_request_limit as u32) {

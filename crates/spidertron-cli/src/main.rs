@@ -1088,6 +1088,9 @@ fn print_crawl_response_counts(job: &Value) {
         let navigation: u64 = depths.iter().filter_map(Value::as_u64).sum();
         println!("Captured responses: navigation_pages={navigation} discovery_metadata={discovery} other_metadata={other}");
     }
+    if let Some(missing) = job["navigation_responses_missing"].as_u64() {
+        println!("Navigation attempts without a captured response: {missing}");
+    }
 }
 
 fn scan_report_label(job: &Value) -> &'static str {

@@ -733,6 +733,9 @@ onMounted(() => {
       · <span title="Captured responses for robots files, sitemaps, API descriptions, and source maps">discovery metadata {{ displayedJob.metadata_responses.discovery }}</span>
       · <span title="Captured responses for other metadata requests, including well-known configuration paths">other metadata {{ displayedJob.metadata_responses.other }}</span>
     </p>
+    <p v-if="displayedJob.navigation_responses_missing !== undefined">
+      Navigation attempts without a captured response: {{ displayedJob.navigation_responses_missing }}
+    </p>
     <table v-if="displayedJob.pages_by_depth?.length" class="grid">
       <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th>
         <th v-if="displayedJob.http_status_counts_by_depth?.length" scope="col">HTTP responses by status</th>
