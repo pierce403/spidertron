@@ -151,6 +151,8 @@ async fn spawn_https_server(ca: &CertificateAuthority) -> (u16, tokio::task::Joi
                     _ => "",
                 };
                 let cookie = match path {
+                    "/cookie-partitioned-bad" => "Set-Cookie: control=synthetic-cookie-value; Partitioned; Secure\r\nSet-Cookie: sid=synthetic-cookie-value; Partitioned\r\n",
+                    "/cookie-partitioned-good" => "Set-Cookie: sid=synthetic-cookie-value; Secure; Partitioned\r\n",
                     "/cookie-none-bad" => "Set-Cookie: sid=synthetic-cookie-value; HttpOnly; SameSite=None\r\n",
                     "/cookie-none-good" => "Set-Cookie: sid=synthetic-cookie-value; HttpOnly; SameSite=None; Secure\r\n",
                     "/cookie-secure-bad" => "Set-Cookie: __Secure-sid=synthetic-cookie-value; HttpOnly\r\n",
@@ -458,7 +460,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     // 2. HTTPS CONNECT MITM verified against Spidertron's exported Root CA
-    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/csp-inline", "/csp-inline-nonce", "/csp-inline-restrict", "/csp-inline-elem", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel", "/mix-script-http", "/mix-iframe-http", "/mix-form-http", "/mix-data-src", "/mix-comment", "/mix-script-https", "/referrer-unsafe", "/referrer-safe", "/referrer-fallback", "/referrer-unknown"] {
+    for path in ["/secure", "/hsts-zero", "/hsts-good", "/hsts-invalid", "/hsts-first-zero", "/hsts-first-positive", "/nosniff-good", "/nosniff-bad", "/xfo-good", "/xfo-bad", "/csp-good", "/csp-bad", "/csp-open", "/csp-inline", "/csp-inline-nonce", "/csp-inline-restrict", "/csp-inline-elem", "/cookie-partitioned-bad", "/cookie-partitioned-good", "/cookie-none-bad", "/cookie-none-good", "/cookie-secure-bad", "/cookie-host-bad", "/cookie-host-good", "/style-http", "/style-https", "/style-alternate", "/style-data-rel", "/mix-script-http", "/mix-iframe-http", "/mix-form-http", "/mix-data-src", "/mix-comment", "/mix-script-https", "/referrer-unsafe", "/referrer-safe", "/referrer-fallback", "/referrer-unknown"] {
         let mut s = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT 127.0.0.1:{https_port} HTTP/1.1\r\nHost: 127.0.0.1:{https_port}\r\n\r\n");
         s.write_all(connect.as_bytes()).await.unwrap();
@@ -574,6 +576,7 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
     }
 
     for (path, rejected) in [
+        ("/cookie-partitioned-bad", true), ("/cookie-partitioned-good", false),
         ("/cookie-none-bad", true), ("/cookie-none-good", false),
         ("/cookie-secure-bad", true), ("/cookie-host-bad", true),
         ("/cookie-host-good", false),

@@ -319,6 +319,31 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
 
+async def check_partitioned_cookie(tab, project, token, target, hits):
+    origin = urlsplit(target)
+    path = "/partitioned-cookie"
+    capture = request(project + "/replay/oneshot", token, {
+        "target_host": origin.hostname, "target_port": origin.port,
+        "raw_request_text": f"GET {path} HTTP/1.1\r\nHost: {origin.netloc}\r\nConnection: close\r\n\r\n",
+    })["exchange"]
+    before = list(hits)
+    audit = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
+    def finished():
+        job = request(project + "/quickscan/" + audit["id"], token)
+        return job if job["status"] == "completed" else None
+    result = wait_for(finished, "selected passive cookie audit")
+    assert result["passive_responses_submitted"] == 1 and result["audit_requests_sent"] == 0 and hits == before
+    matching = [f for f in request(project + "/findings", token)
+                if f["exchange_id"] == capture["id"] and f["rule_id"] == "passive.rejected_cookie_attributes"]
+    assert len(matching) == 1, len(matching)
+    assert matching[0]["evidence"] == "Set-Cookie header #2: Partitioned without Secure"
+    async with site_map(tab) as (evaluate, until):
+        await evaluate(f"setTimeout(() => location.assign({json.dumps(target + path)}), 0)")
+        await until(f"location.pathname === {json.dumps(path)} && document.readyState === 'complete'", "browser cookie control")
+        names = await evaluate("document.cookie.split(';').map(pair => pair.trim().split('=')[0])")
+        assert "chip_accepted" in names and "chip_rejected" not in names, names
+    print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit identified header #2 without contacting the target.")
+
 def check_depth_samples(project, token, job):
     assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
     by_depth = []
@@ -351,7 +376,13 @@ def exercise(binary, chrome):
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
-            self.send_response(403 if self.path == "/grandchild" else (200 if self.path in pages else 404))
+            if self.path == "/partitioned-cookie":
+                self.send_response(200)
+                self.send_header("Set-Cookie", "chip_accepted=synthetic-cookie-value; Secure; Partitioned; Path=/")
+                self.send_header("Set-Cookie", "chip_rejected=synthetic-cookie-value; Partitioned; Path=/")
+                body = b"cookie control"
+            else:
+                self.send_response(403 if self.path == "/grandchild" else (200 if self.path in pages else 404))
             self.send_header("Content-Type", "application/xml" if self.path == "/sitemap.xml" else "text/html")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -445,6 +476,7 @@ def exercise(binary, chrome):
         assert result["status"] == "completed", result["error_text"]
         check_depth_samples(project, token, result)
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
+        asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")

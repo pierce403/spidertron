@@ -116,6 +116,9 @@ fn rejected_cookie_attributes(set_cookie: &str) -> Vec<&'static str> {
     let name = name.trim();
     let secure = cookie_has_flag(set_cookie, "Secure");
     let mut reasons = Vec::new();
+    if cookie_has_flag(set_cookie, "Partitioned") && !secure {
+        reasons.push("Partitioned without Secure");
+    }
     if cookie_attribute_value(set_cookie, "SameSite")
         .is_some_and(|value| value.eq_ignore_ascii_case("None")) && !secure {
         reasons.push("SameSite=None without Secure");
@@ -649,9 +652,9 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 severity: "medium",
                 category: "session",
                 confidence: "high",
-                description: "A Set-Cookie field has SameSite or name-prefix attributes that conformant browsers reject. Browser storage was not directly observed.".into(),
+                description: "A Set-Cookie field conflicts with the browser storage requirements for its attributes or name prefix.".into(),
                 evidence: format!("Set-Cookie header #{}: {}", index + 1, reasons.join(", ")),
-                remediation: "Set Secure for SameSite=None and prefixed cookies; set Path=/ and omit Domain for __Host- cookies.",
+                remediation: "Set Secure for Partitioned, SameSite=None, and prefixed cookies. For __Host- cookies, also set Path=/ and omit Domain.",
             });
             break;
         }
@@ -2453,6 +2456,10 @@ mod tests {
 
     #[test]
     fn cookie_acceptance_rules_follow_effective_attributes_without_leaking_values() {
+        assert_eq!(rejected_cookie_attributes("sid=synthetic-secret; pArTiTiOnEd"), vec!["Partitioned without Secure"]);
+        assert!(rejected_cookie_attributes("partitioned=synthetic-secret; Path=/").is_empty());
+        assert!(rejected_cookie_attributes("sid=Partitioned; Path=/").is_empty());
+        assert!(rejected_cookie_attributes("sid=synthetic-secret; Partitioned; sEcUrE").is_empty());
         assert_eq!(rejected_cookie_attributes("sid=synthetic-secret; SameSite=None"),
             vec!["SameSite=None without Secure"]);
         assert!(rejected_cookie_attributes("sid=synthetic-secret; SameSite=None; Secure").is_empty());
