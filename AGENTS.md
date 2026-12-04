@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- A saved job with zero new findings can export through its job-specific route. The project export API treats an empty finding ID list as all findings. Test the desktop download with unrelated findings present and check the job ID in the downloaded blob.
+
 - Passive findings are deduplicated by rule and exchange. For repeated Set-Cookie fields, collect every affected header ordinal before emitting one finding per rule. Include only ordinals and attribute reasons in evidence.
 
 - Check empty finding exports against a failed seed and a partially captured branch. Keep the saved status with the exported measurements. Browser timeout messages may contain target URLs, so use counts and status in the shareable coverage summary.

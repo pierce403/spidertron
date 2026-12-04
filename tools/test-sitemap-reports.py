@@ -439,6 +439,21 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
     print("CLI job exports matched the single new finding and the empty repeat audit across JSON, SARIF, CSV, and HTML. Unknown and wrong-project jobs wrote no files.")
 
 
+async def download_json(evaluate, until, job_id):
+    # Read the blob passed to Chrome by the actual download action.
+    await evaluate("""(() => {
+        window.fixtureExport = null;
+        const create = URL.createObjectURL;
+        URL.createObjectURL = function(blob) {
+            URL.createObjectURL = create;
+            blob.text().then(text => window.fixtureExport = JSON.parse(text));
+            return create.call(URL, blob);
+        };
+        [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'JSON').click();
+    })()""")
+    await until(f"window.fixtureExport?.scan_job_id === {json.dumps(job_id)}", "download for selected scan")
+
+
 async def check_exchange_findings(tab, project, token, target, hits, empty_project_id, cli, work):
     path = "/repeat-response"
     def capture():
@@ -539,17 +554,7 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
         report_rows = "document.querySelectorAll('tr:has(td select)')"
         assert await evaluate(f"{report_rows}.length") == 1
         assert finding["rule_id"] in await evaluate(f"{report_rows}[0].innerText")
-        # Inspect the actual export bytes before Chrome downloads the blob.
-        await evaluate("""(() => {
-            const create = URL.createObjectURL;
-            URL.createObjectURL = function(blob) {
-                URL.createObjectURL = create;
-                blob.text().then(text => window.fixtureExport = JSON.parse(text));
-                return create.call(URL, blob);
-            };
-            [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'JSON').click();
-        })()""")
-        await until("Array.isArray(window.fixtureExport?.findings)", "report-scoped JSON export")
+        await download_json(evaluate, until, job["id"])
         assert await evaluate("window.fixtureExport.findings.map(f => f.id)") == [finding["id"]]
         assert await evaluate("window.fixtureExport.scan_job_id") == job["id"]
         await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'All project findings').click()")
@@ -558,13 +563,15 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
         await open_report(duplicate["id"])
         assert await evaluate(f"{report_rows}.length") == 0
         assert await evaluate("document.body.innerText.includes('This report created no findings.')")
-        assert await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'JSON').disabled")
+        await download_json(evaluate, until, duplicate["id"])
+        assert await evaluate("window.fixtureExport.findings") == []
+        assert await evaluate("window.fixtureExport.scan_coverage.activity") == "selected_audit"
         await evaluate("document.querySelector('button[title*=\"Site Map\"]').click()")
         selector = "document.querySelector('.toolbar.mono label select')"
         await until(f"!!{selector}", "Site Map restored")
         await evaluate(f"(() => {{ const s = {selector}; s.value = ''; s.dispatchEvent(new Event('change')); }})()")
         assert hits == before
-    print("The first audit opened and exported only its new finding. The duplicate audit opened an empty report with export disabled. Returning to the project restored unrelated findings, with zero target requests.")
+    print("The first audit opened and exported only its new finding. The duplicate audit downloaded a report with zero findings and its own audit coverage. Returning to the project restored unrelated findings, with zero target requests.")
     print("The response inspector distinguished a zero-signal inspection from a missing sample, retained a suppressed duplicate and followed report selection across two captures.")
     print("Site Map displayed the exact finding, evidence and remediation for the older of two captures at one URL. The newer capture showed no findings, and switching between them sent no target requests.")
 
@@ -885,6 +892,19 @@ async def check_empty_depth_report(tab, job_id, message, missing):
         content = await evaluate(f"{panel}.innerText")
         assert message in content and f"Navigation attempts without a captured response: {missing}" in content, content
         assert not await evaluate(f"Boolean({panel}.querySelector('tbody tr'))")
+
+
+async def download_failed_crawl(tab, job_id):
+    async with site_map(tab) as (evaluate, until):
+        action = "[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Open crawl report')"
+        await until(f"Boolean({action})", "failed crawl report action")
+        await evaluate(f"{action}.click()")
+        await until("document.body.innerText.includes('Scan status failed')", "failed crawl status")
+        await download_json(evaluate, until, job_id)
+        assert await evaluate("window.fixtureExport.findings") == []
+        assert await evaluate("window.fixtureExport.scan_coverage.navigation_responses_missing") == 1
+        assert await evaluate("window.fixtureExport.scan_coverage.status") == "failed"
+        await evaluate("""document.querySelector('button[title*="Site Map"]').click()""")
 
 
 async def check_capped_branch_queue(tab, project, token, target, hits):
@@ -1244,6 +1264,9 @@ def exercise(binary, chrome, cli=None):
         assert failed["pages_crawled"] == 1 and not failed["pages_by_depth"]
         assert failed["metadata_responses"] == {"discovery": 0, "other": 0}
         asyncio.run(check_empty_depth_report(tab, failed["id"], "No navigation page response has been captured.", 1))
+        before_download = list(hits)
+        asyncio.run(download_failed_crawl(tab, failed["id"]))
+        assert hits == before_download
         # Each engine starts with only its root recorded in the Site Map.
         for engine in ("static", "browser"):
             prefix = "/gap-" + engine

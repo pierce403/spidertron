@@ -718,12 +718,13 @@ onMounted(() => {
     </span>
     <span class="spacer"></span>
     <button
-      v-if="displayedJob.findings_count > 0 || (displayedJob.status !== 'running' && (displayedJob.operation === 'selected_audit' || displayedJob.mode === 'crawl_and_audit'))"
+      v-if="displayedJob.findings_count > 0 || displayedJob.status !== 'running'"
       type="button"
       class="btn"
       @click="emit('open-findings', displayedJob)"
     >
-      View Findings ({{ displayedJob.findings_count }})
+      <template v-if="displayedJob.mode === 'crawl' && displayedJob.operation !== 'selected_audit'">Open crawl report</template>
+      <template v-else>View Findings ({{ displayedJob.findings_count }})</template>
     </button>
   </div>
 

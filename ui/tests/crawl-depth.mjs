@@ -94,6 +94,13 @@ try {
   assert.match(olderReport, /Linked findings in this report · 0 of 1/);
   assert.doesNotMatch(olderReport, /Title (first|second|unrelated)/);
   assert.match(olderReport, /disabled[^>]*>JSON</);
+  const emptyScan = { id: "zero", project_id: "test", findings_count: 0, mode: "crawl", status: "failed" };
+  const emptyReport = await renderFindings(emptyScan);
+  assert.match(emptyReport, /Scan status failed/);
+  assert.doesNotMatch(emptyReport, /disabled[^>]*>JSON</);
+  assert.match(await renderFindings({ ...emptyScan, project_id: "another" }), /disabled[^>]*>JSON</);
+  assert.match(await render(emptyScan), /Open crawl report/);
+  assert.doesNotMatch(await render({ ...emptyScan, status: "running" }), /Open crawl report/);
   console.log("Site Map shows populated depths, empty and legacy job records, and omits depth for selected audits.");
 } finally {
   await server.close();

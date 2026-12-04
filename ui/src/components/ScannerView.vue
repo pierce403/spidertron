@@ -30,6 +30,9 @@ const reportIds = computed(() => {
   }
   return ids;
 });
+const exportDisabled = computed(() => Boolean(props.report && (
+  props.report.project_id !== props.projectId || (props.report.findings_count > 0 && !reportIds.value?.size)
+)));
 const visibleFindings = computed(() => props.findings.filter(finding =>
   finding.project_id === props.projectId && (!reportIds.value || reportIds.value.has(finding.id))
 ));
@@ -177,8 +180,7 @@ async function addManualFinding() {
 
 async function exportReport(format: "html" | "sarif" | "json" | "csv") {
   const ids = reportIds.value;
-  // An empty ID list requests the whole project from the export API.
-  if (ids && !ids.size) return;
+  if (exportDisabled.value) return;
   const job = props.report && ids?.size === props.report.findings_count ? props.report : null;
   const project = `/api/projects/${encodeURIComponent(props.projectId)}`;
   const endpoint = job ? `${project}/quickscan/${encodeURIComponent(job.id)}/reports/export` : `${project}/reports/export`;
@@ -221,15 +223,19 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
         <button v-if="report" type="button" class="btn" @click="emit('clear-report')">All project findings</button>
         <button type="button" v-if="!report" class="btn btn-primary" @click="addManualFinding">+ Manual Finding</button>
         <label class="check-label"><input v-model="redactExport" type="checkbox" /> Redact Secrets</label>
-        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('html')">HTML</button>
-        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('sarif')">SARIF</button>
-        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('json')">JSON</button>
-        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('csv')">CSV</button>
+        <button type="button" class="btn" :disabled="exportDisabled" @click="exportReport('html')">HTML</button>
+        <button type="button" class="btn" :disabled="exportDisabled" @click="exportReport('sarif')">SARIF</button>
+        <button type="button" class="btn" :disabled="exportDisabled" @click="exportReport('json')">JSON</button>
+        <button type="button" class="btn" :disabled="exportDisabled" @click="exportReport('csv')">CSV</button>
         <button type="button" class="btn" @click="emit('refresh')">Refresh</button>
         </template>
         <button v-else type="button" class="btn" @click="refreshOast()">Refresh</button>
       </div>
     </div>
+    <p v-if="!showOast && report?.status" class="muted">
+      Scan status {{ report.status }}
+      <template v-if="report.mode === 'crawl' && report.operation !== 'selected_audit'"> · Crawl only</template>
+    </p>
     <p v-if="!showOast && report && reportIds && reportIds.size < report.findings_count" class="muted" role="status">
       Linked findings in this report · {{ reportIds.size }} of {{ report.findings_count }}
     </p>
