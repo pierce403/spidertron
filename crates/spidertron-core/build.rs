@@ -1,10 +1,19 @@
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/refs/heads/main");
+    // Rerun when the checked-out revision moves. A linked worktree keeps these files
+    // outside `.git`, and Cargo reruns the script on every build while a watched path
+    // is missing, so ask Git where they are and watch only the ones that exist.
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    for name in ["HEAD", "logs/HEAD"].into_iter().chain(branch.as_deref()) {
+        let path = git(&["rev-parse", "--git-path", name]).map(PathBuf::from);
+        if let Some(path) = path.filter(|path| path.is_file()) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
     println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     println!("cargo:rerun-if-changed=build.rs");
@@ -22,14 +31,7 @@ fn main() {
 
     let compiled_utc = format_utc_rfc3339(epoch_secs);
 
-    let mut revision = Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into());
+    let mut revision = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
 
     if Command::new("git")
         .args(["diff", "--quiet", "HEAD", "--", "crates", "ui", "src-tauri", "Cargo.toml", "Cargo.lock"])
@@ -41,6 +43,17 @@ fn main() {
 
     println!("cargo:rustc-env=SPIDERTRON_COMPILED={compiled_utc}");
     println!("cargo:rustc-env=SPIDERTRON_REVISION={revision}");
+}
+
+/// Trimmed output of a successful Git command, if it printed anything.
+fn git(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Convert Unix epoch seconds to ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) with zero build-dep bloat.
