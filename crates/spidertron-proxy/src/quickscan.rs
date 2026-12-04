@@ -279,6 +279,8 @@ pub struct QuickScanJobRecord {
     pub security_metadata_samples: Option<Vec<SecurityMetadataSample>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation_responses_missing: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_responses_missing: Option<u32>,
     #[serde(default)]
     pub depth_reached: u32,
     #[serde(default)]
@@ -326,6 +328,7 @@ pub struct CrawlMetadataResponses {
 #[derive(Default)]
 struct CrawlDepthReport {
     navigation_responses_missing: u32,
+    metadata_responses_missing: u32,
     metadata: CrawlMetadataResponses,
     security_metadata_samples: Vec<SecurityMetadataSample>,
     counts: Vec<u32>,
@@ -384,13 +387,16 @@ impl CrawlDepthReport {
     }
 
     fn record_missing(&mut self, url: &CrawlUrl) {
-        if !is_crawl_metadata(url) {
+        if is_crawl_metadata(url) {
+            self.metadata_responses_missing += 1;
+        } else {
             self.navigation_responses_missing += 1;
         }
     }
 
     fn write_to(&self, job: &mut QuickScanJobRecord) {
         job.navigation_responses_missing = Some(self.navigation_responses_missing);
+        job.metadata_responses_missing = Some(self.metadata_responses_missing);
         job.metadata_responses = Some(self.metadata);
         job.security_metadata_samples.get_or_insert_with(Vec::new).clone_from(&self.security_metadata_samples);
         job.depth_reached = self.counts.len().saturating_sub(1) as u32;
@@ -974,6 +980,9 @@ impl QuickScanRunner {
             if fatal_error.is_some() || ctrl.cancelled.load(Ordering::SeqCst) { break; }
             if !main_page_counted {
                 depth_report.record_missing(&url);
+                if is_crawl_metadata(&url) {
+                    incomplete_reason.get_or_insert_with(|| "Metadata attempt ended without a captured response".into());
+                }
                 self.update_job(store.as_ref(), &events, &job_id, |job| depth_report.write_to(job));
             }
             let observation = match browser.state_observation().await {
@@ -1838,6 +1847,7 @@ impl QuickScanRunner {
             metadata_responses: None,
             security_metadata_samples: None,
             navigation_responses_missing: None,
+            metadata_responses_missing: None,
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
@@ -2264,6 +2274,7 @@ impl QuickScanRunner {
             metadata_responses: Some(CrawlMetadataResponses::default()),
             security_metadata_samples: Some(Vec::new()),
             navigation_responses_missing: Some(0),
+            metadata_responses_missing: Some(0),
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
@@ -2893,10 +2904,14 @@ impl QuickScanRunner {
                 reason,
                 None,
             );
-        } else if audit_limit_reached || crawl_limit_reason.is_some() || depth_report.navigation_responses_missing > 0 {
+        } else if audit_limit_reached || crawl_limit_reason.is_some() || depth_report.navigation_responses_missing > 0
+            || depth_report.metadata_responses_missing > 0 {
             let mut reasons: Vec<_> = crawl_limit_reason.into_iter().collect();
             if depth_report.navigation_responses_missing > 0 {
                 reasons.push(format!("Navigation attempts without a captured response: {}", depth_report.navigation_responses_missing));
+            }
+            if depth_report.metadata_responses_missing > 0 {
+                reasons.push(format!("Metadata attempts without a captured response: {}", depth_report.metadata_responses_missing));
             }
             if audit_limit_reached {
                 if self.get_job(&project_id, &job_id)

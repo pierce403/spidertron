@@ -1501,6 +1501,36 @@ async def check_cookie_attributes(tab, project, token, target, hits):
         assert not {"__Http-no-http", "__Http-no-sec", "__Host-Http-no-http", "__hTtP-case", "__Host-Http-wrong-path"} & stored.keys()
     print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit matched Chromium on all eight HTTP prefix controls and reported the affected ordinals without sending target traffic.")
 
+async def check_missing_metadata(tab, project, token, target, hits, cli, api, work):
+    for engine in ("static", "browser"):
+        branch = target + "/mapcheck-" + engine
+        seed = request(project + "/quickscan", token, {"target": branch + "/", "mode": "crawl", "max_depth": 0, "max_pages": 1})
+        wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] != "running", "capture metadata branch")
+        job = request(project + "/sitemap/crawl", token, {"node_id": branch, "mode": "crawl", "engine": engine, "max_depth": 1, "max_pages": 16})
+        url = project + "/quickscan/" + job["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", f"{engine} metadata response gap", timeout=45)
+        saved = request(url, token)
+        assert saved["status"] == "incomplete" and saved["metadata_responses_missing"] == 1, saved
+        assert saved["navigation_responses_missing"] == 0 and saved["metadata_responses"]["discovery"] == 1, saved
+        prefix = urlsplit(branch).path
+        assert prefix + "/closed-map.xml" in hits and prefix + "/absent.xml" in hits
+        before = list(hits)
+        exported = request(url + "/reports/export", token, {"format": "html", "redact": True})
+        message = "Metadata attempts without a captured response: 1"
+        assert exported["scan_coverage"]["metadata_responses_missing"] == 1 and message in exported["content"]
+        if cli:
+            output = subprocess.check_output([str(cli), "--api-url", api, "--token", token, "scan-report", job["id"]], cwd=work, text=True, timeout=10,
+                                             env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+            assert message in output
+        async with site_map(tab) as (evaluate, until):
+            selector = "document.querySelector('.toolbar.mono label select')"
+            await until(f"[...({selector}?.options ?? [])].some(o => o.value === {json.dumps(job['id'])})", "metadata report in selector")
+            await evaluate(f"(() => {{ const el = {selector}; el.value = {json.dumps(job['id'])}; el.dispatchEvent(new Event('change')); }})()")
+            await until(f"document.querySelector('.crawl-depth-report')?.textContent.includes({json.dumps(message)})", "missing metadata in Site Map")
+        assert hits == before
+    print("Static and browser Site Map branches reported the dropped sitemap response, captured the 404 control, and showed incomplete coverage in the CLI, UI and exported report.")
+
+
 async def check_empty_depth_report(tab, job_id, message, missing):
     async with site_map(tab) as (evaluate, until):
         selector = "document.querySelector('.toolbar.mono label select')"
@@ -1633,7 +1663,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         def do_GET(self):
             arrivals.append(time.monotonic())
             hits.append(self.path)
-            if self.path.endswith("/closed") or (self.path == "/response-check/mixed" and hits.count(self.path) == 2):
+            if self.path.endswith(("/closed", "/closed-map.xml")) or (self.path == "/response-check/mixed" and hits.count(self.path) == 2):
                 self.close_connection = True
                 return
             if self.path == "/response-check/no-content":
@@ -1645,6 +1675,8 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
             for prefix in ("/gap-static", "/gap-browser"):
                 pages[prefix] = f'<a href="{prefix}/closed">Closed</a><a href="{prefix}/denied">Denied</a>'.encode()
+            for prefix in ("/mapcheck-static", "/mapcheck-browser"):
+                pages[prefix + "/"] = f'<a href="{prefix}/closed-map.xml">Map</a><a href="{prefix}/absent.xml">Absent</a>'.encode()
             if self.path in ("/gap-static/denied", "/gap-browser/denied"):
                 self.send_response(403)
                 self.send_header("Content-Length", "0")
@@ -1838,7 +1870,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         audits = sorted((job for job in jobs if job["operation"] == "selected_audit"),
                        key=lambda job: job["created_at_ms"])
         assert len(audits) == 2
-        assert all("navigation_responses_missing" not in audit for audit in audits)
+        assert all("navigation_responses_missing" not in audit and "metadata_responses_missing" not in audit for audit in audits)
         samples = []
         for audit in audits:
             assert audit["passive_responses_submitted"] == 1 and audit["audit_requests_sent"] == 0
@@ -1945,7 +1977,8 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                 assert "Navigation attempts without a captured response: 1" in report.stdout and hits == before_report
             before_export = list(hits)
             coverage = {"activity": "crawl", "status": "incomplete", "pages_by_depth": [1, 1],
-                        "navigation_responses_missing": 1, "audit_requests_sent": 0, "passive_responses_submitted": 0}
+                        "navigation_responses_missing": 1, "metadata_responses_missing": 0,
+                        "audit_requests_sent": 0, "passive_responses_submitted": 0}
             for fmt in ("json", "sarif", "html"):
                 exported = request(url + "/reports/export", token, {"format": fmt, "redact": True})
                 assert exported["scan_coverage"] == coverage and exported["findings_count"] == 0
@@ -1967,6 +2000,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                 assert list(csv.DictReader(io.StringIO(flat.stdout))) == []
             assert hits == before_export
         print("Static and browser branch reports counted one missing child response and retained the HTTP 403 at depth one.")
+        asyncio.run(check_missing_metadata(tab, project, token, target, hits, cli, api, work))
         if cli:
             def cli_crawl(operation, path, depth, pages):
                 result = subprocess.run([str(cli), "--api-url", api, "--token", token, operation,
@@ -2024,6 +2058,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
             stale.pop("security_metadata_samples", None)
             stale.pop("metadata_responses", None)
             stale.pop("navigation_responses_missing", None)
+            stale.pop("metadata_responses_missing", None)
             stale.pop("indexed_pages_by_depth", None)
             # Reopen a saved audit that predates whole-job rule counts.
             previous = dict(next(iter(reviewed_policies.values())), id="sample-only-report")
@@ -2095,6 +2130,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                 interrupted = next(job for job in jobs if job["id"] == stale["id"])
                 assert "security_metadata_samples" not in interrupted
                 assert "navigation_responses_missing" not in interrupted
+                assert "metadata_responses_missing" not in interrupted
                 assert interrupted["phase"] == interrupted["status"] == "interrupted"
                 assert interrupted["error_text"] == stale["error_text"]
                 legacy = request(base + latest["project_id"] + "/quickscan/" + stale["id"] + "/reports/export",

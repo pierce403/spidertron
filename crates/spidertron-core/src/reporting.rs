@@ -96,6 +96,8 @@ pub struct ScanCoverage {
     pub pages_by_depth: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation_responses_missing: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_responses_missing: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -551,6 +553,9 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
                 }
                 out.push_str("</tbody></table>");
             }
+        }
+        if let Some(count) = scan.metadata_responses_missing {
+            out.push_str(&format!("<p>Metadata attempts without a captured response: {count}</p>"));
         }
         if let Some(count) = scan.navigation_responses_missing {
             out.push_str(&format!("<p>Navigation attempts without a captured response: {count}</p>"));

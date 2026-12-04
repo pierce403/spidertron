@@ -1110,6 +1110,9 @@ fn print_crawl_response_counts(job: &Value) {
             }
         }
     }
+    if let Some(missing) = job["metadata_responses_missing"].as_u64() {
+        println!("Metadata attempts without a captured response: {missing}");
+    }
     if let Some(missing) = job["navigation_responses_missing"].as_u64() {
         println!("Navigation attempts without a captured response: {missing}");
     }

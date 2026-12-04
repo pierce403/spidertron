@@ -4581,6 +4581,7 @@ fn export_findings_report(
                 audit_requests_sent: job.audit_requests_sent,
                 pages_by_depth: measured_depth.then(|| job.pages_by_depth.clone()),
                 navigation_responses_missing: job.navigation_responses_missing,
+                metadata_responses_missing: job.metadata_responses_missing,
             }
         }),
         owasp_evidence: scan.as_ref().map(|job| owasp_scan_evidence(job, items.iter().map(|f| (&f.rule_id, &f.id)))),

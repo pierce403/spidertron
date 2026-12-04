@@ -6515,6 +6515,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         metadata_responses: Some(Default::default()),
         security_metadata_samples: Some(Vec::new()),
         navigation_responses_missing: Some(0),
+        metadata_responses_missing: Some(0),
         urls_discovered: 7,
         findings_count: 1,
         passive_responses_submitted: 0,
@@ -6536,6 +6537,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     legacy_qs.as_object_mut().unwrap().remove("metadata_responses");
     legacy_qs.as_object_mut().unwrap().remove("security_metadata_samples");
     legacy_qs.as_object_mut().unwrap().remove("navigation_responses_missing");
+    legacy_qs.as_object_mut().unwrap().remove("metadata_responses_missing");
     legacy_qs.as_object_mut().unwrap().remove("passive_responses_submitted");
     legacy_qs.as_object_mut().unwrap().remove("passive_check_coverage");
     legacy_qs.as_object_mut().unwrap().remove("selected_records_without_status");
@@ -6549,6 +6551,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     assert!(recovered_legacy.metadata_responses.is_none());
     assert!(recovered_legacy.security_metadata_samples.is_none());
     assert!(recovered_legacy.navigation_responses_missing.is_none());
+    assert!(recovered_legacy.metadata_responses_missing.is_none());
     assert_eq!(recovered_legacy.passive_responses_submitted, 0);
     assert!(recovered_legacy.passive_check_coverage.is_empty());
     assert_eq!(recovered_legacy.selected_records_without_status, 0);
