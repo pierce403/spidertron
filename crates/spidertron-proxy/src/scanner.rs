@@ -282,34 +282,46 @@ fn csp_has_only_empty_enforced_values(policies: &[&str]) -> bool {
 }
 
 fn csp_allows_arbitrary_inline_scripts(policies: &[&str]) -> bool {
-    !policies.is_empty() && policies.iter().all(|policy| {
-        // A comma-separated policy list needs separate parsing; decline a
-        // finding until every enforced member can be evaluated.
-        if policy.contains(',') { return false; }
+    let mut explicitly_allowed = false;
+    for policy in policies.iter().flat_map(|value| value.split(',')) {
         let mut script_elem = None;
         let mut script = None;
         let mut default = None;
-        for directive in policy.split(';') {
+        let mut sandbox_seen = false;
+        for directive in policy.split(';').filter(|d| d.is_ascii()) {
             let mut parts = directive.split_ascii_whitespace();
             let Some(name) = parts.next() else { continue; };
-            let sources: Vec<_> = parts.collect();
             if name.eq_ignore_ascii_case("script-src-elem") && script_elem.is_none() {
-                script_elem = Some(sources);
+                script_elem = Some(parts);
             } else if name.eq_ignore_ascii_case("script-src") && script.is_none() {
-                script = Some(sources);
+                script = Some(parts);
             } else if name.eq_ignore_ascii_case("default-src") && default.is_none() {
-                default = Some(sources);
+                default = Some(parts);
+            } else if name.eq_ignore_ascii_case("sandbox") && !sandbox_seen {
+                sandbox_seen = true;
+                if !parts.any(|token| token.eq_ignore_ascii_case("allow-scripts")) {
+                    return false;
+                }
             }
         }
-        let Some(sources) = script_elem.or(script).or(default) else { return false; };
-        sources.iter().any(|source| source.eq_ignore_ascii_case("'unsafe-inline'"))
-            && !sources.iter().any(|source| {
-                let lower = source.to_ascii_lowercase();
-                lower == "'strict-dynamic'" || lower.starts_with("'nonce-")
-                    || lower.starts_with("'sha256-") || lower.starts_with("'sha384-")
-                    || lower.starts_with("'sha512-")
-            })
-    })
+        // A policy with no applicable source directive adds no script restriction.
+        let Some(sources) = script_elem.or(script).or(default) else { continue; };
+        let mut unsafe_inline = false;
+        for source in sources {
+            let lower = source.to_ascii_lowercase();
+            if lower == "'strict-dynamic'" || lower.starts_with("'nonce-")
+                || lower.starts_with("'sha256-") || lower.starts_with("'sha384-")
+                || lower.starts_with("'sha512-") {
+                return false;
+            }
+            unsafe_inline |= lower == "'unsafe-inline'";
+        }
+        if !unsafe_inline {
+            return false;
+        }
+        explicitly_allowed = true;
+    }
+    explicitly_allowed
 }
 
 fn mixed_content_tag(html: &str) -> Option<&'static str> {
@@ -481,7 +493,7 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                     severity: "low",
                     category: "headers",
                     confidence: "high",
-                    description: "Every inspected enforced CSP permits arbitrary inline script elements through its effective source directive. This is a policy weakness, not proof of script injection.".into(),
+                    description: "An enforced response header explicitly allows arbitrary inline script elements. The other inspected CSP header directives allow them as well.".into(),
                     evidence: format!("{} {} returned an enforced CSP allowing arbitrary inline scripts; policy values omitted", ex.summary.method, ex.summary.path),
                     remediation: "Remove 'unsafe-inline' from script sources and use nonces or hashes for intended inline scripts.",
                 });
@@ -2757,7 +2769,13 @@ mod tests {
     fn csp_inline_script_lead_requires_every_enforced_policy_to_allow_it() {
         assert!(csp_allows_arbitrary_inline_scripts(&["default-src 'self'; script-src 'unsafe-inline' https:"]));
         assert!(csp_allows_arbitrary_inline_scripts(&["default-src 'unsafe-inline'", "script-src-elem 'unsafe-inline'"]));
+        assert!(csp_allows_arbitrary_inline_scripts(&["img-src 'self', script-src 'unsafe-inline'"]));
+        assert!(csp_allows_arbitrary_inline_scripts(&["sandbox allow-scripts; sandbox", "script-src 'unsafe-inline'"]));
         for policies in [
+            vec![],
+            vec!["img-src 'self'", "sandbox allow-scripts"],
+            vec!["script-src 'unsafe-inline'; sandbox"],
+            vec!["script-src 'unsafe-inline', sandbox; sandbox allow-scripts"],
             vec!["script-src 'self'"],
             vec!["script-src 'unsafe-inline' 'nonce-synthetic'"],
             vec!["script-src 'unsafe-inline' 'sha256-synthetic'"],

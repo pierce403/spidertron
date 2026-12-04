@@ -553,6 +553,59 @@ async def check_csp_headers(tab, project, token, target, hits, reports):
     print("Passive branch audit linked the empty enforced CSP to its saved HTML response. Chromium loaded the image with the empty policy and blocked it with either restrictive header control.")
 
 # The last field is whether a second HTTP origin can embed the document.
+INLINE_POLICIES = {
+    "joined": (["script-src 'unsafe-inline', script-src-elem 'unsafe-inline'"], True),
+    "separate": (["script-src 'unsafe-inline'", "img-src 'self'"], True),
+    "neutral-first": (["img-src 'self', script-src 'unsafe-inline'"], True),
+    "restrictive": (["script-src 'unsafe-inline', default-src 'self'"], False),
+    "sandbox": (["script-src 'unsafe-inline'; sandbox"], False),
+    "sandbox-allows": (["sandbox allow-scripts, script-src 'unsafe-inline'"], True),
+    "sandbox-intersection": (["sandbox allow-scripts; script-src 'unsafe-inline'", "sandbox"], False),
+    "directive-order": (["script-src-elem 'self'; script-src 'unsafe-inline'; script-src-elem 'unsafe-inline'"], False),
+    "nonce": (["script-src 'unsafe-inline' 'nonce-Zml4dHVyZQ=='"], False),
+}
+
+
+async def check_inline_policies(tab, project, token, target, hits):
+    prefix = "/inline-policy/"
+    exchanges = {}
+    async def navigate(page):
+        # Sandboxed pages may disable the script timers used by the workbench fixture.
+        async with websockets.connect(tab["webSocketDebuggerUrl"]) as socket:
+            await socket.send(json.dumps({"id": 1, "method": "Page.navigate", "params": {"url": page}}))
+            while True:
+                message = json.loads(await asyncio.wait_for(socket.recv(), timeout=5))
+                if message.get("id") == 1:
+                    assert "error" not in message and "errorText" not in message["result"], message
+                    return
+
+    async with site_map(tab) as (evaluate, until):
+        workbench = await evaluate("location.href")
+        for case, (_, allowed) in INLINE_POLICIES.items():
+            page = target + prefix + case
+            await navigate(page)
+            await until(f"location.href === {json.dumps(page)} && document.readyState === 'complete'", case)
+            assert await evaluate("document.title === 'Script ran'") == allowed, case
+            job = request(project + "/quickscan", token, {"target": page, "mode": "crawl", "max_pages": 1, "max_depth": 0})
+            url = project + "/quickscan/" + job["id"]
+            wait_for(lambda: request(url, token)["status"] == "completed", "stored inline policy")
+            exchanges[case] = request(url, token)["page_samples_by_depth"][0][0]["exchange_id"]
+        await navigate(workbench)
+        await until("!!document.querySelector('button[title*=\"Site Map\"]')", "restored workbench")
+    before = list(hits)
+    for case in INLINE_POLICIES:
+        job = request(project + "/sitemap/audit", token, {"node_id": target + prefix + case, "audit_level": "passive"})
+        url = project + "/quickscan/" + job["id"]
+        wait_for(lambda: request(url, token)["status"] == "completed", "passive inline policy audit")
+        result = request(url, token)
+        assert result["passive_responses_submitted"] == 1 and result["audit_requests_sent"] == 0
+    rows = request(project + "/findings", token)
+    flagged = {f["exchange_id"] for f in rows if f["rule_id"] == "passive.csp_allows_unsafe_inline_script"}
+    mismatches = [case for case, (_, allowed) in INLINE_POLICIES.items() if (exchanges[case] in flagged) != allowed]
+    assert hits == before and not mismatches, (hits[len(before):], mismatches)
+    print(f"Passive inline-script CSP findings matched Chromium on {len(INLINE_POLICIES)} saved pages, including joined policies and blocking sandboxes. Endpoint audits sent zero target requests.")
+
+
 FRAME_POLICIES = {
     "wildcard-deny": (["frame-ancestors *"], ["DENY"], False, True),
     "wildcard-sameorigin": (["frame-ancestors 'self' *"], ["SAMEORIGIN"], False, True),
@@ -816,6 +869,17 @@ def exercise(binary, chrome, cli=None):
                 self.end_headers()
                 self.wfile.write(b"{}")
                 return
+            if self.path.startswith("/inline-policy/"):
+                case = self.path.rsplit("/", 1)[1]
+                self.send_response(200)
+                for policy in INLINE_POLICIES[case][0]:
+                    self.send_header("Content-Security-Policy", policy)
+                body = b"<title>Original</title><script>document.title = 'Script ran'</script>"
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path.startswith("/frame-policy/"):
                 case = self.path.rsplit("/", 1)[1]
                 policies, xfo, report_only, _ = FRAME_POLICIES[case]
@@ -991,6 +1055,7 @@ def exercise(binary, chrome, cli=None):
         check_passive_media(project, token, target, hits)
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_frame_policies(tab, project, token, target, hits))
+        asyncio.run(check_inline_policies(tab, project, token, target, hits))
         failed = request(project + "/quickscan", token, {"target": target + "/response-check/closed",
                          "mode": "crawl", "max_pages": 1, "max_depth": 0})
         failed_url = project + "/quickscan/" + failed["id"]
