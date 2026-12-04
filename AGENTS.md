@@ -159,6 +159,7 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 - Account for captured navigation and metadata at the same response observation in both crawl engines. A browser subresource can itself have a metadata-like path while the top-level navigation is a page. Record only one capture per browser navigation.
 - Count crawl HTTP outcomes against the same navigation population as the per-depth totals. A 403 document counts at the depth it was captured, and metadata and browser subrequests stay outside the table. Check the distribution beyond the eight saved samples.
 - Record the depth sample at the same point the navigation page is counted. Store the exchange ID and sequence number so opening a sample reads History without fetching the URL again. A bounded sample list must not limit page counts.
+- When reporting a page-limit stop, count entries at their current recorded depth. The browser loop has already popped the first unvisited URL when it checks its budget. Include that entry even if it was the last one in the queue.
 - The Site Map gets per-depth navigation counts from the job record. An empty or absent count list can occur on an older job. Use positive page counts as evidence of observed depth in both the Site Map and CLI. The metadata response counters distinguish a current job with no captured navigation from a legacy job without depth evidence. Run the UI regression with `cd ui && node tests/crawl-depth.mjs`.
 
 

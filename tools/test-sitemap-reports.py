@@ -646,6 +646,40 @@ async def check_empty_depth_report(tab, job_id, message):
         assert not await evaluate(f"Boolean({panel}.querySelector('tbody tr'))")
 
 
+async def check_capped_branch_queue(tab, project, token, target, hits):
+    for case, expected in (
+        ("mixed", "queued navigation URLs 1, metadata URLs 1, shallowest queued navigation depth 1"),
+        ("single", "queued navigation URLs 1, metadata URLs 0, shallowest queued navigation depth 1"),
+        ("metadata", "queued navigation URLs 0, metadata URLs 1"),
+        ("empty", ""),
+    ):
+        path = "/capped-" + case
+        seed = request(project + "/quickscan", token, {"target": target + path, "mode": "crawl", "max_depth": 0, "max_pages": 1})
+        wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] == "completed", "capture branch seed")
+        for engine in ("static", "browser"):
+            before = len(hits)
+            job = request(project + "/sitemap/crawl", token, {"node_id": target + path, "mode": "crawl",
+                          "engine": engine, "max_pages": 1, "max_depth": 2, "requests_per_second": 50})
+            url = project + "/quickscan/" + job["id"]
+            wait_for(lambda: request(url, token)["status"] != "running", "capped branch")
+            result = request(url, token)
+            assert result["status"] == ("incomplete" if expected else "completed"), result["error_text"]
+            assert result["pages_by_depth"] == [1] and result["pages_crawled"] == 1
+            assert hits[before:] == [path], hits[before:]
+            if expected:
+                assert result["error_text"].endswith("(" + expected + ")"), result["error_text"]
+            else:
+                assert not result["error_text"]
+            if case == "mixed":
+                async with site_map(tab) as (evaluate, until):
+                    bar = "document.querySelector('.toolbar.mono')"
+                    select = f"{bar}?.querySelector('select')"
+                    await until(f"[...({select}?.options ?? [])].some(o => o.value === {json.dumps(job['id'])})", "saved capped report")
+                    await evaluate(f"(() => {{ const s = {select}; s.value = {json.dumps(job['id'])}; s.dispatchEvent(new Event('change')); }})()")
+                    await until(f"{bar}?.innerText.includes({json.dumps(expected)})", "queue counts in the displayed branch report")
+    print("Static and browser branch reports counted unrequested navigation and metadata URLs at the page cap, including a single pending child. An empty queue completed at the same cap. Only each seed was fetched.")
+
+
 def check_depth_samples(project, token, job):
     assert job["metadata_responses"] == {"discovery": 6, "other": 11}, job["metadata_responses"]
     assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
@@ -697,6 +731,14 @@ def exercise(binary, chrome, cli=None):
                           "/depth-report/child": b'<a href="/depth-report/grandchild">Grandchild</a>',
                           "/depth-report/grandchild": b"Done"})
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
+            for case in ("mixed", "single", "metadata", "empty"):
+                prefix = "/capped-" + case
+                parts = [b'<a href="/outside-capped-branch">Sibling</a>']
+                if case in {"mixed", "single"}:
+                    parts.extend([f'<a href="{prefix}/child">Child</a>'.encode()] * 2)
+                if case in {"mixed", "metadata"}:
+                    parts.append(f'<a href="{prefix}/sitemap.xml">Sitemap</a>'.encode())
+                pages[prefix] = b"".join(parts)
             body = pages.get(self.path, b"missing")
             if self.path == "/repeat-response":
                 self.send_response_only(200)
@@ -914,6 +956,7 @@ def exercise(binary, chrome, cli=None):
                 rows = ", ".join(f"{depth}={count}" for depth, count in enumerate(counts))
                 assert "Navigation pages by depth: " + rows in output, output
             print("Both CLI crawl commands distinguished metadata-only captures from observed depth. A one-page budget reported depth 0/2 and its stop reason. The domain and branch crawls reported the actual page counts through depth two.")
+        asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
         # The cookie fixture leaves the workbench tab on the target origin.
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")

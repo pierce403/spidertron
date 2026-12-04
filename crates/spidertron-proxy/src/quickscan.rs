@@ -762,13 +762,22 @@ impl QuickScanRunner {
         let mut pause_reason = None;
         let mut incomplete_reason = None;
         let mut fatal_error = None;
+        let mut page_limit_reason = None;
 
         while let Some((url, depth)) = queue.pop_front() {
             if ctrl.cancelled.load(Ordering::SeqCst) || pause_reason.is_some() || fatal_error.is_some() {
                 break;
             }
             if pages_crawled >= max_pages || requests_sent >= request_limit {
-                incomplete_reason = Some(format!("browser crawl limit reached ({max_pages} pages, {request_limit} requests)"));
+                if pages_crawled >= max_pages {
+                    // The loop has already taken this entry off the queue.
+                    let current = (url, depth);
+                    let remaining = std::iter::once(&current);
+                    page_limit_reason = queued_page_limit_reason("browser", max_pages, remaining.chain(queue.iter()), &visited);
+                }
+                if requests_sent >= request_limit {
+                    incomplete_reason.get_or_insert_with(|| format!("browser request limit of {request_limit} reached"));
+                }
                 break;
             }
             if visited.get(&url) != Some(&depth) { continue; }
@@ -1417,9 +1426,7 @@ impl QuickScanRunner {
             ("failed", error, Some(now_ms()))
         } else if let Some(reason) = pause_reason {
             ("paused", reason, None)
-        } else if pages_crawled >= max_pages && !queue.is_empty() {
-            ("incomplete", format!("browser page limit of {max_pages} reached"), Some(now_ms()))
-        } else if let Some(reason) = incomplete_reason {
+        } else if let Some(reason) = page_limit_reason.or(incomplete_reason) {
             ("incomplete", reason, Some(now_ms()))
         } else {
             ("completed", String::new(), Some(now_ms()))
@@ -2694,8 +2701,11 @@ impl QuickScanRunner {
             });
         }
 
-        let crawl_limit_reached = pages_crawled >= max_pages
-            && queue.iter().any(|(url, depth)| visited.get(url) == Some(depth));
+        let crawl_limit_reason = if pages_crawled >= max_pages {
+            queued_page_limit_reason("crawl", max_pages, queue.iter(), &visited)
+        } else {
+            None
+        };
         let mut audit_limit_reached = false;
         if mode == QuickScanMode::CrawlAndAudit
             && audit_level.includes_active()
@@ -2787,11 +2797,8 @@ impl QuickScanRunner {
                 reason,
                 None,
             );
-        } else if audit_limit_reached || crawl_limit_reached {
-            let mut reasons = Vec::new();
-            if crawl_limit_reached {
-                reasons.push(format!("crawl page limit of {max_pages} reached with URLs still queued"));
-            }
+        } else if audit_limit_reached || crawl_limit_reason.is_some() {
+            let mut reasons: Vec<_> = crawl_limit_reason.into_iter().collect();
             if audit_limit_reached {
                 if self.get_job(&project_id, &job_id)
                     .is_some_and(|job| job.audit_requests_sent < audit_request_limit as u32) {
@@ -3197,6 +3204,32 @@ fn is_crawl_discovery_metadata(url: &CrawlUrl) -> bool {
         || path.ends_with(".map")
 }
 
+fn queued_page_limit_reason<'a>(
+    engine: &str,
+    max_pages: u32,
+    remaining: impl Iterator<Item = &'a (CrawlUrl, u32)>,
+    visited: &HashMap<CrawlUrl, u32>,
+) -> Option<String> {
+    let mut navigation = 0;
+    let mut metadata = 0;
+    let mut shallowest: Option<u32> = None;
+    for (url, depth) in remaining {
+        if visited.get(url) != Some(depth) { continue; }
+        if is_crawl_metadata(url) {
+            metadata += 1;
+        } else {
+            navigation += 1;
+            shallowest = Some(shallowest.unwrap_or(*depth).min(*depth));
+        }
+    }
+    if navigation + metadata == 0 {
+        return None;
+    }
+    let depth_note = shallowest.map(|depth| format!(", shallowest queued navigation depth {depth}"))
+        .unwrap_or_default();
+    Some(format!("{engine} page limit of {max_pages} reached (queued navigation URLs {navigation}, metadata URLs {metadata}{depth_note})"))
+}
+
 fn assign_browser_queue_origins(
     queue: &VecDeque<(CrawlUrl, u32)>,
     origins: &mut HashMap<CrawlUrl, String>,
@@ -3329,5 +3362,22 @@ fn enqueue_candidates_with_variant_limit(
         } else {
             queue.push_back((cand, depth));
         }
+    }
+}
+
+#[cfg(test)]
+mod crawl_limit_tests {
+    use super::*;
+
+    #[test]
+    fn page_limit_counts_only_current_queue_entries() {
+        let page = CrawlUrl { scheme: "http".into(), host: "fixture.invalid".into(), port: 80,
+            path: "/page".into(), query: String::new() };
+        let sitemap = page.with_path("/sitemap.xml");
+        let depths = HashMap::from([(page.clone(), 1), (sitemap.clone(), 0)]);
+        let queue = [(page.clone(), 3), (sitemap, 0), (page, 1)];
+        assert_eq!(queued_page_limit_reason("crawl", 1, queue.iter(), &depths).as_deref(),
+            Some("crawl page limit of 1 reached (queued navigation URLs 1, metadata URLs 1, shallowest queued navigation depth 1)"));
+        assert_eq!(queued_page_limit_reason("crawl", 1, queue[..1].iter(), &depths), None);
     }
 }
