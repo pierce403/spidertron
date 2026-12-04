@@ -616,6 +616,11 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
         coverage = {"activity": "selected_audit", "status": "completed",
                     "passive_responses_submitted": job["passive_responses_submitted"], "audit_requests_sent": 0}
         assert coverage["passive_responses_submitted"] > 0
+        coverage["passive_body_coverage"] = [
+            {"check_id": row["check_id"], "responses_inspected": row["responses_inspected"],
+             "bodies_incomplete": 0, "reasons": {"decode_failed": 0, "prefix_only": 0, "unsupported_encoding": 0},
+             "reason_unavailable": 0} for row in job["passive_check_coverage"]
+        ]
         for fmt in ("json", "sarif", "csv", "html"):
             path = work / f"report-{selected}.{fmt}"
             result = run("--json", "report", "--job-id", selected, "--format", fmt, "--redact", "--out", str(path))
@@ -1224,6 +1229,34 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
         await until("document.querySelector('.passive-evidence')?.textContent.includes('Body skipped because decoding failed')",
                     "saved passive body outcome")
         assert hits == before
+        audit = request(project + "/sitemap/audit", token, {"node_id": target + "/coding", "audit_level": "passive"})
+        route = project + "/quickscan/" + audit["id"]
+        wait_for(lambda: request(route, token)["status"] != "running", "saved coding branch")
+        report = request(route, token)
+        assert report["status"] == "incomplete" and report["passive_responses_submitted"] == 6
+        expected = [{"check_id": family, "responses_inspected": 6, "bodies_incomplete": 3,
+                     "reasons": {"decode_failed": 2, "prefix_only": 0, "unsupported_encoding": 1},
+                     "reason_unavailable": 0} for family in ("passive.security_headers", "passive.secrets_and_disclosures")]
+        for fmt in ("json", "sarif", "html", "csv"):
+            export = request(route + "/reports/export", token, {"format": fmt, "redact": True})
+            coverage = export["scan_coverage"]
+            assert coverage["passive_body_coverage"] == expected
+            assert coverage["passive_responses_submitted"] == 6 and coverage["audit_requests_sent"] == 0
+            if fmt == "html":
+                rows = await evaluate("(() => {const page = new DOMParser().parseFromString("
+                    + json.dumps(export["content"]) + ", 'text/html');"
+                    + "const t = [...page.querySelectorAll('table')].find(t => t.caption?.textContent === "
+                    + "'Response body inspection by passive check');"
+                    + "return [...t.tBodies[0].rows].map(row => [...row.cells].map(cell => cell.textContent))})()")
+                assert rows == [[row["check_id"], "6", "3", "0", "2", "1", "0"] for row in expected]
+            elif fmt == "json":
+                assert json.loads(export["content"])["scan_coverage"] == coverage
+            elif fmt == "sarif":
+                assert json.loads(export["content"])["runs"][0]["properties"]["scan_coverage"] == coverage
+            else:
+                assert len(list(csv.DictReader(io.StringIO(export["content"])))) == export["findings_count"]
+        assert hits == before
+    print("All four branch exports preserved six submitted responses and three incomplete bodies per check. JSON, SARIF and HTML carried the reason breakdown without another target request.")
     print("Chromium and the passive audit decoded gzip and both deflate variants. All six saved responses retained their wire bytes and header findings, with zero additional audit requests.")
 
 

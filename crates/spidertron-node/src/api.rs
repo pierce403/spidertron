@@ -4561,6 +4561,8 @@ fn export_findings_report(
                 status: job.status.clone(),
                 activity: activity.into(),
                 passive_responses_submitted: job.passive_responses_submitted,
+                passive_body_coverage: job.passive_check_coverage.iter()
+                    .filter_map(|check| check.report_body_coverage()).collect(),
                 audit_requests_sent: job.audit_requests_sent,
                 pages_by_depth: measured_depth.then(|| job.pages_by_depth.clone()),
                 navigation_responses_missing: job.navigation_responses_missing,

@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Export passive body counts per analyzer. Both built-in analyzers see the same body, so summing them would double the apparent number of affected responses. Persist reason counts before the 128-sample window rolls over. For older reports, use surviving sample reasons and label the remainder unavailable. The saved-coding branch fixture checks six submissions across JSON, SARIF, HTML and the CSV export envelope.
+
 - In Site Map depth reports the eight inline capture links contain sequence numbers. Even a one-page depth needs the on-demand indexed list to show its method, URL and status. The wide synthetic crawl has one starting page and 55 child pages, so its Chromium fixture checks both list sizes and tracks target requests while browsing them.
 
 - For saved HTTP deflate responses, verify both a zlib-wrapped stream and a legacy bare stream. A wrapper checksum failure, a missing end marker, or trailing bytes within the inspection budget must leave body coverage incomplete. The Site Map Chromium fixture compares the decoded page with the stored wire payload before and after passive auditing.

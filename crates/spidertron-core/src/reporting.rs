@@ -85,12 +85,31 @@ pub struct FindingCollection {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncompleteBodyReasons {
+    pub prefix_only: u32,
+    pub decode_failed: u32,
+    pub unsupported_encoding: u32,
+}
+
+/// One analyzer's measurements. Several analyzers can inspect the same response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PassiveBodyCoverage {
+    pub check_id: String,
+    pub responses_inspected: u32,
+    pub bodies_incomplete: u32,
+    pub reasons: IncompleteBodyReasons,
+    pub reason_unavailable: u32,
+}
+
 /// Saved job measurements safe to share without copying target URLs or raw stop messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanCoverage {
     pub status: String,
     pub activity: String,
     pub passive_responses_submitted: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passive_body_coverage: Vec<PassiveBodyCoverage>,
     pub audit_requests_sent: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages_by_depth: Option<Vec<u32>>,
@@ -543,6 +562,20 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
             html_escape(&scan.status), html_escape(&scan.activity.replace('_', " ")),
             scan.passive_responses_submitted, scan.audit_requests_sent,
         ));
+        if !scan.passive_body_coverage.is_empty() {
+            use std::fmt::Write;
+            out.push_str(concat!(
+                "<table><caption>Response body inspection by passive check</caption><thead><tr>",
+                "<th>Check</th><th>Inspected</th><th>Incomplete</th><th>Prefix only</th>",
+                "<th>Decoding failed</th><th>Unsupported encoding</th><th>Reason unavailable</th></tr></thead><tbody>",
+            ));
+            for row in &scan.passive_body_coverage {
+                let _ = write!(out, "<tr><th scope=\"row\"><code>{}</code></th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    html_escape(&row.check_id), row.responses_inspected, row.bodies_incomplete,
+                    row.reasons.prefix_only, row.reasons.decode_failed, row.reasons.unsupported_encoding, row.reason_unavailable);
+            }
+            out.push_str("</tbody></table>");
+        }
         if let Some(depths) = &scan.pages_by_depth {
             if depths.is_empty() {
                 out.push_str("<p>No navigation page response captured.</p>");

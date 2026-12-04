@@ -10,6 +10,7 @@ use sha2::Sha256;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::http::{decoded_body_view, decoded_body_view_bounded, find_header_end, header_value, parse_raw_request, parse_raw_response};
+use spidertron_core::reporting::{IncompleteBodyReasons, PassiveBodyCoverage};
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,6 +49,8 @@ pub struct PassiveCheckCoverage {
     pub responses_inspected: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bodies_incomplete: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_body_reasons: Option<IncompleteBodyReasons>,
     pub findings_created: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finding_ids: Vec<String>,
@@ -110,8 +113,18 @@ const MAX_PASSIVE_RESPONSE_SAMPLES: usize = 128;
 pub enum BodyInspection { Complete, Empty, PrefixOnly, DecodeFailed, UnsupportedEncoding }
 
 impl BodyInspection {
-    fn incomplete(self) -> bool {
-        matches!(self, Self::PrefixOnly | Self::DecodeFailed | Self::UnsupportedEncoding)
+    /// Return whether the body was incomplete, recording its reason when measured.
+    fn record_incomplete(self, reasons: Option<&mut IncompleteBodyReasons>) -> bool {
+        let counter = match self {
+            Self::PrefixOnly => reasons.map(|r| &mut r.prefix_only),
+            Self::DecodeFailed => reasons.map(|r| &mut r.decode_failed),
+            Self::UnsupportedEncoding => reasons.map(|r| &mut r.unsupported_encoding),
+            Self::Complete | Self::Empty => return false,
+        };
+        if let Some(n) = counter {
+            *n = n.saturating_add(1);
+        }
+        true
     }
 }
 
@@ -120,14 +133,39 @@ impl PassiveCheckCoverage {
         Self {
             check_id: check_id.into(), signals_detected: Some(0),
             findings_suppressed: Some(0), storage_errors: Some(0), bodies_incomplete: Some(0),
+            incomplete_body_reasons: Some(IncompleteBodyReasons::default()),
             header_check_totals: (check_id == "passive.security_headers").then(BTreeMap::new),
             ..Self::default()
         }
     }
 
+    pub fn report_body_coverage(&self) -> Option<PassiveBodyCoverage> {
+        let incomplete = self.bodies_incomplete?;
+        // Older records kept the total but recorded reasons only in their recent samples.
+        let reasons = self.incomplete_body_reasons.unwrap_or_else(|| {
+            let mut counts = IncompleteBodyReasons::default();
+            for sample in &self.recent_responses {
+                if let Some(outcome) = sample.body_inspection {
+                    outcome.record_incomplete(Some(&mut counts));
+                }
+            }
+            counts
+        });
+        Some(PassiveBodyCoverage {
+            check_id: self.check_id.clone(),
+            responses_inspected: self.responses_inspected,
+            bodies_incomplete: incomplete,
+            reason_unavailable: incomplete.saturating_sub(reasons.prefix_only)
+                .saturating_sub(reasons.decode_failed).saturating_sub(reasons.unsupported_encoding),
+            reasons,
+        })
+    }
+
     fn record_response(&mut self, sample: PassiveResponseCoverage) {
         self.responses_inspected = self.responses_inspected.saturating_add(1);
-        if sample.body_inspection.is_some_and(BodyInspection::incomplete) {
+        if sample.body_inspection.is_some_and(|outcome| {
+            outcome.record_incomplete(self.incomplete_body_reasons.as_mut())
+        }) {
             self.bodies_incomplete = self.bodies_incomplete.map(|n| n.saturating_add(1));
         }
         self.signals_detected = self.signals_detected.map(|count| count.saturating_add(sample.signals_detected));
@@ -2793,6 +2831,19 @@ mod tests {
             super::HeaderCheckTotals { signal: 1, no_signal: 128, not_applicable: 1 });
         assert_eq!(row.responses_inspected, 130);
         assert_eq!(row.bodies_incomplete, Some(1));
+        let report = row.report_body_coverage().unwrap();
+        assert_eq!(report.reasons.decode_failed, 1);
+        assert_eq!(report.reason_unavailable, 0);
+        let mut older = row.clone();
+        older.incomplete_body_reasons = None;
+        let report = older.report_body_coverage().unwrap();
+        assert_eq!(report.reasons.decode_failed, 0);
+        assert_eq!(report.reason_unavailable, 1);
+        older.recent_responses[0].body_inspection = Some(super::BodyInspection::UnsupportedEncoding);
+        let report = older.report_body_coverage().unwrap();
+        assert_eq!(report.reasons.unsupported_encoding, 1);
+        assert_eq!(report.reason_unavailable, 0);
+        assert!(old.report_body_coverage().is_none());
         assert_eq!(row.signals_detected, Some(3));
         assert_eq!(row.findings_created, 1);
         assert_eq!(row.findings_suppressed, Some(1));
@@ -2801,6 +2852,24 @@ mod tests {
         assert_eq!(row.recent_responses.len(), 128);
         assert_eq!(row.recent_responses.first().unwrap().exchange_id, "ex-2");
         assert_eq!(row.recent_responses.last().unwrap().exchange_id, "ex-129");
+    }
+
+    #[test]
+    fn exported_passive_body_reasons_include_prefixes_and_leave_empty_bodies_complete() {
+        use super::BodyInspection::{Complete, DecodeFailed, Empty, PrefixOnly, UnsupportedEncoding};
+        let mut row = super::PassiveCheckCoverage::new("passive.security_headers");
+        for outcome in [Empty, PrefixOnly, Complete, UnsupportedEncoding, DecodeFailed, PrefixOnly] {
+            row.record_response(super::PassiveResponseCoverage {
+                body_inspection: Some(outcome), ..Default::default()
+            });
+        }
+        let exported = row.report_body_coverage().unwrap();
+        assert_eq!(exported.responses_inspected, 6);
+        assert_eq!(exported.bodies_incomplete, 4);
+        assert_eq!(exported.reasons, super::IncompleteBodyReasons {
+            prefix_only: 2, decode_failed: 1, unsupported_encoding: 1,
+        });
+        assert_eq!(exported.reason_unavailable, 0);
     }
 
     #[test]
