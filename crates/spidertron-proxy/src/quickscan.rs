@@ -1468,28 +1468,40 @@ impl QuickScanRunner {
             let Some(json) = store.get_meta(&key).ok().flatten() else {
                 continue;
             };
-            let Ok(mut list) = serde_json::from_str::<Vec<QuickScanJobRecord>>(&json) else {
+            let Ok(mut records) = serde_json::from_str::<Vec<serde_json::Value>>(&json) else {
                 continue;
             };
             let mut changed = false;
-            for job in &mut list {
+            let mut jobs = Vec::new();
+            for record in &mut records {
+                let Ok(mut job) = QuickScanJobRecord::deserialize(&*record) else {
+                    continue;
+                };
+                if job.project_id != project.id {
+                    continue;
+                }
                 if job.status == "running" {
                     job.status = "interrupted".into();
                     job.phase = "interrupted".into();
+                    record["status"] = job.status.clone().into();
+                    record["phase"] = job.phase.clone().into();
                     if job.error_text.is_empty() {
                         job.error_text = "interrupted by node restart".into();
+                        record["error_text"] = job.error_text.clone().into();
                     }
                     recovered += 1;
                     changed = true;
                 }
+                jobs.push(job);
             }
             if changed {
-                if let Ok(updated_json) = serde_json::to_string(&list) {
+                // Keep unreadable siblings, unknown fields and legacy omissions on disk.
+                if let Ok(updated_json) = serde_json::to_string(&records) {
                     let _ = store.set_meta(&key, &updated_json);
                 }
             }
             let mut guard = self.jobs.write().unwrap();
-            for job in list {
+            for job in jobs {
                 guard.insert(job.id.clone(), job);
             }
         }

@@ -1001,16 +1001,44 @@ def exercise(binary, chrome, cli=None):
         # The cookie fixture leaves the workbench tab on the target origin.
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         if cli:
+            browser.terminate()
+            browser.wait(timeout=10)
             latest = request(project + "/quickscan", token)[0]
             before_restart = list(hits)
             daemon.terminate()
             daemon.wait(timeout=10)
-            _, restored_api = start_node("restored-daemon.log")
-            restored = subprocess.check_output([str(cli), "--api-url", restored_api, "--token", token,
-                "--json", "scan-report", latest["id"]], cwd=work, text=True, timeout=10,
-                env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
-            assert json.loads(restored) == latest and hits == before_restart
-            print("A restarted daemon returned the same saved job through the CLI without contacting the target.")
+            key = "quickscan_jobs:" + latest["project_id"]
+            damaged = dict(latest, id="damaged-report", pages_crawled="unknown")
+            misplaced = dict(latest, id="misplaced-report", project_id=empty_project["id"])
+            stale = dict(latest, id="interrupted-report", status="running", phase="crawl",
+                         error_text="existing stop detail", fixture_extension=True)
+            stale.pop("metadata_responses", None)
+            with sqlite3.connect(work / "test.db") as db:
+                reports = json.loads(db.execute("SELECT value FROM node_meta WHERE key=?", (key,)).fetchone()[0])
+                reports.extend([damaged, misplaced, stale])
+                db.execute("UPDATE node_meta SET value=? WHERE key=?", (json.dumps(reports), key))
+            expected_ids = {row["id"] for row in reports} - {damaged["id"], misplaced["id"]}
+            for attempt in range(2):
+                restored_daemon, restored_api = start_node(f"restored-daemon-{attempt}.log")
+                restored = subprocess.run([str(cli), "--api-url", restored_api, "--token", token,
+                    "--json", "scan-report", latest["id"]], cwd=work, text=True, capture_output=True, timeout=10,
+                    env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+                assert restored.returncode == 0, "CLI could not reopen saved report after restart"
+                assert json.loads(restored.stdout) == latest
+                base = restored_api + "/api/projects/"
+                jobs = request(base + latest["project_id"] + "/quickscan", token)
+                assert {job["id"] for job in jobs} == expected_ids
+                interrupted = next(job for job in jobs if job["id"] == stale["id"])
+                assert interrupted["phase"] == interrupted["status"] == "interrupted"
+                assert interrupted["error_text"] == stale["error_text"]
+                assert request(base + empty_project["id"] + "/quickscan", token) == []
+                assert hits == before_restart, hits[len(before_restart):]
+                restored_daemon.terminate()
+                restored_daemon.wait(timeout=10)
+            with sqlite3.connect(work / "test.db") as db:
+                saved = json.loads(db.execute("SELECT value FROM node_meta WHERE key=?", (key,)).fetchone()[0])
+            assert saved == reports[:-1] + [dict(stale, phase="interrupted", status="interrupted")]
+            print("Across two daemon restarts, the CLI returned the original report, a stale legacy report retained its stop detail, and damaged and misplaced entries stayed out of both project views. Recovery preserved extra stored fields and sent zero target requests.")
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")

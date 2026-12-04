@@ -6513,7 +6513,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     legacy_qs.as_object_mut().unwrap().remove("passive_check_coverage");
     legacy_qs.as_object_mut().unwrap().remove("selected_records_without_status");
     legacy_qs.as_object_mut().unwrap().remove("selected_records_without_response_bytes");
-    let recovered_legacy: QuickScanJobRecord = serde_json::from_value(legacy_qs).unwrap();
+    let recovered_legacy: QuickScanJobRecord = serde_json::from_value(legacy_qs.clone()).unwrap();
     assert_eq!(recovered_legacy.max_audit_requests, 5000);
     assert_eq!(recovered_legacy.depth_reached, 0);
     assert!(recovered_legacy.pages_by_depth.is_empty());
@@ -6524,12 +6524,15 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     assert!(recovered_legacy.passive_check_coverage.is_empty());
     assert_eq!(recovered_legacy.selected_records_without_status, 0);
     assert_eq!(recovered_legacy.selected_records_without_response_bytes, 0);
-    store
-        .set_meta(
-            &format!("quickscan_jobs:{pid}"),
-            &serde_json::to_string(&vec![crashed_qs.clone()]).unwrap(),
-        )
-        .unwrap();
+    let key = format!("quickscan_jobs:{pid}");
+    legacy_qs["fixture_extension"] = serde_json::json!({"version": 2});
+    let mut malformed = legacy_qs.clone();
+    malformed["pages_crawled"] = serde_json::json!("unknown");
+    let mut foreign = legacy_qs.clone();
+    foreign["id"] = serde_json::json!("misfiled-job");
+    foreign["project_id"] = serde_json::json!("other-project");
+    let original = serde_json::json!([malformed, foreign, legacy_qs]);
+    store.set_meta(&key, &original.to_string()).unwrap();
 
     // Simulate fresh daemon startup recovery!
     let recovered_fuzz = AutomateRunner::recover_interrupted_jobs(store.as_ref());
@@ -6542,6 +6545,18 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     assert_eq!(store.get_fuzz_job(&pid, &get_job_id).unwrap().unwrap().status, "interrupted");
     assert_eq!(store.get_fuzz_job(&pid, &post_job_id).unwrap().unwrap().status, "interrupted");
     assert_eq!(fresh_qs.get_job(&pid, &crashed_qs.id).unwrap().status, "interrupted");
+
+    assert!(fresh_qs.get_job("other-project", "misfiled-job").is_none());
+    let saved = store.get_meta(&key).unwrap().unwrap();
+    let mut expected = original.clone();
+    expected[2]["status"] = serde_json::json!("interrupted");
+    expected[2]["phase"] = serde_json::json!("interrupted");
+    expected[2]["error_text"] = serde_json::json!("interrupted by node restart");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap(), expected);
+    let second_start = QuickScanRunner::new();
+    assert_eq!(second_start.load_and_recover(store.as_ref()), 0);
+    assert_eq!(second_start.get_job(&pid, &crashed_qs.id).unwrap().status, "interrupted");
+    assert_eq!(store.get_meta(&key).unwrap().unwrap(), saved);
 
     // Non-idempotent POST job refuses resume without explicit override!
     let refuse_err = runner

@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Saved Quickscan recovery:** Each `quickscan_jobs:<project>` value is a JSON array. On startup, decode records individually and verify the enclosing project before indexing them. Patch only the interrupted job fields in the stored array so normalizing a stale job preserves unrecognized fields and unreadable siblings. The Site Map report fixture exercises two daemon restarts through the CLI and checks that reading the reports generates no target requests.
+
 - For selected passive audits, use the stored wire response length to identify metadata-only exchanges. The HTTP body can be empty on a fully captured response. The mixed-response browser fixture exercises both cases and checks the exact inspected IDs.
 - Count status-less records after origin, path, scope, source, and WebSocket filtering but before method/path/query deduplication. A recent failed request must leave an older usable response selectable.
 - Job completion must account for passive finding writes. Use the recorded per-analyzer error counts when an audit would otherwise finish successfully. Keep cancellation, pause, and existing incomplete reasons intact.
