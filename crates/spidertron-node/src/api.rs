@@ -4565,6 +4565,11 @@ fn export_findings_report(
                     .filter_map(|check| check.report_body_coverage()).collect(),
                 audit_requests_sent: job.audit_requests_sent,
                 pages_by_depth: measured_depth.then(|| job.pages_by_depth.clone()),
+                http_status_counts_by_depth: if measured_depth {
+                    job.http_status_counts_by_depth.clone()
+                } else {
+                    Vec::new()
+                },
                 navigation_responses_missing: job.navigation_responses_missing,
                 metadata_responses_missing: job.metadata_responses_missing,
             }

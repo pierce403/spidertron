@@ -6,6 +6,7 @@ use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub const REPORT_SCHEMA_VERSION: &str = "1";
 
@@ -113,6 +114,8 @@ pub struct ScanCoverage {
     pub audit_requests_sent: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages_by_depth: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_status_counts_by_depth: Vec<BTreeMap<String, u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation_responses_missing: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,9 +583,25 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
             if depths.is_empty() {
                 out.push_str("<p>No navigation page response captured.</p>");
             } else {
-                out.push_str("<table><caption>Captured navigation pages</caption><thead><tr><th>Depth</th><th>Pages</th></tr></thead><tbody>");
+                let show_status = !scan.http_status_counts_by_depth.is_empty();
+                out.push_str("<table><caption>Captured navigation pages</caption><thead><tr><th>Depth</th><th>Pages</th>");
+                if show_status {
+                    out.push_str("<th>HTTP responses by status</th>");
+                }
+                out.push_str("</tr></thead><tbody>");
                 for (depth, count) in depths.iter().enumerate() {
-                    out.push_str(&format!("<tr><td>{depth}</td><td>{count}</td></tr>"));
+                    out.push_str(&format!("<tr><td>{depth}</td><td>{count}</td>"));
+                    if show_status {
+                        let statuses = scan.http_status_counts_by_depth.get(depth)
+                            .into_iter().flatten().map(|(status, total)| {
+                                let label = if status == "unavailable" { "No parsed status" } else { status };
+                                format!("{} × {total}", html_escape(label))
+                            }).collect::<Vec<_>>().join(", ");
+                        out.push_str("<td>");
+                        out.push_str(if statuses.is_empty() { "—" } else { &statuses });
+                        out.push_str("</td>");
+                    }
+                    out.push_str("</tr>");
                 }
                 out.push_str("</tbody></table>");
             }
@@ -700,6 +719,27 @@ pub fn bundle_fingerprint(bundle: &ReportBundle) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_status_export_distinguishes_legacy_and_unparsed_responses() {
+        let mut bundle: ReportBundle = serde_json::from_value(serde_json::json!({
+            "report_schema_version": "1", "generator": "test", "generator_version": "1",
+            "project_id": "local", "project_name": "Test", "generated_at_ms": 0,
+            "redacted": true, "total_redactions_applied": 0, "findings": [],
+            "scan_coverage": {"status": "completed", "activity": "crawl", "pages_by_depth": [3, 1],
+                              "passive_responses_submitted": 0, "audit_requests_sent": 0}
+        })).unwrap();
+        let legacy = render_report(&bundle, ReportFormat::Html);
+        assert!(legacy.contains("Captured navigation pages"));
+        assert!(!legacy.contains("HTTP responses by status"));
+        assert!(!render_report(&bundle, ReportFormat::Json).contains("http_status_counts_by_depth"));
+        bundle.scan_coverage.as_mut().unwrap().http_status_counts_by_depth = vec![
+            BTreeMap::from([("200".into(), 2), ("unavailable".into(), 1)]),
+        ];
+        let html = render_report(&bundle, ReportFormat::Html);
+        assert!(html.contains("<td>200 × 2, No parsed status × 1</td>"));
+        assert!(html.contains("<td>1</td><td>1</td><td>—</td>"));
+    }
 
     #[test]
     fn multi_format_reports_agree_on_ids_escape_html_and_redact_secrets_preserving_originals() {

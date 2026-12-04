@@ -2330,6 +2330,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                 assert "Navigation attempts without a captured response: 1" in report.stdout and hits == before_report
             before_export = list(hits)
             coverage = {"activity": "crawl", "status": "incomplete", "pages_by_depth": [1, 1],
+                        "http_status_counts_by_depth": [{"200": 1}, {"403": 1}],
                         "navigation_responses_missing": 1, "metadata_responses_missing": 0,
                         "audit_requests_sent": 0, "passive_responses_submitted": 0}
             for fmt in ("json", "sarif", "html"):
@@ -2344,6 +2345,9 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                     assert json.loads(content)["runs"][0]["properties"]["scan_coverage"] == coverage
                 else:
                     assert "Scan status <strong>incomplete</strong>" in content and "<td>1</td><td>1</td>" in content
+                    assert "<th>HTTP responses by status</th>" in content
+                    assert "<tr><td>0</td><td>1</td><td>200 × 1</td></tr>" in content
+                    assert "<tr><td>1</td><td>1</td><td>403 × 1</td></tr>" in content
                     assert "Navigation attempts without a captured response: 1" in content
             if cli:
                 flat = subprocess.run([str(cli), "--api-url", api, "--token", token, "report", "--job-id",
