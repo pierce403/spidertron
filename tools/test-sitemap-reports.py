@@ -79,6 +79,46 @@ async def site_map(tab):
 
 
 
+async def check_menu_keyboard(tab, evaluate, until, endpoint):
+    row = f"{endpoint}.closest('.tree-row')"
+    await evaluate(f"{row}.focus()")
+    async with websockets.connect(tab["webSocketDebuggerUrl"]) as socket:
+        async def press(key, code, modifiers=0):
+            down = "keyDown" if key == "Enter" else "rawKeyDown"
+            for seq, event in enumerate((down, "keyUp"), 1):
+                params = {"type": event, "key": key, "code": key, "windowsVirtualKeyCode": code,
+                          "modifiers": modifiers}
+                if event == "keyDown":
+                    params["text"] = "\r"
+                await socket.send(json.dumps({"id": seq, "method": "Input.dispatchKeyEvent", "params": params}))
+                while True:
+                    response = json.loads(await asyncio.wait_for(socket.recv(), timeout=5))
+                    if response.get("id") == seq:
+                        assert "error" not in response, response
+                        break
+
+        async def focused(label):
+            await until(f"document.activeElement?.textContent.trim() === {json.dumps(label)}",
+                        "keyboard focus on " + label)
+
+        await press("F10", 121, modifiers=8)
+        await focused("Audit passive")
+        await press("ArrowUp", 38)
+        await focused("View saved reports")
+        await press("ArrowDown", 40)
+        await focused("Audit passive")
+        await press("End", 35)
+        await focused("View saved reports")
+        await press("Home", 36)
+        await focused("Audit passive")
+        await press("Escape", 27)
+        await until(f"document.activeElement === {row} && !document.querySelector('[role=menu]')",
+                    "dismissed menu and restored endpoint focus")
+        await press("F10", 121, modifiers=8)
+        await focused("Audit passive")
+        await press("Enter", 13)
+
+
 async def inspect(tab, target, hits, arrivals, empty_project_id):
     async with site_map(tab) as (evaluate, until):
         await until("!!document.querySelector('.tree-row:not([aria-expanded])')", "previously captured root without children")
@@ -140,10 +180,8 @@ async def inspect(tab, target, hits, arrivals, empty_project_id):
         before_audit = list(hits)
         endpoint = """document.querySelector('.tree-label[title$="/mapped"]')"""
         await until(f"Boolean({endpoint})", "saved endpoint")
-        await evaluate(f"{endpoint}.closest('.tree-row').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true}}))")
         passive_button = "[...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === 'Audit passive')"
-        await until(f"Boolean({passive_button}) && !{passive_button}.disabled", "enabled passive audit action")
-        await evaluate(f"{passive_button}.click()")
+        await check_menu_keyboard(tab, evaluate, until, endpoint)
         await until(f"{report}?.innerText.includes('selected passive audit')", "completed endpoint audit")
         assert await evaluate(saved_rate) == "Stored responses only"
         assert not await evaluate("Boolean(document.querySelector('.crawl-depth-report'))")
@@ -161,6 +199,7 @@ async def inspect(tab, target, hits, arrivals, empty_project_id):
         await evaluate("document.querySelector('.crawl-depth-report summary').click()")
         assert await evaluate(table) == rows
         assert hits == before_audit
+        print("Chromium opened the endpoint menu with Shift+F10, traversed and dismissed it, restored row focus, and launched an endpoint passive audit with Enter. No target requests were sent.")
         await evaluate(f"(() => {{ const select = {selector}; select.value = ''; "
                        "select.dispatchEvent(new Event('change')); })()")
         await until(f"{report}?.innerText.includes('selected passive audit')", "follow latest report")

@@ -55,8 +55,8 @@ const quickRequestsPerSecond = ref(2);
 const quickSubdomains = ref(false);
 const quickBusy = ref(false);
 const auditBusy = ref(false);
-const nodeMenu = ref<{ node: SiteMapNode; x: number; y: number } | null>(null);
-const firstMenuAction = ref<HTMLButtonElement | null>(null);
+const nodeMenu = ref<{ node: SiteMapNode; row: HTMLElement; x: number; y: number } | null>(null);
+const menuElement = ref<HTMLElement | null>(null);
 
 const reportSelector = ref<HTMLSelectElement | null>(null);
 const reportJobId = defineModel<string>("reportJobId", { default: "" });
@@ -133,7 +133,7 @@ async function startQuickscan(targetOverride?: string) {
 
 async function startSelectedCrawl(node: SiteMapNode, mode: "crawl" | "crawl_and_audit") {
   if (!props.projectId || quickBusy.value) return;
-  nodeMenu.value = null;
+  dismissNodeMenu();
   quickBusy.value = true;
   try {
     const job = await props.client.post<QuickScanJobRecord>(
@@ -167,33 +167,64 @@ async function cancelQuickscan(jobId: string) {
   }
 }
 
-function openNodeMenu(node: SiteMapNode, x: number, y: number) {
+function openNodeMenu(node: SiteMapNode, event: MouseEvent | KeyboardEvent) {
+  const row = event.currentTarget;
+  if (!(row instanceof HTMLElement)) return;
+  const rect = row.getBoundingClientRect();
+  const usePointer = event instanceof MouseEvent && (event.clientX !== 0 || event.clientY !== 0);
+  const x = usePointer ? event.clientX : rect.left + 24;
+  const y = usePointer ? event.clientY : rect.bottom;
   nodeMenu.value = {
-    node,
+    node, row,
     x: Math.max(8, Math.min(x, window.innerWidth - 250)),
     y: Math.max(8, Math.min(y, window.innerHeight - 275)),
   };
   void selectNode(node);
-  void nextTick(() => firstMenuAction.value?.focus());
+  void nextTick(() => menuElement.value?.querySelector<HTMLButtonElement>("button:enabled")?.focus());
 }
 
-function openNodeMenuFromKeyboard(node: SiteMapNode, event: KeyboardEvent) {
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-  openNodeMenu(node, rect.left + 24, rect.bottom);
-}
-
-function closeNodeMenu(event?: Event) {
-  if (event?.target instanceof Element && event.target.closest(".sitemap-context-menu")) return;
+function dismissNodeMenu() {
+  nodeMenu.value?.row.focus();
   nodeMenu.value = null;
 }
 
+function closeNodeMenu(event: Event) {
+  if (event.target instanceof Element && event.target.closest(".sitemap-context-menu")) return;
+  nodeMenu.value = null;
+}
+
+function onMenuFocusOut(event: FocusEvent) {
+  if (event.relatedTarget instanceof Node && !menuElement.value?.contains(event.relatedTarget)) {
+    nodeMenu.value = null;
+  }
+}
+
 function onMenuKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape") closeNodeMenu();
+  const menu = menuElement.value;
+  if (!menu) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    dismissNodeMenu();
+    return;
+  }
+  const items = Array.from(menu.querySelectorAll<HTMLButtonElement>("button:enabled"));
+  const index = items.indexOf(document.activeElement as HTMLButtonElement);
+  if (index < 0) return;
+  let next: number;
+  switch (event.key) {
+    case "Home": next = 0; break;
+    case "End": next = items.length - 1; break;
+    case "ArrowDown": next = (index + 1) % items.length; break;
+    case "ArrowUp": next = (index + items.length - 1) % items.length; break;
+    default: return;
+  }
+  event.preventDefault();
+  items[next].focus();
 }
 
 async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "basic_active" | "extended_active" | "intrusive_active") {
   if (!props.projectId || auditBusy.value) return;
-  nodeMenu.value = null;
+  dismissNodeMenu();
   auditBusy.value = true;
   try {
     const job = await props.client.post<QuickScanJobRecord>(
@@ -558,12 +589,10 @@ onBeforeUnmount(() => {
   findingsLoadVersion += 1;
   treeRefresh.dispose();
   window.removeEventListener("pointerdown", closeNodeMenu);
-  window.removeEventListener("keydown", onMenuKeydown);
 });
 
 onMounted(() => {
   window.addEventListener("pointerdown", closeNodeMenu);
-  window.addEventListener("keydown", onMenuKeydown);
 });
 </script>
 
@@ -911,11 +940,12 @@ onMounted(() => {
           :class="{ selected: selectedNodeId === row.node.id }"
           role="treeitem"
           tabindex="0"
+          aria-haspopup="menu"
           :aria-expanded="row.hasChildren ? row.isExpanded : undefined"
           :style="{ paddingLeft: `${8 + row.depth * 16}px` }"
           @click="selectNode(row.node)"
-          @contextmenu.prevent.stop="openNodeMenu(row.node, $event.clientX, $event.clientY)"
-          @keydown.shift.f10.prevent="openNodeMenuFromKeyboard(row.node, $event)"
+          @contextmenu.prevent.stop="openNodeMenu(row.node, $event)"
+          @keydown.shift.f10.prevent="openNodeMenu(row.node, $event)"
         >
           <button
             v-if="row.hasChildren"
@@ -997,18 +1027,21 @@ onMounted(() => {
       <div
         v-if="nodeMenu"
         class="sitemap-context-menu"
+        ref="menuElement"
         role="menu"
+        @keydown="onMenuKeydown"
+        @focusout="onMenuFocusOut"
         :aria-label="`Actions for ${nodeMenu.node.label}`"
         :style="{ left: `${nodeMenu.x}px`, top: `${nodeMenu.y}px` }"
       >
         <div class="sitemap-context-title mono">{{ nodeMenu.node.kind }} · {{ nodeMenu.node.label }}</div>
-        <button ref="firstMenuAction" type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'passive')">Audit passive</button>
+        <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'passive')">Audit passive</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'basic_active')">Audit basic active</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'extended_active')">Audit extended active</button>
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'intrusive_active')">Audit intrusive active</button>
         <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl')">Crawl branch</button>
         <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl_and_audit')">Crawl + audit branch</button>
-        <button type="button" role="menuitem" @click="rightTab = 'reports'; nodeMenu = null">View saved reports</button>
+        <button type="button" role="menuitem" @click="rightTab = 'reports'; dismissNodeMenu()">View saved reports</button>
       </div>
     </section>
 
