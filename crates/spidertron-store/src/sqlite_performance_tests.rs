@@ -3,6 +3,7 @@
 
 use super::*;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::Connection;
 use spidertron_core::sitemap::{SiteMapBuilder, SiteMapExchangeInput, SiteMapOptions};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -150,6 +151,68 @@ fn summary_pages_never_read_wire_bodies() {
     assert_eq!(detail.resp_raw, [3, 254, 4, 5]);
 }
 
+/// The hosts and paths of `fixture`, with responses of `body` bytes, in whichever layout
+/// `store` has.
+fn body_fixture(store: SqliteStore, rows: i64, body: usize) -> (SqliteStore, String) {
+    let project = store.create_project("synthetic-bodies", "", "fixture").unwrap();
+    {
+        let mut conn = store.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut insert = tx.prepare(
+            "INSERT INTO exchanges (id, project_id, sequence_num, scheme, host, port,
+                method, path, req_len, resp_len, req_raw, resp_raw, created_at_ms)
+             VALUES (?1, ?2, ?3, 'https', ?4, 443, 'GET', ?5, 4, ?6, X'00FF0102', zeroblob(?6), ?3)"
+        ).unwrap();
+        for seq in 1..=rows {
+            let host = if seq % 2 == 0 { "target.local" } else { "noise.local" };
+            insert.execute(params![format!("body-{seq}"), project.id, seq, host, format!("/api/items/{}", seq % 128), body as i64]).unwrap();
+        }
+        drop(insert);
+        tx.commit().unwrap();
+    }
+    (store, project.id)
+}
+
+/// Database pages the connection asked its pager for while `run` executed. Walking a stored
+/// value costs one page for each four kibibytes of it, whether or not the page was cached.
+fn measured_pages<T>(store: &SqliteStore, run: impl FnOnce() -> T) -> (T, i64) {
+    let fetched = || {
+        let conn = store.lock().unwrap();
+        [rusqlite::ffi::SQLITE_DBSTATUS_CACHE_HIT, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS].into_iter().map(|counter| {
+            let (mut current, mut highest) = (0, 0);
+            // SAFETY: the handle belongs to the locked connection and both outputs are valid.
+            let status = unsafe { rusqlite::ffi::sqlite3_db_status(conn.handle(), counter, &mut current, &mut highest, 0) };
+            assert_eq!(status, rusqlite::ffi::SQLITE_OK);
+            i64::from(current)
+        }).sum::<i64>()
+    };
+    let before = fetched();
+    let result = run();
+    (result, fetched() - before)
+}
+
+#[test]
+fn listings_do_not_walk_message_bodies() {
+    const BODY: usize = 128 * 1024;
+    let listing = |store: SqliteStore| {
+        let (store, pid) = body_fixture(store, 160, BODY);
+        let (project, project_pages) = measured_pages(&store, || store.list_project_exchange_summaries_page(&pid, None, 64).unwrap());
+        let (origin, origin_pages) = measured_pages(&store, || {
+            store.list_origin_exchange_summaries_page(&pid, "https", "target.local", 443, Some(150), 64).unwrap()
+        });
+        assert_eq!((project.len(), origin.len()), (64, 64));
+        assert_eq!(project[0].resp_len, BODY as i64);
+        (project_pages, origin_pages)
+    };
+    let (project, origin) = listing(SqliteStore::open_in_memory().unwrap());
+    let (earlier_project, earlier_origin) = listing(layout_tests::earlier_layout(Connection::open_in_memory().unwrap()));
+    eprintln!("pages fetched for 64 rows: project {project} (earlier layout {earlier_project}), origin {origin} (earlier layout {earlier_origin})");
+    // The earlier layout shows that the count sees body pages: 32 pages a row here.
+    assert!(earlier_project > 64 * 30 && earlier_origin > 64 * 30, "{earlier_project} {earlier_origin}");
+    // A row, its entry in the index and a share of the interior pages.
+    assert!(project <= 64 * 6 && origin <= 64 * 6, "{project} {origin}");
+}
+
 fn build_fixture_site_map(store: &SqliteStore, pid: &str) -> usize {
     let options = SiteMapOptions::default();
     let mut builder = SiteMapBuilder::new(&[], &[], &options);
@@ -234,5 +297,70 @@ fn profile_summary_pages_and_site_map() {
         report_profile("full_site_map_from_summary_pages", rows, 1000, || {
             assert_eq!(build_fixture_site_map(&store, &pid), rows as usize);
         });
+    }
+}
+
+#[test]
+#[ignore = "diagnostic timings: run with --release --ignored --nocapture --test-threads=1"]
+fn profile_listings_by_body_size() {
+    assert!(!cfg!(debug_assertions), "performance measurements require --release");
+    const ROWS: i64 = 512;
+    let median = |samples: usize, run: &mut dyn FnMut()| {
+        let mut elapsed_us: Vec<f64> = (0..samples).map(|_| {
+            let started = Instant::now();
+            run();
+            started.elapsed().as_secs_f64() * 1e6
+        }).collect();
+        elapsed_us.sort_by(f64::total_cmp);
+        elapsed_us[samples / 2]
+    };
+    for body in [16usize << 10, 256 << 10, 1 << 20] {
+        let dir = std::env::temp_dir().join(format!("spidertron-listing-profile-{}-{body}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for layout in ["earlier", "current"] {
+            let path = dir.join(format!("{layout}.db"));
+            let conn = Connection::open(&path).unwrap();
+            let store = if layout == "earlier" { layout_tests::earlier_layout(conn) } else { SqliteStore::init_conn(conn).unwrap() };
+            let (store, pid) = body_fixture(store, ROWS, body);
+            let page = |store: &SqliteStore| assert_eq!(store.list_project_exchange_summaries_page(&pid, None, 64).unwrap().len(), 64);
+            let (_, pages) = measured_pages(&store, || page(&store));
+            let page_us = median(11, &mut || page(&store));
+            let site_map_us = median(5, &mut || assert_eq!(build_fixture_site_map(&store, &pid), ROWS as usize));
+            println!("SPIDERTRON_PERF {}", serde_json::json!({
+                "benchmark": "listings_by_body_size", "storage": "sqlite-file", "cache": "warm", "layout": layout,
+                "fixture_rows": ROWS, "body_bytes": body, "file_bytes": std::fs::metadata(&path).unwrap().len(),
+                "page_rows": 64, "page_pages_fetched": pages, "page_median_us": page_us, "site_map_median_us": site_map_us,
+                "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "profile": "release",
+            }));
+        }
+        // What opening the earlier file costs once: time, and room for the write-ahead log.
+        let path = dir.join("earlier.db");
+        let file_bytes_before = std::fs::metadata(&path).unwrap().len();
+        let (log, done) = (path.with_extension("db-wal"), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let watcher = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut peak = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    peak = peak.max(std::fs::metadata(&log).map(|log| log.len()).unwrap_or(0));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                peak
+            })
+        };
+        let started = Instant::now();
+        let store = SqliteStore::open(&path).unwrap();
+        let rebuild_ms = started.elapsed().as_secs_f64() * 1e3;
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let log_peak_bytes = watcher.join().unwrap();
+        let pid: String = store.lock().unwrap().query_row("SELECT id FROM projects", [], |row| row.get(0)).unwrap();
+        let (_, pages) = measured_pages(&store, || store.list_project_exchange_summaries_page(&pid, None, 64).unwrap());
+        println!("SPIDERTRON_PERF {}", serde_json::json!({
+            "benchmark": "rebuild_earlier_layout", "fixture_rows": ROWS, "body_bytes": body, "rebuild_ms": rebuild_ms,
+            "file_bytes_before": file_bytes_before, "file_bytes_after": std::fs::metadata(&path).unwrap().len(),
+            "log_peak_bytes": log_peak_bytes, "page_pages_fetched_after": pages,
+        }));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

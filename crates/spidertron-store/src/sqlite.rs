@@ -34,6 +34,11 @@ impl SqliteStore {
     }
 
     fn init_conn(conn: Connection) -> StoreResult<Self> {
+        Self::init_conn_with(conn, true)
+    }
+
+    /// `wire_columns_last` is false only in tests that need a file in the earlier layout.
+    fn init_conn_with(conn: Connection, wire_columns_last: bool) -> StoreResult<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -62,6 +67,15 @@ impl SqliteStore {
             if !existing_cols.contains(col_name) {
                 let alter = format!("ALTER TABLE exchanges ADD COLUMN {col_name} {col_def}");
                 conn.execute(&alter, []).map_err(map_db)?;
+            }
+        }
+
+        if wire_columns_last {
+            // The earlier layout only makes listings slow, so a failure here is not fatal.
+            if let Err(error) = move_wire_columns_last(&conn) {
+                let error = error.to_string();
+                let reason = error.lines().next().unwrap_or_default();
+                report(format_args!("exchanges table left in its earlier layout: {reason}"));
             }
         }
 
@@ -129,6 +143,135 @@ fn map_db(e: rusqlite::Error) -> StoreError {
         }
         other => StoreError::Db(other.to_string()),
     }
+}
+
+/// Writes a line to standard error, which may be closed.
+fn report(message: std::fmt::Arguments<'_>) {
+    // The test harness captures `eprintln!` and not a direct write.
+    #[cfg(test)]
+    eprintln!("spidertron-store: {message}");
+    #[cfg(not(test))]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "spidertron-store: {message}");
+    }
+}
+
+fn table_columns(conn: &Connection, table: &str) -> StoreResult<Vec<String>> {
+    let mut statement = conn
+        .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+        .map_err(map_db)?;
+    let columns = statement
+        .query_map([table], |row| row.get(0))
+        .map_err(map_db)?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(map_db)?;
+    Ok(columns)
+}
+
+fn is_wire_column(column: &String) -> bool {
+    crate::schema::EXCHANGE_WIRE_COLUMNS.contains(&column.as_str())
+}
+
+/// Whether no wire column is declared before another kind of column.
+fn wire_columns_are_last(columns: &[String]) -> bool {
+    let first_wire = columns.iter().position(is_wire_column).unwrap_or(columns.len());
+    columns[first_wire..].iter().all(is_wire_column)
+}
+
+/// Rebuilds `exchanges` in a project file that declares a wire column before another column,
+/// and returns whether it did.
+///
+/// Every file created before the wire columns were declared last is in that state, and so is
+/// a file that has just gained a column through `ALTER TABLE`. SQLite cannot move a column,
+/// so this is its documented procedure for such changes: copy the rows into a table with the
+/// current definition, drop the old table and rename the copy, in one transaction. Foreign
+/// keys are not enforced meanwhile, because dropping the old table would otherwise delete or
+/// clear the rows that refer to it.
+fn move_wire_columns_last(conn: &Connection) -> StoreResult<bool> {
+    let columns = table_columns(conn, "exchanges")?;
+    if wire_columns_are_last(&columns) {
+        return Ok(false);
+    }
+    let started = std::time::Instant::now();
+    // This pragma does nothing inside a transaction, so it brackets the one below.
+    conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(map_db)?;
+    let rebuilt = rebuild_exchanges(conn, &columns);
+    let enforced = conn.execute_batch("PRAGMA foreign_keys = ON").map_err(map_db);
+    let rows = rebuilt?;
+    enforced?;
+    let Some(rows) = rows else {
+        return Ok(false);
+    };
+    // The copy went through the write-ahead log. Hand that space back now.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    report(format_args!("moved the message columns of {rows} exchanges in {} ms", started.elapsed().as_millis()));
+    Ok(true)
+}
+
+/// Returns the number of rows copied, or `None` when the table has to stay as it is.
+fn rebuild_exchanges(conn: &Connection, columns: &[String]) -> StoreResult<Option<i64>> {
+    const COPY: &str = "exchanges_wire_columns_last";
+    // Dropped without a commit, the transaction rolls back.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(map_db)?;
+    tx.execute(&crate::schema::exchanges_table(SqlDialect::Sqlite, COPY), []).map_err(map_db)?;
+    let current = table_columns(&tx, COPY)?;
+    // A file from a later version can hold columns this version does not know. Copying the
+    // known ones would lose the rest.
+    let (mut theirs, mut ours) = (columns.to_vec(), current.clone());
+    theirs.sort();
+    ours.sort();
+    if theirs != ours || !wire_columns_are_last(&current) {
+        return Ok(None);
+    }
+    let violations = |tx: &rusqlite::Transaction<'_>| -> StoreResult<i64> {
+        tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get(0)).map_err(map_db)
+    };
+    let count = |tx: &rusqlite::Transaction<'_>| -> StoreResult<i64> {
+        tx.query_row("SELECT COUNT(*) FROM exchanges", [], |row| row.get(0)).map_err(map_db)
+    };
+    let (violations_before, rows_before) = (violations(&tx)?, count(&tx)?);
+    report(format_args!(
+        "moving the message columns of {rows_before} exchanges to the end of their rows, once, so that listings stop reading message bodies"
+    ));
+    // The indexes are recreated below. Without them, taking rows out of the old table is
+    // cheaper.
+    let indexes = {
+        let mut statement = tx
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'exchanges' AND sql IS NOT NULL")
+            .map_err(map_db)?;
+        let names = statement.query_map([], |row| row.get::<_, String>(0)).map_err(map_db)?;
+        names.collect::<Result<Vec<_>, _>>().map_err(map_db)?
+    };
+    for index in indexes {
+        tx.execute(&format!("DROP INDEX \"{index}\""), []).map_err(map_db)?;
+    }
+    // Rows leave the old table as they arrive in the new one, a few at a time, so the file
+    // reuses their pages instead of growing to hold every message twice.
+    let list = current.join(", ");
+    let copy = format!("INSERT INTO {COPY} (rowid, {list}) SELECT rowid, {list} FROM exchanges WHERE rowid <= ?1 ORDER BY rowid");
+    loop {
+        let last: Option<i64> = tx
+            .query_row("SELECT MAX(rowid) FROM (SELECT rowid FROM exchanges ORDER BY rowid LIMIT 64)", [], |row| row.get(0))
+            .map_err(map_db)?;
+        let Some(last) = last else { break };
+        tx.execute(&copy, [last]).map_err(map_db)?;
+        tx.execute("DELETE FROM exchanges WHERE rowid <= ?1", [last]).map_err(map_db)?;
+    }
+    tx.execute("DROP TABLE exchanges", []).map_err(map_db)?;
+    tx.execute(&format!("ALTER TABLE {COPY} RENAME TO exchanges"), []).map_err(map_db)?;
+    // The indexes went with the old table. Every statement here is `IF NOT EXISTS`.
+    for statement in migration_statements(SqlDialect::Sqlite) {
+        tx.execute(&statement, []).map_err(map_db)?;
+    }
+    let (violations_after, rows_after) = (violations(&tx)?, count(&tx)?);
+    if violations_after != violations_before || rows_after != rows_before {
+        return Err(StoreError::Db(format!(
+            "rebuilding exchanges changed {rows_before} rows to {rows_after} and {violations_before} foreign key violations to {violations_after}"
+        )));
+    }
+    tx.commit().map_err(map_db)?;
+    Ok(Some(rows_after))
 }
 
 /// Validates that a task_id actually belongs to `project_id`; returns None if missing/invalid
@@ -1656,6 +1799,10 @@ fn row_to_fuzz_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<FuzzJobRecord> {
 #[cfg(test)]
 #[path = "sqlite_performance_tests.rs"]
 mod performance_tests;
+
+#[cfg(test)]
+#[path = "sqlite_layout_tests.rs"]
+mod layout_tests;
 
 #[cfg(test)]
 mod tests {

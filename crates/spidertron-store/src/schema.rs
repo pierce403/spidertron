@@ -34,9 +34,9 @@ pub(crate) const REPORT_RECENCY_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_cr
 /// - Explicit `project_id` foreign key partitioning on every domain table
 /// - Named attribution (`actor_name`, `actor_kind`, `task_id`) across traffic & action ledgers
 pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
-    let (bin, empty_bin) = match dialect {
-        SqlDialect::Sqlite => ("BLOB", "X''"),
-        SqlDialect::Postgres => ("BYTEA", "E'\\\\x'"),
+    let bin = match dialect {
+        SqlDialect::Sqlite => "BLOB",
+        SqlDialect::Postgres => "BYTEA",
     };
 
     vec![
@@ -73,50 +73,7 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
         "CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status, updated_at_ms)".to_string(),
 
         // Every single outbound request & inbound response across Proxy, Replay, Automate, Scanner, CLI
-        format!(
-            "CREATE TABLE IF NOT EXISTS exchanges (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                sequence_num BIGINT NOT NULL,
-                scheme TEXT NOT NULL,
-                host TEXT NOT NULL,
-                port INTEGER NOT NULL,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                query TEXT NOT NULL DEFAULT '',
-                http_version TEXT NOT NULL DEFAULT 'HTTP/1.1',
-                status_code INTEGER,
-                content_type TEXT NOT NULL DEFAULT '',
-                req_len BIGINT NOT NULL,
-                resp_len BIGINT NOT NULL DEFAULT 0,
-                duration_ms BIGINT NOT NULL DEFAULT 0,
-                req_raw {bin} NOT NULL,
-                resp_raw {bin} NOT NULL,
-                req_original_raw {bin} NOT NULL DEFAULT {empty_bin},
-                resp_original_raw {bin} NOT NULL DEFAULT {empty_bin},
-                interim_resp_json TEXT NOT NULL DEFAULT '[]',
-                req_headers_json TEXT NOT NULL DEFAULT '[]',
-                resp_headers_json TEXT NOT NULL DEFAULT '[]',
-                source TEXT NOT NULL DEFAULT 'proxy',
-                actor_name TEXT NOT NULL DEFAULT 'proxy',
-                actor_kind TEXT NOT NULL DEFAULT 'browser',
-                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-                parent_exchange_id TEXT REFERENCES exchanges(id) ON DELETE SET NULL,
-                in_scope INTEGER NOT NULL DEFAULT 1,
-                intercepted INTEGER NOT NULL DEFAULT 0,
-                modified INTEGER NOT NULL DEFAULT 0,
-                is_websocket INTEGER NOT NULL DEFAULT 0,
-                tags_json TEXT NOT NULL DEFAULT '[]',
-                notes TEXT NOT NULL DEFAULT '',
-                error_text TEXT NOT NULL DEFAULT '',
-                attempt_state TEXT NOT NULL DEFAULT 'completed',
-                failure_stage TEXT NOT NULL DEFAULT '',
-                transforms_json TEXT NOT NULL DEFAULT '[]',
-                truncated INTEGER NOT NULL DEFAULT 0,
-                created_at_ms BIGINT NOT NULL,
-                UNIQUE(project_id, sequence_num)
-            )"
-        ),
+        exchanges_table(dialect, "exchanges").replacen("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1),
 
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_seq ON exchanges(project_id, sequence_num)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_status_seq ON exchanges(project_id, status_code, sequence_num DESC)".to_string(),
@@ -337,6 +294,159 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
         "CREATE INDEX IF NOT EXISTS idx_actions_project_actor ON actions(project_id, actor_name)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_actions_project_task ON actions(project_id, task_id)".to_string(),
     ]
+}
+
+/// The columns of `exchanges` that hold header lists and wire bytes, in declaration order.
+///
+/// SQLite stores a row's columns in declaration order and has to walk through a large value
+/// to reach any column declared after it. Listings read every column except these, so these
+/// are declared last. PostgreSQL stores large values out of line and is indifferent to the
+/// order.
+pub(crate) const EXCHANGE_WIRE_COLUMNS: [&str; 7] = [
+    "req_headers_json",
+    "resp_headers_json",
+    "interim_resp_json",
+    "req_raw",
+    "resp_raw",
+    "req_original_raw",
+    "resp_original_raw",
+];
+
+/// The exchanges table as SQLite project files had it before the wire columns were declared
+/// last: they sit in the middle of the row.
+#[cfg(test)]
+pub(crate) const EARLIER_EXCHANGES_TABLE: &str = "CREATE TABLE exchanges (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    sequence_num BIGINT NOT NULL,
+    scheme TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    query TEXT NOT NULL DEFAULT '',
+    http_version TEXT NOT NULL DEFAULT 'HTTP/1.1',
+    status_code INTEGER,
+    content_type TEXT NOT NULL DEFAULT '',
+    req_len BIGINT NOT NULL,
+    resp_len BIGINT NOT NULL DEFAULT 0,
+    duration_ms BIGINT NOT NULL DEFAULT 0,
+    req_raw BLOB NOT NULL,
+    resp_raw BLOB NOT NULL,
+    req_original_raw BLOB NOT NULL DEFAULT X'',
+    resp_original_raw BLOB NOT NULL DEFAULT X'',
+    interim_resp_json TEXT NOT NULL DEFAULT '[]',
+    req_headers_json TEXT NOT NULL DEFAULT '[]',
+    resp_headers_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'proxy',
+    actor_name TEXT NOT NULL DEFAULT 'proxy',
+    actor_kind TEXT NOT NULL DEFAULT 'browser',
+    task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    parent_exchange_id TEXT REFERENCES exchanges(id) ON DELETE SET NULL,
+    in_scope INTEGER NOT NULL DEFAULT 1,
+    intercepted INTEGER NOT NULL DEFAULT 0,
+    modified INTEGER NOT NULL DEFAULT 0,
+    is_websocket INTEGER NOT NULL DEFAULT 0,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    error_text TEXT NOT NULL DEFAULT '',
+    attempt_state TEXT NOT NULL DEFAULT 'completed',
+    failure_stage TEXT NOT NULL DEFAULT '',
+    transforms_json TEXT NOT NULL DEFAULT '[]',
+    truncated INTEGER NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    UNIQUE(project_id, sequence_num)
+)";
+
+/// The exchanges table of the first release. Later releases added seven columns to it, one
+/// `ALTER TABLE` each, which put them after `created_at_ms`.
+#[cfg(test)]
+pub(crate) const FIRST_EXCHANGES_TABLE: &str = "CREATE TABLE exchanges (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    sequence_num BIGINT NOT NULL,
+    scheme TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    query TEXT NOT NULL DEFAULT '',
+    http_version TEXT NOT NULL DEFAULT 'HTTP/1.1',
+    status_code INTEGER,
+    content_type TEXT NOT NULL DEFAULT '',
+    req_len BIGINT NOT NULL,
+    resp_len BIGINT NOT NULL DEFAULT 0,
+    duration_ms BIGINT NOT NULL DEFAULT 0,
+    req_raw BLOB NOT NULL,
+    resp_raw BLOB NOT NULL,
+    req_headers_json TEXT NOT NULL DEFAULT '[]',
+    resp_headers_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'proxy',
+    actor_name TEXT NOT NULL DEFAULT 'proxy',
+    actor_kind TEXT NOT NULL DEFAULT 'browser',
+    task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    parent_exchange_id TEXT REFERENCES exchanges(id) ON DELETE SET NULL,
+    in_scope INTEGER NOT NULL DEFAULT 1,
+    intercepted INTEGER NOT NULL DEFAULT 0,
+    modified INTEGER NOT NULL DEFAULT 0,
+    is_websocket INTEGER NOT NULL DEFAULT 0,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    error_text TEXT NOT NULL DEFAULT '',
+    created_at_ms BIGINT NOT NULL,
+    UNIQUE(project_id, sequence_num)
+)";
+
+/// The `CREATE TABLE` statement of the exchanges table, under `name`.
+pub(crate) fn exchanges_table(dialect: SqlDialect, name: &str) -> String {
+    let (bin, empty_bin) = match dialect {
+        SqlDialect::Sqlite => ("BLOB", "X''"),
+        SqlDialect::Postgres => ("BYTEA", "E'\\\\x'"),
+    };
+    format!(
+        "CREATE TABLE {name} (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                sequence_num BIGINT NOT NULL,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                query TEXT NOT NULL DEFAULT '',
+                http_version TEXT NOT NULL DEFAULT 'HTTP/1.1',
+                status_code INTEGER,
+                content_type TEXT NOT NULL DEFAULT '',
+                req_len BIGINT NOT NULL,
+                resp_len BIGINT NOT NULL DEFAULT 0,
+                duration_ms BIGINT NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'proxy',
+                actor_name TEXT NOT NULL DEFAULT 'proxy',
+                actor_kind TEXT NOT NULL DEFAULT 'browser',
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                parent_exchange_id TEXT REFERENCES exchanges(id) ON DELETE SET NULL,
+                in_scope INTEGER NOT NULL DEFAULT 1,
+                intercepted INTEGER NOT NULL DEFAULT 0,
+                modified INTEGER NOT NULL DEFAULT 0,
+                is_websocket INTEGER NOT NULL DEFAULT 0,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                error_text TEXT NOT NULL DEFAULT '',
+                attempt_state TEXT NOT NULL DEFAULT 'completed',
+                failure_stage TEXT NOT NULL DEFAULT '',
+                transforms_json TEXT NOT NULL DEFAULT '[]',
+                truncated INTEGER NOT NULL DEFAULT 0,
+                created_at_ms BIGINT NOT NULL,
+                req_headers_json TEXT NOT NULL DEFAULT '[]',
+                resp_headers_json TEXT NOT NULL DEFAULT '[]',
+                interim_resp_json TEXT NOT NULL DEFAULT '[]',
+                req_raw {bin} NOT NULL,
+                resp_raw {bin} NOT NULL,
+                req_original_raw {bin} NOT NULL DEFAULT {empty_bin},
+                resp_original_raw {bin} NOT NULL DEFAULT {empty_bin},
+                UNIQUE(project_id, sequence_num)
+            )"
+    )
 }
 
 /// Additive column upgrades for `exchanges` so pre-PAR-01 SQLite and PostgreSQL databases

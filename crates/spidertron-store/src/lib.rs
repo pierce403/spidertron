@@ -35,12 +35,12 @@ pub fn open_store(config: &StorageConfig) -> StoreResult<Arc<dyn ProjectStore>> 
 }
 
 #[cfg(test)]
-mod compliance_tests {
+pub(crate) mod compliance_tests {
     use super::*;
     use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
     use spidertron_core::scope::{ScopeRule, ScopeRuleType};
 
-    fn run_store_compliance(store: &dyn ProjectStore) {
+    pub(crate) fn run_store_compliance(store: &dyn ProjectStore) {
         let p1 = store.create_project(&format!("p1-{}", new_id()), "desc", "dean").unwrap();
         let p2 = store.create_project(&format!("p2-{}", new_id()), "desc", "dean").unwrap();
 

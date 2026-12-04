@@ -68,13 +68,13 @@ functional coverage, not a PostgreSQL scale or query-plan measurement.
 
 A second reading of the source at `2ee35ca`, after the first two rows above, the
 progress checkpoints and the wordlist index. Each row was confirmed in the named
-function. Only the first has been measured; the others are candidates, in the order
-they will be measured, and a row is dropped if its measurement shows no cost worth
+function. Row 6 is measured and done. The others are candidates, in the order they
+will be measured, and a row is dropped if its measurement shows no cost worth
 removing.
 
 | Order | Source evidence | Work to measure and remove | Acceptance condition | State |
 | --- | --- | --- | --- | --- |
-| 6 | `schema.rs` declares the seven message columns of `exchanges` before `source`, the actor, flag, tag, note and timestamp columns that every summary query selects. | SQLite stores a row's columns in declaration order and follows a large value's overflow pages to reach the columns after it. A History or Site Map listing therefore reads one page per four kibibytes of every listed message, although it selects no message. | Listing work is independent of message size on new and existing project files. Rows, row identifiers, references and indexes are unchanged. A page-count guard fails if a listing column is declared after a message column. | Measured: a 64-row page takes 0.13 ms over 16 KiB responses, 5.5 ms over 256 KiB and 23 ms over 1 MiB, with the same VM steps. Next change. |
+| 6 | `schema.rs` declares the seven message columns of `exchanges` before `source`, the actor, flag, tag, note and timestamp columns that every summary query selects. | SQLite stores a row's columns in declaration order and follows a large value's overflow pages to reach the columns after it. A History or Site Map listing therefore reads one page per four kibibytes of every listed message, although it selects no message. | Listing work is independent of message size on new and existing project files. Rows, row identifiers, references and indexes are unchanged. A page-count guard fails if a listing column is declared after a message column. | Done: [listings and message bodies](#listings-and-message-bodies) |
 | 7 | `quickscan.rs::enqueue_candidates_with_variant_limit` finds the insertion point of each candidate by scanning the queue from the front, lowercasing every queued path twice, then inserts into the middle of the `VecDeque`. | Work per discovered URL grows with the length of the queue. One sitemap can add 5,000 locations. | Enqueueing costs the same for a short and a long queue. Fetch order is unchanged: discovery documents, then pages, then terminal probes, each in arrival order, with depth promotion as before. | Not measured |
 | 8 | `sqlite.rs::finding_exists` counts every matching row, and no index covers `(project_id, exchange_id, rule_id)`: the lookup reads the project's findings. `scanner.rs::run_passive_checks_with_dedup` calls it for each candidate finding. | Passive audit work per response grows with the number of findings in the project. | A VM-work guard bounds the lookup on a project with 20,000 findings. The same findings are created and suppressed. | Not measured |
 | 9 | Scope rules are read from the store before each request or candidate at 47 call sites, 26 of them in `quickscan.rs` and 6 in `proxy.rs`. `scope.rs::pattern_matches` compiles a regular expression for each evaluation of a regex rule, and `glob_match` allocates two lowercase strings and two character vectors for each evaluation of a glob rule. | A store read under the connection mutex and repeated pattern setup for every proxied request, crawl candidate and probe. | A scope change or revocation still applies to the next request on every path: a reused rule set is checked against a revision on each use, never against a timer. Revocation fixtures cover each path that reuses rules. | Not measured |
@@ -182,13 +182,21 @@ cargo test --locked -p spidertron-core huge_cartesian_space_iterates_lazily_in_o
 # Wordlist line index guards, also included in cargo test --workspace.
 cargo test --locked -p spidertron-core wordlist
 
+# Exchange column layout and rebuild guards, also included in cargo test --workspace.
+cargo test --locked -p spidertron-store layout
+
+# A project file written by a released daemon, opened by the new build.
+cargo build --locked --bins
+python3 tools/test-release-upgrade.py /path/to/released/spidertrond target/debug/spidertrond
+
 # Full behavior, raw-byte, scope, and loopback integration suite.
 cargo test --locked --workspace
 ```
 
 The UI tests execute the production refresh scheduler under a fake clock. The
 store tests execute the real store methods with test-only SQLite hooks; they
-count virtual-machine work and reject raw-body reads rather than guessing from
+count virtual-machine work, reject raw-body reads and count the database pages a
+listing fetches, rather than guessing from
 elapsed time or matching a complete `EXPLAIN QUERY PLAN` string. SQL plan text is
 not a stable interface. Existing correctness fixtures remain necessary: a fast
 query that drops old endpoints or changes cursor boundaries is a regression.
@@ -351,3 +359,77 @@ A disposable SQLite project with one origin, 100 directories, and 100,000 distin
 Times are single local measurements through two animation frames. The two engines ran with different viewport heights. Chromium reported 1.46 MB of used JS heap after garbage collection before opening the tree, 41.90 MB after collapse, and 3.53 MB one second after leaving the Site Map. The Linux WebKitGTK run measured row and focus behavior in an ephemeral WebView. Native heap recovery and compositor traces remain open.
 
 Build the UI and run `python3 tools/test-sitemap-reports.py /path/to/spidertrond --tree-viewport chromium`. For the Linux native engine use `xvfb-run -a python3 tools/test-sitemap-reports.py /path/to/spidertrond --tree-viewport webkit`.
+
+## Listings and message bodies
+
+SQLite stores the columns of a row in the order the table declares them. A value
+too large for its page continues on a chain of overflow pages, and SQLite follows
+the whole chain to reach a column declared after that value. `exchanges` declared
+its request, response and header columns before the source, actor, flag, tag, note
+and timestamp columns that every summary query selects. A History page, a Site Map
+build and each candidate batch of a History search therefore fetched one database
+page for every four kibibytes of every listed message, although none of them
+selects a message. The earlier guards could not see it: the statements run the
+same VM steps whatever the message size, and they never read a message column.
+
+New project files declare the seven message columns last. A file with the earlier
+layout is rebuilt the first time this version opens it, by SQLite's procedure for
+changes that `ALTER TABLE` cannot make. With foreign key enforcement off, one
+transaction creates a table with the current definition, moves the rows into it
+with their row identifiers, drops the old table, renames the new one and recreates
+the indexes. It commits only if the row count and the foreign key check give the
+results they gave before it. A file with a column this version does not know is
+left as it is. So is a file whose rebuild fails for any reason: the node reports
+the reason on standard error and runs on the earlier layout. The check is on the
+layout, not on a version number, so a file that gains a column through
+`ALTER TABLE` in a later version is rebuilt once more.
+
+| Response size | Project file | Pages fetched for a 64-row page | 64-row page | Site Map of 512 exchanges |
+| --- | ---: | ---: | ---: | ---: |
+| 16 KiB, earlier layout | 8.7 MiB | 709 | 0.14 ms (0.14–0.15) | 4.68 ms (4.43–5.10) |
+| 16 KiB | | 69 | 0.13 ms (0.12–0.27) | 1.42 ms (1.31–1.42) |
+| 256 KiB, earlier layout | 128.7 MiB | 4,549 | 5.61 ms (5.51–7.04) | 48.78 ms (44.98–54.96) |
+| 256 KiB | | 69 | 0.13 ms (0.12–0.15) | 1.21 ms (1.20–1.54) |
+| 1 MiB, earlier layout | 513.1 MiB | 16,837 | 24.80 ms (23.33–25.00) | 222.64 ms (218.11–234.42) |
+| 1 MiB | | 69 | 0.22 ms (0.10–0.23) | 1.30 ms (1.27–2.71) |
+
+Medians and ranges of three optimized-build runs on an Intel Core Ultra 7 165H
+under Linux with Rust 1.91.1: 512 exchanges in a project file on a local ZFS
+dataset, with a warm operating-system cache. Page counts are what the connection
+asked its pager for and are the same in every run. The responses are zero bytes,
+which this file system compresses, and every page came from memory, so the times
+for the earlier layout are a lower bound: on a cold cache each of those pages is a
+read. The runs do not measure the desktop, or PostgreSQL, which stores large values
+out of line and did not have this cost.
+
+The rebuild runs before the node accepts requests, and an interrupted rebuild
+leaves the earlier file. Until it commits, the write-ahead log holds a copy of the
+table, so it needs that much free disk space. Rows move in steps of 64 and each
+step reuses the pages the previous one freed, so the file itself grows by about the
+size of 64 exchanges.
+
+| Project file | Rebuild | Write-ahead log at its largest | File afterwards |
+| --- | ---: | ---: | ---: |
+| 8.7 MiB | 89 ms (83–116) | 8.6 MiB | 9.6 MiB |
+| 128.7 MiB | 1,125 ms (1,110–1,171) | 129.3 MiB | 144.6 MiB |
+| 513.1 MiB | 4,342 ms (4,085–4,494) | 516.1 MiB | 577.0 MiB |
+
+```bash
+cargo test --locked --release -p spidertron-store --lib profile_listings_by_body_size \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The default guard `listings_do_not_walk_message_bodies` builds one fixture in both
+layouts with 128 KiB responses and allows a 64-row page six pages per row. The page
+fetches 68 or 69 pages on the current layout and 2,500 on the earlier one, which
+shows that the count sees message pages. `sqlite_layout_tests.rs` rebuilds files in
+the layouts of the first release and of the last one before this change, and
+compares every row of every table before and after. It also checks references,
+indexes, the integrity check, the size of the file and of the log, and the cases
+in which a file is left alone. `tools/test-release-upgrade.py` does the comparison
+with a project file that a released daemon wrote: the v0.1.37 Linux build recorded
+15 proxied exchanges with 63 findings, and this build rebuilt the file in 19 ms
+with every row intact.
+
+Remaining cost: the summary queries still read each row's main page and its index
+entry, and a detail request still reads and copies whole messages (row 10).
