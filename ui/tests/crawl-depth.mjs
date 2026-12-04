@@ -1,0 +1,36 @@
+// Render the production Site Map with current and legacy persisted job shapes.
+import assert from "node:assert/strict";
+import { createServer } from "vite";
+import { createSSRApp } from "vue";
+import { renderToString } from "vue/server-renderer";
+
+const server = await createServer({
+  optimizeDeps: { noDiscovery: true, include: [] },
+  server: { middlewareMode: true, ws: false },
+});
+try {
+  const { default: SiteMapView } = await server.ssrLoadModule("/src/components/SiteMapView.vue");
+  const render = (job) => renderToString(createSSRApp(SiteMapView, {
+    client: {}, projectId: "test", refreshTick: 0,
+    quickscanJobs: [{ id: "first", operation: "crawl", mode: "crawl", engine: "static",
+      audit_level: "passive", status: "completed", max_depth: 3, depth_reached: 2,
+      passive_check_coverage: [], ...job }],
+  }));
+
+  const observed = await render({ pages_by_depth: [2, 0, 1] });
+  assert.match(observed, /Pages by crawl depth/);
+  const report = observed.match(/<details[^>]*crawl-depth-report[\s\S]*?<\/details>/)[0];
+  const cells = Array.from(report.matchAll(/<td\b[^>]*>(\d+)<\/td>/g), match => Number(match[1]));
+  assert.deepEqual(cells, [0, 2, 1, 0, 2, 1]);
+  for (const job of [{}, { pages_by_depth: [] }]) {
+    const legacy = await render(job);
+    assert.match(legacy, /depth limit 3/);
+    assert.match(legacy, /No page depth counts recorded/);
+    assert.doesNotMatch(legacy, /depth 0\/3/);
+  }
+  const selected = await render({ operation: "selected_audit", pages_by_depth: [] });
+  assert.doesNotMatch(selected, /Pages by crawl depth/);
+  console.log("Site Map shows populated depths, empty and legacy job records, and omits depth for selected audits.");
+} finally {
+  await server.close();
+}

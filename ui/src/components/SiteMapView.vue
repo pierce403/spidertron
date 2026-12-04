@@ -625,7 +625,8 @@ onMounted(() => {
       {{ latestQuickscan.engine === 'browser' ? 'browser JS' : 'static' }} ·
       {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
       pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
-      <span :title="latestQuickscan.pages_by_depth.map((count, depth) => `depth ${depth}: ${count} pages`).join(', ') || 'No page responses captured'">depth {{ latestQuickscan.depth_reached }}/{{ latestQuickscan.max_depth }} ·</span>
+      <span v-if="latestQuickscan.pages_by_depth?.length">depth {{ latestQuickscan.depth_reached }}/{{ latestQuickscan.max_depth }} ·</span>
+      <span v-else>depth limit {{ latestQuickscan.max_depth }} ·</span>
       urls {{ latestQuickscan.urls_discovered }} ·
       <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs · {{ latestQuickscan.browser_get_forms_submitted }} GET forms submitted · {{ latestQuickscan.browser_forms_attempted }} POST forms attempted · {{ latestQuickscan.browser_coverage.states.length }} states ·</template>
       findings {{ latestQuickscan.findings_count }} ·
@@ -655,6 +656,24 @@ onMounted(() => {
       View Findings ({{ latestQuickscan.findings_count }})
     </button>
   </div>
+
+  <details
+    v-if="latestQuickscan && latestQuickscan.operation !== 'selected_audit'"
+    :key="latestQuickscan.id"
+    class="mono crawl-depth-report"
+    style="padding: 4px 10px; font-size: 11.5px"
+  >
+    <summary>Pages by crawl depth</summary>
+    <table v-if="latestQuickscan.pages_by_depth?.length" class="grid">
+      <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th></tr></thead>
+      <tbody>
+        <tr v-for="(count, depth) in latestQuickscan.pages_by_depth" :key="depth">
+          <td>{{ depth }}</td><td>{{ count }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <p v-else>No page depth counts recorded.</p>
+  </details>
 
   <details
     v-if="latestQuickscan?.audit_check_coverage?.length"
