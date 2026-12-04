@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Verify HttpOnly cookie controls with browser cookie storage. JavaScript cannot see a correctly accepted HttpOnly cookie. Include the cookie’s declared path when looking up a wrong-path control so a path mismatch cannot masquerade as browser rejection.
+
 - A saved job with zero new findings can export through its job-specific route. The project export API treats an empty finding ID list as all findings. Test the desktop download with unrelated findings present and check the job ID in the downloaded blob.
 
 - Passive findings are deduplicated by rule and exchange. For repeated Set-Cookie fields, collect every affected header ordinal before emitting one finding per rule. Include only ordinals and attribute reasons in evidence.

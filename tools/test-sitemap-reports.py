@@ -836,7 +836,47 @@ async def check_frame_policies(tab, project, token, target, hits):
     print("The saved-response audit agreed with Chromium for every framing control and made zero target requests.")
 
 
-async def check_partitioned_cookie(tab, project, token, target, hits):
+def check_cookie_domain(project, token, serve):
+    class CookieSite(BaseHTTPRequestHandler):
+        def do_GET(self):
+            pages = {"/": '<a href="/account">Account</a>',
+                     "/account": '<a href="/account/settings">Settings</a><a href="/account/control">Control</a>',
+                     "/account/settings": "Settings", "/account/control": "Control"}
+            body = pages.get(self.path, "").encode()
+            self.send_response(200 if body else 404)
+            if self.path in ("/account/settings", "/account/control"):
+                flags = "Secure; HttpOnly" if self.path.endswith("/control") else "Secure"
+                self.send_header("Set-Cookie", f"__Http-fixture=synthetic-only; {flags}")
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+
+    origin = serve(CookieSite)
+    for engine in ("static", "browser"):
+        queued = request(project + "/quickscan", token, {"target": origin, "mode": "crawl_and_audit",
+                         "audit_level": "passive", "engine": engine, "max_depth": 2, "max_pages": 60,
+                         "requests_per_second": 12.5})
+        url = project + "/quickscan/" + queued["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", f"{engine} domain cookie audit", timeout=60)
+        job = request(url, token)
+        assert job["status"] == "completed" and job["pages_by_depth"] == [1, 1, 2], job["error_text"]
+        assert job["requests_per_second"] == 12.5 and job["audit_requests_sent"] == 0
+        exchanges = [request(project + "/exchanges/" + sample["exchange_id"], token)["summary"]
+                     for sample in job["page_samples_by_depth"][2]]
+        by_path = {ex["path"]: ex["id"] for ex in exchanges}
+        assert set(by_path) == {"/account/settings", "/account/control"}
+        headers = next(row for row in job["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+        findings = [f for f in request(project + "/findings", token) if f["id"] in headers["finding_ids"]
+                    and f["rule_id"] == "passive.rejected_cookie_attributes"]
+        assert [f["exchange_id"] for f in findings] == [by_path["/account/settings"]]
+        assert findings[0]["evidence"] == "Set-Cookie header #1: __Http- prefix without HttpOnly"
+        print(f"{engine} domain Quickscan reached depths [1, 1, 2] with {job['pages_crawled']} crawl attempts at 12.5 req/s. Only the misconfigured depth-two cookie produced a prefix finding.")
+
+
+async def check_cookie_attributes(tab, project, token, target, hits):
     path = "/partitioned-cookie"
     seed = request(project + "/quickscan", token, {"target": target + path, "mode": "crawl",
                    "max_depth": 0, "max_pages": 1})
@@ -860,10 +900,15 @@ async def check_partitioned_cookie(tab, project, token, target, hits):
     assert matching[0]["evidence"].splitlines() == [
         "Set-Cookie header #2: Partitioned without Secure",
         "Set-Cookie header #4: SameSite=None without Secure",
+        "Set-Cookie header #6: __Http- prefix without HttpOnly",
+        "Set-Cookie header #7: __Http- prefix without Secure",
+        "Set-Cookie header #9: __Host-Http- prefix without HttpOnly",
+        "Set-Cookie header #10: __Http- prefix without HttpOnly",
+        "Set-Cookie header #12: __Host- prefix without Path=/",
     ]
     missing, = [f for f in request(project + "/findings", token)
                 if f["exchange_id"] == capture_id and f["rule_id"] == "passive.insecure_cookie"]
-    assert missing["evidence"].splitlines() == [f"Set-Cookie header #{i} omits HttpOnly" for i in (1, 2, 4)]
+    assert missing["evidence"].splitlines() == [f"Set-Cookie header #{i} omits HttpOnly" for i in (1, 2, 4, 6, 9, 10, 11)]
     family = next(row for row in result["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
     assert {matching[0]["id"], missing["id"]}.issubset(family["finding_ids"])
     assert hits == before
@@ -874,12 +919,16 @@ async def check_partitioned_cookie(tab, project, token, target, hits):
         assert "chip_accepted" in names and "chip_rejected" not in names, names
         assert "same_rejected" not in names, names
     async with websockets.connect(tab["webSocketDebuggerUrl"]) as socket:
-        await socket.send(json.dumps({"id": 1, "method": "Network.getCookies", "params": {"urls": [target + path]}}))
+        await socket.send(json.dumps({"id": 1, "method": "Network.getCookies", "params": {"urls": [target + path, target + "/nested"]}}))
         data = json.loads(await asyncio.wait_for(socket.recv(), timeout=5))
         stored = {cookie["name"]: cookie for cookie in data["result"]["cookies"]}
         assert stored["same_accepted"]["httpOnly"] and stored["same_accepted"]["secure"]
         assert "same_rejected" not in stored and "chip_rejected" not in stored
-    print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit identified both rejected fields at headers #2 and #4, and all three fields missing HttpOnly, without contacting the target.")
+        for name in ("__Http-good", "__Host-Http-good"):
+            assert stored[name]["httpOnly"] and stored[name]["secure"]
+        assert "ordinary__Http-good" in stored
+        assert not {"__Http-no-http", "__Http-no-sec", "__Host-Http-no-http", "__hTtP-case", "__Host-Http-wrong-path"} & stored.keys()
+    print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit matched Chromium on all eight HTTP prefix controls and reported the affected ordinals without sending target traffic.")
 
 async def check_empty_depth_report(tab, job_id, message, missing):
     async with site_map(tab) as (evaluate, until):
@@ -1120,6 +1169,13 @@ def exercise(binary, chrome, cli=None):
                 self.send_header("Set-Cookie", "chip_rejected=synthetic-cookie-value; Partitioned; Path=/")
                 self.send_header("Set-Cookie", "same_accepted=synthetic-cookie-value; Secure; HttpOnly; SameSite=None; Path=/")
                 self.send_header("Set-Cookie", "same_rejected=synthetic-cookie-value; SameSite=None; Path=/")
+                for name, attributes in (
+                    ("__Http-good", "Secure; HttpOnly"), ("__Http-no-http", "Secure"), ("__Http-no-sec", "HttpOnly"),
+                    ("__Host-Http-good", "Secure; HttpOnly; Path=/"), ("__Host-Http-no-http", "Secure; Path=/"),
+                    ("__hTtP-case", "Secure"), ("ordinary__Http-good", "Secure"),
+                    ("__Host-Http-wrong-path", "Secure; HttpOnly; Path=/nested"),
+                ):
+                    self.send_header("Set-Cookie", f"{name}=synthetic-cookie-value; {attributes}")
                 body = b"cookie control"
             else:
                 self.send_response(403 if self.path == "/grandchild" else (200 if self.path in pages else 404))
@@ -1345,7 +1401,8 @@ def exercise(binary, chrome, cli=None):
         if cli:
             check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
         # The cookie fixture leaves the workbench tab on the target origin.
-        asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
+        check_cookie_domain(project, token, serve)
+        asyncio.run(check_cookie_attributes(tab, project, token, target, hits))
         if cli:
             browser.terminate()
             browser.wait(timeout=10)

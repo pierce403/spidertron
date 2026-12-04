@@ -169,6 +169,8 @@ fn rejected_cookie_attributes(set_cookie: &str) -> Vec<&'static str> {
         return Vec::new();
     };
     let name = name.trim();
+    let has_prefix = |prefix: &str| name.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix));
     let secure = cookie_has_flag(set_cookie, "Secure");
     let mut reasons = Vec::new();
     if cookie_has_flag(set_cookie, "Partitioned") && !secure {
@@ -178,10 +180,17 @@ fn rejected_cookie_attributes(set_cookie: &str) -> Vec<&'static str> {
         .is_some_and(|value| value.eq_ignore_ascii_case("None")) && !secure {
         reasons.push("SameSite=None without Secure");
     }
-    if name.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("__Secure-")) && !secure {
+    if has_prefix("__Secure-") && !secure {
         reasons.push("__Secure- prefix without Secure");
     }
-    if name.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("__Host-")) {
+    if has_prefix("__Http-") {
+        if !secure { reasons.push("__Http- prefix without Secure"); }
+        if !cookie_has_flag(set_cookie, "HttpOnly") { reasons.push("__Http- prefix without HttpOnly"); }
+    }
+    if has_prefix("__Host-") {
+        if has_prefix("__Host-Http-") && !cookie_has_flag(set_cookie, "HttpOnly") {
+            reasons.push("__Host-Http- prefix without HttpOnly");
+        }
         if !secure { reasons.push("__Host- prefix without Secure"); }
         if cookie_attribute_value(set_cookie, "Path") != Some("/") {
             reasons.push("__Host- prefix without Path=/");
@@ -829,7 +838,7 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 confidence: "high",
                 description: "The listed Set-Cookie fields conflict with browser storage requirements.".into(),
                 evidence: rejected_cookies.join("\n"),
-                remediation: "Set Secure for Partitioned, SameSite=None, and prefixed cookies. For __Host- cookies, also set Path=/ and omit Domain.",
+                remediation: "Set Secure for Partitioned, SameSite=None, and prefixed cookies. Set HttpOnly for __Http- and __Host-Http- cookies. For __Host- cookies, also set Path=/ and omit Domain.",
             });
         }
         if !unprotected_cookies.is_empty() {
@@ -2675,6 +2684,14 @@ mod tests {
             vec!["__Host- prefix with Domain"]);
         assert_eq!(rejected_cookie_attributes("__Host-sid=synthetic-secret; Secure; Path=/child"),
             vec!["__Host- prefix without Path=/"]);
+        assert_eq!(rejected_cookie_attributes("__Http-auth=value; Path=/"),
+            vec!["__Http- prefix without Secure", "__Http- prefix without HttpOnly"]);
+        assert_eq!(rejected_cookie_attributes("__host-HTTP-auth=value; Domain=example.invalid"),
+            vec!["__Host-Http- prefix without HttpOnly", "__Host- prefix without Secure",
+                 "__Host- prefix without Path=/", "__Host- prefix with Domain"]);
+        assert!(rejected_cookie_attributes("__HTTP-auth=value; secure; httponly").is_empty());
+        assert!(rejected_cookie_attributes("__Host-Http-auth=value; Secure; HttpOnly; Path=/").is_empty());
+        assert!(rejected_cookie_attributes("x__Http-auth=value; Secure").is_empty());
         assert!(rejected_cookie_attributes("malformed-cookie").is_empty());
     }
 
