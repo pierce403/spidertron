@@ -89,6 +89,20 @@ mod compliance_tests {
             })
             .unwrap();
 
+        let job_id = new_id();
+        for _ in 0..2 {
+            store.index_crawl_capture(&p1.id, &job_id, 2, ex.sequence_num).unwrap();
+        }
+        let pages = store.list_crawl_captures(&p1.id, &job_id, 2, 0, 5).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!((&pages[0].exchange_id, pages[0].sequence_num, pages[0].status_code), (&ex.id, ex.sequence_num, ex.status_code));
+        assert_eq!((&pages[0].path, &pages[0].query, pages[0].port), (&ex.path, &ex.query, ex.port));
+        assert!(store.list_crawl_captures(&p1.id, &job_id, 2, ex.sequence_num, 5).unwrap().is_empty());
+        assert!(store.list_crawl_captures(&p2.id, &job_id, 2, 0, 5).unwrap().is_empty());
+        assert!(store.list_crawl_captures(&p1.id, &job_id, 0, 0, 5).unwrap().is_empty());
+        assert!(store.list_crawl_captures(&p1.id, "other-job", 2, 0, 5).unwrap().is_empty());
+        assert!(store.index_crawl_capture(&p2.id, &job_id, 2, ex.sequence_num).is_err());
+
         let detail = store.get_exchange(&p1.id, &ex.id).unwrap().unwrap();
         assert_eq!(detail.req_raw, req_raw);
         assert_eq!(detail.resp_raw, resp_raw);

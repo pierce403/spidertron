@@ -960,6 +960,105 @@ async def check_frame_policies(tab, project, token, target, hits):
     print("The saved-response audit agreed with Chromium for every framing control and made zero target requests.")
 
 
+def check_wide_crawl_pages(tab, project, token, serve, other_project, database):
+    hits = []
+    class WideSite(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            path = urlsplit(self.path).path
+            status = 200
+            if path in ("/wide-static", "/wide-browser"):
+                count = 55 if path.endswith("static") else 10
+                body = "".join(f'<a href="{path}/page-{i}?item={i}">Page {i}</a>' for i in range(count)).encode()
+            elif path.startswith(("/wide-static/page-", "/wide-browser/page-")) or path == "/index-write-failure":
+                body = b"Captured navigation page"
+            else:
+                status, body = 404, b"Missing"
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+
+    target = serve(WideSite)
+    def crawl(path, engine, count):
+        start = request(project + "/quickscan", token, {"target": target + path, "engine": engine, "mode": "crawl",
+            "requests_per_second": 50, "max_depth": 1, "max_pages": 100})
+        url = project + "/quickscan/" + start["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", "wide crawl", timeout=90)
+        job = request(url, token)
+        assert job["status"] == "completed" and job["pages_by_depth"] == count, job
+        return url, job
+
+    async def open_late_page(job, second):
+        async with site_map(tab) as (evaluate, until):
+            selector = "document.querySelector('.toolbar.mono label select')"
+            await until(f"[...({selector}?.options ?? [])].some(o=>o.value === {json.dumps(job['id'])})", "wide crawl report")
+            await evaluate(f"(() => {{const el={selector};el.value={json.dumps(job['id'])};el.dispatchEvent(new Event('change'));}})()")
+            await evaluate("document.querySelector('.crawl-depth-report').open = true")
+            panel = "document.querySelector('.crawl-depth-pages')"
+            await until(f"!!{panel}", "depth request list")
+            await evaluate(f"{panel}.querySelector('summary').click()")
+            await until(f"{panel}.querySelectorAll('li').length === 50", "first fifty requests")
+            def nav(name):
+                return f"[...{panel}.querySelectorAll('button')].find(b=>b.textContent.trim()==='{name}')"
+            await evaluate(f"{nav('Next')}.click()")
+            await until(f"{panel}.querySelectorAll('li').length === 5", "last five requests")
+            await evaluate(f"{nav('Previous')}.click()")
+            await until(f"{panel}.querySelectorAll('li').length === 50", "return to first page")
+            await evaluate(f"{nav('Next')}.click()")
+            last = second[-1]
+            button = f"{panel}.querySelector('button[aria-label=\"Open request #{last['sequence_num']} in History\"]')"
+            await until(f"!!{button}", "last saved exchange")
+            await evaluate(f"{button}.click()")
+            needle = f"GET {last['path']}?{last['query']} HTTP/1.1"
+            await until(f"[...document.querySelectorAll('.code-view')].some(el=>el.textContent.includes({json.dumps(needle)}))",
+                        "original request beyond the inline samples")
+            await evaluate("document.querySelector('button[title*=\"Site Map\"]').click()")
+
+    for engine, count in (("static", 55), ("browser", 10)):
+        url, job = crawl("/wide-" + engine, engine, [1, count])
+        assert job["indexed_pages_by_depth"] == [1, count] and len(job["page_samples_by_depth"][1]) == 8
+        before = list(hits)
+        size = 50 if engine == "static" else 5
+        first = request(url + f"/pages/1?limit={size}", token)
+        second = request(url + f"/pages/1?limit={size}&after={first['next_after']}", token)
+        pages = first["pages"] + second["pages"]
+        assert len(pages) == len({p["exchange_id"] for p in pages}) == count
+        assert [p["sequence_num"] for p in pages] == sorted(p["sequence_num"] for p in pages)
+        assert first["captured"] == count and second["next_after"] is None
+        assert {p["path"] for p in pages} == {f"/wide-{engine}/page-{i}" for i in range(count)}
+        assert all(p["status_code"] == 200 and p["method"] == "GET" and p["host"] == "127.0.0.1" for p in pages)
+        if engine == "static":
+            asyncio.run(open_late_page(job, second["pages"]))
+            restore = (job["id"], pages[-1])
+            for bad, status in [(url + "/pages/1?limit=0", 400), (url + "/pages/100", 404),
+                    (other_project + "/quickscan/" + job["id"] + "/pages/1", 404)]:
+                try:
+                    request(bad, token)
+                except HTTPError as exc:
+                    assert exc.code == status
+                else:
+                    raise AssertionError("Invalid depth lookup was accepted")
+        assert hits == before
+        print(f"{engine} crawl indexed all {count} depth-one pages. Paging their saved requests sent zero target requests.")
+
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER fixture_reject_crawl_index BEFORE INSERT ON crawl_page_captures
+            WHEN EXISTS (SELECT 1 FROM exchanges WHERE project_id=NEW.project_id AND sequence_num=NEW.sequence_num
+            AND path='/index-write-failure') BEGIN SELECT RAISE(FAIL,'fixture cannot index'); END""")
+    try:
+        url, job = crawl("/index-write-failure", "static", [1])
+        assert job["indexed_pages_by_depth"] == [0] and len(job["page_samples_by_depth"][0]) == 1
+        assert request(url + "/pages/0", token) == {"captured": 1, "pages": [], "next_after": None}
+    finally:
+        with sqlite3.connect(database) as db:
+            db.execute("DROP TRIGGER fixture_reject_crawl_index")
+    return restore
+
+
 def check_cookie_domain(project, token, serve):
     class CookieSite(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1541,6 +1640,7 @@ def exercise(binary, chrome, cli=None):
         asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
         if cli:
             check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
+        wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db")
         # The cookie fixture leaves the workbench tab on the target origin.
         check_cookie_domain(project, token, serve)
         asyncio.run(check_cookie_attributes(tab, project, token, target, hits))
@@ -1558,6 +1658,7 @@ def exercise(binary, chrome, cli=None):
                          error_text="existing stop detail", fixture_extension=True)
             stale.pop("metadata_responses", None)
             stale.pop("navigation_responses_missing", None)
+            stale.pop("indexed_pages_by_depth", None)
             # Reopen a saved audit that predates whole-job rule counts.
             previous = dict(next(iter(reviewed_policies.values())), id="sample-only-report")
             previous["passive_check_coverage"] = [{k: v for k, v in family.items() if k != "header_check_totals"}
@@ -1605,6 +1706,15 @@ def exercise(binary, chrome, cli=None):
                 assert rows["A01"]["active.unix_path_traversal_read"]["recorded_checks"]["completed"] == 0
                 assert rows["A01"]["active.unix_path_traversal_read"]["recorded_checks"]["skipped"] == 1
                 base = restored_api + "/api/projects/"
+                after = last_page["sequence_num"] - 1
+                restored_page = request(base + latest["project_id"] + f"/quickscan/{wide_id}/pages/1?after={after}", token)
+                assert restored_page["pages"] == [last_page] and restored_page["next_after"] is None
+                try:
+                    request(base + latest["project_id"] + "/quickscan/" + stale["id"] + "/pages/0", token)
+                except HTTPError as exc:
+                    assert exc.code == 409
+                else:
+                    raise AssertionError("Legacy report advertised a complete request index")
                 jobs = request(base + latest["project_id"] + "/quickscan", token)
                 old_branches = [j for j in jobs if j.get("operation") == "crawl" and j.get("branch_path_prefix")]
                 assert old_branches

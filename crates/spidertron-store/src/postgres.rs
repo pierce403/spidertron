@@ -570,6 +570,25 @@ impl ProjectStore for PostgresStore {
         Ok(rows.iter().map(pg_row_exchange_summary).collect())
     }
 
+    fn index_crawl_capture(&self, project_id: &str, job_id: &str, depth: u32, sequence_num: i64) -> StoreResult<()> {
+        self.lock()?.execute("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            &[&project_id, &job_id, &(depth as i32), &sequence_num]).map_err(map_pg)?;
+        Ok(())
+    }
+
+    fn list_crawl_captures(&self, project_id: &str, job_id: &str, depth: u32, after: i64, limit: usize) -> StoreResult<Vec<CrawlPageCapture>> {
+        let rows = self.lock()?.query("SELECT e.id,e.sequence_num,e.method,e.scheme,e.host,e.port,e.path,e.query,e.status_code
+                 FROM crawl_page_captures p JOIN exchanges e ON e.project_id=p.project_id AND e.sequence_num=p.sequence_num
+                 WHERE p.project_id=$1 AND p.job_id=$2 AND p.depth=$3 AND p.sequence_num>$4
+                 ORDER BY p.sequence_num LIMIT $5",
+            &[&project_id, &job_id, &(depth as i32), &after, &(limit as i64)]).map_err(map_pg)?;
+        Ok(rows.iter().map(|r| CrawlPageCapture {
+            exchange_id: r.get(0), sequence_num: r.get(1), method: r.get(2), scheme: r.get(3),
+            host: r.get(4), port: r.get::<_, i32>(5) as u16, path: r.get(6), query: r.get(7),
+            status_code: r.get::<_, Option<i32>>(8).map(|v| v as u16),
+        }).collect())
+    }
+
     fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()> {
         let mut c = self.lock()?;
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());

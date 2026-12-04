@@ -31,6 +31,16 @@ try {
   assert.match(await render({ requests_per_second: null }), /No job rate limit recorded/);
   assert.match(await render({ requests_per_second: 0.1 }), /Job rate limit 0\.1 req\/s/);
   assert.doesNotMatch(observed, /Captured responses/);
+  const wide = {
+    pages_by_depth: [55],
+    page_samples_by_depth: [Array.from({ length: 8 }, (_, n) => ({ exchange_id: String(n), sequence_num: n + 1 }))],
+  };
+  assert.match(await render(wide), /This report retained 8 of 55 requests/);
+  assert.doesNotMatch(await render(wide), /Browse 55 saved requests/);
+  assert.match(await render({ ...wide, indexed_pages_by_depth: [55] }), /Browse 55 saved requests/);
+  assert.match(await render({ ...wide, indexed_pages_by_depth: [3] }), /3 of 55 captures indexed/);
+  assert.match(await render({ ...wide, indexed_pages_by_depth: [3] }), /Browse 3 saved requests/);
+  assert.match(await render({ ...wide, status: "running", indexed_pages_by_depth: [55] }), /Showing the first 8 requests/);
   const breakdown = await render({ pages_by_depth: [], metadata_responses: { discovery: 1, other: 0 } });
   assert.match(breakdown, /Only metadata responses have been captured/);
   assert.doesNotMatch(breakdown, /depth 0\/3/);

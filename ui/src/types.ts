@@ -370,6 +370,7 @@ export interface QuickScanJobRecord {
   metadata_responses?: { discovery: number; other: number };
   depth_reached: number;
   pages_by_depth: number[];
+  indexed_pages_by_depth?: number[];
   page_samples_by_depth?: Array<Array<{ exchange_id: string; sequence_num: number }>>;
   http_status_counts_by_depth?: Array<Record<string, number>>;
   urls_discovered: number;

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import CrawlDepthPages from "./CrawlDepthPages.vue";
 import NodeReportHistory from "./NodeReportHistory.vue";
 import ScanOwaspEvidence from "./ScanOwaspEvidence.vue";
 import EnforcedCspEvidence from "./EnforcedCspEvidence.vue";
@@ -756,7 +757,7 @@ onMounted(() => {
     <table v-if="displayedJob.pages_by_depth?.length" class="grid">
       <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th>
         <th v-if="displayedJob.http_status_counts_by_depth?.length" scope="col">HTTP responses by status</th>
-        <th v-if="displayedJob.page_samples_by_depth?.length" scope="col">Saved requests (up to 8 per depth)</th>
+        <th v-if="displayedJob.page_samples_by_depth?.length" scope="col">Saved requests</th>
       </tr></thead>
       <tbody>
         <tr v-for="(count, depth) in displayedJob.pages_by_depth" :key="depth">
@@ -769,6 +770,20 @@ onMounted(() => {
             <button v-for="sample in displayedJob.page_samples_by_depth[depth]" :key="sample.exchange_id"
               class="btn" type="button" :aria-label="`Open request #${sample.sequence_num} at depth ${depth} in History`"
               @click="emit('open-exchange', sample.exchange_id)">#{{ sample.sequence_num }}</button>
+            <CrawlDepthPages
+              v-if="displayedJob.status !== 'running' && (displayedJob.indexed_pages_by_depth?.[depth] ?? 0) > 0 && count > (displayedJob.page_samples_by_depth[depth]?.length ?? 0)"
+              :client="client" :project="projectId" :job="displayedJob.id" :depth="depth"
+              :indexed="displayedJob.indexed_pages_by_depth![depth]" @open-exchange="emit('open-exchange', $event)"
+            />
+            <small v-if="displayedJob.indexed_pages_by_depth && displayedJob.indexed_pages_by_depth[depth] < count">
+              {{ displayedJob.indexed_pages_by_depth[depth] }} of {{ count }} captures indexed
+            </small>
+            <small v-else-if="displayedJob.status === 'running' && displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth[depth]?.length ?? 0)">
+              Showing the first {{ displayedJob.page_samples_by_depth[depth]?.length ?? 0 }} requests. The full list opens when the crawl stops.
+            </small>
+            <small v-else-if="!displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth[depth]?.length ?? 0)">
+              This report retained {{ displayedJob.page_samples_by_depth[depth]?.length ?? 0 }} of {{ count }} requests.
+            </small>
           </td>
         </tr>
       </tbody>
@@ -1181,6 +1196,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.crawl-depth-report table.grid td { vertical-align: top; }
 .response-findings {
   overflow: auto;
   overflow-wrap: anywhere;

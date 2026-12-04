@@ -342,6 +342,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/reports/export", post(export_report_handler))
         .route("/api/projects/{pid}/quickscan/{jid}/reports/export", post(export_scan_report_handler))
         .route("/api/projects/{pid}/quickscan/{jid}/owasp-evidence", get(scan_owasp_evidence_handler))
+        .route("/api/projects/{pid}/quickscan/{jid}/pages/{depth}", get(list_crawl_depth_pages))
         // Project Portability, Versioned Archives, HAR 1.2 & Burp XML Interchange (PAR-26)
         .route("/api/projects/{pid}/archive/export", post(export_project_archive))
         .route("/api/archive/import", post(import_project_archive))
@@ -3352,6 +3353,37 @@ async fn list_quickscans(
     Path(pid): Path<String>,
 ) -> Json<Vec<QuickScanJobRecord>> {
     Json(rt.quickscan.list_jobs(&pid))
+}
+
+#[derive(Deserialize)]
+struct CrawlPageQuery {
+    after: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn list_crawl_depth_pages(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid, depth)): Path<(String, String, u32)>,
+    Query(query): Query<CrawlPageQuery>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let after = query.after.unwrap_or(0);
+    let limit = query.limit.unwrap_or(50);
+    if after < 0 || !(1..=100).contains(&limit) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "after must be nonnegative and limit must be 1–100"));
+    }
+    let job = rt.quickscan.get_job(&pid, &jid)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))?;
+    if job.status == "running" || job.indexed_pages_by_depth.is_none() {
+        return Err(err_resp(StatusCode::CONFLICT, "this job has no finished crawl page index"));
+    }
+    let captured = job.pages_by_depth.get(depth as usize)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "no navigation depth recorded"))?;
+    let mut pages = rt.store.list_crawl_captures(&pid, &jid, depth, after, limit + 1)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let more = pages.len() > limit;
+    pages.truncate(limit);
+    let next_after = pages.last().filter(|_| more).map(|page| page.sequence_num);
+    Ok(Json(serde_json::json!({ "captured": captured, "pages": pages, "next_after": next_after })))
 }
 
 async fn get_quickscan(

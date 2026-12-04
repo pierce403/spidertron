@@ -6510,6 +6510,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         depth_reached: 2,
         pages_by_depth: vec![1, 1, 1],
         page_samples_by_depth: Vec::new(),
+        indexed_pages_by_depth: None,
         http_status_counts_by_depth: Vec::new(),
         metadata_responses: Some(Default::default()),
         navigation_responses_missing: Some(0),

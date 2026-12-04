@@ -122,6 +122,18 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_task ON exchanges(project_id, task_id)".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_exchanges_project_source ON exchanges(project_id, source)".to_string(),
 
+        // Navigation depth belongs to a crawl, and references the exact stored exchange.
+        "CREATE TABLE IF NOT EXISTS crawl_page_captures (
+            project_id TEXT NOT NULL,
+            job_id TEXT NOT NULL,
+            depth INTEGER NOT NULL,
+            sequence_num BIGINT NOT NULL,
+            PRIMARY KEY (project_id, job_id, depth, sequence_num),
+            FOREIGN KEY (project_id, sequence_num) REFERENCES exchanges(project_id, sequence_num) ON DELETE CASCADE
+        )".to_string(),
+
+        "CREATE INDEX IF NOT EXISTS idx_crawl_capture_exchange ON crawl_page_captures(project_id, sequence_num)".to_string(),
+
         // Ordered WebSocket frames linked to their parent HTTP 101 Upgrade exchange
         format!(
             "CREATE TABLE IF NOT EXISTS ws_frames (

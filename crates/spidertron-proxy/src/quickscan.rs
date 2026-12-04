@@ -276,6 +276,8 @@ pub struct QuickScanJobRecord {
     pub pages_by_depth: Vec<u32>,
     #[serde(default)]
     pub page_samples_by_depth: Vec<Vec<CrawlPageSample>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_pages_by_depth: Option<Vec<u32>>,
     #[serde(default)]
     pub http_status_counts_by_depth: Vec<BTreeMap<String, u32>>,
     pub urls_discovered: u32,
@@ -310,12 +312,13 @@ struct CrawlDepthReport {
     navigation_responses_missing: u32,
     metadata: CrawlMetadataResponses,
     counts: Vec<u32>,
+    indexed: Vec<u32>,
     statuses: Vec<BTreeMap<String, u32>>,
     samples: Vec<Vec<CrawlPageSample>>,
 }
 
 impl CrawlDepthReport {
-    fn record(&mut self, url: &CrawlUrl, depth: u32, exchange: &ExchangeSummary) {
+    fn record(&mut self, store: &dyn ProjectStore, job_id: &str, url: &CrawlUrl, depth: u32, exchange: &ExchangeSummary) {
         if is_crawl_metadata(url) {
             if is_crawl_discovery_metadata(url) {
                 self.metadata.discovery += 1;
@@ -328,6 +331,7 @@ impl CrawlDepthReport {
         let index = depth as usize;
         if self.counts.len() <= index {
             self.counts.resize(index + 1, 0);
+            self.indexed.resize(index + 1, 0);
             self.samples.resize_with(index + 1, Vec::new);
             self.statuses.resize_with(index + 1, BTreeMap::new);
         }
@@ -335,6 +339,12 @@ impl CrawlDepthReport {
         let status = exchange.status_code.map(|code| code.to_string())
             .unwrap_or_else(|| "unavailable".to_owned());
         *self.statuses[index].entry(status).or_default() += 1;
+        if exchange.sequence_num > 0 {
+            match store.index_crawl_capture(&exchange.project_id, job_id, depth, exchange.sequence_num) {
+                Ok(()) => self.indexed[index] += 1,
+                Err(error) => tracing::warn!(%job_id, depth, %error, "Could not index saved crawl exchange"),
+            }
+        }
         if exchange.sequence_num > 0 && self.samples[index].len() < SAMPLES_PER_DEPTH {
             self.samples[index].push(CrawlPageSample {
                 exchange_id: exchange.id.clone(),
@@ -354,6 +364,7 @@ impl CrawlDepthReport {
         job.metadata_responses = Some(self.metadata);
         job.depth_reached = self.counts.len().saturating_sub(1) as u32;
         job.pages_by_depth.clone_from(&self.counts);
+        job.indexed_pages_by_depth.get_or_insert_with(Vec::new).clone_from(&self.indexed);
         job.page_samples_by_depth.clone_from(&self.samples);
         job.http_status_counts_by_depth.clone_from(&self.statuses);
     }
@@ -870,7 +881,7 @@ impl QuickScanRunner {
                                     if response_url == url {
                                         main_response_seen = true;
                                         if !main_page_counted {
-                                            depth_report.record(&url, depth, &outcome.exchange);
+                                            depth_report.record(store.as_ref(), &job_id, &url, depth, &outcome.exchange);
                                             main_page_counted = true;
                                         }
                                     }
@@ -1802,6 +1813,7 @@ impl QuickScanRunner {
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
+            indexed_pages_by_depth: None,
             http_status_counts_by_depth: Vec::new(),
             urls_discovered: 0,
             findings_count: 0,
@@ -2226,6 +2238,7 @@ impl QuickScanRunner {
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
+            indexed_pages_by_depth: Some(Vec::new()),
             http_status_counts_by_depth: Vec::new(),
             urls_discovered: 1,
             findings_count: 0,
@@ -2504,7 +2517,7 @@ impl QuickScanRunner {
         }
         // Analyze seed response + enqueue discovered links and well-known discovery endpoints
         if !first_outcome.raw_response.is_empty() {
-            depth_report.record(&active_seed, 0, &first_outcome.exchange);
+            depth_report.record(store.as_ref(), &job_id, &active_seed, 0, &first_outcome.exchange);
             if mode == QuickScanMode::CrawlAndAudit {
                 let found = run_passive_checks_with_dedup(
                     Arc::clone(&store),
@@ -2716,7 +2729,7 @@ impl QuickScanRunner {
                         if outcome.raw_response.is_empty() {
                             depth_report.record_missing(&url);
                         } else {
-                            depth_report.record(&url, depth, &outcome.exchange);
+                            depth_report.record(store.as_ref(), &job_id, &url, depth, &outcome.exchange);
                             if mode == QuickScanMode::CrawlAndAudit {
                                 let found = run_passive_checks_with_dedup(
                                     Arc::clone(&store),

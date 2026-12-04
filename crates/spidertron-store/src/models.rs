@@ -80,6 +80,19 @@ pub fn default_attempt_state() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlPageCapture {
+    pub exchange_id: String,
+    pub sequence_num: i64,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+    pub status_code: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangeSummary {
     pub id: String,
     pub project_id: String,

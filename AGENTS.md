@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Crawl depth counts include every captured navigation response. Keep the eight inline samples and store the full request index separately, keyed by project, job, depth and exchange sequence. Adding every request to the job event would retransmit the growing list on each update. Metadata and browser subresources do not belong to the navigation index.
+
 - Saved Site Map audits store their selected node ID, while saved branch crawls store their seed origin and branch path separately. Match both representations when listing reports for a node. Domain Quickscans belong on their seed origin’s host row, including when the seed has a non-root path.
 
 - The Site Map OWASP view reads a completed job on demand. Reuse the default report’s project-scoped finding selection, false-positive filter, and category mapping. A historical job with broken finding links should show its error instead of an empty coverage table.
