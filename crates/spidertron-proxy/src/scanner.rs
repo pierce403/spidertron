@@ -375,6 +375,30 @@ fn directory_listing_signature(body: &str, request_path: &str) -> bool {
     found
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassiveResponseMedia {
+    Html,
+    Json,
+    JavaScript,
+    Other,
+}
+
+fn passive_response_media(content_type: &str) -> PassiveResponseMedia {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    let Ok(media) = essence.parse::<mime::Mime>() else { return PassiveResponseMedia::Other; };
+    match media.essence_str() {
+        "text/html" => PassiveResponseMedia::Html,
+        "application/json" | "text/json" => PassiveResponseMedia::Json,
+        _ if media.suffix() == Some(mime::JSON) => PassiveResponseMedia::Json,
+        "application/ecmascript" | "application/javascript" | "application/x-ecmascript" |
+        "application/x-javascript" | "text/ecmascript" | "text/javascript" |
+        "text/javascript1.0" | "text/javascript1.1" | "text/javascript1.2" |
+        "text/javascript1.3" | "text/javascript1.4" | "text/javascript1.5" |
+        "text/jscript" | "text/livescript" | "text/x-ecmascript" | "text/x-javascript" => PassiveResponseMedia::JavaScript,
+        _ => PassiveResponseMedia::Other,
+    }
+}
+
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn id(&self) -> &'static str { "passive.security_headers" }
@@ -385,9 +409,8 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn inspect_with_coverage(&self, ex: &ExchangeDetail, decoded_body: &str, _decoded_bytes: &[u8],
         coverage: Option<&mut PassiveResponseCoverage>) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
-        let ct = ex.summary.content_type.to_ascii_lowercase();
-        let is_html = ct.contains("text/html");
-        let is_text_or_data = is_html || ct.contains("javascript") || ct.contains("application/json");
+        let media = passive_response_media(&ex.summary.content_type);
+        let is_html = media == PassiveResponseMedia::Html;
         let status = ex.summary.status_code.unwrap_or(0);
 
         let missing_csp = is_html.then(|| header_value(&ex.resp_headers, "content-security-policy").is_none());
@@ -493,7 +516,7 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             }
         }
 
-        if is_text_or_data {
+        if media != PassiveResponseMedia::Other {
             let nosniff = header_value(&ex.resp_headers, "x-content-type-options")
                 .map(effective_nosniff)
                 .unwrap_or(false);
@@ -644,7 +667,7 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         if ex.summary.method.eq_ignore_ascii_case("GET") && (200..300).contains(&status)
             && !decoded_body.is_empty()
             && header_value(&ex.req_headers, "authorization").is_some_and(|value| !value.trim().is_empty())
-            && (is_html || ct.contains("json"))
+            && matches!(media, PassiveResponseMedia::Html | PassiveResponseMedia::Json)
         {
             let cache_values: Vec<_> = ex.resp_headers.iter()
                 .filter(|header| header.name.eq_ignore_ascii_case("cache-control"))
@@ -664,7 +687,7 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         }
 
         if ex.summary.method.eq_ignore_ascii_case("GET") && (200..300).contains(&status)
-            && !decoded_body.is_empty() && (is_html || ct.contains("json"))
+            && !decoded_body.is_empty() && matches!(media, PassiveResponseMedia::Html | PassiveResponseMedia::Json)
             && ex.resp_headers.iter().any(|header| header.name.eq_ignore_ascii_case("set-cookie"))
             && header_value(&ex.req_headers, "authorization").is_none()
         {
@@ -2519,6 +2542,21 @@ mod tests {
             assert!(!exposed_source_map(body), "{}", String::from_utf8_lossy(body));
         }
         assert!(!exposed_source_map(&vec![b' '; 512 * 1024 + 1]));
+    }
+
+    #[test]
+    fn passive_header_media_uses_type_and_subtype_without_parameters() {
+        use super::{passive_response_media, PassiveResponseMedia::*};
+        for (raw, expected) in [
+            (" TeXt/HTML ; charset=utf-8", Html),
+            ("application/problem+json", Json), ("TEXT/JSON", Json),
+            ("text/javascript1.5", JavaScript), ("application/x-ecmascript", JavaScript),
+            ("image/svg+xml", Other), ("application/jsonp", Other),
+            ("application/notjavascript", Other), ("junk+json", Other),
+            ("application/octet-stream; profile=application/json", Other),
+        ] {
+            assert!(passive_response_media(raw) == expected, "{raw}");
+        }
     }
 
     #[test]

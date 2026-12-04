@@ -12,6 +12,7 @@ futures-util.workspace = true
 h2.workspace = true
 hex.workspace = true
 http.workspace = true
+mime.workspace = true
 rcgen.workspace = true
 regex.workspace = true
 rustls.workspace = true

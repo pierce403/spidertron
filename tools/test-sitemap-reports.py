@@ -348,6 +348,38 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
 
+def check_passive_media(project, token, target, hits):
+    # Each case uses the same bytes. Only the declared media type changes.
+    cases = {
+        "html": (True, True), "binary-with-parameter": (None, None),
+        "vendor-json": (None, True), "text-json": (None, True), "script": (None, True),
+        "lookalike": (None, None),
+    }
+    prefix = "/media-fixture/"
+    for name in cases:
+        baseline = request(project + "/quickscan", token, {"target": target + prefix + name, "mode": "crawl",
+                           "max_depth": 0, "max_pages": 1})
+        url = project + "/quickscan/" + baseline["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", "capture media fixture")
+    before = list(hits)
+    for name, (expected_csp, expected_nosniff) in cases.items():
+        audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix + name, "audit_level": "passive"})
+        url = project + "/quickscan/" + audit["id"]
+        wait_for(lambda: request(url, token)["status"] == "completed", "selected media audit")
+        job = request(url, token)
+        family = next(row for row in job["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+        sample, = family["recent_responses"]
+        checks = sample["page_header_checks"]
+        assert (checks["missing_csp"], checks["missing_clickjacking_protection"], checks["missing_x_content_type_options"]) == (
+            expected_csp, expected_csp, expected_nosniff), (name, checks)
+        linked = {f["rule_id"] for f in request(project + "/findings", token) if f["exchange_id"] == sample["exchange_id"]}
+        assert ("passive.set_cookie_shared_cache" in linked) == (name in {"html", "vendor-json", "text-json"}), (name, linked)
+        assert ("passive.missing_csp" in linked) == bool(expected_csp), (name, linked)
+        assert ("passive.missing_x_content_type_options" in linked) == bool(expected_nosniff), (name, linked)
+        assert job["audit_requests_sent"] == 0
+    assert before == hits
+    print("Saved-response checks recognized HTML, vendor and text JSON, and JavaScript. Binary content with an HTML-like parameter and a JavaScript lookalike produced no page-header findings.")
+
 async def check_csp_headers(tab, project, token, target, hits, reports):
     prefix = "/policy-fixture/"
     outcomes = ["empty", "protected", "mixed", "absent", "report-only", "both", "error", "json"]
@@ -489,6 +521,19 @@ def exercise(binary, chrome, cli=None):
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
+            if self.path.startswith("/media-fixture/"):
+                media_types = {"html": "Text/HTML; charset=utf-8",
+                               "binary-with-parameter": 'application/octet-stream; profile="text/html"',
+                               "vendor-json": "application/vnd.example+json; charset=utf-8", "text-json": "text/json",
+                               "script": "application/x-javascript", "lookalike": "application/notjavascript"}
+                self.send_response(200)
+                self.send_header("Content-Type", media_types[self.path.rsplit("/", 1)[1]])
+                self.send_header("Cache-Control", "public")
+                self.send_header("Set-Cookie", "media_fixture=synthetic; Secure; HttpOnly")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
             if self.path.startswith("/policy-image/"):
                 body = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
                 self.send_response(200)
@@ -629,6 +674,7 @@ def exercise(binary, chrome, cli=None):
         assert result["browser_requests_sent"] > sum(result["pages_by_depth"]) + sum(result["metadata_responses"].values())
         print("Static and browser jobs each captured four navigation pages, six discovery metadata responses and eleven other metadata responses. The browser also fetched a metadata-like subresource outside those counts.")
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
+        check_passive_media(project, token, target, hits)
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         failed = request(project + "/quickscan", token, {"target": target + "/response-check/closed",

@@ -1807,6 +1807,7 @@ dependencies = [
  "h2",
  "hex",
  "http",
+ "mime",
  "rcgen",
  "regex",
  "rusqlite",
