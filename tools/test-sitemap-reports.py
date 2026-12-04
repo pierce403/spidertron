@@ -75,7 +75,7 @@ async def site_map(tab):
 
 async def inspect(tab, target, hits):
     async with site_map(tab) as (evaluate, until):
-        await until("!!document.querySelector('input[placeholder]')", "Quickscan")
+        await until("!!document.querySelector('.tree-row:not([aria-expanded])')", "previously captured root without children")
         await evaluate("""(() => {
           const field = document.querySelector('input[placeholder^="Domain or URL"]');
           field.value = TARGET;
@@ -104,11 +104,6 @@ async def inspect(tab, target, hits):
         selector = f"{report}.querySelector('select')"
         crawl_id = await evaluate(f"{selector}.options[1].value")
         before_audit = list(hits)
-        refresh = "[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Refresh')"
-        await until(f"Boolean({refresh})", "Site Map refresh")
-        await evaluate(f"{refresh}.click()")
-        await until(f"Boolean({refresh}) && !!document.querySelector('.tree-row')", "refreshed Site Map")
-        await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Expand All').click()")
         endpoint = """document.querySelector('.tree-label[title$="/mapped"]')"""
         await until(f"Boolean({endpoint})", "saved endpoint")
         await evaluate(f"{endpoint}.closest('.tree-row').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true}}))")
@@ -169,6 +164,10 @@ def exercise(binary, chrome):
         api = wait_for(lambda: re.search(rb"api=(http://127\.0\.0\.1:\d+), proxy=", logfile.read_bytes()),
                        "daemon API").group(1).decode()
         project = api + "/api/projects/" + request(api + "/api/projects", token)["active_project_id"]
+        seed = request(project + "/quickscan", token, {"target": target, "mode": "crawl", "max_pages": 1})
+        wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] in {"incomplete", "completed"},
+                 "capture root before child links")
+        assert hits == ["/"], hits
         profile = work / "profile"
         browser = stack.enter_context(subprocess.Popen(
             [chrome, "--headless=new", "--no-sandbox", "--disable-background-networking", "--disable-dev-shm-usage",
@@ -183,8 +182,8 @@ def exercise(binary, chrome):
 
         asyncio.run(inspect(tab, target, hits))
         jobs = request(project + "/quickscan", token)
-        assert len(jobs) == 2
-        crawl = next(job for job in jobs if job["operation"] == "crawl")
+        assert len(jobs) == 3
+        crawl = next(job for job in jobs if job["operation"] == "crawl" and job["id"] != seed["id"])
         audit = next(job for job in jobs if job["operation"] == "selected_audit")
         assert crawl["pages_by_depth"] == [2, 1, 1] and crawl["mode"] == "crawl"
         assert audit["passive_responses_submitted"] == 1 and audit["audit_requests_sent"] == 0

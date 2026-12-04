@@ -295,6 +295,7 @@ function expandAll() {
 }
 
 function collapseAll() {
+  hasInitializedExpansion.value = true;
   expandedIds.value = new Set();
 }
 
@@ -323,7 +324,7 @@ async function refreshTree() {
     if (!isCurrent()) return;
     tree.value = data;
 
-    if (!hasInitializedExpansion.value && data.roots.length > 0) {
+    if (!hasInitializedExpansion.value && data.roots.some(root => root.children.length > 0)) {
       const next = new Set<string>();
       for (const r of data.roots) {
         if (r.children.length > 0) next.add(r.id);
@@ -495,6 +496,7 @@ watch(
     exchangesLoadVersion += 1;
     detailLoadVersion += 1;
     hasInitializedExpansion.value = false;
+    expandedIds.value = new Set();
     selectedNodeId.value = null;
     selectedNode.value = null;
     loadTree();

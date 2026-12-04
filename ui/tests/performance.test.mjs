@@ -159,6 +159,38 @@ function hostRow(root, host) {
   return rows[0];
 }
 
+test("Site Map opens the first host when its first child arrives and respects Collapse All", async (t) => {
+  const f = siteMapFixture(t);
+  const host = "local.fixture.test";
+  f.requests[0].resolve(treeWithHosts(host));
+  await settle();
+  f.requests[1].resolve([]);
+  f.requests[2].resolve([]);
+  await settle();
+
+  const populated = treeWithHosts(host);
+  const root = populated.roots[0];
+  root.children.push({ ...root, children: [], kind: "endpoint", id: root.id + "mapped",
+    label: "mapped", path: "/mapped" });
+  async function refresh() {
+    const first = f.requests.length;
+    f.props.refreshTick++;
+    await settle();
+    await f.clock.tick(350);
+    f.requests[first].resolve(populated);
+    await settle();
+    f.requests[first + 1].resolve([]);
+    f.requests[first + 2].resolve([]);
+    await settle();
+  }
+  await refresh();
+  const childRows = () => findNodes(f.root, el => el.props.role === "treeitem" && textContent(el).includes("mapped"));
+  assert.equal(childRows().length, 1, "sitemap-only page should appear under its host");
+  findNodes(f.root, el => el.type === "button" && textContent(el) === "Collapse All")[0].props.onClick();
+  await refresh();
+  assert.equal(childRows().length, 0, "an operator's collapse survives refresh");
+});
+
 test("shipped Site Map keeps the new branch when an old branch page arrives late", async (t) => {
   const f = siteMapFixture(t);
   f.requests[0].resolve(treeWithHosts("a.fixture.test", "b.fixture.test"));
