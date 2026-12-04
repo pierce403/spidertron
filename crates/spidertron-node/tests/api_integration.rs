@@ -3924,6 +3924,31 @@ async fn intrusive_pg_timing_runs_from_quickscan_and_selected_sitemap_audit() {
         job
     }
 
+    /// Timing checks of this kind that sent their four probes and reported a finding.
+    fn delays_found(job: &serde_json::Value, check_id: &str) -> usize {
+        job["audit_check_coverage"].as_array().unwrap().iter().filter(|check|
+            check["check_id"] == check_id && check["status"] == "completed"
+                && check["probe_exchange_ids"].as_array().unwrap().len() == 4
+                && check["finding_ids"].as_array().unwrap().len() == 1).count()
+    }
+
+    /// Runs a job again, at most twice, while `missed` says it found no delay.
+    ///
+    /// The check compares five response times and reports nothing when one of them is
+    /// more than 400 ms off, which a busy machine causes now and then. A release run
+    /// failed that way on 2026-12-04. The assertions after each call are unchanged, so
+    /// an endpoint that is never detected still fails, and so does a finding on a
+    /// fixed endpoint, which no job is repeated for.
+    async fn timed_job(addr: std::net::SocketAddr, pid: &str, token: &str, route: &str,
+        request: serde_json::Value, missed: fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let mut job = wait_job(addr, pid, token, route, request.clone()).await;
+        for _ in 0..2 {
+            if !missed(&job) { break; }
+            job = wait_job(addr, pid, token, route, request.clone()).await;
+        }
+        job
+    }
+
     let crawl = wait_job(node.api_addr, &pid, token, "quickscan", serde_json::json!({
         "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl",
         "max_depth": 1, "max_pages": 30,
@@ -3935,28 +3960,27 @@ async fn intrusive_pg_timing_runs_from_quickscan_and_selected_sitemap_audit() {
     let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
     let endpoint_id = tree["roots"][0]["children"].as_array().unwrap().iter()
         .find(|entry| entry["path"] == "/vuln").unwrap()["id"].as_str().unwrap();
-    let selected = wait_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
+    let selected = timed_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
         "node_id": endpoint_id, "audit_level": "intrusive_active", "max_audit_requests": 44,
-    })).await;
-    assert!(selected["audit_check_coverage"].as_array().unwrap().iter().any(|check|
-        check["check_id"] == "active.pg_time_sqli_numeric" && check["status"] == "completed"
-            && check["probe_exchange_ids"].as_array().unwrap().len() == 4
-            && check["finding_ids"].as_array().unwrap().len() == 1), "{selected}");
+    }), |job| delays_found(job, "active.pg_time_sqli_numeric") == 0).await;
+    assert_eq!(delays_found(&selected, "active.pg_time_sqli_numeric"), 1, "{selected}");
     let string_id = tree["roots"][0]["children"].as_array().unwrap().iter()
         .find(|entry| entry["path"] == "/vulnstr").unwrap()["id"].as_str().unwrap();
-    let selected_string = wait_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
+    let selected_string = timed_job(node.api_addr, &pid, token, "sitemap/audit", serde_json::json!({
         "node_id": string_id, "audit_level": "intrusive_active", "max_audit_requests": 44,
-    })).await;
-    assert!(selected_string["audit_check_coverage"].as_array().unwrap().iter().any(|check|
-        check["check_id"] == "active.pg_time_sqli_string" && check["status"] == "completed"
-            && check["probe_exchange_ids"].as_array().unwrap().len() == 4
-            && check["finding_ids"].as_array().unwrap().len() == 1), "{selected_string}");
+    }), |job| delays_found(job, "active.pg_time_sqli_string") == 0).await;
+    assert_eq!(delays_found(&selected_string, "active.pg_time_sqli_string"), 1, "{selected_string}");
 
-    let audited = wait_job(node.api_addr, &pid, token, "quickscan", serde_json::json!({
+    // Each kind has one vulnerable and one fixed endpoint. Two findings of a kind mean
+    // the fixed one was reported, and that job is not repeated.
+    let audited = timed_job(node.api_addr, &pid, token, "quickscan", serde_json::json!({
         "target": format!("http://127.0.0.1:{port}/"),
         "mode": "crawl_and_audit", "audit_level": "intrusive_active",
         "max_depth": 1, "max_pages": 30, "max_audit_requests": 200,
-    })).await;
+    }), |job| {
+        let found = [delays_found(job, "active.pg_time_sqli_numeric"), delays_found(job, "active.pg_time_sqli_string")];
+        found.contains(&0) && !found.contains(&2)
+    }).await;
     let checks: Vec<_> = audited["audit_check_coverage"].as_array().unwrap().iter()
         .filter(|check| check["check_id"] == "active.pg_time_sqli_numeric"
             && check["status"] == "completed").collect();

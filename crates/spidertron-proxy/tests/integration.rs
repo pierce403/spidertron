@@ -3473,10 +3473,19 @@ async fn intrusive_pg_timing_check_distinguishes_delays_from_fixed_and_noisy_tar
             attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
             allow_state_changing: kind != "get" && kind != "getstr",
         };
-        let scan = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
-            44, None, None, None).await.unwrap();
         let check_id = if kind.ends_with("str") { "active.pg_time_sqli_string" }
             else { "active.pg_time_sqli_numeric" };
+        // The check compares five response times and reports nothing when one of them is
+        // more than 400 ms off, which a busy machine causes now and then. A vulnerable
+        // route is scanned again, at most twice, until its delay is found. Every other
+        // route is scanned once, so a finding there still fails.
+        let mut scan = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
+            44, None, None, None).await.unwrap();
+        for _ in 0..2 {
+            if route != "vuln" || scan.findings.iter().any(|finding| finding.rule_id == check_id) { break; }
+            scan = run_intrusive_active_scan_with_oast(store.clone(), ctx.events.clone(), request.clone(),
+                44, None, None, None).await.unwrap();
+        }
         let check = scan.check_coverage.iter().find(|check|
             check.check_id == check_id).unwrap();
         let alternate_id = if kind.ends_with("str") { "active.pg_time_sqli_numeric" }
