@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Enforced CSP response evidence:** Record the two policy results on the same retained security-header sample that emitted the findings. Check eligibility before evaluating the predicates. A recorded null means the rule did not apply to the response, while an absent `enforced_csp_checks` field on an older sample means the outcomes were never recorded.
+
 - **Passive inline-script CSP assessment:** Split repeated enforced fields and comma-separated policies, then apply script-source precedence and sandbox restrictions independently to each policy. An unrelated policy can coexist with an explicit inline allowance. Keep the finding about response-header policy and omit nonce values from evidence. The synthetic browser fixture uses an inline title change to measure execution and compares it with the finding on each saved endpoint.
 
 - **CLI passive audit evidence:** The selection counters count individual capture records, including repeated requests. Keep them separate from processed endpoints. For retained page-header observations, JSON null records an inapplicable check and an absent key means no observation was recorded. The synthetic mixed-response branch covers both CLI entry points and checks that the target receives no new requests.

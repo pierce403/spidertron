@@ -1097,10 +1097,10 @@ fn scan_report_label(job: &Value) -> &'static str {
     }
 }
 
-fn sampled_header_outcomes(samples: &[Value], rule: &str) -> Option<(usize, usize, usize)> {
+fn sampled_header_outcomes(samples: &[Value], group: &str, rule: &str) -> Option<(usize, usize, usize)> {
     let (mut signals, mut clear, mut inapplicable) = (0, 0, 0);
     for sample in samples {
-        match sample["page_header_checks"].get(rule) {
+        match sample[group].get(rule) {
             Some(Value::Bool(true)) => signals += 1,
             Some(Value::Bool(false)) => clear += 1,
             Some(Value::Null) => inapplicable += 1,
@@ -1133,8 +1133,14 @@ fn print_passive_evidence(job: &Value) {
             println!();
             if row["check_id"] == "passive.security_headers" {
                 let samples = row["recent_responses"].as_array().map(Vec::as_slice).unwrap_or_default();
-                for rule in ["missing_csp", "missing_clickjacking_protection", "missing_x_content_type_options"] {
-                    if let Some((signals, clear, inapplicable)) = sampled_header_outcomes(samples, rule) {
+                for (group, rule) in [
+                    ("page_header_checks", "missing_csp"),
+                    ("page_header_checks", "missing_clickjacking_protection"),
+                    ("page_header_checks", "missing_x_content_type_options"),
+                    ("enforced_csp_checks", "empty_csp"),
+                    ("enforced_csp_checks", "csp_allows_unsafe_inline_script"),
+                ] {
+                    if let Some((signals, clear, inapplicable)) = sampled_header_outcomes(samples, group, rule) {
                         println!("  {rule} in retained samples (signal={signals}, no_signal={clear}, not_applicable={inapplicable})");
                     }
                 }
@@ -3221,8 +3227,9 @@ mod crawl_report_tests {
             json!({"page_header_checks": {}}),
             json!({}),
         ];
-        assert_eq!(sampled_header_outcomes(&samples, "missing_csp"), Some((1, 1, 1)));
-        assert_eq!(sampled_header_outcomes(&samples, "missing_x_content_type_options"), None);
+        assert_eq!(sampled_header_outcomes(&samples, "page_header_checks", "missing_csp"), Some((1, 1, 1)));
+        assert_eq!(sampled_header_outcomes(&samples, "page_header_checks", "missing_x_content_type_options"), None);
+        assert_eq!(sampled_header_outcomes(&samples, "enforced_csp_checks", "empty_csp"), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import EnforcedCspEvidence from "./EnforcedCspEvidence.vue";
 import { createCoalescedRefresh } from "../coalescedRefresh";
 import type {
   ExchangeDetail,
@@ -775,6 +776,7 @@ onMounted(() => {
           </button>
           {{ sample.signals_detected }} signals · {{ sample.findings_created }} findings · {{ sample.findings_suppressed }} duplicates
           <span v-if="sample.storage_errors"> · {{ sample.storage_errors }} storage errors</span>
+          <EnforcedCspEvidence v-if="sample.enforced_csp_checks" :checks="sample.enforced_csp_checks" />
           <details v-if="sample.page_header_checks" class="page-header-checks">
             <summary>Page header checks</summary>
             <ul>
@@ -1119,6 +1121,7 @@ onMounted(() => {
                   {{ check }} · Signals {{ sample.signals_detected }} · Findings created {{ sample.findings_created }}
                   <span v-if="sample.findings_suppressed"> · Duplicates suppressed {{ sample.findings_suppressed }}</span>
                   <span v-if="sample.storage_errors"> · {{ sample.storage_errors }} storage errors</span>
+                  <EnforcedCspEvidence v-if="sample.enforced_csp_checks" :checks="sample.enforced_csp_checks" />
                 </li>
               </ul>
               <p v-else>No passive check sample for this response in this report.</p>

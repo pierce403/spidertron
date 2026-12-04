@@ -70,6 +70,14 @@ pub struct PassiveResponseCoverage {
     pub page_header_checks: Option<PageHeaderChecks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_only_csp_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_csp_checks: Option<EnforcedCspChecks>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnforcedCspChecks {
+    pub empty_csp: Option<bool>,
+    pub csp_allows_unsafe_inline_script: Option<bool>,
 }
 
 /// Each applicable predicate records whether it found a missing or ineffective header.
@@ -440,8 +448,21 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
 
         let missing_csp = is_html.then(|| header_value(&ex.resp_headers, "content-security-policy").is_none());
         let report_only = is_html.then(|| header_value(&ex.resp_headers, "content-security-policy-report-only").is_some());
+        let policies: Vec<_> = if is_html {
+            ex.resp_headers.iter()
+                .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
+                .map(|header| header.value.as_str()).collect()
+        } else {
+            Vec::new()
+        };
+        let applicable = !policies.is_empty() && (200..300).contains(&status);
+        let csp_checks = EnforcedCspChecks {
+            empty_csp: applicable.then(|| csp_has_only_empty_enforced_values(&policies)),
+            csp_allows_unsafe_inline_script: applicable.then(|| csp_allows_arbitrary_inline_scripts(&policies)),
+        };
         let mut checks = coverage.map(|sample| {
             sample.report_only_csp_present = report_only;
+            sample.enforced_csp_checks = Some(csp_checks);
             sample.page_header_checks.insert(PageHeaderChecks { missing_csp, ..Default::default() })
         });
         if missing_csp == Some(true) {
@@ -466,38 +487,29 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             });
         }
 
-        let policies: Vec<_> = if is_html {
-            ex.resp_headers.iter()
-                .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
-                .map(|header| header.value.as_str()).collect()
-        } else {
-            Vec::new()
-        };
-        if is_html && (200..300).contains(&status) {
-            if csp_has_only_empty_enforced_values(&policies) {
-                out.push(CandidateFinding {
-                    rule_id: "passive.empty_csp",
-                    title: "Enforced Content-Security-Policy header has no directives",
-                    severity: "low",
-                    category: "headers",
-                    confidence: "high",
-                    description: "Every enforced CSP header on this HTML response is empty or contains only policy separators.".into(),
-                    evidence: format!("{} {} returned enforced CSP headers without directives", ex.summary.method, ex.summary.path),
-                    remediation: "Configure an enforced CSP header with the directives required by this page.",
-                });
-            }
-            if csp_allows_arbitrary_inline_scripts(&policies) {
-                out.push(CandidateFinding {
-                    rule_id: "passive.csp_allows_unsafe_inline_script",
-                    title: "CSP permits arbitrary inline scripts",
-                    severity: "low",
-                    category: "headers",
-                    confidence: "high",
-                    description: "An enforced response header explicitly allows arbitrary inline script elements. The other inspected CSP header directives allow them as well.".into(),
-                    evidence: format!("{} {} returned an enforced CSP allowing arbitrary inline scripts; policy values omitted", ex.summary.method, ex.summary.path),
-                    remediation: "Remove 'unsafe-inline' from script sources and use nonces or hashes for intended inline scripts.",
-                });
-            }
+        if csp_checks.empty_csp == Some(true) {
+            out.push(CandidateFinding {
+                rule_id: "passive.empty_csp",
+                title: "Enforced Content-Security-Policy header has no directives",
+                severity: "low",
+                category: "headers",
+                confidence: "high",
+                description: "Every enforced CSP header on this HTML response is empty or contains only policy separators.".into(),
+                evidence: format!("{} {} returned enforced CSP headers without directives", ex.summary.method, ex.summary.path),
+                remediation: "Configure an enforced CSP header with the directives required by this page.",
+            });
+        }
+        if csp_checks.csp_allows_unsafe_inline_script == Some(true) {
+            out.push(CandidateFinding {
+                rule_id: "passive.csp_allows_unsafe_inline_script",
+                title: "CSP permits arbitrary inline scripts",
+                severity: "low",
+                category: "headers",
+                confidence: "high",
+                description: "An enforced response header explicitly allows arbitrary inline script elements. The other inspected CSP header directives allow them as well.".into(),
+                evidence: format!("{} {} returned an enforced CSP allowing arbitrary inline scripts; policy values omitted", ex.summary.method, ex.summary.path),
+                remediation: "Remove 'unsafe-inline' from script sources and use nonces or hashes for intended inline scripts.",
+            });
         }
 
         if ex.summary.scheme == "https" && is_html && (200..300).contains(&status) {
@@ -2485,6 +2497,7 @@ mod tests {
             "findings_created": 0, "findings_suppressed": 0, "storage_errors": 0});
         let restored: super::PassiveResponseCoverage = serde_json::from_value(previous_sample.clone()).unwrap();
         assert!(restored.page_header_checks.is_none());
+        assert!(restored.enforced_csp_checks.is_none());
         assert_eq!(serde_json::to_value(restored).unwrap(), previous_sample);
 
         let mut row = super::PassiveCheckCoverage::new("passive.security_headers");
@@ -2497,6 +2510,7 @@ mod tests {
                 storage_errors: u32::from(index == 128),
                 page_header_checks: None,
                 report_only_csp_present: None,
+                enforced_csp_checks: None,
             });
         }
         assert_eq!(row.responses_inspected, 130);

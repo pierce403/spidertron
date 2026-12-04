@@ -295,6 +295,11 @@ export interface SiteMapTree {
   roots: SiteMapNode[];
 }
 
+export interface EnforcedCspChecks {
+  empty_csp: boolean | null;
+  csp_allows_unsafe_inline_script: boolean | null;
+}
+
 export interface QuickScanJobRecord {
   id: string;
   project_id: string;
@@ -384,6 +389,7 @@ export interface QuickScanJobRecord {
       findings_suppressed: number;
       storage_errors: number;
       report_only_csp_present?: boolean;
+      enforced_csp_checks?: EnforcedCspChecks;
       page_header_checks?: {
         missing_csp: boolean | null;
         missing_clickjacking_protection: boolean | null;

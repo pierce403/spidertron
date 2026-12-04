@@ -65,6 +65,15 @@ try {
   const selected = await render({ operation: "selected_audit", pages_by_depth: [] });
   assert.doesNotMatch(selected, /Pages by crawl depth|Job rate limit/);
   assert.match(selected, /Stored responses only/);
+  assert.doesNotMatch(legacySample, /Enforced CSP checks/);
+  const olderHeaders = await render({ operation: "selected_audit", passive_check_coverage: [
+    { check_id: "passive.security_headers", recent_responses: [
+      { exchange_id: "old-headers", page_header_checks: { missing_csp: false,
+        missing_clickjacking_protection: false, missing_x_content_type_options: true } },
+    ] },
+  ] });
+  assert.match(olderHeaders, /Page header checks/);
+  assert.doesNotMatch(olderHeaders, /Enforced CSP checks/);
   console.log("Site Map shows populated depths, empty and legacy job records, and omits depth for selected audits.");
 } finally {
   await server.close();

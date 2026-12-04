@@ -328,6 +328,8 @@ def check_response_selection(project, token, target, hits, tab, database, cli):
             for label in ("Excluded capture records without an HTTP status (3)",
                           "Excluded capture records with a status but no response bytes (2)",
                           "passive.security_headers responses=3",
+                          "empty_csp in retained samples (signal=0, no_signal=1, not_applicable=2)",
+                          "csp_allows_unsafe_inline_script in retained samples (signal=0, no_signal=1, not_applicable=2)",
                           "missing_csp in retained samples (signal=0, no_signal=1, not_applicable=2)",
                           "missing_clickjacking_protection in retained samples (signal=0, no_signal=1, not_applicable=2)",
                           "missing_x_content_type_options in retained samples (signal=1, no_signal=1, not_applicable=1)"):
@@ -504,7 +506,7 @@ async def check_csp_headers(tab, project, token, target, hits, reports):
     assert result["status"] == "completed" and result["passive_responses_submitted"] == len(outcomes)
     assert result["audit_requests_sent"] == 0 and hits == before
     samples = {}
-    for case in outcomes[1:]:
+    for case in outcomes:
         audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix + case, "audit_level": "passive"})
         url = project + "/quickscan/" + audit["id"]
         wait_for(lambda: request(url, token)["status"] == "completed", "individual CSP negative control")
@@ -512,6 +514,11 @@ async def check_csp_headers(tab, project, token, target, hits, reports):
         family = next(check for check in job["passive_check_coverage"] if check["check_id"] == "passive.security_headers")
         sample, = family["recent_responses"]
         samples[case] = sample
+        applicable = case in {"empty", "protected", "mixed", "both"}
+        assert sample["enforced_csp_checks"] == {
+            "empty_csp": (case == "empty") if applicable else None,
+            "csp_allows_unsafe_inline_script": False if applicable else None,
+        }, case
         if case in {"report-only", "both"}:
             assert sample["report_only_csp_present"] is True
             assert sample["page_header_checks"]["missing_csp"] == (case == "report-only")
@@ -593,17 +600,45 @@ async def check_inline_policies(tab, project, token, target, hits):
         await navigate(workbench)
         await until("!!document.querySelector('button[title*=\"Site Map\"]')", "restored workbench")
     before = list(hits)
+    reviewed = {}
     for case in INLINE_POLICIES:
         job = request(project + "/sitemap/audit", token, {"node_id": target + prefix + case, "audit_level": "passive"})
         url = project + "/quickscan/" + job["id"]
         wait_for(lambda: request(url, token)["status"] == "completed", "passive inline policy audit")
         result = request(url, token)
         assert result["passive_responses_submitted"] == 1 and result["audit_requests_sent"] == 0
+        family = next(row for row in result["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+        sample, = family["recent_responses"]
+        allowed = INLINE_POLICIES[case][1]
+        assert sample["exchange_id"] == exchanges[case]
+        assert sample["enforced_csp_checks"] == {"empty_csp": False, "csp_allows_unsafe_inline_script": allowed}
+        if case in {"joined", "sandbox"}:
+            reviewed[result["id"]] = result
+            async with site_map(tab) as (evaluate, until):
+                selector = "document.querySelector('.toolbar.mono label select')"
+                await until(f"{selector}?.options[1]?.value === {json.dumps(job['id'])}", "current CSP report")
+                await evaluate("document.querySelector('.passive-evidence').open = true")
+                await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Expand All').click()")
+                node = f"""document.querySelector('.tree-label[title$="{prefix}{case}"]')"""
+                await until(f"!!{node}", "recorded CSP endpoint")
+                await evaluate(f"{node}.closest('.tree-row').click()")
+                response_tab = "[...document.querySelectorAll('.split-h .panel:last-child .tab-chip')].find(b => b.textContent.startsWith('Findings'))"
+                await until(f"!!{response_tab}", "response Findings tab")
+                await evaluate(f"{response_tab}.click()")
+                for container in (".passive-evidence", ".response-findings"):
+                    panel = f"document.querySelector('{container} .enforced-csp-evidence')"
+                    await until(f"!!{panel}", "CSP response evidence")
+                    await evaluate(f"{panel}.open = true")
+                    expected = "Signal detected" if allowed else "No signal"
+                    await until(f"{panel}?.innerText.includes('Explicit allowance for arbitrary inline scripts · {expected}')",
+                                "inline policy outcome for the selected capture")
+                    assert "Empty enforced policy · No signal" in await evaluate(f"{panel}.innerText")
     rows = request(project + "/findings", token)
     flagged = {f["exchange_id"] for f in rows if f["rule_id"] == "passive.csp_allows_unsafe_inline_script"}
     mismatches = [case for case, (_, allowed) in INLINE_POLICIES.items() if (exchanges[case] in flagged) != allowed]
     assert hits == before and not mismatches, (hits[len(before):], mismatches)
     print(f"Passive inline-script CSP findings matched Chromium on {len(INLINE_POLICIES)} saved pages, including joined policies and blocking sandboxes. Endpoint audits sent zero target requests.")
+    return reviewed
 
 
 FRAME_POLICIES = {
@@ -1055,7 +1090,7 @@ def exercise(binary, chrome, cli=None):
         check_passive_media(project, token, target, hits)
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_frame_policies(tab, project, token, target, hits))
-        asyncio.run(check_inline_policies(tab, project, token, target, hits))
+        reviewed_policies = asyncio.run(check_inline_policies(tab, project, token, target, hits))
         failed = request(project + "/quickscan", token, {"target": target + "/response-check/closed",
                          "mode": "crawl", "max_pages": 1, "max_depth": 0})
         failed_url = project + "/quickscan/" + failed["id"]
@@ -1128,6 +1163,7 @@ def exercise(binary, chrome, cli=None):
                 base = restored_api + "/api/projects/"
                 jobs = request(base + latest["project_id"] + "/quickscan", token)
                 assert {job["id"] for job in jobs} == expected_ids
+                assert {job["id"]: job for job in jobs if job["id"] in reviewed_policies} == reviewed_policies
                 interrupted = next(job for job in jobs if job["id"] == stale["id"])
                 assert interrupted["phase"] == interrupted["status"] == "interrupted"
                 assert interrupted["error_text"] == stale["error_text"]
