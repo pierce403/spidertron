@@ -46,6 +46,8 @@ pub trait PassiveCheck: Send + Sync {
 pub struct PassiveCheckCoverage {
     pub check_id: String,
     pub responses_inspected: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies_incomplete: Option<u32>,
     pub findings_created: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finding_ids: Vec<String>,
@@ -72,6 +74,8 @@ pub struct HeaderCheckTotals {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PassiveResponseCoverage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_inspection: Option<BodyInspection>,
     pub exchange_id: String,
     pub signals_detected: u32,
     pub findings_created: u32,
@@ -101,11 +105,21 @@ pub struct PageHeaderChecks {
 
 const MAX_PASSIVE_RESPONSE_SAMPLES: usize = 128;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyInspection { Complete, Empty, PrefixOnly, DecodeFailed, UnsupportedEncoding }
+
+impl BodyInspection {
+    fn incomplete(self) -> bool {
+        matches!(self, Self::PrefixOnly | Self::DecodeFailed | Self::UnsupportedEncoding)
+    }
+}
+
 impl PassiveCheckCoverage {
     fn new(check_id: &str) -> Self {
         Self {
             check_id: check_id.into(), signals_detected: Some(0),
-            findings_suppressed: Some(0), storage_errors: Some(0),
+            findings_suppressed: Some(0), storage_errors: Some(0), bodies_incomplete: Some(0),
             header_check_totals: (check_id == "passive.security_headers").then(BTreeMap::new),
             ..Self::default()
         }
@@ -113,6 +127,9 @@ impl PassiveCheckCoverage {
 
     fn record_response(&mut self, sample: PassiveResponseCoverage) {
         self.responses_inspected = self.responses_inspected.saturating_add(1);
+        if sample.body_inspection.is_some_and(BodyInspection::incomplete) {
+            self.bodies_incomplete = self.bodies_incomplete.map(|n| n.saturating_add(1));
+        }
         self.signals_detected = self.signals_detected.map(|count| count.saturating_add(sample.signals_detected));
         self.findings_created = self.findings_created.saturating_add(sample.findings_created);
         self.findings_suppressed = self.findings_suppressed.map(|count| count.saturating_add(sample.findings_suppressed));
@@ -1460,6 +1477,73 @@ fn is_site_wide_passive_rule(rule_id: &str) -> bool {
     )
 }
 
+fn passive_body(detail: &ExchangeDetail) -> (BodyInspection, Vec<u8>) {
+    let Some((_, offset, _)) = find_header_end(&detail.resp_raw) else {
+        return (BodyInspection::DecodeFailed, Vec::new());
+    };
+    if detail.summary.method.eq_ignore_ascii_case("HEAD")
+        || matches!(detail.summary.status_code, Some(100..=199 | 204 | 304))
+    {
+        return (BodyInspection::Empty, Vec::new());
+    }
+    decode_passive_body(
+        &detail.resp_raw,
+        &detail.resp_headers,
+        offset,
+        detail.summary.truncated,
+        spidertron_core::http::DEFAULT_MAX_DECODED_BYTES,
+    )
+}
+
+fn decode_passive_body(
+    raw: &[u8],
+    headers: &[spidertron_core::http::RawHeader],
+    offset: usize,
+    capture_truncated: bool,
+    limit: usize,
+) -> (BodyInspection, Vec<u8>) {
+    if offset == raw.len() {
+        return (
+            if capture_truncated {
+                BodyInspection::PrefixOnly
+            } else {
+                BodyInspection::Empty
+            },
+            Vec::new(),
+        );
+    }
+
+    // The shared decoded view can preserve fallback bytes for wire inspection.
+    // Body rules require a successfully decoded representation.
+    for (name, supported) in [
+        ("transfer-encoding", &["chunked"][..]),
+        ("content-encoding", &["identity", "gzip", "deflate"][..]),
+    ] {
+        let mut fields = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+        if let Some(header) = fields.next() {
+            if fields.next().is_some()
+                || !supported
+                    .iter()
+                    .any(|value| header.value.trim().eq_ignore_ascii_case(value))
+            {
+                return (BodyInspection::UnsupportedEncoding, Vec::new());
+            }
+        }
+    }
+    let view = decoded_body_view_bounded(raw, headers, offset, limit);
+    if view.decoding_failed {
+        return (BodyInspection::DecodeFailed, Vec::new());
+    }
+    let state = if capture_truncated || view.truncated {
+        BodyInspection::PrefixOnly
+    } else if view.bytes.is_empty() {
+        BodyInspection::Empty
+    } else {
+        BodyInspection::Complete
+    };
+    (state, view.bytes)
+}
+
 /// Run all built-in passive analyzers asynchronously over a recorded exchange, deduplicating findings per `(project, exchange, rule_id)`.
 pub fn run_passive_checks(
     store: Arc<dyn ProjectStore>,
@@ -1489,10 +1573,7 @@ pub fn run_passive_checks_with_dedup(
         return Vec::new();
     }
 
-    let body_offset = find_header_end(&detail.resp_raw)
-        .map(|(_, off, _)| off)
-        .unwrap_or(detail.resp_raw.len());
-    let decoded_bytes = decoded_body_view(&detail.resp_raw, &detail.resp_headers, body_offset);
+    let (body_inspection, decoded_bytes) = passive_body(&detail);
     let decoded_body = String::from_utf8_lossy(&decoded_bytes);
 
     let checks: Vec<Box<dyn PassiveCheck>> = vec![
@@ -1508,7 +1589,7 @@ pub fn run_passive_checks_with_dedup(
     let mut created = Vec::new();
     for check in checks {
         let before = created.len();
-        let mut sample = PassiveResponseCoverage::default();
+        let mut sample = PassiveResponseCoverage { body_inspection: Some(body_inspection), ..Default::default() };
         let candidates = check.inspect_with_coverage(&detail, &decoded_body, &decoded_bytes,
             coverage.as_ref().map(|_| &mut sample));
         sample.signals_detected = candidates.len() as u32;
@@ -2559,6 +2640,27 @@ mod tests {
     }
 
     #[test]
+    fn passive_body_distinguishes_decoding_fallback_from_a_verified_prefix() {
+        use super::BodyInspection::*;
+        for (headers, content, truncated, state, expected) in [
+            ("", "abcdef", false, PrefixOnly, "abc"),
+            ("", "ab", true, PrefixOnly, "ab"),
+            ("", "", false, Empty, ""),
+            ("Content-Encoding: identity\r\n", "ab", false, Complete, "ab"),
+            ("Content-Encoding: gzip\r\n", "bad gzip", false, DecodeFailed, ""),
+            ("Transfer-Encoding: chunked\r\n", "bad chunk", false, DecodeFailed, ""),
+            ("Transfer-Encoding: chunked\r\n", "4\r\ntest\r\n0\r\n\r\n", false, PrefixOnly, "tes"),
+            ("Content-Encoding: gzip, br\r\n", "bytes", false, UnsupportedEncoding, ""),
+            ("Content-Encoding: gzip\r\nContent-Encoding: br\r\n", "bytes", false, UnsupportedEncoding, ""),
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{content}").into_bytes();
+            let response = spidertron_core::http::parse_raw_response(&raw).unwrap();
+            let (actual, body) = super::decode_passive_body(&raw, &response.headers, response.body_offset, truncated, 3);
+            assert_eq!((actual, body.as_slice()), (state, expected.as_bytes()), "{headers:?}");
+        }
+    }
+
+    #[test]
     fn passive_response_coverage_retains_recent_exchange_samples_and_legacy_rows() {
         let legacy = serde_json::json!({"check_id":"passive.security_headers",
             "responses_inspected":2,"findings_created":1});
@@ -2578,6 +2680,7 @@ mod tests {
         let mut row = super::PassiveCheckCoverage::new("passive.security_headers");
         for index in 0..130 {
             row.record_response(super::PassiveResponseCoverage {
+                body_inspection: Some(if index == 0 { super::BodyInspection::DecodeFailed } else { super::BodyInspection::Complete }),
                 exchange_id: format!("ex-{index}"),
                 signals_detected: u32::from(matches!(index, 0 | 128 | 129)),
                 findings_created: u32::from(index == 0),
@@ -2594,6 +2697,7 @@ mod tests {
         assert_eq!(row.header_check_totals.as_ref().unwrap()["missing_csp"],
             super::HeaderCheckTotals { signal: 1, no_signal: 128, not_applicable: 1 });
         assert_eq!(row.responses_inspected, 130);
+        assert_eq!(row.bodies_incomplete, Some(1));
         assert_eq!(row.signals_detected, Some(3));
         assert_eq!(row.findings_created, 1);
         assert_eq!(row.findings_suppressed, Some(1));

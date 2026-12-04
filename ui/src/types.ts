@@ -382,6 +382,7 @@ export interface QuickScanJobRecord {
   passive_check_coverage: Array<{
     check_id: string;
     responses_inspected: number;
+    bodies_incomplete?: number;
     findings_created: number;
     finding_ids?: string[];
     signals_detected?: number;
@@ -391,6 +392,7 @@ export interface QuickScanJobRecord {
     header_check_totals?: Record<string, { signal: number; no_signal: number; not_applicable: number }>;
     recent_responses?: Array<{
       exchange_id: string;
+      body_inspection?: "complete" | "empty" | "prefix_only" | "decode_failed" | "unsupported_encoding";
       signals_detected: number;
       findings_created: number;
       findings_suppressed: number;

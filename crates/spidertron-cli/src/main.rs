@@ -1159,7 +1159,7 @@ fn print_passive_evidence(job: &Value) {
         for row in rows {
             print!("{} responses={} findings_created={}", row["check_id"].as_str().unwrap_or(""),
                 row["responses_inspected"], row["findings_created"]);
-            for key in ["signals_detected", "findings_suppressed", "storage_errors"] {
+            for key in ["signals_detected", "findings_suppressed", "storage_errors", "bodies_incomplete"] {
                 if let Some(value) = row[key].as_u64() {
                     print!(" {key}={value}");
                 }
@@ -1167,6 +1167,15 @@ fn print_passive_evidence(job: &Value) {
             println!();
             if row["check_id"] == "passive.security_headers" {
                 let samples = row["recent_responses"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for sample in samples {
+                    let reason = match sample["body_inspection"].as_str() {
+                        Some("prefix_only") => "only the saved body prefix was inspected",
+                        Some("decode_failed") => "body skipped because decoding failed",
+                        Some("unsupported_encoding") => "body skipped because the encoding is unsupported",
+                        _ => continue,
+                    };
+                    println!("  {}: {reason}", sample["exchange_id"].as_str().unwrap_or(""));
+                }
                 for (group, rule) in [
                     ("page_header_checks", "missing_csp"),
                     ("page_header_checks", "missing_clickjacking_protection"),

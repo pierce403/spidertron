@@ -53,6 +53,8 @@ pub struct ChunkedDecodeResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedBodyView {
+    /// A transfer or content decoder failed and the view includes fallback bytes.
+    pub decoding_failed: bool,
     pub bytes: Vec<u8>,
     pub truncated: bool,
     pub error: Option<String>,
@@ -564,6 +566,7 @@ pub fn decoded_body_view_bounded(
         match read_bounded_decoder(GzDecoder::new(unchunked.as_slice()), max_decoded_bytes) {
             Ok((bytes, truncated)) => {
                 return DecodedBodyView {
+                    decoding_failed: error.is_some(),
                     bytes,
                     truncated,
                     error: if truncated {
@@ -583,6 +586,7 @@ pub fn decoded_body_view_bounded(
         match read_bounded_decoder(DeflateDecoder::new(unchunked.as_slice()), max_decoded_bytes) {
             Ok((bytes, truncated)) => {
                 return DecodedBodyView {
+                    decoding_failed: error.is_some(),
                     bytes,
                     truncated,
                     error: if truncated {
@@ -602,6 +606,7 @@ pub fn decoded_body_view_bounded(
 
     if unchunked.len() > max_decoded_bytes {
         DecodedBodyView {
+            decoding_failed: error.is_some(),
             bytes: unchunked[..max_decoded_bytes].to_vec(),
             truncated: true,
             error: Some(format!(
@@ -610,6 +615,7 @@ pub fn decoded_body_view_bounded(
         }
     } else {
         DecodedBodyView {
+            decoding_failed: error.is_some(),
             bytes: unchunked,
             truncated: false,
             error,
@@ -678,6 +684,7 @@ mod tests {
 
         let view = decoded_body_view_bounded(&msg, &parsed.headers, body_off, 1024);
         assert_eq!(view.bytes.len(), 1024);
+        assert!(!view.decoding_failed);
         assert!(view.truncated);
         assert!(view.error.as_deref().unwrap().contains("exceeded limit"));
     }

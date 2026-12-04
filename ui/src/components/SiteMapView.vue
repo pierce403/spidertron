@@ -75,6 +75,14 @@ watch(projectJobs, jobs => {
   }
 });
 
+const bodyInspectionLabels = {
+  complete: "Response body inspected",
+  empty: "No response body",
+  prefix_only: "Only the saved body prefix was inspected",
+  decode_failed: "Body skipped because decoding failed",
+  unsupported_encoding: "Body skipped because the encoding is unsupported",
+};
+
 const pageHeaderLabels = {
   missing_csp: "Content Security Policy header",
   missing_clickjacking_protection: "Frame protection",
@@ -859,6 +867,7 @@ onMounted(() => {
     <summary>Passive audit evidence</summary>
     <section v-for="row in displayedJob.passive_check_coverage" :key="row.check_id">
       <strong>{{ row.check_id }}</strong> · {{ row.responses_inspected }} responses inspected · {{ row.findings_created }} findings created
+      <span v-if="row.bodies_incomplete"> · responses with incomplete body inspection {{ row.bodies_incomplete }}</span>
       <span v-if="row.signals_detected != null"> · {{ row.signals_detected }} signals</span>
       <span v-if="row.findings_suppressed != null"> · {{ row.findings_suppressed }} duplicates suppressed</span>
       <span v-if="row.storage_errors"> · {{ row.storage_errors }} storage errors</span>
@@ -877,6 +886,7 @@ onMounted(() => {
             Inspect {{ sample.exchange_id.slice(0, 10) }}
           </button>
           {{ sample.signals_detected }} signals · {{ sample.findings_created }} findings · {{ sample.findings_suppressed }} duplicates
+          <span v-if="sample.body_inspection"> · {{ bodyInspectionLabels[sample.body_inspection] }}</span>
           <span v-if="sample.storage_errors"> · {{ sample.storage_errors }} storage errors</span>
           <EnforcedCspEvidence v-if="sample.enforced_csp_checks" :checks="sample.enforced_csp_checks" />
           <details v-if="sample.page_header_checks" class="page-header-checks">
@@ -1239,6 +1249,7 @@ onMounted(() => {
               <ul v-if="responseInspections.length">
                 <li v-for="({ check, sample }, index) in responseInspections" :key="index">
                   {{ check }} · Signals {{ sample.signals_detected }} · Findings created {{ sample.findings_created }}
+                  <span v-if="sample.body_inspection"> · {{ bodyInspectionLabels[sample.body_inspection] }}</span>
                   <span v-if="sample.findings_suppressed"> · Duplicates suppressed {{ sample.findings_suppressed }}</span>
                   <span v-if="sample.storage_errors"> · {{ sample.storage_errors }} storage errors</span>
                   <EnforcedCspEvidence v-if="sample.enforced_csp_checks" :checks="sample.enforced_csp_checks" />

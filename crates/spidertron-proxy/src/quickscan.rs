@@ -3156,8 +3156,13 @@ impl QuickScanRunner {
             j.findings_count = findings_count;
             let errors: u64 = j.passive_check_coverage.iter()
                 .filter_map(|check| check.storage_errors).map(u64::from).sum();
+            // Built-in passive families share one decoded view per exchange.
+            let incomplete_bodies = j.passive_check_coverage.iter()
+                .filter_map(|check| check.bodies_incomplete).max().unwrap_or(0);
             let (status, error_text) = if errors > 0 && status == "completed" {
                 ("incomplete", format!("Passive finding storage errors: {errors}"))
+            } else if incomplete_bodies > 0 && status == "completed" {
+                ("incomplete", format!("Passive body inspection incomplete for {incomplete_bodies} response(s)"))
             } else {
                 (status, error_text)
             };

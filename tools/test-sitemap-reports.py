@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import csv
+import gzip
 import io
 from contextlib import ExitStack, asynccontextmanager
 from functools import partial
@@ -1141,6 +1142,69 @@ async def check_frame_policies(tab, project, token, target, hits):
     print("The saved-response audit agreed with Chromium for every framing control and made zero target requests.")
 
 
+async def check_passive_body_decoding(tab, project, token, serve, cli, work):
+    hits = []
+    html = b'<html><input type="password"></html>'
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            coding = "br" if self.path.endswith("/unsupported") else "gzip"
+            body = gzip.compress(html) if self.path.endswith("/valid") else html
+            self.send_response(200)
+            self.send_header("Content-Encoding", coding)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    target = serve(Target)
+    reports = {}
+    async with site_map(tab) as (evaluate, until):
+        for case, expected in [("valid", "complete"), ("invalid", "decode_failed"), ("unsupported", "unsupported_encoding")]:
+            url = target + "/coding/" + case
+            await evaluate("window.decodingControl=null; fetch(" + json.dumps(url) + ")"
+                           ".then(r=>r.text()).then(text=>window.decodingControl=text.includes('password'),()=>window.decodingControl=false)")
+            await until("window.decodingControl !== null", "Chromium body decoding")
+            assert await evaluate("window.decodingControl") == (case == "valid")
+            crawl = request(project + "/quickscan", token, {"target": url, "mode": "crawl", "max_depth": 0, "max_pages": 1})
+            route = project + "/quickscan/"
+            wait_for(lambda: request(route + crawl["id"], token)["status"] != "running", "encoded capture")
+            saved = request(route + crawl["id"], token)
+            exchange = saved["page_samples_by_depth"][0][0]["exchange_id"]
+            before = hits.copy()
+            audit = request(project + "/sitemap/audit", token, {"node_id": url, "audit_level": "passive"})
+            wait_for(lambda: request(route + audit["id"], token)["status"] != "running", "encoded response audit")
+            report = request(route + audit["id"], token)
+            reports[case] = report
+            assert report["status"] == ("completed" if case == "valid" else "incomplete"), report["error_text"]
+            for family in report["passive_check_coverage"]:
+                assert family["bodies_incomplete"] == int(case != "valid")
+                assert family["recent_responses"][0]["body_inspection"] == expected
+            rules = {r["rule_id"] for r in request(project + "/findings", token) if r["exchange_id"] == exchange}
+            assert ("passive.cleartext_password_form" in rules) == (case == "valid")
+            assert "passive.missing_csp" in rules
+            if cli and case == "invalid":
+                args = [str(cli), "--api-url", project.split("/api/projects/")[0], "--token", token, "scan-report", audit["id"]]
+                output = subprocess.check_output(args, cwd=work, text=True, timeout=10,
+                    env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+                assert "bodies_incomplete=1" in output and "body skipped because decoding failed" in output
+            assert hits == before
+        before = hits.copy()
+        report_id = json.dumps(reports["invalid"]["id"])
+        select = "document.querySelector('.toolbar .pill.err')?.parentElement.querySelector('select')"
+        await until(f"[...({select}?.options ?? [])].some(o => o.value === {report_id})", "saved body report")
+        await evaluate(f"(() => {{const s={select};s.value={report_id};s.dispatchEvent(new Event('change'))}})()")
+        await until("document.querySelector('.passive-evidence')?.textContent.includes('Body skipped because decoding failed')",
+                    "saved passive body outcome")
+        assert hits == before
+    print("Chromium decoded only the valid gzip page. The passive audit found its password field and kept the header finding on all three pages. Invalid gzip and unsupported encoding produced incomplete reports without additional target requests.")
+
+
 def check_throttled_browser_cancel(projects, token, serve):
     hits = []
 
@@ -2092,6 +2156,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
             check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
         check_report_write_failure(project, token, target, work / "test.db", hits)
         check_throttled_browser_cancel(api + "/api/projects", token, serve)
+        asyncio.run(check_passive_body_decoding(tab, project, token, serve, cli, work))
         asyncio.run(check_plaintext_password_fields(tab, project, token, serve))
         wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)
         # The cookie fixture leaves the workbench tab on the target origin.

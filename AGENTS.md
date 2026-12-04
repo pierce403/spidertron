@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Passive body decoding:** The decoded inspector view can contain original wire bytes after a transfer or content decode error. Check `decoding_failed` before treating those bytes as HTML or decoded-body evidence. Keep independent header observations, report incomplete body coverage, and preserve the original capture. `tools/test-sitemap-reports.py` compares browser decoding, selected audits, the desktop report and the CLI on valid gzip, malformed gzip and unsupported content coding.
+
 - **Saved History query coverage:** A 5,000-row return cap before HTTPQL or sorting silently hides older matches. Use the ordered summary cursor in `spidertron-store/src/history.rs`, apply predicates and offset, then stop at the requested result count. Keep bytewise text order, nullable statuses and descending sequence tie breaks consistent on SQLite and PostgreSQL. The node integration tests use 5,001 captures with one distinctive oldest response. The SQLite authorizer test denies wire-column reads during ordinary metadata search.
 
 - **Large project report lists:** The desktop requests `quickscan?recent=30` on refresh. Keep the full project list accessible through **Show all reports** and the unparameterized API. SQLite and PostgreSQL order by the indexed creation timestamp and job ID. The fixture in `tools/test-crawl-report-migration.py` exercises cold reads after upgrading an unindexed SQLite archive, migrated PostgreSQL rows and an unrelated empty project. Fetching one recent page still needs to keep an older running job cancellable and a selected archived job readable.
