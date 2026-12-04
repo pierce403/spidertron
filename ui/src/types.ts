@@ -368,6 +368,7 @@ export interface QuickScanJobRecord {
   pages_crawled: number;
   navigation_responses_missing?: number;
   metadata_responses?: { discovery: number; other: number };
+  security_metadata_samples?: Array<{ exchange_id: string; path: string; status_code: number | null }>;
   depth_reached: number;
   pages_by_depth: number[];
   indexed_pages_by_depth?: number[];

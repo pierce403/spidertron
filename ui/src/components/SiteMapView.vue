@@ -725,7 +725,7 @@ onMounted(() => {
       findings {{ displayedJob.findings_count }} ·
       passive submissions {{ displayedJob.passive_responses_submitted }} ·
       passive checks {{ displayedJob.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
-      audit requests {{ displayedJob.audit_requests_sent }}/{{ displayedJob.max_audit_requests }}
+      active audit requests {{ displayedJob.audit_requests_sent }}/{{ displayedJob.max_audit_requests }}
       <span v-if="displayedJob.audit_checks_skipped" :title="displayedJob.audit_skip_reasons.join('; ')"> · checks skipped {{ displayedJob.audit_checks_skipped }}</span>
     </span>
     <span v-else class="muted">
@@ -739,7 +739,7 @@ onMounted(() => {
       findings {{ displayedJob.findings_count }} ·
       passive submissions {{ displayedJob.passive_responses_submitted }} ·
       passive checks {{ displayedJob.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
-      audit requests {{ displayedJob.audit_requests_sent }}/{{ displayedJob.max_audit_requests }}
+      active audit requests {{ displayedJob.audit_requests_sent }}/{{ displayedJob.max_audit_requests }}
       <span v-if="displayedJob.audit_checks_skipped" :title="displayedJob.audit_skip_reasons.join('; ')"> · checks skipped {{ displayedJob.audit_checks_skipped }}</span>
     </span>
     <span class="muted job-rate">
@@ -825,6 +825,18 @@ onMounted(() => {
         : "No navigation page response has been captured." }}
     </p>
     <p v-else>No page depth counts recorded.</p>
+  </details>
+
+  <details v-if="displayedJob?.security_metadata_samples?.length && displayedJob.metadata_responses"
+    :key="`metadata:${displayedJob.id}`" class="mono security-metadata-evidence" style="padding: 4px 10px; font-size: 11.5px">
+    <summary>Security metadata responses ({{ displayedJob.security_metadata_samples.length }} of {{ displayedJob.metadata_responses.other }} captured)</summary>
+    <ul>
+      <li v-for="sample in displayedJob.security_metadata_samples" :key="sample.exchange_id">
+        <button type="button" class="btn" @click="emit('open-exchange', sample.exchange_id)"
+          :aria-label="`Open saved response for ${sample.path} in History`">{{ sample.path }}</button>
+        {{ sample.status_code == null ? 'No parsed status' : `HTTP ${sample.status_code}` }}
+      </li>
+    </ul>
   </details>
 
   <ScanOwaspEvidence

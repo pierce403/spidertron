@@ -1097,6 +1097,19 @@ fn print_crawl_response_counts(job: &Value) {
         let navigation: u64 = depths.iter().filter_map(Value::as_u64).sum();
         println!("Captured responses: navigation_pages={navigation} discovery_metadata={discovery} other_metadata={other}");
     }
+    if let (Some(samples), Some(total)) = (
+        job["security_metadata_samples"].as_array().filter(|rows| !rows.is_empty()),
+        job["metadata_responses"]["other"].as_u64(),
+    ) {
+        println!("Security metadata responses ({} of {total} captured)", samples.len());
+        for sample in samples {
+            if let (Some(path), Some(id)) = (sample["path"].as_str(), sample["exchange_id"].as_str()) {
+                let status = sample["status_code"].as_u64().map(|code| format!("HTTP {code}"))
+                    .unwrap_or_else(|| "No parsed status".into());
+                println!("  {} · {status} · exchange {}", path.escape_debug(), id.escape_debug());
+            }
+        }
+    }
     if let Some(missing) = job["navigation_responses_missing"].as_u64() {
         println!("Navigation attempts without a captured response: {missing}");
     }
@@ -1216,6 +1229,9 @@ fn print_saved_scan_report(job: &Value) {
         if let Some(level) = job["audit_level"].as_str() {
             println!("Audit level {level}");
         }
+    }
+    if let Some(count) = job["audit_requests_sent"].as_u64() {
+        println!("Active audit requests sent {count}");
     }
     if selected && job["audit_level"] == "passive" {
         println!("Stored responses only");

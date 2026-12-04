@@ -49,6 +49,13 @@ try {
   assert.match(breakdown, /navigation pages 0/);
   assert.match(breakdown, /discovery metadata 1/);
   assert.match(breakdown, /other metadata 0/);
+  assert.doesNotMatch(breakdown, /security-metadata-evidence/);
+  const security = await render({ pages_by_depth: [], metadata_responses: { discovery: 6, other: 2 }, security_metadata_samples: [
+    { exchange_id: "stored", path: "/.well-known/security.txt", status_code: null },
+  ] });
+  assert.match(security, /1 of 2 captured/);
+  assert.match(security, /Open saved response for \/\.well-known\/security\.txt in History/);
+  assert.match(security, /No parsed status/);
   const statuses = await render({ pages_by_depth: [4, 0, 1],
     http_status_counts_by_depth: [{ 200: 2, 403: 1, unavailable: 1 }, {}, { 404: 1 }] });
   assert.match(statuses, /HTTP responses by status/);

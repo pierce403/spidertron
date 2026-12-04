@@ -276,6 +276,8 @@ pub struct QuickScanJobRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_responses: Option<CrawlMetadataResponses>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_metadata_samples: Option<Vec<SecurityMetadataSample>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation_responses_missing: Option<u32>,
     #[serde(default)]
     pub depth_reached: u32,
@@ -308,6 +310,13 @@ pub struct CrawlPageSample {
     pub sequence_num: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityMetadataSample {
+    pub exchange_id: String,
+    pub path: String,
+    pub status_code: Option<u16>,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct CrawlMetadataResponses {
     pub discovery: u32,
@@ -318,6 +327,7 @@ pub struct CrawlMetadataResponses {
 struct CrawlDepthReport {
     navigation_responses_missing: u32,
     metadata: CrawlMetadataResponses,
+    security_metadata_samples: Vec<SecurityMetadataSample>,
     counts: Vec<u32>,
     indexed: Vec<u32>,
     statuses: Vec<BTreeMap<String, u32>>,
@@ -327,11 +337,7 @@ struct CrawlDepthReport {
 impl CrawlDepthReport {
     fn record(&mut self, store: &dyn ProjectStore, job_id: &str, url: &CrawlUrl, depth: u32, exchange: &ExchangeSummary) {
         if is_crawl_metadata(url) {
-            if is_crawl_discovery_metadata(url) {
-                self.metadata.discovery += 1;
-            } else {
-                self.metadata.other += 1;
-            }
+            self.record_metadata(url, exchange.status_code, (exchange.sequence_num > 0).then_some(exchange.id.as_str()));
             return;
         }
         const SAMPLES_PER_DEPTH: usize = 8;
@@ -360,6 +366,23 @@ impl CrawlDepthReport {
         }
     }
 
+    fn record_metadata(&mut self, url: &CrawlUrl, status_code: Option<u16>, saved_exchange_id: Option<&str>) {
+        if is_crawl_discovery_metadata(url) {
+            self.metadata.discovery += 1;
+            return;
+        }
+        self.metadata.other += 1;
+        // A storage failure still counts as observed traffic but supplies no History link.
+        const SAMPLE_LIMIT: usize = 16;
+        if let Some(id) = saved_exchange_id.filter(|_| self.security_metadata_samples.len() < SAMPLE_LIMIT) {
+            self.security_metadata_samples.push(SecurityMetadataSample {
+                exchange_id: id.to_owned(),
+                path: url.path.clone(),
+                status_code,
+            });
+        }
+    }
+
     fn record_missing(&mut self, url: &CrawlUrl) {
         if !is_crawl_metadata(url) {
             self.navigation_responses_missing += 1;
@@ -369,6 +392,7 @@ impl CrawlDepthReport {
     fn write_to(&self, job: &mut QuickScanJobRecord) {
         job.navigation_responses_missing = Some(self.navigation_responses_missing);
         job.metadata_responses = Some(self.metadata);
+        job.security_metadata_samples.get_or_insert_with(Vec::new).clone_from(&self.security_metadata_samples);
         job.depth_reached = self.counts.len().saturating_sub(1) as u32;
         job.pages_by_depth.clone_from(&self.counts);
         job.indexed_pages_by_depth.get_or_insert_with(Vec::new).clone_from(&self.indexed);
@@ -1799,6 +1823,7 @@ impl QuickScanRunner {
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             metadata_responses: None,
+            security_metadata_samples: None,
             navigation_responses_missing: None,
             depth_reached: 0,
             pages_by_depth: Vec::new(),
@@ -2224,6 +2249,7 @@ impl QuickScanRunner {
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
             metadata_responses: Some(CrawlMetadataResponses::default()),
+            security_metadata_samples: Some(Vec::new()),
             navigation_responses_missing: Some(0),
             depth_reached: 0,
             pages_by_depth: Vec::new(),
@@ -3454,6 +3480,22 @@ fn enqueue_candidates_with_variant_limit(
 #[cfg(test)]
 mod crawl_limit_tests {
     use super::*;
+
+    #[test]
+    fn security_metadata_evidence_is_bounded_and_only_links_stored_exchanges() {
+        let mut report = CrawlDepthReport::default();
+        let url = parse_quickscan_target("http://example.invalid/.well-known/security.txt?private=omitted").unwrap().url;
+        report.record_metadata(&url, Some(404), None);
+        report.record_metadata(&url.with_path("/sitemap.xml"), Some(200), Some("map"));
+        for index in 0..20 {
+            report.record_metadata(&url, None, Some(&format!("exchange-{index}")));
+        }
+        assert_eq!((report.metadata.discovery, report.metadata.other), (1, 21));
+        assert_eq!(report.security_metadata_samples.len(), 16);
+        assert_eq!(report.security_metadata_samples[15].exchange_id, "exchange-15");
+        assert!(report.security_metadata_samples.iter().all(|sample|
+            sample.path == "/.well-known/security.txt" && sample.status_code.is_none()));
+    }
 
     #[test]
     fn page_limit_counts_only_current_queue_entries() {

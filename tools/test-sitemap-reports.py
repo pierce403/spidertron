@@ -1312,10 +1312,12 @@ async def check_plaintext_password_fields(tab, project, token, serve):
     print(f"Both audit paths agreed with Chromium on {len(cases)} static HTML controls. The selected directory audit sent zero target requests.")
 
 
-def check_cookie_domain(project, token, serve):
+def check_cookie_domain(project, token, serve, tab, cli, work):
+    hits = []
     class CookieSite(BaseHTTPRequestHandler):
         def do_GET(self):
-            pages = {"/": '<a href="/account">Account</a>',
+            hits.append(self.path)
+            pages = {"/.well-known/security.txt": "Contact: mailto:test@example.invalid", "/": '<a href="/account">Account</a>',
                      "/account": '<a href="/account/settings">Settings</a><a href="/account/control">Control</a>',
                      "/account/settings": "Settings", "/account/control": "Control"}
             body = pages.get(self.path, "").encode()
@@ -1340,6 +1342,22 @@ def check_cookie_domain(project, token, serve):
         job = request(url, token)
         assert job["status"] == "completed" and job["pages_by_depth"] == [1, 1, 2], job["error_text"]
         assert job["requests_per_second"] == 12.5 and job["audit_requests_sent"] == 0
+        before = list(hits)
+        samples = job["security_metadata_samples"]
+        assert len(samples) == job["metadata_responses"]["other"] == 11
+        for sample in samples:
+            detail = request(project + "/exchanges/" + sample["exchange_id"], token)["summary"]
+            assert detail["path"] == sample["path"] and detail["status_code"] == sample["status_code"]
+        assert sorted(s["status_code"] for s in samples) == [200] + [404] * 10
+        if cli:
+            api = project.split("/api/projects/")[0]
+            output = subprocess.check_output([str(cli), "--api-url", api, "--token", token, "scan-report", job["id"]],
+                                             cwd=work, text=True, timeout=10)
+            assert "Security metadata responses (11 of 11 captured)" in output
+            assert "Active audit requests sent 0" in output
+            assert all(f"{s['path']} · HTTP {s['status_code']} · exchange {s['exchange_id']}" in output for s in samples)
+        asyncio.run(open_security_metadata_response(tab, job["id"]))
+        assert hits == before, "opening recorded metadata should read the local History exchange"
         host_rows = node_reports(project, token, origin + "/")
         assert all(not r["branch_crawl"] and r["mode"] == "crawl_and_audit" for r in host_rows)
         assert {r["engine"] for r in host_rows} == ({"static"} if engine == "static" else {"static", "browser"})
@@ -1359,7 +1377,24 @@ def check_cookie_domain(project, token, serve):
         assert rows["A02"]["passive.rejected_cookie_attributes"]["exported_finding_ids"] == [findings[0]["id"]]
         assert rows["A04"] and not rows["A05"]
 
+        print(f"{engine} metadata report linked one HTTP 200 and ten 404 responses. Opening the saved security.txt in History sent zero target requests.")
         print(f"{engine} domain Quickscan reached depths [1, 1, 2] with {job['pages_crawled']} crawl attempts at 12.5 req/s. Only the misconfigured depth-two cookie produced a prefix finding.")
+
+
+async def open_security_metadata_response(tab, job_id):
+    async with site_map(tab) as (evaluate, until):
+        selector = "document.querySelector('.toolbar.mono label select')"
+        await until(f"[...({selector}?.options ?? [])].some(o => o.value === {json.dumps(job_id)})", "metadata report available")
+        await evaluate(f"(() => {{ const el = {selector}; el.value = {json.dumps(job_id)}; el.dispatchEvent(new Event('change')); }})()")
+        panel = "document.querySelector('.security-metadata-evidence')"
+        await until(f"{panel}?.textContent.includes('11 of 11 captured')", "saved security metadata evidence")
+        await evaluate(f"{panel}.open = true")
+        assert len(await evaluate(f"[...{panel}.querySelectorAll('li')].filter(row => row.textContent.includes('HTTP 404')).map(row => row.textContent)")) == 10
+        await evaluate(f"""{panel}.querySelector('button[aria-label*="security.txt"]').click()""")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('Contact: mailto:test@example.invalid'))",
+                    "original saved security.txt response")
+        await evaluate("""document.querySelector('button[title*="Site Map"]').click()""")
+        await until(f"{selector}?.value === {json.dumps(job_id)}", "same metadata report after returning from History")
 
 
 async def check_cookie_attributes(tab, project, token, target, hits):
@@ -1919,7 +1954,9 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         asyncio.run(check_plaintext_password_fields(tab, project, token, serve))
         wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)
         # The cookie fixture leaves the workbench tab on the target origin.
-        check_cookie_domain(project, token, serve)
+        check_cookie_domain(project, token, serve, tab, cli, work)
+        metadata_job = request(project + "/quickscan", token)[0]
+        assert len(metadata_job["security_metadata_samples"]) == 11
         asyncio.run(check_cookie_attributes(tab, project, token, target, hits))
         if cli:
             browser.terminate()
@@ -1933,6 +1970,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
             misplaced = dict(latest, id="misplaced-report", project_id=empty_project["id"])
             stale = dict(latest, id="interrupted-report", status="running", phase="crawl",
                          error_text="existing stop detail", fixture_extension=True)
+            stale.pop("security_metadata_samples", None)
             stale.pop("metadata_responses", None)
             stale.pop("navigation_responses_missing", None)
             stale.pop("indexed_pages_by_depth", None)
@@ -1983,6 +2021,8 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                 assert rows["A01"]["active.unix_path_traversal_read"]["recorded_checks"]["completed"] == 0
                 assert rows["A01"]["active.unix_path_traversal_read"]["recorded_checks"]["skipped"] == 1
                 base = restored_api + "/api/projects/"
+                reopened = request(base + metadata_job["project_id"] + "/quickscan/" + metadata_job["id"], token)
+                assert reopened["security_metadata_samples"] == metadata_job["security_metadata_samples"]
                 after = last_page["sequence_num"] - 1
                 restored_page = request(base + latest["project_id"] + f"/quickscan/{wide_id}/pages/1?after={after}", token)
                 assert restored_page["pages"] == [last_page] and restored_page["next_after"] is None
@@ -2002,6 +2042,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                 assert {job["id"] for job in jobs} == expected_ids
                 assert {job["id"]: job for job in jobs if job["id"] in reviewed_policies} == reviewed_policies
                 interrupted = next(job for job in jobs if job["id"] == stale["id"])
+                assert "security_metadata_samples" not in interrupted
                 assert "navigation_responses_missing" not in interrupted
                 assert interrupted["phase"] == interrupted["status"] == "interrupted"
                 assert interrupted["error_text"] == stale["error_text"]
