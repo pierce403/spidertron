@@ -952,6 +952,18 @@ def exercise(binary, chrome, cli=None):
         result = request(url, token)
         assert result["status"] == "completed", result["error_text"]
         check_depth_samples(project, token, result)
+        if cli:
+            before = list(hits)
+            for job in (crawl, result):
+                report = subprocess.run([str(cli), "--api-url", api, "--token", token, "scan-report", job["id"]],
+                    cwd=work, text=True, capture_output=True, timeout=10,
+                    env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+                assert report.returncode == 0
+                rows = [line for line in report.stdout.splitlines() if line.startswith("HTTP responses at depth ")]
+                assert rows == ["HTTP responses at depth 0 (200=2)", "HTTP responses at depth 1 (200=1)",
+                                "HTTP responses at depth 2 (403=1)"], rows
+            assert hits == before
+            print("The CLI showed the saved depth-two HTTP 403 in both static and browser reports with zero target requests.")
         assert "/render-only-metadata.xml" in hits[before_browser:]
         assert result["browser_requests_sent"] > sum(result["pages_by_depth"]) + sum(result["metadata_responses"].values())
         print("Static and browser jobs each captured four navigation pages, six discovery metadata responses and eleven other metadata responses. The browser also fetched a metadata-like subresource outside those counts.")
@@ -979,6 +991,7 @@ def exercise(binary, chrome, cli=None):
             for operation in ("quickscan", "sitemap-crawl"):
                 output, _ = cli_crawl(operation, "/sitemap.xml", 0, 1)
                 assert "navigation_pages=0 discovery_metadata=1 other_metadata=0" in output, output
+                assert "HTTP responses at depth" not in output, output
                 assert "observed_depth=none depth_limit=0" in output and "Navigation pages by depth:" not in output, output
             metadata_job = re.search(r"Site Map crawl (\S+) \[", output).group(1)
             asyncio.run(check_empty_depth_report(tab, metadata_job, "Only metadata responses have been captured."))
@@ -994,6 +1007,9 @@ def exercise(binary, chrome, cli=None):
                 assert len(counts) == 3 and all(n > 0 for n in counts), job
                 rows = ", ".join(f"{depth}={count}" for depth, count in enumerate(counts))
                 assert "Navigation pages by depth: " + rows in output, output
+                for depth, statuses in enumerate(job["http_status_counts_by_depth"]):
+                    counts = ", ".join(f"{status}={count}" for status, count in sorted(statuses.items()))
+                    assert f"HTTP responses at depth {depth} ({counts})" in output, output
             print("Both CLI crawl commands distinguished metadata-only captures from observed depth. A one-page budget reported depth 0/2 and its stop reason. The domain and branch crawls reported the actual page counts through depth two.")
         asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
         if cli:

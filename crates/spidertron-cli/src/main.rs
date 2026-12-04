@@ -1050,12 +1050,33 @@ fn crawl_depth_summary(job: &Value) -> String {
     }
 }
 
+fn crawl_http_status_row(depth: usize, counts: &Value) -> Option<String> {
+    let mut rows = Vec::new();
+    for (status, value) in counts.as_object()? {
+        if let Some(count) = value.as_u64().filter(|n| *n > 0) {
+            let label = if status == "unavailable" { "no parsed status" } else { status };
+            rows.push(format!("{label}={count}"));
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some(format!("HTTP responses at depth {depth} ({})", rows.join(", ")))
+}
+
 fn print_crawl_response_counts(job: &Value) {
     if let Some(counts) = job["pages_by_depth"].as_array().filter(|counts| !counts.is_empty()) {
         let rows: Vec<_> = counts.iter().enumerate()
             .filter_map(|(depth, value)| value.as_u64().map(|count| format!("{depth}={count}")))
             .collect();
         println!("Navigation pages by depth: {}", rows.join(", "));
+    }
+    if let Some(depths) = job["http_status_counts_by_depth"].as_array() {
+        for (depth, counts) in depths.iter().enumerate() {
+            if let Some(row) = crawl_http_status_row(depth, counts) {
+                println!("{row}");
+            }
+        }
     }
     if let (Some(discovery), Some(other), Some(depths)) = (
         job["metadata_responses"]["discovery"].as_u64(), job["metadata_responses"]["other"].as_u64(),
@@ -3149,6 +3170,15 @@ async fn async_main() -> Result<()> {
 #[cfg(test)]
 mod crawl_report_tests {
     use super::*;
+
+    #[test]
+    fn reports_recorded_statuses_and_skips_empty_depths() {
+        let counts = json!({"200": 2, "403": 1, "500": 0, "unavailable": 1});
+        assert_eq!(crawl_http_status_row(3, &counts).as_deref(),
+            Some("HTTP responses at depth 3 (200=2, 403=1, no parsed status=1)"));
+        assert_eq!(crawl_http_status_row(0, &json!({})), None);
+        assert_eq!(crawl_http_status_row(0, &Value::Null), None);
+    }
 
     #[test]
     fn observed_depth_requires_a_captured_navigation_page() {
