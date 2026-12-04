@@ -237,6 +237,8 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
       Scan status {{ report.status }}
       <template v-if="report.mode === 'crawl' && report.operation !== 'selected_audit'"> · Crawl only</template>
     </p>
+    <p v-if="!showOast && report?.error_text && report.project_id === projectId && report.operation !== 'selected_audit'"
+       class="muted saved-report-stop">Stop reason · {{ report.error_text }}</p>
     <CrawlDepthReport
       v-if="!showOast && report && report.project_id === projectId && report.operation !== 'selected_audit'"
       :key="report.id" class="saved-report-depth" :client="client" :project-id="projectId" :job="report" expanded

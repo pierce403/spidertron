@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Exported crawl page limits (2026-12-04):** Saved jobs put the queue measurements in the first clause of the local stop reason. Export only recognized numeric measurements so a URL from a different error clause cannot escape in a redacted download. The exact-cap control in the capped-branch fixture finishes successfully with no queued work. Older limit-only messages do not establish queue counts.
+
 - **Depth status exports (2026-12-04):** Copy the recorded navigation status maps from the saved crawl into job-scoped coverage. A nonempty depth count can come from an older job with no HTTP status observations. Keep the optional field and HTML column absent in that case. The partial-crawl fixture checks the saved 403 separately from the missing child response in static and browser exports.
 
 - **Depth in opened crawl reports (2026-12-04):** Site Map and the Findings report view share `CrawlDepthReport.vue`. The report opens with depth expanded and passes the selected job and project to the indexed request list. Keep standalone audit and foreign-project data out of this view. The Chromium report fixture checks actual depth rows, the HTTP 403 exchange opened from the saved list, and unchanged target request counts.

@@ -49,7 +49,7 @@ use spidertron_core::replay_groups::{ReplayCollection, ReplayGroupRunResult};
 use spidertron_core::reporting::owasp::{HeaderObservations, OwaspEvidence};
 use spidertron_core::reporting::{
     build_evidence_snapshot, bundle_fingerprint, redact_text, render_report, FindingCollection,
-    RedactionPolicy, ReportBundle, ReportFindingItem, ReportFormat, ScanCoverage, REPORT_SCHEMA_VERSION,
+    PageLimitStop, RedactionPolicy, ReportBundle, ReportFindingItem, ReportFormat, ScanCoverage, REPORT_SCHEMA_VERSION,
 };
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
@@ -4564,6 +4564,12 @@ fn export_findings_report(
                 passive_body_coverage: job.passive_check_coverage.iter()
                     .filter_map(|check| check.report_body_coverage()).collect(),
                 audit_requests_sent: job.audit_requests_sent,
+                page_limit_stop: if job.operation == QuickScanOperation::Crawl && job.status == "incomplete"
+                    && job.pages_crawled >= job.max_pages {
+                    PageLimitStop::from_saved_reason(&job.error_text, job.max_pages)
+                } else {
+                    None
+                },
                 pages_by_depth: measured_depth.then(|| job.pages_by_depth.clone()),
                 http_status_counts_by_depth: if measured_depth {
                     job.http_status_counts_by_depth.clone()

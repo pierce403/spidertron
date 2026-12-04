@@ -103,6 +103,47 @@ pub struct PassiveBodyCoverage {
     pub reason_unavailable: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemainingCrawlQueue {
+    pub navigation_urls: u32,
+    pub metadata_urls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shallowest_navigation_depth: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageLimitStop {
+    pub max_pages: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<RemainingCrawlQueue>,
+}
+
+impl PageLimitStop {
+    /// Saved crawl jobs store this measurement in their stop message. Export
+    /// only the known numeric fields. Other stop reasons can contain target URLs.
+    pub fn from_saved_reason(reason: &str, max_pages: u32) -> Option<Self> {
+        static QUEUE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"^ \(queued navigation URLs ([0-9]{1,10}), metadata URLs ([0-9]{1,10})(?:, shallowest queued navigation depth ([0-9]{1,10}))?\)$").unwrap()
+        });
+        let first = reason.split("; ").next()?;
+        let suffix = first.strip_prefix("crawl ").or_else(|| first.strip_prefix("browser "))?
+            .strip_prefix(&format!("page limit of {max_pages} reached"))?;
+        if suffix.is_empty() || suffix == " with URLs still queued" {
+            return Some(Self { max_pages, remaining: None });
+        }
+        let fields = QUEUE.captures(suffix)?;
+        let navigation_urls = fields[1].parse().ok()?;
+        let metadata_urls = fields[2].parse().ok()?;
+        let shallowest_navigation_depth = fields.get(3).map(|m| m.as_str().parse()).transpose().ok()?;
+        if (navigation_urls == 0 && metadata_urls == 0) || (navigation_urls > 0) != shallowest_navigation_depth.is_some() {
+            return None;
+        }
+        Some(Self { max_pages, remaining: Some(RemainingCrawlQueue {
+            navigation_urls, metadata_urls, shallowest_navigation_depth,
+        }) })
+    }
+}
+
 /// Saved job measurements safe to share without copying target URLs or raw stop messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanCoverage {
@@ -114,6 +155,8 @@ pub struct ScanCoverage {
     pub audit_requests_sent: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages_by_depth: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_limit_stop: Option<PageLimitStop>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http_status_counts_by_depth: Vec<BTreeMap<String, u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -579,6 +622,19 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
             }
             out.push_str("</tbody></table>");
         }
+        if let Some(stop) = &scan.page_limit_stop {
+            out.push_str(&format!("<p>Page limit of {} reached.</p>", stop.max_pages));
+            if let Some(queue) = &stop.remaining {
+                out.push_str(&format!(
+                    "<dl><dt>Queued navigation URLs</dt><dd>{}</dd><dt>Queued metadata URLs</dt><dd>{}</dd>",
+                    queue.navigation_urls, queue.metadata_urls
+                ));
+                if let Some(depth) = queue.shallowest_navigation_depth {
+                    out.push_str(&format!("<dt>Shallowest queued navigation depth</dt><dd>{depth}</dd>"));
+                }
+                out.push_str("</dl>");
+            }
+        }
         if let Some(depths) = &scan.pages_by_depth {
             if depths.is_empty() {
                 out.push_str("<p>No navigation page response captured.</p>");
@@ -719,6 +775,27 @@ pub fn bundle_fingerprint(bundle: &ReportBundle) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_page_limits_export_only_recorded_numeric_fields() {
+        for reason in ["browser page limit of 2 reached", "crawl page limit of 2 reached with URLs still queued"] {
+            let stop = PageLimitStop::from_saved_reason(reason, 2).unwrap();
+            assert_eq!(serde_json::to_value(stop).unwrap(), serde_json::json!({"max_pages":2}));
+        }
+        let reason = "crawl page limit of 2 reached (queued navigation URLs 0, metadata URLs 3); Metadata attempts without a captured response: 1";
+        let stop = PageLimitStop::from_saved_reason(reason, 2).unwrap();
+        assert_eq!(serde_json::to_value(stop).unwrap(),
+            serde_json::json!({"max_pages":2,"remaining":{"navigation_urls":0,"metadata_urls":3}}));
+        for invalid in [
+            "browser page timed out: http://target.invalid/private",
+            "crawl page limit of 20 reached",
+            "crawl page limit of 2 reached (queued navigation URLs 0, metadata URLs 0)",
+            "crawl page limit of 2 reached (queued navigation URLs 1, metadata URLs 0)",
+            "crawl page limit of 2 reached (queued navigation URLs 1, metadata URLs 0, shallowest queued navigation depth 1) from /private",
+        ] {
+            assert_eq!(PageLimitStop::from_saved_reason(invalid, 2), None);
+        }
+    }
 
     #[test]
     fn depth_status_export_distinguishes_legacy_and_unparsed_responses() {

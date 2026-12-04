@@ -129,6 +129,9 @@ try {
   assert.match(await renderFindings({ ...emptyScan, project_id: "another" }), /disabled[^>]*>JSON</);
   const savedDepth = { ...emptyScan, ...small };
   const savedHtml = await renderFindings(savedDepth);
+  const stopped = { ...savedDepth, status: "incomplete", error_text: "loopback <private>" };
+  assert.match(await renderFindings(stopped), /Stop reason · loopback &lt;private&gt;/);
+  assert.doesNotMatch(await renderFindings({ ...stopped, project_id: "another" }), /loopback/);
   assert.match(savedHtml, /Pages by crawl depth/);
   assert.match(savedHtml, /Open request #15 at depth 0 in History/);
   assert.match(savedHtml, /Browse 1 saved request/);

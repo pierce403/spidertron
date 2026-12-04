@@ -1934,6 +1934,30 @@ async def check_capped_branch_queue(tab, project, token, target, hits):
                 assert result["error_text"].endswith("(" + expected + ")"), result["error_text"]
             else:
                 assert not result["error_text"]
+            remaining = {
+                "mixed": {"navigation_urls": 1, "metadata_urls": 1, "shallowest_navigation_depth": 1},
+                "single": {"navigation_urls": 1, "metadata_urls": 0, "shallowest_navigation_depth": 1},
+                "metadata": {"navigation_urls": 0, "metadata_urls": 1},
+            }.get(case)
+            captured = list(hits)
+            for fmt in ("json", "sarif", "html"):
+                export = request(url + "/reports/export", token, {"format": fmt, "redact": True})
+                content = export["content"]
+                stop = export["scan_coverage"].get("page_limit_stop")
+                assert stop == ({"max_pages": 1, "remaining": remaining} if remaining else None)
+                assert target not in content and path not in content
+                if fmt == "json":
+                    assert json.loads(content)["scan_coverage"] == export["scan_coverage"]
+                elif fmt == "sarif":
+                    assert json.loads(content)["runs"][0]["properties"]["scan_coverage"] == export["scan_coverage"]
+                elif remaining:
+                    assert "Page limit of 1 reached." in content
+                    assert f"<dt>Queued navigation URLs</dt><dd>{remaining['navigation_urls']}</dd>" in content
+                    assert f"<dt>Queued metadata URLs</dt><dd>{remaining['metadata_urls']}</dd>" in content
+                    assert ("<dt>Shallowest queued navigation depth</dt><dd>1</dd>" in content) == (case != "metadata")
+                else:
+                    assert "Page limit of" not in content
+            assert hits == captured
             if case == "mixed":
                 async with site_map(tab) as (evaluate, until):
                     bar = "document.querySelector('.toolbar.mono')"
@@ -1941,6 +1965,11 @@ async def check_capped_branch_queue(tab, project, token, target, hits):
                     await until(f"[...({select}?.options ?? [])].some(o => o.value === {json.dumps(job['id'])})", "saved capped report")
                     await evaluate(f"(() => {{ const s = {select}; s.value = {json.dumps(job['id'])}; s.dispatchEvent(new Event('change')); }})()")
                     await until(f"{bar}?.innerText.includes({json.dumps(expected)})", "queue counts in the displayed branch report")
+                    action = "[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Open crawl report')"
+                    await evaluate(f"{action}.click()")
+                    await until(f"document.querySelector('.saved-report-stop')?.innerText.includes({json.dumps(expected)})", "page limit in the opened branch report")
+                    assert hits == captured
+
     print("Static and browser branch reports counted unrequested navigation and metadata URLs at the page cap, including a single pending child. An empty queue completed at the same cap. Only each seed was fetched.")
 
 
