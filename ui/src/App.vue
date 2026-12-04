@@ -151,11 +151,30 @@ const replaySessions = ref<ReplaySession[]>([]);
 const activeReplaySessionId = ref<string | null>(null);
 const findings = ref<FindingRecord[]>([]);
 const findingsProjectId = ref<string | null>(null);
+const findingsReport = ref<QuickScanJobRecord | null>(null);
+function openProjectFindings() {
+  findingsReport.value = null;
+  activeView.value = "scanner";
+}
+function openReportFindings(job: QuickScanJobRecord) {
+  if (job.project_id !== activeProjectId.value) return;
+  findingsReport.value = job;
+  activeView.value = "scanner";
+}
+watch(activeView, view => {
+  if (view !== "scanner") findingsReport.value = null;
+});
 watch(activeProjectId, () => {
   siteMapReportId.value = "";
   findingsProjectId.value = null;
+  findingsReport.value = null;
 });
 const quickscanJobs = ref<QuickScanJobRecord[]>([]);
+const selectedFindingsReport = computed(() => {
+  const selected = findingsReport.value;
+  if (!selected || selected.project_id !== activeProjectId.value) return null;
+  return quickscanJobs.value.find(job => job.id === selected.id && job.project_id === selected.project_id) ?? selected;
+});
 let projectRefreshVersion = 0;
 const sitemapRefreshTick = ref(0);
 const automateDraft = ref<{ host: string; port: number; useTls: boolean; raw: string } | null>(null);
@@ -653,7 +672,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => [
   { id: "nav-replay", category: "View", label: "Go to Replay (Repeater)", shortcut: "Alt+3", run: () => (activeView.value = "replay") },
   { id: "nav-ws", category: "View", label: "Go to WebSockets", shortcut: "Alt+4", run: () => (activeView.value = "websockets") },
   { id: "nav-automate", category: "View", label: "Go to Automate / Fuzzer", shortcut: "Alt+5", run: () => (activeView.value = "automate") },
-  { id: "nav-scanner", category: "View", label: "Go to Findings & Reports", shortcut: "Alt+6", run: () => (activeView.value = "scanner") },
+  { id: "nav-scanner", category: "View", label: "Go to Findings & Reports", shortcut: "Alt+6", run: openProjectFindings },
   { id: "nav-scope", category: "View", label: "Go to Scope, Rewrite & Routing", shortcut: "Alt+7", run: () => (activeView.value = "scope") },
   { id: "nav-decoder", category: "View", label: "Go to Decoder & Inspector", shortcut: "Alt+8", run: () => (activeView.value = "decoder") },
   { id: "nav-comparer", category: "View", label: "Go to Comparer", shortcut: "Alt+C", run: () => (activeView.value = "comparer") },
@@ -761,7 +780,8 @@ function onGlobalKeydown(e: KeyboardEvent) {
   };
   if (map[e.key]) {
     e.preventDefault();
-    activeView.value = map[e.key];
+    if (map[e.key] === "scanner") openProjectFindings();
+    else activeView.value = map[e.key];
   }
 }
 
@@ -887,7 +907,7 @@ onBeforeUnmount(() => {
         <button type="button" class="nav-btn" :class="{ active: activeView === 'automate' }" :aria-current="activeView === 'automate' ? 'page' : undefined" title="5. Automate (Alt+5)" @click="activeView = 'automate'">
           <span>5<span class="nav-label">. Automate</span></span>
         </button>
-        <button type="button" class="nav-btn" :class="{ active: activeView === 'scanner' }" :aria-current="activeView === 'scanner' ? 'page' : undefined" title="6. Findings (Alt+6)" @click="activeView = 'scanner'">
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'scanner' }" :aria-current="activeView === 'scanner' ? 'page' : undefined" title="6. Findings (Alt+6)" @click="openProjectFindings">
           <span>6<span class="nav-label">. Findings</span></span>
           <span class="badge-count" :class="{ hot: findings.length > 0 }">{{ findings.length }}</span>
         </button>
@@ -970,7 +990,7 @@ onBeforeUnmount(() => {
           :quickscan-jobs="quickscanJobs"
           :refresh-tick="sitemapRefreshTick"
           @open-exchange="openExchangeFromChild"
-          @open-findings="activeView = 'scanner'"
+          @open-findings="openReportFindings"
           @send-to-replay="sendExchangeToReplay"
           @send-to-automate="sendExchangeToAutomate"
           @run-active-scan="runActiveScan"
@@ -1040,7 +1060,9 @@ onBeforeUnmount(() => {
           v-else-if="activeView === 'scanner'"
           :client="client"
           :project-id="activeProjectId"
-          :findings="findings"
+          :findings="findingsProjectId === activeProjectId ? findings : []"
+          :report="selectedFindingsReport"
+          @clear-report="findingsReport = null"
           @open-exchange="openExchangeFromChild"
           @refresh="refreshProjectData"
           @notify="notify"

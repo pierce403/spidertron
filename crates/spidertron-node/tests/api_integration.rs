@@ -2033,6 +2033,8 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     assert_eq!(capped["status"], "incomplete", "{capped}");
     assert_eq!(capped["audit_items_total"], 1);
     assert!(capped["error_text"].as_str().unwrap().contains("limited to 1"));
+    let before: HashSet<_> = node.runtime.store.list_findings(&pid).unwrap()
+        .into_iter().map(|finding| finding.id).collect();
     let full = selected_audit(node.api_addr, &pid, token, host_id, 300).await;
     assert_eq!(full["status"], "completed", "{}", full["error_text"]);
     assert_eq!(full["depth_reached"], 0, "{full}");
@@ -2042,6 +2044,26 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     assert_eq!(full["audit_items_done"], full["audit_items_total"]);
     assert_eq!(full["audit_requests_sent"], 0);
     assert_eq!(hits.lock().unwrap().len(), 260, "passive selected audit sent target traffic");
+    let new_findings: Vec<_> = node.runtime.store.list_findings(&pid).unwrap()
+        .into_iter().filter(|finding| !before.contains(&finding.id)).collect();
+    let expected_ids: HashSet<_> = new_findings.iter().map(|finding| finding.id.as_str()).collect();
+    let mut linked_ids = HashSet::new();
+    let mut retained_exchanges = HashSet::new();
+    for analyzer in full["passive_check_coverage"].as_array().unwrap() {
+        assert!(analyzer["responses_omitted"].as_u64().unwrap() > 0);
+        for sample in analyzer["recent_responses"].as_array().unwrap() {
+            retained_exchanges.insert(sample["exchange_id"].as_str().unwrap());
+        }
+        if let Some(ids) = analyzer["finding_ids"].as_array() {
+            for id in ids {
+                assert!(linked_ids.insert(id.as_str().unwrap()));
+            }
+        }
+    }
+    assert_eq!(linked_ids, expected_ids);
+    assert_eq!(linked_ids.len() as u64, full["findings_count"].as_u64().unwrap());
+    assert!(new_findings.iter().any(|finding|
+        finding.exchange_id.as_deref().is_some_and(|id| !retained_exchanges.contains(id))));
     node.shutdown();
     server.abort();
 }

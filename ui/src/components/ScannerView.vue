@@ -1,19 +1,38 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { formatTime, SpidertronClient } from "../api";
-import type { FindingRecord } from "../types";
+import type { FindingRecord, QuickScanJobRecord } from "../types";
 
 const props = defineProps<{
   client: SpidertronClient;
   projectId: string;
   findings: FindingRecord[];
+  report?: QuickScanJobRecord | null;
 }>();
 
 const emit = defineEmits<{
   (e: "open-exchange", exchangeId: string): void;
   (e: "refresh"): void;
+  (e: "clear-report"): void;
   (e: "notify", msg: string): void;
 }>();
+
+const reportIds = computed(() => {
+  if (!props.report) return null;
+  const ids = new Set<string>();
+  if (props.report.project_id === props.projectId) {
+    for (const row of props.report.passive_check_coverage ?? []) {
+      for (const id of row.finding_ids ?? []) ids.add(id);
+    }
+    for (const row of props.report.audit_check_coverage ?? []) {
+      for (const id of row.finding_ids ?? []) ids.add(id);
+    }
+  }
+  return ids;
+});
+const visibleFindings = computed(() => props.findings.filter(finding =>
+  finding.project_id === props.projectId && (!reportIds.value || reportIds.value.has(finding.id))
+));
 
 const redactExport = ref(true);
 type OastStatus = {
@@ -157,6 +176,9 @@ async function addManualFinding() {
 }
 
 async function exportReport(format: "html" | "sarif" | "json" | "csv") {
+  const ids = reportIds.value;
+  // An empty ID list requests the whole project from the export API.
+  if (ids && !ids.size) return;
   try {
     const res = await props.client.post<{
       filename: string;
@@ -167,6 +189,7 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
     }>(`/api/projects/${props.projectId}/reports/export`, {
       format,
       redact: redactExport.value,
+      ...(ids && { finding_ids: [...ids] }),
     });
     const blob = new Blob([res.content], { type: res.content_type });
     const url = URL.createObjectURL(blob);
@@ -188,21 +211,25 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
 <template>
   <section class="panel" style="flex: 1">
     <div class="panel-head">
-      <span>{{ showOast ? "HTTP OAST Receiver" : `Passive, Active & Manual Findings (${findings.length})` }}</span>
+      <span>{{ showOast ? "HTTP OAST Receiver" : report ? `Findings from report ${report.id.slice(0, 8)} (${visibleFindings.length})` : `Passive, Active & Manual Findings (${visibleFindings.length})` }}</span>
       <div class="tabs-row">
         <button type="button" class="btn" :aria-pressed="showOast" @click="showOast = !showOast">{{ showOast ? "Findings" : "HTTP OAST" }}</button>
         <template v-if="!showOast">
-        <button type="button" class="btn btn-primary" @click="addManualFinding">+ Manual Finding</button>
+        <button v-if="report" type="button" class="btn" @click="emit('clear-report')">All project findings</button>
+        <button type="button" v-if="!report" class="btn btn-primary" @click="addManualFinding">+ Manual Finding</button>
         <label class="check-label"><input v-model="redactExport" type="checkbox" /> Redact Secrets</label>
-        <button type="button" class="btn" @click="exportReport('html')">HTML</button>
-        <button type="button" class="btn" @click="exportReport('sarif')">SARIF</button>
-        <button type="button" class="btn" @click="exportReport('json')">JSON</button>
-        <button type="button" class="btn" @click="exportReport('csv')">CSV</button>
+        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('html')">HTML</button>
+        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('sarif')">SARIF</button>
+        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('json')">JSON</button>
+        <button type="button" class="btn" :disabled="reportIds?.size === 0" @click="exportReport('csv')">CSV</button>
         <button type="button" class="btn" @click="emit('refresh')">Refresh</button>
         </template>
         <button v-else type="button" class="btn" @click="refreshOast()">Refresh</button>
       </div>
     </div>
+    <p v-if="!showOast && report && reportIds && reportIds.size < report.findings_count" class="muted" role="status">
+      Linked findings in this report · {{ reportIds.size }} of {{ report.findings_count }}
+    </p>
     <div v-if="showOast" class="table-wrap" style="padding: 12px; overflow: auto">
       <div class="tabs-row" style="flex-wrap: wrap; margin-bottom: 12px">
         <span class="pill">HTTP receiver: {{ oastStatus?.running ? "running" : "stopped" }}</span>
@@ -262,7 +289,7 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="f in findings" :key="f.id">
+          <tr v-for="f in visibleFindings" :key="f.id">
             <td class="mono" :class="sevClass(f.severity)">{{ f.severity.toUpperCase() }}</td>
             <td><strong>{{ f.title }}</strong><div class="muted">{{ f.description }}</div></td>
             <td class="mono">{{ f.category }}</td>
@@ -293,9 +320,10 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
               </button>
             </td>
           </tr>
-          <tr v-if="!findings.length">
+          <tr v-if="!visibleFindings.length">
             <td colspan="9" class="empty-state">
-              No findings yet. Passive checks run automatically on captured traffic; trigger Active Scan from HTTP History for in-scope targets.
+              <template v-if="report">{{ report.findings_count === 0 ? "This report created no findings." : "No linked findings are available in this project." }}</template>
+              <template v-else>No findings yet. Passive checks run automatically on captured traffic; trigger Active Scan from HTTP History for in-scope targets.</template>
             </td>
           </tr>
         </tbody>

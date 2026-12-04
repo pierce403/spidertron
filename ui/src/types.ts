@@ -378,6 +378,7 @@ export interface QuickScanJobRecord {
     check_id: string;
     responses_inspected: number;
     findings_created: number;
+    finding_ids?: string[];
     signals_detected?: number;
     findings_suppressed?: number;
     storage_errors?: number;

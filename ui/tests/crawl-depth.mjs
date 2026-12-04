@@ -74,6 +74,26 @@ try {
   ] });
   assert.match(olderHeaders, /Page header checks/);
   assert.doesNotMatch(olderHeaders, /Enforced CSP checks/);
+  const { default: ScannerView } = await server.ssrLoadModule("/src/components/ScannerView.vue");
+  const records = ["first", "second", "unrelated"].map(id => ({
+    id, project_id: "test", title: "Title " + id, severity: "low", created_at_ms: 1,
+  }));
+  const renderFindings = report => renderToString(createSSRApp(ScannerView, {
+    projectId: "test", client: {}, findings: records, report,
+  }));
+  const mixed = await renderFindings({
+    id: "example", project_id: "test", findings_count: 3,
+    passive_check_coverage: [{ finding_ids: ["first"] }], audit_check_coverage: [{ finding_ids: ["second", "second"] }],
+  });
+  assert.match(mixed, /Title first/);
+  assert.match(mixed, /Title second/);
+  assert.doesNotMatch(mixed, /Title unrelated/);
+  assert.match(mixed, /Linked findings in this report · 2 of 3/);
+  const olderReport = await renderFindings({ id: "legacy", project_id: "test", findings_count: 1,
+    passive_check_coverage: [{ findings_created: 1, recent_responses: [{ exchange_id: "old" }] }] });
+  assert.match(olderReport, /Linked findings in this report · 0 of 1/);
+  assert.doesNotMatch(olderReport, /Title (first|second|unrelated)/);
+  assert.match(olderReport, /disabled[^>]*>JSON</);
   console.log("Site Map shows populated depths, empty and legacy job records, and omits depth for selected audits.");
 } finally {
   await server.close();

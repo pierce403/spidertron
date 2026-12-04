@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Findings opened from scan reports:** Use the IDs of successfully stored findings. An exchange can be audited multiple times, and matching by exchange or rule alone can assign an earlier finding to a later job. Keep passive finding IDs on the analyzer total so evicting a response sample preserves the link. The export API interprets an empty ID list as the entire project, so scoped views with zero linked findings disable export.
+
 - **Enforced CSP response evidence:** Record the two policy results on the same retained security-header sample that emitted the findings. Check eligibility before evaluating the predicates. A recorded null means the rule did not apply to the response, while an absent `enforced_csp_checks` field on an older sample means the outcomes were never recorded.
 
 - **Passive inline-script CSP assessment:** Split repeated enforced fields and comma-separated policies, then apply script-source precedence and sandbox restrictions independently to each policy. An unrelated policy can coexist with an explicit inline allowance. Keep the finding about response-header policy and omit nonce values from evidence. The synthetic browser fixture uses an inline title change to measure execution and compares it with the finding on each saved endpoint.

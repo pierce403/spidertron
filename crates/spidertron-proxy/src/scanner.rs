@@ -47,6 +47,8 @@ pub struct PassiveCheckCoverage {
     pub check_id: String,
     pub responses_inspected: u32,
     pub findings_created: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signals_detected: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1520,6 +1522,7 @@ pub fn run_passive_checks_with_dedup(
             };
             sample.exchange_id = exchange_id.to_string();
             sample.findings_created = (created.len() - before) as u32;
+            row.finding_ids.extend(created[before..].iter().map(|finding| finding.id.clone()));
             row.record_response(sample);
         }
     }

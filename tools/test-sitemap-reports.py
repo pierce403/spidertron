@@ -452,6 +452,46 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
             else:
                 await until(f"Boolean({node})", "original project restored")
         assert hits == before
+
+        async def open_report(report_id):
+            selector = "document.querySelector('.toolbar.mono label select')"
+            await until(f"[...({selector}?.options ?? [])].some(o => o.value === {json.dumps(report_id)})", "saved report choice")
+            await evaluate(f"(() => {{ const s = {selector}; s.value = {json.dumps(report_id)}; s.dispatchEvent(new Event('change')); }})()")
+            action = "[...document.querySelectorAll('button')].find(b => b.textContent.trim().startsWith('View Findings ('))"
+            await until(f"!!{action}", "report Findings action")
+            await evaluate(f"{action}.click()")
+            await until(f"document.body.innerText.includes('Findings from report {report_id[:8]}')", "report-specific findings view")
+
+        await open_report(job["id"])
+        assert len(request(project + "/findings", token)) > 1
+        report_rows = "document.querySelectorAll('tr:has(td select)')"
+        assert await evaluate(f"{report_rows}.length") == 1
+        assert finding["rule_id"] in await evaluate(f"{report_rows}[0].innerText")
+        # Inspect the actual export bytes before Chrome downloads the blob.
+        await evaluate("""(() => {
+            const create = URL.createObjectURL;
+            URL.createObjectURL = function(blob) {
+                URL.createObjectURL = create;
+                blob.text().then(text => window.fixtureExport = JSON.parse(text));
+                return create.call(URL, blob);
+            };
+            [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'JSON').click();
+        })()""")
+        await until("Array.isArray(window.fixtureExport?.findings)", "report-scoped JSON export")
+        assert await evaluate("window.fixtureExport.findings.map(f => f.id)") == [finding["id"]]
+        await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'All project findings').click()")
+        await until(f"{report_rows}.length > 1", "restored project finding list")
+        await evaluate("document.querySelector('button[title*=\"Site Map\"]').click()")
+        await open_report(duplicate["id"])
+        assert await evaluate(f"{report_rows}.length") == 0
+        assert await evaluate("document.body.innerText.includes('This report created no findings.')")
+        assert await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'JSON').disabled")
+        await evaluate("document.querySelector('button[title*=\"Site Map\"]').click()")
+        selector = "document.querySelector('.toolbar.mono label select')"
+        await until(f"!!{selector}", "Site Map restored")
+        await evaluate(f"(() => {{ const s = {selector}; s.value = ''; s.dispatchEvent(new Event('change')); }})()")
+        assert hits == before
+    print("The first audit opened and exported only its new finding. The duplicate audit opened an empty report with export disabled. Returning to the project restored unrelated findings, with zero target requests.")
     print("The response inspector distinguished a zero-signal inspection from a missing sample, retained a suppressed duplicate and followed report selection across two captures.")
     print("Site Map displayed the exact finding, evidence and remediation for the older of two captures at one URL. The newer capture showed no findings, and switching between them sent no target requests.")
 

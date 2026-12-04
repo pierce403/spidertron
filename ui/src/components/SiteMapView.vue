@@ -29,7 +29,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "open-exchange", exchangeId: string): void;
-  (e: "open-findings"): void;
+  (e: "open-findings", job: QuickScanJobRecord): void;
   (e: "send-to-replay", detail: ExchangeDetail): void;
   (e: "send-to-automate", detail: ExchangeDetail): void;
   (e: "run-active-scan", exchangeId: string, allowStateChanging: boolean): void;
@@ -712,10 +712,10 @@ onMounted(() => {
     </span>
     <span class="spacer"></span>
     <button
-      v-if="displayedJob.findings_count > 0"
+      v-if="displayedJob.findings_count > 0 || (displayedJob.status !== 'running' && (displayedJob.operation === 'selected_audit' || displayedJob.mode === 'crawl_and_audit'))"
       type="button"
       class="btn"
-      @click="emit('open-findings')"
+      @click="emit('open-findings', displayedJob)"
     >
       View Findings ({{ displayedJob.findings_count }})
     </button>
