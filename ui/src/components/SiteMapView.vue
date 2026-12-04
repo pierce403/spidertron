@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
 import SiteMapTreeRows from "./SiteMapTreeRows.vue";
-import CrawlDepthPages from "./CrawlDepthPages.vue";
+import CrawlDepthReport from "./CrawlDepthReport.vue";
 import NodeReportHistory from "./NodeReportHistory.vue";
 import ScanOwaspEvidence from "./ScanOwaspEvidence.vue";
 import EnforcedCspEvidence from "./EnforcedCspEvidence.vue";
@@ -782,68 +782,11 @@ onMounted(() => {
     </button>
   </div>
 
-  <details
+  <CrawlDepthReport
     v-if="displayedJob && displayedJob.operation !== 'selected_audit'"
-    :key="`depth:${displayedJob.id}`"
-    class="mono crawl-depth-report"
-    style="padding: 4px 10px; font-size: 11.5px"
-  >
-    <summary>Pages by crawl depth</summary>
-    <p v-if="displayedJob.branch_start_url_count !== undefined">
-      Branch starting URLs supplied: {{ displayedJob.branch_start_url_count }}. Starting URLs are at depth 0, including previously recorded pages.
-    </p>
-    <p v-if="displayedJob.metadata_responses" class="crawl-capture-counts">
-      Captured responses · navigation pages {{ displayedJob.pages_by_depth.reduce((total, count) => total + count, 0) }}
-      · <span title="Captured responses for robots files, sitemaps, API descriptions, and source maps">discovery metadata {{ displayedJob.metadata_responses.discovery }}</span>
-      · <span title="Captured responses for other metadata requests, including well-known configuration paths">other metadata {{ displayedJob.metadata_responses.other }}</span>
-    </p>
-    <p v-if="displayedJob.metadata_responses_missing !== undefined">
-      Metadata attempts without a captured response: {{ displayedJob.metadata_responses_missing }}
-    </p>
-    <p v-if="displayedJob.navigation_responses_missing !== undefined">
-      Navigation attempts without a captured response: {{ displayedJob.navigation_responses_missing }}
-    </p>
-    <table v-if="displayedJob.pages_by_depth?.length" class="grid">
-      <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th>
-        <th v-if="displayedJob.http_status_counts_by_depth?.length" scope="col">HTTP responses by status</th>
-        <th v-if="displayedJob.page_samples_by_depth?.length || displayedJob.indexed_pages_by_depth?.length" scope="col">Saved requests</th>
-      </tr></thead>
-      <tbody>
-        <tr v-for="(count, depth) in displayedJob.pages_by_depth" :key="depth">
-          <td>{{ depth }}</td><td>{{ count }}</td>
-          <td v-if="displayedJob.http_status_counts_by_depth?.length">
-            {{ Object.entries(displayedJob.http_status_counts_by_depth[depth] ?? {})
-              .map(([status, total]) => `${status === 'unavailable' ? 'No parsed status' : status} × ${total}`).join(', ') || '—' }}
-          </td>
-          <td v-if="displayedJob.page_samples_by_depth?.length || displayedJob.indexed_pages_by_depth?.length">
-            <button v-for="sample in displayedJob.page_samples_by_depth?.[depth]" :key="sample.exchange_id"
-              class="btn" type="button" :aria-label="`Open request #${sample.sequence_num} at depth ${depth} in History`"
-              @click="emit('open-exchange', sample.exchange_id)">#{{ sample.sequence_num }}</button>
-            <CrawlDepthPages
-              v-if="displayedJob.status !== 'running' && (displayedJob.indexed_pages_by_depth?.[depth] ?? 0) > 0"
-              :client="client" :project="projectId" :job="displayedJob.id" :depth="depth"
-              :indexed="displayedJob.indexed_pages_by_depth![depth]" @open-exchange="emit('open-exchange', $event)"
-            />
-            <small v-if="displayedJob.indexed_pages_by_depth && displayedJob.indexed_pages_by_depth[depth] < count">
-              {{ displayedJob.indexed_pages_by_depth[depth] }} of {{ count }} captures indexed
-            </small>
-            <small v-else-if="displayedJob.status === 'running' && displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth?.[depth]?.length ?? 0)">
-              Showing the first {{ displayedJob.page_samples_by_depth?.[depth]?.length ?? 0 }} requests. The full list opens when the crawl stops.
-            </small>
-            <small v-else-if="!displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth?.[depth]?.length ?? 0)">
-              This report retained {{ displayedJob.page_samples_by_depth?.[depth]?.length ?? 0 }} of {{ count }} requests.
-            </small>
-          </td>
-        </tr>
-      </tbody>
-    </table>
-    <p v-else-if="displayedJob.metadata_responses">
-      {{ displayedJob.metadata_responses.discovery || displayedJob.metadata_responses.other
-        ? "Only metadata responses have been captured. No navigation depth has been observed."
-        : "No navigation page response has been captured." }}
-    </p>
-    <p v-else>No page depth counts recorded.</p>
-  </details>
+    :key="displayedJob.id" :client="client" :project-id="projectId" :job="displayedJob"
+    @open-exchange="emit('open-exchange', $event)"
+  />
 
   <details v-if="displayedJob?.security_metadata_samples?.length && displayedJob.metadata_responses"
     :key="`metadata:${displayedJob.id}`" class="mono security-metadata-evidence" style="padding: 4px 10px; font-size: 11.5px">
@@ -1269,7 +1212,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.crawl-depth-report table.grid td { vertical-align: top; }
 .response-findings {
   overflow: auto;
   overflow-wrap: anywhere;

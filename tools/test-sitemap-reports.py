@@ -264,6 +264,22 @@ async def inspect(tab, target, hits, arrivals, empty_project_id):
         await evaluate("""document.querySelector('button[title*="Site Map"]').click()""")
         await until("Boolean(document.querySelector('.crawl-depth-report'))", "return to saved crawl report")
         assert hits == before_inspection
+        action = "[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Open crawl report')"
+        await evaluate(f"{action}.click()")
+        await until("Boolean(document.querySelector('.saved-report-depth[open]'))", "expanded saved report depth table")
+        assert await evaluate(table) == rows
+        assert await evaluate("Array.from(document.querySelectorAll('.saved-report-depth tbody tr'), row => row.cells[2].innerText.trim())") == statuses
+        assert await evaluate("document.querySelector('.saved-report-depth .crawl-capture-counts').innerText") == breakdown
+        depth_two = "document.querySelector('.saved-report-depth tbody tr:last-child .crawl-depth-pages')"
+        await evaluate(f"{depth_two}.querySelector('summary').click()")
+        await until(f"{depth_two}.querySelector('li')?.innerText.includes('403 · GET ' + {json.dumps(target + '/grandchild')})", "indexed depth-two URL in the opened report")
+        await evaluate(f"{depth_two}.querySelector('li button').click()")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('GET /grandchild '))", "indexed request in History")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('/too-deep'))", "indexed response in History")
+        await evaluate("""document.querySelector('button[title*="Site Map"]').click()""")
+        await until("Boolean(document.querySelector('.toolbar .pill.ok'))", "Site Map after opening saved report evidence")
+        assert hits == before_inspection
+        print("Open crawl report displayed all three depths and reopened the saved depth-two HTTP 403 in History without target requests.")
         report = "document.querySelector('.toolbar .pill.ok')?.parentElement"
         selector = f"{report}.querySelector('select')"
         crawl_id = await evaluate(f"{selector}.options[1].value")
@@ -1885,6 +1901,8 @@ async def download_failed_crawl(tab, job_id):
         await until(f"Boolean({action})", "failed crawl report action")
         await evaluate(f"{action}.click()")
         await until("document.body.innerText.includes('Scan status failed')", "failed crawl status")
+        await until("document.querySelector('.saved-report-depth')?.innerText.includes('Navigation attempts without a captured response: 1')", "missing response in the opened report")
+        assert not await evaluate("Boolean(document.querySelector('.saved-report-depth tbody tr'))")
         await download_json(evaluate, until, job_id)
         assert await evaluate("window.fixtureExport.findings") == []
         assert await evaluate("window.fixtureExport.scan_coverage.navigation_responses_missing") == 1

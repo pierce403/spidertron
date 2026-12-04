@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import CrawlDepthReport from "./CrawlDepthReport.vue";
 import { formatTime, SpidertronClient } from "../api";
 import type { FindingRecord, QuickScanJobRecord } from "../types";
 
@@ -236,6 +237,11 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
       Scan status {{ report.status }}
       <template v-if="report.mode === 'crawl' && report.operation !== 'selected_audit'"> · Crawl only</template>
     </p>
+    <CrawlDepthReport
+      v-if="!showOast && report && report.project_id === projectId && report.operation !== 'selected_audit'"
+      :key="report.id" class="saved-report-depth" :client="client" :project-id="projectId" :job="report" expanded
+      @open-exchange="emit('open-exchange', $event)"
+    />
     <p v-if="!showOast && report && reportIds && reportIds.size < report.findings_count" class="muted" role="status">
       Linked findings in this report · {{ reportIds.size }} of {{ report.findings_count }}
     </p>
@@ -340,3 +346,7 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
     </div>
   </section>
 </template>
+
+<style scoped>
+.saved-report-depth { max-height: 45vh; overflow: auto; }
+</style>

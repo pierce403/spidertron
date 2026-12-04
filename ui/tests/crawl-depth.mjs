@@ -127,6 +127,15 @@ try {
   assert.match(emptyReport, /Scan status failed/);
   assert.doesNotMatch(emptyReport, /disabled[^>]*>JSON</);
   assert.match(await renderFindings({ ...emptyScan, project_id: "another" }), /disabled[^>]*>JSON</);
+  const savedDepth = { ...emptyScan, ...small };
+  const savedHtml = await renderFindings(savedDepth);
+  assert.match(savedHtml, /Pages by crawl depth/);
+  assert.match(savedHtml, /Open request #15 at depth 0 in History/);
+  assert.match(savedHtml, /Browse 1 saved request/);
+  assert.match(emptyReport, /No page depth counts recorded/);
+  for (const other of [{ ...savedDepth, project_id: "another" }, { ...savedDepth, operation: "selected_audit" }, null]) {
+    assert.doesNotMatch(await renderFindings(other), /Pages by crawl depth|Open request #15/);
+  }
   assert.match(await render(emptyScan), /Open crawl report/);
   assert.doesNotMatch(await render({ ...emptyScan, status: "running" }), /Open crawl report/);
   console.log("Site Map shows populated depths, empty and legacy job records, and omits depth for selected audits.");

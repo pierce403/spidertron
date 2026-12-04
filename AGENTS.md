@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Depth in opened crawl reports (2026-12-04):** Site Map and the Findings report view share `CrawlDepthReport.vue`. The report opens with depth expanded and passes the selected job and project to the indexed request list. Keep standalone audit and foreign-project data out of this view. The Chromium report fixture checks actual depth rows, the HTTP 403 exchange opened from the saved list, and unchanged target request counts.
+
 - Use byte-regex offsets directly on decompressed entity bytes for disclosure findings. A four-byte prefix beginning with two invalid UTF-8 bytes grew to eight bytes in the display string. The three-rule compressed fixture checks each reported offset against the stored and independently decompressed capture.
 
 - A complete HTTP decompression can still yield UTF-16 HTML. Apply character decoding before checking HTML elements and before displaying the saved HTML text. A Unicode BOM overrides the HTTP charset. Keep decoded entity bytes, raw edit spans, binary signatures and disclosure offsets independent of text transcoding. The loopback browser fixture includes conflicting labels and a wrong-label negative.
