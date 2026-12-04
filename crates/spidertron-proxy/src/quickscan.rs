@@ -231,6 +231,8 @@ pub struct QuickScanJobRecord {
     #[serde(default)]
     pub selected_records_without_status: u32,
     #[serde(default)]
+    pub selected_records_without_response_bytes: u32,
+    #[serde(default)]
     pub max_audit_items: u32,
     #[serde(default)]
     pub audit_items_done: u32,
@@ -1576,6 +1578,7 @@ impl QuickScanRunner {
         let mut truncated = false;
         let mut before_sequence = None;
         let mut records_without_status = 0u32;
+        let mut records_without_response_bytes = 0u32;
         loop {
             let page = store
                 .list_origin_exchange_summaries_page(
@@ -1604,6 +1607,10 @@ impl QuickScanRunner {
                     records_without_status = records_without_status.saturating_add(1);
                     continue;
                 }
+                if req.audit_level == AuditLevel::Passive && exchange.resp_len == 0 {
+                    records_without_response_bytes = records_without_response_bytes.saturating_add(1);
+                    continue;
+                }
                 let key = (exchange.method.clone(), exchange.path.clone(), exchange.query.clone());
                 if !seen.insert(key) {
                     continue;
@@ -1617,6 +1624,11 @@ impl QuickScanRunner {
             if truncated || page_len < SELECTED_AUDIT_PAGE_SIZE { break; }
         }
         if candidates.is_empty() {
+            if records_without_response_bytes > 0 {
+                return Err(format!(
+                    "No inspectable HTTP responses among the in-scope request records examined: {records_without_response_bytes} with a status but no captured response bytes, {records_without_status} without an HTTP status"
+                ));
+            }
             if records_without_status > 0 {
                 return Err(format!(
                     "No recorded HTTP response status for any of the {records_without_status} in-scope request records examined under this Site Map node"
@@ -1652,6 +1664,7 @@ impl QuickScanRunner {
             selected_node_id: Some(req.target.node_id.clone()),
             audit_items_total: candidates.len() as u32,
             selected_records_without_status: records_without_status,
+            selected_records_without_response_bytes: records_without_response_bytes,
             max_audit_items: req.max_audit_items,
             audit_items_done: 0,
             audit_items_skipped: 0,
@@ -2071,6 +2084,7 @@ impl QuickScanRunner {
             selected_node_id: None,
             audit_items_total: 0,
             selected_records_without_status: 0,
+            selected_records_without_response_bytes: 0,
             max_audit_items: 0,
             audit_items_done: 0,
             audit_items_skipped: 0,

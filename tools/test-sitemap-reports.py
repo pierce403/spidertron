@@ -183,7 +183,7 @@ def check_finding_write_failure(project, token, node_id, database, tab):
     print(f"Reported {failed['storage_errors']} failed writes and stored all {recovered['findings_created']} findings on retry.")
 
 
-def check_records_without_status(project, token, target, hits, tab):
+def check_response_selection(project, token, target, hits, tab, database):
     origin = urlsplit(target)
     def capture(path):
         result = request(project + "/replay/oneshot", token, {
@@ -199,9 +199,30 @@ def check_records_without_status(project, token, target, hits, tab):
     for path in (section + "/mixed", section + "/closed", section + "/closed", "/response-check-sibling/closed"):
         assert capture(path)["status_code"] is None
 
+    no_content = capture(section + "/no-content")
+    assert no_content["status_code"] == 204 and no_content["resp_len"] > 0
+    # Simulate metadata-only records in the isolated project. Keep an older usable /ok response.
+    metadata_only = [capture(section + path) for path in ("/metadata", "/ok")]
+    with sqlite3.connect(database) as db:
+        for exchange in metadata_only:
+            assert exchange["status_code"] == 200
+            assert db.execute("UPDATE exchanges SET resp_raw = X'', resp_len = 0 WHERE id = ?",
+                              (exchange["id"],)).rowcount == 1
+
     before = list(hits)
     jobs_before = len(request(project + "/quickscan", token))
     audit_url = project + "/sitemap/audit"
+    try:
+        unexpected = request(audit_url, token, {"node_id": target + section + "/metadata", "audit_level": "passive"})
+    except HTTPError as error:
+        assert error.code == 400
+        assert "1 with a status but no captured response bytes" in json.load(error)["error"]
+    else:
+        url = project + "/quickscan/" + unexpected["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", "metadata-only control")
+        result = request(url, token)
+        raise AssertionError(("Metadata-only audit started", result["status"], result["audit_items_done"],
+                              result["passive_responses_submitted"], result["passive_check_coverage"]))
     try:
         request(audit_url, token, {"node_id": target + section + "/closed", "audit_level": "passive"})
     except HTTPError as error:
@@ -217,12 +238,14 @@ def check_records_without_status(project, token, target, hits, tab):
     result = request(url, token)
     assert result["status"] == "completed" and result["audit_requests_sent"] == 0
     assert result["selected_records_without_status"] == 3
-    assert result["audit_items_done"] == result["passive_responses_submitted"] == 2
+    assert result["selected_records_without_response_bytes"] == 2
+    assert result["audit_items_done"] == result["passive_responses_submitted"] == 3
     for check in result["passive_check_coverage"]:
-        assert {item["exchange_id"] for item in check["recent_responses"]} == {good["id"], older["id"]}
+        assert {item["exchange_id"] for item in check["recent_responses"]} == {good["id"], older["id"], no_content["id"]}
     asyncio.run(inspect_storage_outcome(tab, "completed", "records without HTTP status 3"))
+    asyncio.run(inspect_storage_outcome(tab, "completed", "status recorded without response bytes 2"))
     assert hits == before
-    print("Mixed branch audited two saved responses and reported three records without HTTP status. The response-less endpoint reported both failed requests.")
+    print("Passive branch inspected three saved responses including HTTP 204, excluded two status-only captures and three records without status, and sent zero requests.")
 
 
 def exercise(binary, chrome):
@@ -234,10 +257,14 @@ def exercise(binary, chrome):
             if self.path.endswith("/closed") or (self.path == "/response-check/mixed" and hits.count(self.path) == 2):
                 self.close_connection = True
                 return
+            if self.path == "/response-check/no-content":
+                self.send_response(204)
+                self.end_headers()
+                return
             pages = {"/": b"home", "/sitemap.xml": b"<urlset><url><loc>/mapped</loc></url></urlset>",
                      "/mapped": b'<a href="/child">child</a>', "/child": b'<a href="/grandchild">grandchild</a>',
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
-            pages.update({"/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
+            pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
             self.send_response(200 if self.path in pages else 404)
             self.send_header("Content-Type", "application/xml" if self.path == "/sitemap.xml" else "text/html")
@@ -322,7 +349,7 @@ def exercise(binary, chrome):
         before_retry = list(hits)
         check_finding_write_failure(project, token, target + "/child", work / "test.db", tab)
         assert hits == before_retry
-        check_records_without_status(project, token, target, hits, tab)
+        check_response_selection(project, token, target, hits, tab, work / "test.db")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")
 
