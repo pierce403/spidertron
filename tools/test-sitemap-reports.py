@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import base64
 import csv
 import gzip
 import io
@@ -19,6 +20,7 @@ import subprocess
 import tempfile
 from threading import Thread
 import time
+import zlib
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -1146,11 +1148,26 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
     hits = []
     html = b'<html><input type="password"></html>'
 
+    wrapped = zlib.compress(html)
+    raw_encoder = zlib.compressobj(wbits=-15)
+    bare = raw_encoder.compress(html) + raw_encoder.flush()
+    controls = {
+        "valid": ("gzip", gzip.compress(html), "complete"),
+        "invalid": ("gzip", html, "decode_failed"),
+        "unsupported": ("br", html, "unsupported_encoding"),
+        "wrapped": ("deflate", wrapped, "complete"),
+        "bare": ("deflate", bare, "complete"),
+        "bad-checksum": ("deflate", wrapped[:-1] + bytes([wrapped[-1] ^ 1]), "decode_failed"),
+    }
+
     class Target(BaseHTTPRequestHandler):
         def do_GET(self):
             hits.append(self.path)
-            coding = "br" if self.path.endswith("/unsupported") else "gzip"
-            body = gzip.compress(html) if self.path.endswith("/valid") else html
+            control = controls.get(self.path.rsplit("/", 1)[-1])
+            if control is None:
+                self.send_error(404)
+                return
+            coding, body, _ = control
             self.send_response(200)
             self.send_header("Content-Encoding", coding)
             self.send_header("Content-Type", "text/html")
@@ -1165,34 +1182,39 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
     target = serve(Target)
     reports = {}
     async with site_map(tab) as (evaluate, until):
-        for case, expected in [("valid", "complete"), ("invalid", "decode_failed"), ("unsupported", "unsupported_encoding")]:
+        for case, (_, wire_body, expected) in controls.items():
+            complete = expected == "complete"
             url = target + "/coding/" + case
             await evaluate("window.decodingControl=null; fetch(" + json.dumps(url) + ")"
                            ".then(r=>r.text()).then(text=>window.decodingControl=text.includes('password'),()=>window.decodingControl=false)")
             await until("window.decodingControl !== null", "Chromium body decoding")
-            assert await evaluate("window.decodingControl") == (case == "valid")
+            assert await evaluate("window.decodingControl") == complete
             crawl = request(project + "/quickscan", token, {"target": url, "mode": "crawl", "max_depth": 0, "max_pages": 1})
             route = project + "/quickscan/"
             wait_for(lambda: request(route + crawl["id"], token)["status"] != "running", "encoded capture")
             saved = request(route + crawl["id"], token)
             exchange = saved["page_samples_by_depth"][0][0]["exchange_id"]
+            exchange_url = project + "/exchanges/" + exchange
+            stored = request(exchange_url, token)["resp_raw_base64"]
+            assert base64.b64decode(stored).partition(b"\r\n\r\n")[2] == wire_body
             before = hits.copy()
             audit = request(project + "/sitemap/audit", token, {"node_id": url, "audit_level": "passive"})
             wait_for(lambda: request(route + audit["id"], token)["status"] != "running", "encoded response audit")
             report = request(route + audit["id"], token)
             reports[case] = report
-            assert report["status"] == ("completed" if case == "valid" else "incomplete"), report["error_text"]
+            assert report["status"] == ("completed" if complete else "incomplete"), report["error_text"]
             for family in report["passive_check_coverage"]:
-                assert family["bodies_incomplete"] == int(case != "valid")
+                assert family["bodies_incomplete"] == int(not complete)
                 assert family["recent_responses"][0]["body_inspection"] == expected
             rules = {r["rule_id"] for r in request(project + "/findings", token) if r["exchange_id"] == exchange}
-            assert ("passive.cleartext_password_form" in rules) == (case == "valid")
+            assert ("passive.cleartext_password_form" in rules) == complete
             assert "passive.missing_csp" in rules
             if cli and case == "invalid":
                 args = [str(cli), "--api-url", project.split("/api/projects/")[0], "--token", token, "scan-report", audit["id"]]
                 output = subprocess.check_output(args, cwd=work, text=True, timeout=10,
                     env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
                 assert "bodies_incomplete=1" in output and "body skipped because decoding failed" in output
+            assert request(exchange_url, token)["resp_raw_base64"] == stored
             assert hits == before
         before = hits.copy()
         report_id = json.dumps(reports["invalid"]["id"])
@@ -1202,7 +1224,7 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
         await until("document.querySelector('.passive-evidence')?.textContent.includes('Body skipped because decoding failed')",
                     "saved passive body outcome")
         assert hits == before
-    print("Chromium decoded only the valid gzip page. The passive audit found its password field and kept the header finding on all three pages. Invalid gzip and unsupported encoding produced incomplete reports without additional target requests.")
+    print("Chromium and the passive audit decoded gzip and both deflate variants. All six saved responses retained their wire bytes and header findings, with zero additional audit requests.")
 
 
 def check_throttled_browser_cancel(projects, token, serve):

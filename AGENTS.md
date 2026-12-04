@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- For saved HTTP deflate responses, verify both a zlib-wrapped stream and a legacy bare stream. A wrapper checksum failure, a missing end marker, or trailing bytes within the inspection budget must leave body coverage incomplete. The Site Map Chromium fixture compares the decoded page with the stored wire payload before and after passive auditing.
+
 - **History result cost:** Keep a one-row first request at one candidate. Require the exact-status index to seek rare and absent codes under the VM-work guard on 20,000 SQLite records. Only extract a required positive status equality from an HTTPQL conjunction. Combining status filters must intersect bounds and keep missing statuses, OR and NOT semantics intact.
 
 - **Passive body decoding:** The decoded inspector view can contain original wire bytes after a transfer or content decode error. Check `decoding_failed` before treating those bytes as HTML or decoded-body evidence. Keep independent header observations, report incomplete body coverage, and preserve the original capture. `tools/test-sitemap-reports.py` compares browser decoding, selected audits, the desktop report and the CLI on valid gzip, malformed gzip and unsupported content coding.

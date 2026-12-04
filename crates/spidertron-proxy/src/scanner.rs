@@ -1495,6 +1495,40 @@ fn passive_body(detail: &ExchangeDetail) -> (BodyInspection, Vec<u8>) {
     )
 }
 
+// HTTP deflate uses a zlib wrapper, but older servers also send bare DEFLATE.
+// Check the wrapper before decoding so a checksum error cannot fall back to raw.
+fn inflate_saved_body(input: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let wrapped = input.get(..2).is_some_and(|header| {
+        header[0] & 0x0f == 8
+            && header[0] >> 4 <= 7
+            && u16::from_be_bytes([header[0], header[1]]) % 31 == 0
+    });
+    let mut decoder = Decompress::new(wrapped);
+    let mut body = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let start = decoder.total_in() as usize;
+        let space = buffer.len().min((limit - body.len()).saturating_add(1));
+        let status = decoder
+            .decompress(&input[start..], &mut buffer[..space], FlushDecompress::None)
+            .ok()?;
+        let written = decoder.total_out() as usize - body.len();
+        if written > limit - body.len() {
+            body.extend_from_slice(&buffer[..limit - body.len()]);
+            return Some((body, true));
+        }
+        body.extend_from_slice(&buffer[..written]);
+        if status == Status::StreamEnd {
+            return (decoder.total_in() as usize == input.len()).then_some((body, false));
+        }
+        if decoder.total_in() as usize == start && written == 0 {
+            return None;
+        }
+    }
+}
+
 fn decode_passive_body(
     raw: &[u8],
     headers: &[spidertron_core::http::RawHeader],
@@ -1530,18 +1564,38 @@ fn decode_passive_body(
             }
         }
     }
-    let view = decoded_body_view_bounded(raw, headers, offset, limit);
-    if view.decoding_failed {
-        return (BodyInspection::DecodeFailed, Vec::new());
-    }
-    let state = if capture_truncated || view.truncated {
+    let (bytes, truncated) = if header_value(headers, "content-encoding")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("deflate"))
+    {
+        let payload = &raw[offset..];
+        let chunked = spidertron_core::http::has_chunked_encoding(headers);
+        let decoded_chunks = if chunked {
+            match spidertron_core::http::decode_chunked_body(payload) {
+                Ok(bytes) => Some(bytes),
+                Err(_) => return (BodyInspection::DecodeFailed, Vec::new()),
+            }
+        } else {
+            None
+        };
+        let Some(result) = inflate_saved_body(decoded_chunks.as_deref().unwrap_or(payload), limit) else {
+            return (BodyInspection::DecodeFailed, Vec::new());
+        };
+        result
+    } else {
+        let view = decoded_body_view_bounded(raw, headers, offset, limit);
+        if view.decoding_failed {
+            return (BodyInspection::DecodeFailed, Vec::new());
+        }
+        (view.bytes, view.truncated)
+    };
+    let state = if capture_truncated || truncated {
         BodyInspection::PrefixOnly
-    } else if view.bytes.is_empty() {
+    } else if bytes.is_empty() {
         BodyInspection::Empty
     } else {
         BodyInspection::Complete
     };
-    (state, view.bytes)
+    (state, bytes)
 }
 
 /// Run all built-in passive analyzers asynchronously over a recorded exchange, deduplicating findings per `(project, exchange, rule_id)`.
@@ -2658,6 +2712,47 @@ mod tests {
             let (actual, body) = super::decode_passive_body(&raw, &response.headers, response.body_offset, truncated, 3);
             assert_eq!((actual, body.as_slice()), (state, expected.as_bytes()), "{headers:?}");
         }
+    }
+
+    #[test]
+    fn passive_deflate_requires_stream_end_and_bounds_both_formats() {
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write;
+
+        let page = vec![b'a'; 20_000];
+        let mut wrapped = ZlibEncoder::new(Vec::new(), Compression::default());
+        wrapped.write_all(&page).unwrap();
+        let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw.write_all(&page).unwrap();
+        let wrapped = wrapped.finish().unwrap();
+        for data in [&wrapped, &raw.finish().unwrap()] {
+            for limit in [0, 7, 8192, 19_999, 20_000, 30_000] {
+                let (decoded, truncated) = super::inflate_saved_body(data, limit).unwrap();
+                assert_eq!(decoded, page[..limit.min(page.len())]);
+                assert_eq!(truncated, limit < page.len());
+            }
+            assert!(super::inflate_saved_body(&data[..data.len() - 1], page.len()).is_none());
+            let mut trailing = data.clone();
+            trailing.push(0);
+            assert!(super::inflate_saved_body(&trailing, page.len()).is_none());
+        }
+        let mut chunked = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            wrapped.len()
+        ).into_bytes();
+        chunked.extend_from_slice(&wrapped);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let response = spidertron_core::http::parse_raw_response(&chunked).unwrap();
+        let (state, decoded) = super::decode_passive_body(
+            &chunked, &response.headers, response.body_offset, false, page.len(),
+        );
+        assert_eq!(state, super::BodyInspection::Complete);
+        assert_eq!(decoded, page);
+
+        let mut corrupt = wrapped;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(super::inflate_saved_body(&corrupt, page.len()).is_none());
     }
 
     #[test]
