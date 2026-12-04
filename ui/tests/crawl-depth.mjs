@@ -48,6 +48,11 @@ try {
   ] });
   assert.match(legacyCoverage, /Individual response samples unavailable/);
   assert.doesNotMatch(legacyCoverage, /0 signals/);
+  const legacySample = await render({ operation: "selected_audit", passive_check_coverage: [
+    { check_id: "passive.security_headers", recent_responses: [{ exchange_id: "legacy" }] },
+  ] });
+  assert.doesNotMatch(legacySample, /Page header checks|Not applicable/);
+  assert.match(legacySample, /Inspect legacy/);
   const selected = await render({ operation: "selected_audit", pages_by_depth: [] });
   assert.doesNotMatch(selected, /Pages by crawl depth|Job rate limit/);
   assert.match(selected, /Stored responses only/);

@@ -36,6 +36,10 @@ pub struct CandidateFinding {
 pub trait PassiveCheck: Send + Sync {
     fn id(&self) -> &'static str;
     fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str, decoded_bytes: &[u8]) -> Vec<CandidateFinding>;
+    fn inspect_with_coverage(&self, ex: &ExchangeDetail, decoded_body: &str, decoded_bytes: &[u8],
+        _coverage: Option<&mut PassiveResponseCoverage>) -> Vec<CandidateFinding> {
+        self.inspect(ex, decoded_body, decoded_bytes)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +66,16 @@ pub struct PassiveResponseCoverage {
     pub findings_created: u32,
     pub findings_suppressed: u32,
     pub storage_errors: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_header_checks: Option<PageHeaderChecks>,
+}
+
+/// Each applicable predicate records whether it found a missing or ineffective header.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageHeaderChecks {
+    pub missing_csp: Option<bool>,
+    pub missing_clickjacking_protection: Option<bool>,
+    pub missing_x_content_type_options: Option<bool>,
 }
 
 const MAX_PASSIVE_RESPONSE_SAMPLES: usize = 128;
@@ -357,14 +371,24 @@ fn directory_listing_signature(body: &str, request_path: &str) -> bool {
 struct BuiltinSecurityHeadersCheck;
 impl PassiveCheck for BuiltinSecurityHeadersCheck {
     fn id(&self) -> &'static str { "passive.security_headers" }
-    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str, _decoded_bytes: &[u8]) -> Vec<CandidateFinding> {
+    fn inspect(&self, ex: &ExchangeDetail, decoded_body: &str, decoded_bytes: &[u8]) -> Vec<CandidateFinding> {
+        self.inspect_with_coverage(ex, decoded_body, decoded_bytes, None)
+    }
+
+    fn inspect_with_coverage(&self, ex: &ExchangeDetail, decoded_body: &str, _decoded_bytes: &[u8],
+        coverage: Option<&mut PassiveResponseCoverage>) -> Vec<CandidateFinding> {
+        let mut checks = coverage.map(|sample| sample.page_header_checks.insert(PageHeaderChecks::default()));
         let mut out = Vec::new();
         let ct = ex.summary.content_type.to_ascii_lowercase();
         let is_html = ct.contains("text/html");
         let is_text_or_data = is_html || ct.contains("javascript") || ct.contains("application/json");
         let status = ex.summary.status_code.unwrap_or(0);
 
-        if is_html && header_value(&ex.resp_headers, "content-security-policy").is_none() {
+        let missing_csp = is_html.then(|| header_value(&ex.resp_headers, "content-security-policy").is_none());
+        if let Some(checks) = checks.as_deref_mut() {
+            checks.missing_csp = missing_csp;
+        }
+        if missing_csp == Some(true) {
             out.push(CandidateFinding {
                 rule_id: "passive.missing_csp",
                 title: "Missing Content-Security-Policy header",
@@ -422,7 +446,11 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             let has_frame_ancestors = ex.resp_headers.iter()
                 .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
                 .any(|header| has_restrictive_frame_ancestors(&header.value));
-            if !has_xfo && !has_frame_ancestors {
+            let missing_protection = !has_xfo && !has_frame_ancestors;
+            if let Some(checks) = checks.as_deref_mut() {
+                checks.missing_clickjacking_protection = Some(missing_protection);
+            }
+            if missing_protection {
                 out.push(CandidateFinding {
                     rule_id: "passive.missing_clickjacking_protection",
                     title: "Missing or ineffective clickjacking protection (X-Frame-Options / frame-ancestors)",
@@ -440,6 +468,9 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             let nosniff = header_value(&ex.resp_headers, "x-content-type-options")
                 .map(effective_nosniff)
                 .unwrap_or(false);
+            if let Some(checks) = checks {
+                checks.missing_x_content_type_options = Some(!nosniff);
+            }
             if !nosniff {
                 out.push(CandidateFinding {
                     rule_id: "passive.missing_x_content_type_options",
@@ -1326,11 +1357,10 @@ pub fn run_passive_checks_with_dedup(
     let mut created = Vec::new();
     for check in checks {
         let before = created.len();
-        let candidates = check.inspect(&detail, &decoded_body, &decoded_bytes);
-        let mut sample = PassiveResponseCoverage {
-            signals_detected: candidates.len() as u32,
-            ..Default::default()
-        };
+        let mut sample = PassiveResponseCoverage::default();
+        let candidates = check.inspect_with_coverage(&detail, &decoded_body, &decoded_bytes,
+            coverage.as_ref().map(|_| &mut sample));
+        sample.signals_detected = candidates.len() as u32;
         for cand in candidates {
             let site_rule_key = (origin_rule_seen.is_some() && is_site_wide_passive_rule(cand.rule_id))
                 .then(|| (origin_key.clone(), cand.rule_id.to_string()));
@@ -2366,6 +2396,11 @@ mod tests {
         assert_eq!(old.signals_detected, None);
         assert!(serde_json::to_value(&old).unwrap().get("signals_detected").is_none());
         assert_eq!(old.responses_omitted, 0);
+        let previous_sample = serde_json::json!({"exchange_id": "saved", "signals_detected": 0,
+            "findings_created": 0, "findings_suppressed": 0, "storage_errors": 0});
+        let restored: super::PassiveResponseCoverage = serde_json::from_value(previous_sample.clone()).unwrap();
+        assert!(restored.page_header_checks.is_none());
+        assert_eq!(serde_json::to_value(restored).unwrap(), previous_sample);
 
         let mut row = super::PassiveCheckCoverage::new("passive.security_headers");
         for index in 0..130 {
@@ -2375,6 +2410,7 @@ mod tests {
                 findings_created: u32::from(index == 0),
                 findings_suppressed: u32::from(index == 129),
                 storage_errors: u32::from(index == 128),
+                page_header_checks: None,
             });
         }
         assert_eq!(row.responses_inspected, 130);

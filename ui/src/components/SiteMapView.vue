@@ -65,6 +65,12 @@ watch(projectJobs, jobs => {
   }
 });
 
+const pageHeaderLabels = {
+  missing_csp: "Content Security Policy header",
+  missing_clickjacking_protection: "Frame protection",
+  missing_x_content_type_options: "MIME sniffing protection",
+} as const;
+
 function reportLabel(job: QuickScanJobRecord): string {
   const operation = job.operation === "selected_audit" ? "Selected audit"
     : job.mode === "crawl_and_audit" ? "Crawl + audit" : "Crawl";
@@ -738,6 +744,14 @@ onMounted(() => {
           </button>
           {{ sample.signals_detected }} signals · {{ sample.findings_created }} findings · {{ sample.findings_suppressed }} duplicates
           <span v-if="sample.storage_errors"> · {{ sample.storage_errors }} storage errors</span>
+          <details v-if="sample.page_header_checks" class="page-header-checks">
+            <summary>Page header checks</summary>
+            <ul>
+              <li v-for="(label, rule) in pageHeaderLabels" :key="rule">
+                {{ label }} · {{ sample.page_header_checks[rule] == null ? 'Not applicable' : sample.page_header_checks[rule] ? 'Signal detected' : 'No signal' }}
+              </li>
+            </ul>
+          </details>
         </li>
       </ul>
       <p v-else-if="row.responses_inspected">Individual response samples unavailable for this job.</p>

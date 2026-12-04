@@ -382,6 +382,11 @@ export interface QuickScanJobRecord {
       findings_created: number;
       findings_suppressed: number;
       storage_errors: number;
+      page_header_checks?: {
+        missing_csp: boolean | null;
+        missing_clickjacking_protection: boolean | null;
+        missing_x_content_type_options: boolean | null;
+      };
     }>;
   }>;
   current_url: string;

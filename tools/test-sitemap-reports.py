@@ -194,6 +194,10 @@ async def inspect(tab, target, hits, arrivals, empty_project_id):
         await evaluate("document.querySelector('.passive-evidence summary').click()")
         family = "[...document.querySelectorAll('.passive-evidence section')].find(s => s.querySelector('strong').textContent === 'passive.security_headers')"
         await until(f"{family}?.querySelector('button') && {family}.innerText.includes('duplicates suppressed')", "recorded header check")
+        await evaluate(f"{family}.querySelector('.page-header-checks summary').click()")
+        outcomes = await evaluate(f"Array.from({family}.querySelectorAll('.page-header-checks li'), item => item.innerText.trim())")
+        assert outcomes == ["Content Security Policy header · Signal detected", "Frame protection · Signal detected",
+                            "MIME sniffing protection · No signal"], outcomes
         await evaluate(f"{family}.querySelector('button').click()")
         await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('GET /mapped '))", "original recorded request")
         assert hits == before_audit
@@ -299,9 +303,17 @@ def check_response_selection(project, token, target, hits, tab, database):
     assert result["audit_items_done"] == result["passive_responses_submitted"] == 3
     for check in result["passive_check_coverage"]:
         assert {item["exchange_id"] for item in check["recent_responses"]} == {good["id"], older["id"], no_content["id"]}
+    family = next(check for check in result["passive_check_coverage"] if check["check_id"] == "passive.security_headers")
+    observations = {row["exchange_id"]: row["page_header_checks"] for row in family["recent_responses"]}
+    assert observations[good["id"]] == {"missing_csp": False, "missing_clickjacking_protection": False,
+                                        "missing_x_content_type_options": False}
+    assert observations[older["id"]] == {"missing_csp": None, "missing_clickjacking_protection": None,
+                                         "missing_x_content_type_options": True}
+    assert all(value is None for value in observations[no_content["id"]].values())
     asyncio.run(inspect_storage_outcome(tab, "completed", "records without HTTP status 3"))
     asyncio.run(inspect_storage_outcome(tab, "completed", "status recorded without response bytes 2"))
     assert hits == before
+    print("Protected HTML cleared all three page-header checks, JSON ran only MIME sniffing protection, and the header-only 204 had no applicable page checks.")
     print("Passive branch inspected three saved responses including HTTP 204, excluded two status-only captures and three records without status, and sent zero requests.")
 
 
@@ -400,7 +412,13 @@ def exercise(binary, chrome):
                 body = b"cookie control"
             else:
                 self.send_response(403 if self.path == "/grandchild" else (200 if self.path in pages else 404))
-            self.send_header("Content-Type", "application/xml" if self.path == "/sitemap.xml" else "text/html")
+            if self.path in {"/mapped", "/response-check/ok"}:
+                self.send_header("X-Content-Type-Options", "nosniff")
+            if self.path == "/response-check/ok":
+                self.send_header("Content-Security-Policy", "default-src 'none'")
+                self.send_header("X-Frame-Options", "DENY")
+            content_type = {"/sitemap.xml": "application/xml", "/response-check/mixed": "application/json"}
+            self.send_header("Content-Type", content_type.get(self.path, "text/html"))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -478,6 +496,12 @@ def exercise(binary, chrome):
         assert first["findings_created"] == first["signals_detected"] and first["findings_suppressed"] == 0
         assert second["findings_created"] == 0 and second["findings_suppressed"] == first["signals_detected"]
         assert second["exchange_id"] == first["exchange_id"]
+        assert first["page_header_checks"] == second["page_header_checks"] == {
+            "missing_csp": True, "missing_clickjacking_protection": True, "missing_x_content_type_options": False,
+        }
+        findings = {f["rule_id"] for f in request(project + "/findings", token) if f["exchange_id"] == first["exchange_id"]}
+        for rule, signal in first["page_header_checks"].items():
+            assert (f"passive.{rule}" in findings) == signal, (rule, signal, findings)
         assert crawl["pages_by_depth"] == [2, 1, 1] and crawl["mode"] == "crawl"
         assert "/too-deep" not in hits and {"/sitemap.xml", "/mapped", "/child", "/grandchild"} <= set(hits)
         before_retry = list(hits)
