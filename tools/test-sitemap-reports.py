@@ -119,6 +119,8 @@ async def inspect(tab, target, hits, arrivals, empty_project_id):
         assert rows == [[0, 2], [1, 1], [2, 1]], rows
         statuses = await evaluate("Array.from(document.querySelectorAll('.crawl-depth-report tbody tr'), row => row.cells[2].innerText.trim())")
         assert statuses == ["200 × 2", "200 × 1", "403 × 1"], statuses
+        breakdown = await evaluate("document.querySelector('.crawl-capture-counts').innerText")
+        assert "navigation pages 4" in breakdown and "discovery metadata 6" in breakdown and "other metadata 11" in breakdown, breakdown
         before_inspection = list(hits)
         samples = ".crawl-depth-report tbody tr:last-child button"
         assert await evaluate(f"document.querySelectorAll('{samples}').length") == 1
@@ -439,6 +441,7 @@ async def check_partitioned_cookie(tab, project, token, target, hits):
     print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit identified header #2 without contacting the target.")
 
 def check_depth_samples(project, token, job):
+    assert job["metadata_responses"] == {"discovery": 6, "other": 11}, job["metadata_responses"]
     assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
     by_depth = []
     for count, samples in zip(job["pages_by_depth"], job["page_samples_by_depth"], strict=True):
@@ -452,7 +455,7 @@ def check_depth_samples(project, token, job):
     assert by_depth == [["/", "/mapped"], ["/child"], ["/grandchild"]], by_depth
 
 
-def exercise(binary, chrome):
+def exercise(binary, chrome, cli=None):
     hits = []
     arrivals = []
     reports = []
@@ -481,7 +484,7 @@ def exercise(binary, chrome):
                 self.send_response(204)
                 self.end_headers()
                 return
-            pages = {"/": b"home", "/sitemap.xml": b"<urlset><url><loc>/mapped</loc></url></urlset>",
+            pages = {"/": b"<script>fetch(['render-only','metadata.xml'].join('-'))</script>", "/sitemap.xml": b"<urlset><url><loc>/mapped</loc></url></urlset>",
                      "/mapped": b'<a href="/child">child</a>', "/child": b'<a href="/grandchild">grandchild</a>',
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
@@ -613,6 +616,8 @@ def exercise(binary, chrome):
         assert hits == before_retry
         check_response_selection(project, token, target, hits, tab, work / "test.db")
         check_depth_samples(project, token, crawl)
+        assert "/render-only-metadata.xml" not in hits
+        before_browser = len(hits)
         browser_job = request(project + "/quickscan", token, {"target": target, "mode": "crawl", "engine": "browser",
                                                                "max_depth": 2, "max_pages": 100, "requests_per_second": 20})
         url = project + "/quickscan/" + browser_job["id"]
@@ -620,9 +625,26 @@ def exercise(binary, chrome):
         result = request(url, token)
         assert result["status"] == "completed", result["error_text"]
         check_depth_samples(project, token, result)
+        assert "/render-only-metadata.xml" in hits[before_browser:]
+        assert result["browser_requests_sent"] > sum(result["pages_by_depth"]) + sum(result["metadata_responses"].values())
+        print("Static and browser jobs each captured four navigation pages, six discovery metadata responses and eleven other metadata responses. The browser also fetched a metadata-like subresource outside those counts.")
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
+        failed = request(project + "/quickscan", token, {"target": target + "/response-check/closed",
+                         "mode": "crawl", "max_pages": 1, "max_depth": 0})
+        failed_url = project + "/quickscan/" + failed["id"]
+        wait_for(lambda: request(failed_url, token)["status"] != "running", "response-less navigation")
+        failed = request(failed_url, token)
+        assert failed["pages_crawled"] == 1 and not failed["pages_by_depth"]
+        assert failed["metadata_responses"] == {"discovery": 0, "other": 0}
+        if cli:
+            for operation in ("quickscan", "sitemap-crawl"):
+                output = subprocess.check_output([str(cli), "--api-url", api, "--token", token,
+                    operation, target + "/sitemap.xml", "--mode", "crawl", "--max-depth", "0", "--max-pages", "1"],
+                    cwd=work, env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"}, text=True, timeout=30)
+                assert "navigation_pages=0 discovery_metadata=1 other_metadata=0" in output, output
+            print("CLI domain and Site Map reports both counted a sitemap-only capture with zero navigation pages.")
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")
@@ -631,8 +653,9 @@ def exercise(binary, chrome):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("daemon", type=Path)
+    parser.add_argument("--cli", type=Path, help="Also verify human-readable CLI crawl reports")
     args = parser.parse_args()
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     if not chrome or not (DIST / "index.html").is_file():
         parser.error("Build ui/dist and install Chrome or Chromium before running.")
-    exercise(args.daemon.resolve(), chrome)
+    exercise(args.daemon.resolve(), chrome, args.cli.resolve() if args.cli else None)

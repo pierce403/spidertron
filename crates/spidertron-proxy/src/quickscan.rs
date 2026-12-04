@@ -253,6 +253,8 @@ pub struct QuickScanJobRecord {
     #[serde(default)]
     pub audit_skip_reasons: Vec<String>,
     pub pages_crawled: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_responses: Option<CrawlMetadataResponses>,
     #[serde(default)]
     pub depth_reached: u32,
     #[serde(default)]
@@ -282,15 +284,30 @@ pub struct CrawlPageSample {
     pub sequence_num: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CrawlMetadataResponses {
+    pub discovery: u32,
+    pub other: u32,
+}
+
 #[derive(Default)]
 struct CrawlDepthReport {
+    metadata: CrawlMetadataResponses,
     counts: Vec<u32>,
     statuses: Vec<BTreeMap<String, u32>>,
     samples: Vec<Vec<CrawlPageSample>>,
 }
 
 impl CrawlDepthReport {
-    fn record(&mut self, depth: u32, exchange: &ExchangeSummary) {
+    fn record(&mut self, url: &CrawlUrl, depth: u32, exchange: &ExchangeSummary) {
+        if is_crawl_metadata(url) {
+            if is_crawl_discovery_metadata(url) {
+                self.metadata.discovery += 1;
+            } else {
+                self.metadata.other += 1;
+            }
+            return;
+        }
         const SAMPLES_PER_DEPTH: usize = 8;
         let index = depth as usize;
         if self.counts.len() <= index {
@@ -311,6 +328,7 @@ impl CrawlDepthReport {
     }
 
     fn write_to(&self, job: &mut QuickScanJobRecord) {
+        job.metadata_responses = Some(self.metadata);
         job.depth_reached = self.counts.len().saturating_sub(1) as u32;
         job.pages_by_depth.clone_from(&self.counts);
         job.page_samples_by_depth.clone_from(&self.samples);
@@ -819,8 +837,8 @@ impl QuickScanRunner {
                                 if !outcome.raw_response.is_empty() {
                                     if response_url == url {
                                         main_response_seen = true;
-                                        if !main_page_counted && !is_crawl_metadata(&url) {
-                                            depth_report.record(depth, &outcome.exchange);
+                                        if !main_page_counted {
+                                            depth_report.record(&url, depth, &outcome.exchange);
                                             main_page_counted = true;
                                         }
                                     }
@@ -1708,6 +1726,7 @@ impl QuickScanRunner {
             audit_check_coverage: Vec::new(),
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
+            metadata_responses: None,
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
@@ -2130,6 +2149,7 @@ impl QuickScanRunner {
             audit_check_coverage: Vec::new(),
             audit_skip_reasons: Vec::new(),
             pages_crawled: 0,
+            metadata_responses: Some(CrawlMetadataResponses::default()),
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
@@ -2406,9 +2426,7 @@ impl QuickScanRunner {
 
         // Analyze seed response + enqueue discovered links and well-known discovery endpoints
         if !first_outcome.raw_response.is_empty() {
-            if !is_crawl_metadata(&active_seed) {
-                depth_report.record(0, &first_outcome.exchange);
-            }
+            depth_report.record(&active_seed, 0, &first_outcome.exchange);
             if mode == QuickScanMode::CrawlAndAudit {
                 let found = run_passive_checks_with_dedup(
                     Arc::clone(&store),
@@ -2618,9 +2636,7 @@ impl QuickScanRunner {
                         }
 
                         if !outcome.raw_response.is_empty() {
-                            if !is_crawl_metadata(&url) {
-                                depth_report.record(depth, &outcome.exchange);
-                            }
+                            depth_report.record(&url, depth, &outcome.exchange);
                             if mode == QuickScanMode::CrawlAndAudit {
                                 let found = run_passive_checks_with_dedup(
                                     Arc::clone(&store),

@@ -1032,6 +1032,16 @@ fn print_output(json_mode: bool, val: &Value) {
     }
 }
 
+fn print_crawl_response_counts(job: &Value) {
+    if let (Some(discovery), Some(other), Some(depths)) = (
+        job["metadata_responses"]["discovery"].as_u64(), job["metadata_responses"]["other"].as_u64(),
+        job["pages_by_depth"].as_array(),
+    ) {
+        let navigation: u64 = depths.iter().filter_map(Value::as_u64).sum();
+        println!("Captured responses: navigation_pages={navigation} discovery_metadata={discovery} other_metadata={other}");
+    }
+}
+
 fn print_sitemap_node(node: &Value, depth: usize) {
     let indent = "  ".repeat(depth);
     let kind = node["kind"].as_str().unwrap_or("");
@@ -1613,6 +1623,7 @@ async fn async_main() -> Result<()> {
                     job["findings_count"].as_u64().unwrap_or(0),
                     job["passive_responses_submitted"].as_u64().unwrap_or(0),
                 );
+                print_crawl_response_counts(&job);
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
                     eprintln!("Error: {err}");
                 }
@@ -2572,6 +2583,7 @@ async fn async_main() -> Result<()> {
                     job["passive_responses_submitted"].as_u64().unwrap_or(0),
                     job["scope_added"].as_bool().unwrap_or(false),
                 );
+                print_crawl_response_counts(&job);
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
                     eprintln!("Error: {err}");
                 }

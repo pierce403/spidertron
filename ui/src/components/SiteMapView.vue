@@ -706,6 +706,11 @@ onMounted(() => {
     style="padding: 4px 10px; font-size: 11.5px"
   >
     <summary>Pages by crawl depth</summary>
+    <p v-if="displayedJob.metadata_responses" class="crawl-capture-counts">
+      Captured responses · navigation pages {{ displayedJob.pages_by_depth.reduce((total, count) => total + count, 0) }}
+      · <span title="Captured responses for robots files, sitemaps, API descriptions, and source maps">discovery metadata {{ displayedJob.metadata_responses.discovery }}</span>
+      · <span title="Captured responses for other metadata requests, including well-known configuration paths">other metadata {{ displayedJob.metadata_responses.other }}</span>
+    </p>
     <table v-if="displayedJob.pages_by_depth?.length" class="grid">
       <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th>
         <th v-if="displayedJob.http_status_counts_by_depth?.length" scope="col">HTTP responses by status</th>
