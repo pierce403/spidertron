@@ -1493,48 +1493,16 @@ fn format_headers_for_httpql(headers: &[spidertron_core::http::RawHeader]) -> St
 }
 
 fn eval_httpql_for_summary(
-    store: &dyn spidertron_store::ProjectStore,
-    pid: &str,
     compiled: &spidertron_core::httpql::HttpqlQuery,
     summary: &spidertron_store::ExchangeSummary,
+    detail: Option<&spidertron_store::HistoryText>,
 ) -> bool {
-    if compiled.needs_raw_bodies() {
-        if let Ok(Some(detail)) = store.get_exchange(pid, &summary.id) {
-            let req_hdrs = format_headers_for_httpql(&detail.req_headers);
-            let resp_hdrs = format_headers_for_httpql(&detail.resp_headers);
-            let view = HttpExchangeView {
-                sequence_num: detail.summary.sequence_num,
-                scheme: &detail.summary.scheme,
-                host: &detail.summary.host,
-                port: detail.summary.port,
-                method: &detail.summary.method,
-                path: &detail.summary.path,
-                query: &detail.summary.query,
-                protocol: &detail.summary.http_version,
-                status_code: detail.summary.status_code,
-                content_type: &detail.summary.content_type,
-                req_len: detail.summary.req_len,
-                resp_len: detail.summary.resp_len,
-                duration_ms: detail.summary.duration_ms,
-                source: detail.summary.source.as_str(),
-                actor_name: &detail.summary.actor_name,
-                actor_kind: detail.summary.actor_kind.as_str(),
-                task_id: detail.summary.task_id.as_deref(),
-                tags: &detail.summary.tags,
-                note: &detail.summary.notes,
-                in_scope: detail.summary.in_scope,
-                is_websocket: detail.summary.is_websocket,
-                attempt_state: &detail.summary.attempt_state,
-                failure_stage: &detail.summary.failure_stage,
-                error_text: &detail.summary.error_text,
-                req_text: &detail.req_text,
-                resp_text: &detail.resp_text,
-                req_headers_text: &req_hdrs,
-                resp_headers_text: &resp_hdrs,
-            };
-            return compiled.matches_http(&view);
-        }
-    }
+    let req_headers = detail
+        .map(|d| format_headers_for_httpql(&d.req_headers))
+        .unwrap_or_default();
+    let resp_headers = detail
+        .map(|d| format_headers_for_httpql(&d.resp_headers))
+        .unwrap_or_default();
     let view = HttpExchangeView {
         sequence_num: summary.sequence_num,
         scheme: &summary.scheme,
@@ -1560,10 +1528,10 @@ fn eval_httpql_for_summary(
         attempt_state: &summary.attempt_state,
         failure_stage: &summary.failure_stage,
         error_text: &summary.error_text,
-        req_text: "",
-        resp_text: "",
-        req_headers_text: "",
-        resp_headers_text: "",
+        req_text: detail.map_or("", |d| d.req_text.as_str()),
+        resp_text: detail.map_or("", |d| d.resp_text.as_str()),
+        req_headers_text: &req_headers,
+        resp_headers_text: &resp_headers,
     };
     compiled.matches_http(&view)
 }
@@ -1574,18 +1542,16 @@ async fn list_exchanges(
     Query(q): Query<ExchangeQuery>,
 ) -> Result<Json<Vec<spidertron_store::ExchangeSummary>>, ApiErr> {
     let compiled_httpql = match q.httpql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(expr) => Some(
-            parse_httpql(expr).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "code": "invalid_httpql",
-                        "error": e.to_string(),
-                        "detail": e,
-                    })),
-                )
-            })?,
-        ),
+        Some(expr) => Some(parse_httpql(expr).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "code": "invalid_httpql",
+                    "error": e.to_string(),
+                    "detail": e,
+                })),
+            )
+        })?),
         None => None,
     };
 
@@ -1611,45 +1577,44 @@ async fn list_exchanges(
         websockets_only: q.websockets_only.unwrap_or(false),
         search: q.search,
         is_regex: q.is_regex.unwrap_or(false),
-        limit: if has_custom_post { 10_000 } else { req_limit },
-        offset: if has_custom_post { 0 } else { req_offset },
+        limit: req_limit,
+        offset: req_offset,
     };
-    let mut rows = rt
-        .store
-        .list_exchanges(&pid, &filter)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    if let Some(ref compiled) = compiled_httpql {
-        rows.retain(|s| eval_httpql_for_summary(rt.store.as_ref(), &pid, compiled, s));
-    }
-
-    if let Some(ref sort_by) = q.sort_by {
-        let asc = q
-            .sort_dir
+    let limit = if req_limit == 0 && !has_custom_post {
+        200
+    } else {
+        req_limit.min(5000)
+    };
+    let ascending = q.sort_by.is_some()
+        && q.sort_dir
             .as_deref()
-            .map(|d| d.eq_ignore_ascii_case("asc"))
-            .unwrap_or(false);
-        rows.sort_by(|a, b| {
-            let ord = match sort_by.to_ascii_lowercase().as_str() {
-                "seq" | "sequence_num" => a.sequence_num.cmp(&b.sequence_num),
-                "code" | "status" | "status_code" => a.status_code.cmp(&b.status_code),
-                "len" | "resp_len" => a.resp_len.cmp(&b.resp_len),
-                "time" | "duration" | "duration_ms" => a.duration_ms.cmp(&b.duration_ms),
-                "host" => a.host.cmp(&b.host),
-                "path" => a.path.cmp(&b.path),
-                _ => a.sequence_num.cmp(&b.sequence_num),
-            };
-            if asc { ord } else { ord.reverse() }
-        });
+            .is_some_and(|d| d.eq_ignore_ascii_case("asc"));
+    let order =
+        spidertron_store::HistoryOrder::new(q.sort_by.as_deref().unwrap_or("seq"), ascending);
+    let mut search = spidertron_store::HistorySearch::new(filter, order, limit)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // Each blocking task owns one database page. Dropping an HTTP request
+    // therefore stops a long search before it schedules another page.
+    let context = Arc::new((Arc::clone(&rt.store), pid, compiled_httpql));
+    loop {
+        let batch = Arc::clone(&context);
+        let (next, done) = tokio::task::spawn_blocking(move || {
+            let (store, project, query) = batch.as_ref();
+            let needs_detail = query.as_ref().is_some_and(|q| q.needs_raw_bodies());
+            let done = search.read_page(store.as_ref(), project, needs_detail, |row, detail| {
+                query
+                    .as_ref()
+                    .is_none_or(|q| eval_httpql_for_summary(q, row, detail))
+            });
+            (search, done)
+        })
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if done.map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+            return Ok(Json(next.rows));
+        }
+        search = next;
     }
-
-    if has_custom_post {
-        let end = req_offset.saturating_add(req_limit).min(rows.len());
-        let start = req_offset.min(rows.len());
-        rows = rows[start..end].to_vec();
-    }
-
-    Ok(Json(rows))
 }
 
 #[derive(Deserialize, Default)]
@@ -3631,7 +3596,13 @@ async fn httpql_eval_handler(
     let mut matched = Vec::new();
     for eid in &body.exchange_ids {
         if let Ok(Some(detail)) = rt.store.get_exchange(&pid, eid) {
-            if eval_httpql_for_summary(rt.store.as_ref(), &pid, &compiled, &detail.summary) {
+            let text = compiled.needs_raw_bodies().then(|| spidertron_store::HistoryText {
+                req_text: detail.req_text,
+                resp_text: detail.resp_text,
+                req_headers: detail.req_headers,
+                resp_headers: detail.resp_headers,
+            });
+            if eval_httpql_for_summary(&compiled, &detail.summary, text.as_ref()) {
                 matched.push(eid.clone());
             }
         }

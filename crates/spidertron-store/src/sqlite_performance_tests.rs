@@ -118,6 +118,11 @@ fn summary_pages_never_read_wire_bodies() {
         assert_eq!(store.list_project_exchange_summaries_page(&pid, cursor, 2).unwrap().len(), 2);
         assert_eq!(store.list_origin_exchange_summaries_page(&pid, "https", "target.local", 443, cursor, 2).unwrap().len(), 2);
     }
+    let filter = ExchangeFilter { host_exact: Some("target.local".into()), offset: 1, limit: 2, ..Default::default() };
+    let selected = store.list_exchanges(&pid, &filter).unwrap();
+    assert_eq!(selected.iter().map(|r| r.sequence_num).collect::<Vec<_>>(), [6, 4]);
+    let sorted = store.list_ordered_history_page(&pid, crate::HistoryOrder::new("path", true), 8, None, 2).unwrap();
+    assert_eq!(sorted.iter().map(|r| r.sequence_num).collect::<Vec<_>>(), [1, 2]);
     // Negative control proves the guard is effective rather than a no-op.
     assert!(store.get_exchange(&pid, "perf-1").is_err());
     store.lock().unwrap().authorizer(None::<fn(AuthContext<'_>) -> Authorization>);

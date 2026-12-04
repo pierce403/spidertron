@@ -4,7 +4,6 @@ use crate::traits::{ProjectStore, StoreError, StoreResult};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use postgres::{Client, NoTls, Row};
-use regex::Regex;
 use spidertron_core::attribution::{new_id, now_ms, ActorKind, TrafficSource};
 use spidertron_core::fuzzer::AttackMode;
 use spidertron_core::http::RawHeader;
@@ -561,60 +560,35 @@ impl ProjectStore for PostgresStore {
         })
     }
 
-    fn list_exchanges(&self, project_id: &str, filter: &ExchangeFilter) -> StoreResult<Vec<ExchangeSummary>> {
+    fn history_text(&self, project: &str, id: &str) -> StoreResult<Option<crate::HistoryText>> {
         self.with_client(|c| {
-            let limit = if filter.limit == 0 { 200 } else { filter.limit.min(5000) };
+            Ok(c.query_opt(
+                "SELECT req_raw,resp_raw,req_headers_json,resp_headers_json FROM exchanges WHERE id=$1 AND project_id=$2",
+                &[&id,&project],
+            ).map_err(map_pg)?.map(|r| crate::HistoryText::from_columns(r.get(0),r.get(1),r.get(2),r.get(3))))
+        })
+    }
 
-            let regex_search = match (&filter.search, filter.is_regex) {
-                (Some(s), true) if !s.is_empty() => Some(
-                    Regex::new(s).map_err(|e| StoreError::InvalidQuery(format!("invalid regex: {e}")))?,
-                ),
-                _ => None,
-            };
-            let substr_search = match (&filter.search, filter.is_regex) {
-                (Some(s), false) if !s.is_empty() => Some(s.to_ascii_lowercase()),
-                _ => None,
-            };
-
-            let rows = c
-                .query(
-                    "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
-                            status_code, content_type, req_len, resp_len, duration_ms,
-                            source, actor_name, actor_kind, task_id, parent_exchange_id,
-                            in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
-                            attempt_state, failure_stage, transforms_json, truncated,
-                            req_raw, resp_raw
-                     FROM exchanges WHERE project_id = $1 ORDER BY sequence_num DESC",
-                    &[&project_id],
-                )
-                .map_err(map_pg)?;
-
-            let mut results = Vec::new();
-            let mut skipped = 0usize;
-            for r in rows {
-                let summary = pg_row_exchange_summary(&r);
-                let req_raw: Vec<u8> = r.get(32);
-                let resp_raw: Vec<u8> = r.get(33);
-                if !pg_matches_filter(
-                    &summary,
-                    &req_raw,
-                    &resp_raw,
-                    filter,
-                    regex_search.as_ref(),
-                    substr_search.as_deref(),
-                ) {
-                    continue;
+    fn list_ordered_history_page(
+        &self,
+        project: &str,
+        order: crate::HistoryOrder,
+        high: i64,
+        cursor: Option<&ExchangeSummary>,
+        count: usize,
+    ) -> StoreResult<Vec<ExchangeSummary>> {
+        let limit = count.clamp(1, 1000) as i64;
+        let (sql, key) = order.page_sql(SqlDialect::Postgres, cursor);
+        self.with_client(|c| {
+            let rows = match (cursor, key) {
+                (Some(row), Some(key)) => {
+                    c.query(&sql, &[&project, &limit, &high, &row.sequence_num, &key])
                 }
-                if skipped < filter.offset {
-                    skipped += 1;
-                    continue;
-                }
-                results.push(summary);
-                if results.len() >= limit {
-                    break;
-                }
+                (Some(row), None) => c.query(&sql, &[&project, &limit, &high, &row.sequence_num]),
+                (None, _) => c.query(&sql, &[&project, &limit, &high]),
             }
-            Ok(results)
+            .map_err(map_pg)?;
+            Ok(rows.iter().map(pg_row_exchange_summary).collect())
         })
     }
 
@@ -644,14 +618,11 @@ impl ProjectStore for PostgresStore {
             let cap = limit.clamp(1, 1000) as i64;
             let cursor_clause = if before_sequence.is_some() { "AND sequence_num < $3" } else { "" };
             let sql = format!(
-                "SELECT id, project_id, sequence_num, scheme, host, port, method, path, query, http_version,
-                        status_code, content_type, req_len, resp_len, duration_ms,
-                        source, actor_name, actor_kind, task_id, parent_exchange_id,
-                        in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
-                        attempt_state, failure_stage, transforms_json, truncated
+                "SELECT {columns}
                  FROM exchanges
                  WHERE project_id = $1 {cursor_clause}
-                 ORDER BY sequence_num DESC LIMIT $2"
+                 ORDER BY sequence_num DESC LIMIT $2",
+                columns = crate::history::SUMMARY_COLUMNS
             );
             let rows = match before_sequence {
                 Some(before) => c.query(&sql, &[&project_id, &cap, &before]),
@@ -1698,104 +1669,4 @@ fn pg_row_fuzz_job(r: Row) -> FuzzJobRecord {
         created_at_ms: r.get(19),
         finished_at_ms: r.get(20),
     }
-}
-
-fn pg_matches_filter(
-    s: &ExchangeSummary,
-    req_raw: &[u8],
-    resp_raw: &[u8],
-    f: &ExchangeFilter,
-    regex_search: Option<&Regex>,
-    substr_search: Option<&str>,
-) -> bool {
-    if f.in_scope_only && !s.in_scope {
-        return false;
-    }
-    if f.websockets_only && !s.is_websocket {
-        return false;
-    }
-    if let Some(ref scheme) = f.scheme {
-        if !scheme.is_empty() && !s.scheme.eq_ignore_ascii_case(scheme) {
-            return false;
-        }
-    }
-    if let Some(ref host_exact) = f.host_exact {
-        if !host_exact.is_empty() && !s.host.eq_ignore_ascii_case(host_exact) {
-            return false;
-        }
-    }
-    if let Some(port) = f.port {
-        if s.port != port {
-            return false;
-        }
-    }
-    if let Some(ref host) = f.host {
-        if !host.is_empty() && !s.host.to_ascii_lowercase().contains(&host.to_ascii_lowercase()) {
-            return false;
-        }
-    }
-    if let Some(ref method) = f.method {
-        if !method.is_empty() && !s.method.eq_ignore_ascii_case(method) {
-            return false;
-        }
-    }
-    if let Some(ref path) = f.path_contains {
-        if !path.is_empty() && !s.path.to_ascii_lowercase().contains(&path.to_ascii_lowercase()) {
-            return false;
-        }
-    }
-    if let Some(ref prefix) = f.path_prefix {
-        if !prefix.is_empty() && !spidertron_core::sitemap::path_matches_prefix(&s.path, prefix) {
-            return false;
-        }
-    }
-    if let Some(min) = f.status_min {
-        if s.status_code.map(|c| c < min).unwrap_or(true) {
-            return false;
-        }
-    }
-    if let Some(max) = f.status_max {
-        if s.status_code.map(|c| c > max).unwrap_or(true) {
-            return false;
-        }
-    }
-    if let Some(ref ct) = f.content_type {
-        if !ct.is_empty()
-            && !s
-                .content_type
-                .to_ascii_lowercase()
-                .contains(&ct.to_ascii_lowercase())
-        {
-            return false;
-        }
-    }
-    if let Some(ref src) = f.source {
-        if !src.is_empty() && !s.source.as_str().eq_ignore_ascii_case(src) {
-            return false;
-        }
-    }
-    if let Some(ref actor) = f.actor_name {
-        if !actor.is_empty() && !s.actor_name.eq_ignore_ascii_case(actor) {
-            return false;
-        }
-    }
-    if let Some(ref tid) = f.task_id {
-        if !tid.is_empty() && s.task_id.as_deref() != Some(tid.as_str()) {
-            return false;
-        }
-    }
-    if let Some(re) = regex_search {
-        let req_str = String::from_utf8_lossy(req_raw);
-        let resp_str = String::from_utf8_lossy(resp_raw);
-        if !re.is_match(&req_str) && !re.is_match(&resp_str) {
-            return false;
-        }
-    } else if let Some(needle) = substr_search {
-        let req_str = String::from_utf8_lossy(req_raw).to_ascii_lowercase();
-        let resp_str = String::from_utf8_lossy(resp_raw).to_ascii_lowercase();
-        if !req_str.contains(needle) && !resp_str.contains(needle) {
-            return false;
-        }
-    }
-    true
 }

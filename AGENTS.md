@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Saved History query coverage:** A 5,000-row return cap before HTTPQL or sorting silently hides older matches. Use the ordered summary cursor in `spidertron-store/src/history.rs`, apply predicates and offset, then stop at the requested result count. Keep bytewise text order, nullable statuses and descending sequence tie breaks consistent on SQLite and PostgreSQL. The node integration tests use 5,001 captures with one distinctive oldest response. The SQLite authorizer test denies wire-column reads during ordinary metadata search.
+
 - **Large project report lists:** The desktop requests `quickscan?recent=30` on refresh. Keep the full project list accessible through **Show all reports** and the unparameterized API. SQLite and PostgreSQL order by the indexed creation timestamp and job ID. The fixture in `tools/test-crawl-report-migration.py` exercises cold reads after upgrading an unindexed SQLite archive, migrated PostgreSQL rows and an unrelated empty project. Fetching one recent page still needs to keep an older running job cancellable and a selected archived job readable.
 
 

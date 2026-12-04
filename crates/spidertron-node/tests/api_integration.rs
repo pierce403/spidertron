@@ -202,6 +202,113 @@ fn live_postgres_node_reopens_migrated_crawl_reports_when_configured() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_search_reaches_oldest_saved_response() {
+    check_deep_history(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_postgres_node_searches_deep_history_when_configured() {
+    if let Ok(url) = std::env::var("SPIDERTRON_TEST_PG_URL") {
+        check_deep_history(Some(url)).await;
+    }
+}
+
+async fn check_deep_history(database_url: Option<String>) {
+    use spidertron_core::attribution::{new_id, ActorAttribution, ActorKind, TrafficSource};
+    use spidertron_store::NewExchange;
+    let token = "history-fixture";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url, auth_token: Some(token.into()), upstream_proxy: None,
+        default_project_name: "history-fixture".into(), no_auto_update: true,
+    }).await.unwrap();
+    let store = &node.runtime.store;
+    let project = store.create_project(&new_id(), "", "fixture").unwrap();
+    let other = store.create_project(&new_id(), "", "fixture").unwrap();
+    let mut captured = NewExchange {
+        id: new_id(), project_id: other.id.clone(), scheme: "http".into(), host: "local.test".into(),
+        port: 80, method: "GET".into(), path: "/first".into(), query: String::new(), http_version: "HTTP/1.1".into(),
+        status_code: Some(418), content_type: "text/plain".into(), duration_ms: 9,
+        req_raw: b"GET /first HTTP/1.1\r\nHost: local.test\r\n\r\n".to_vec(),
+        resp_raw: b"HTTP/1.1 418 Teapot\r\nX-Fixture: oldest\r\n\r\nOnly-Here".to_vec(),
+        req_original_raw: vec![], resp_original_raw: vec![], interim_responses_raw: vec![], req_headers: vec![],
+        resp_headers: vec![spidertron_core::http::RawHeader { name: "X-Fixture".into(), value: "oldest".into() }],
+        source: TrafficSource::Proxy, attribution: ActorAttribution::new("fixture", ActorKind::Agent, None),
+        parent_exchange_id: None, in_scope: true, intercepted: false, modified: false, is_websocket: false,
+        tags: vec![], notes: String::new(), error_text: String::new(), attempt_state: "completed".into(),
+        failure_stage: String::new(), transforms: vec![], truncated: false, created_at_ms: 1,
+    };
+    store.insert_exchange(&captured).unwrap();
+    captured.id = new_id();
+    captured.project_id = project.id.clone();
+    store.insert_exchange(&captured).unwrap();
+    captured.status_code = Some(200);
+    captured.duration_ms = 1;
+    captured.host = "other.test".into();
+    captured.path = "/second".into();
+    captured.req_raw = b"GET /second HTTP/1.1\r\nHost: other.test\r\n\r\n".to_vec();
+    captured.resp_raw = b"HTTP/1.1 200 OK\r\n\r\nok".to_vec();
+    captured.resp_headers.clear();
+    for _ in 2..=5000 {
+        captured.id = new_id();
+        store.insert_exchange(&captured).unwrap();
+    }
+    captured.id = new_id();
+    captured.status_code = None;
+    captured.resp_raw.clear();
+    captured.attempt_state = "failed".into();
+    store.insert_exchange(&captured).unwrap();
+
+    async fn sequences(node: &RunningNode, pid: &str, query: &str) -> Vec<i64> {
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?{query}"),
+            Some("history-fixture"), None, None, None).await;
+        assert_eq!(code, 200, "{query}: {body}");
+        serde_json::from_str::<Vec<spidertron_store::ExchangeSummary>>(&body).unwrap()
+            .into_iter().map(|row| row.sequence_num).collect()
+    }
+
+    for query in [
+        "httpql=resp.code.eq:418&limit=1",
+        "httpql=resp.raw.cont:%22Only-Here%22&limit=1",
+        "search=onLy-hEre&limit=1",
+        "search=Only-.ere&is_regex=true&httpql=resp.header.cont:%22oldest%22&limit=1",
+        "sort_by=seq&sort_dir=asc&limit=1",
+        "sort_by=host&sort_dir=asc&limit=1",
+        "sort_by=path&sort_dir=asc&limit=1",
+        "sort_by=time&sort_dir=desc&limit=1",
+        "sort_by=len&sort_dir=desc&limit=1",
+        "sort_by=code&sort_dir=desc&limit=1",
+        "status_min=418&status_max=418&limit=1",
+    ] {
+        assert_eq!(sequences(&node, &project.id, query).await, [1], "{query}");
+    }
+    assert_eq!(sequences(&node, &project.id, "sort_by=code&sort_dir=asc&limit=2").await, [5001,5000]);
+    for field in ["seq","code","host","path","len","time"] {
+        let page = format!("sort_by={field}&sort_dir=asc&status_min=200&status_max=200&offset=300&limit=2");
+        let expected = if field == "seq" { [302,303] } else { [4700,4699] };
+        assert_eq!(sequences(&node, &project.id, &page).await, expected, "{field}");
+    }
+    assert!(sequences(&node, &project.id, "httpql=resp.code.eq:404").await.is_empty());
+    assert!(sequences(&node, &other.id, "httpql=resp.code.eq:200").await.is_empty());
+    assert!(sequences(&node, &project.id, "sort_by=code&limit=0").await.is_empty());
+    assert_eq!(sequences(&node, &project.id, "sort_by=seq&offset=5000&limit=1").await, [1]);
+    let capped = sequences(&node, &project.id, "sort_by=seq&sort_dir=asc&limit=6000").await;
+    assert_eq!((capped.len(), capped.first(), capped.last()), (5000, Some(&1), Some(&5000)));
+
+    // A new high status would sort onto a later page if the query admitted live inserts.
+    let mut scan = spidertron_store::HistorySearch::new(Default::default(),
+        spidertron_store::HistoryOrder::new("status", true), 6000).unwrap();
+    assert!(!scan.read_page(store.as_ref(), &project.id, false, |_, _| true).unwrap());
+    captured.id = new_id();
+    captured.status_code = Some(503);
+    store.insert_exchange(&captured).unwrap();
+    while !scan.read_page(store.as_ref(), &project.id, false, |_, _| true).unwrap() {}
+    assert_eq!(scan.rows.len(), 5001);
+    assert_eq!(scan.rows.last().unwrap().status_code, Some(418));
+    node.shutdown();
+}
+
 async fn check_saved_site_map(database_url: Option<String>) {
     use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
     use spidertron_store::{FindingRecord, NewExchange};

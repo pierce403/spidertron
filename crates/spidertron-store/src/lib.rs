@@ -1,3 +1,5 @@
+mod history;
+pub use history::{HistoryOrder, HistorySearch, HistoryText};
 pub mod migrate;
 mod migrate_reports;
 pub use migrate_reports::quickscan_jobs_key;

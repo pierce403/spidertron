@@ -50,7 +50,34 @@ pub trait ProjectStore: Send + Sync {
     // Exchanges (complete outbound + inbound traffic log)
     fn insert_exchange(&self, ex: &NewExchange) -> StoreResult<ExchangeSummary>;
     fn get_exchange(&self, project_id: &str, exchange_id: &str) -> StoreResult<Option<ExchangeDetail>>;
-    fn list_exchanges(&self, project_id: &str, filter: &ExchangeFilter) -> StoreResult<Vec<ExchangeSummary>>;
+    fn history_text(&self, project: &str, id: &str) -> StoreResult<Option<crate::HistoryText>>;
+    fn list_ordered_history_page(
+        &self,
+        project_id: &str,
+        order: crate::HistoryOrder,
+        high: i64,
+        cursor: Option<&ExchangeSummary>,
+        count: usize,
+    ) -> StoreResult<Vec<ExchangeSummary>>;
+    fn list_exchanges(
+        &self,
+        project_id: &str,
+        filter: &ExchangeFilter,
+    ) -> StoreResult<Vec<ExchangeSummary>> {
+        let limit = if filter.limit == 0 {
+            200
+        } else {
+            filter.limit.min(5000)
+        };
+        let mut search = crate::HistorySearch::new(
+            filter.clone(),
+            crate::HistoryOrder::new("seq", false),
+            limit,
+        )?;
+        while !search.read_page(self, project_id, false, |_, _| true)? {}
+        Ok(search.rows)
+    }
+
     fn list_exchange_summaries(&self, project_id: &str, limit: usize) -> StoreResult<Vec<ExchangeSummary>>;
     /// Newest-first project page; `before_sequence` is an exclusive cursor.
     fn list_project_exchange_summaries_page(&self, project_id: &str, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>>;
