@@ -83,6 +83,19 @@ pub struct FindingCollection {
     pub created_at_ms: i64,
 }
 
+/// Saved job measurements safe to share without copying target URLs or raw stop messages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanCoverage {
+    pub status: String,
+    pub activity: String,
+    pub passive_responses_submitted: u32,
+    pub audit_requests_sent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages_by_depth: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_responses_missing: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportBundle {
     pub report_schema_version: String,
@@ -92,6 +105,8 @@ pub struct ReportBundle {
     pub project_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_coverage: Option<ScanCoverage>,
     pub generated_at_ms: i64,
     pub redacted: bool,
     pub total_redactions_applied: usize,
@@ -469,6 +484,9 @@ pub fn export_report_sarif(bundle: &ReportBundle) -> String {
     if let Some(job) = &bundle.scan_job_id {
         sarif["runs"][0]["properties"]["scan_job_id"] = serde_json::json!(job);
     }
+    if let Some(coverage) = &bundle.scan_coverage {
+        sarif["runs"][0]["properties"]["scan_coverage"] = serde_json::json!(coverage);
+    }
     serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".into())
 }
 
@@ -507,6 +525,27 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
 
     if let Some(job) = &bundle.scan_job_id {
         out.push_str(&format!("<p>Scan job <code>{}</code></p>", html_escape(job)));
+    }
+    if let Some(scan) = &bundle.scan_coverage {
+        out.push_str(&format!(
+            "<h2>Scan coverage</h2><p>Scan status <strong>{}</strong> · Activity {} · Passive responses submitted {} · Audit requests sent {}</p>",
+            html_escape(&scan.status), html_escape(&scan.activity.replace('_', " ")),
+            scan.passive_responses_submitted, scan.audit_requests_sent,
+        ));
+        if let Some(depths) = &scan.pages_by_depth {
+            if depths.is_empty() {
+                out.push_str("<p>No navigation page response captured.</p>");
+            } else {
+                out.push_str("<table><caption>Captured navigation pages</caption><thead><tr><th>Depth</th><th>Pages</th></tr></thead><tbody>");
+                for (depth, count) in depths.iter().enumerate() {
+                    out.push_str(&format!("<tr><td>{depth}</td><td>{count}</td></tr>"));
+                }
+                out.push_str("</tbody></table>");
+            }
+        }
+        if let Some(count) = scan.navigation_responses_missing {
+            out.push_str(&format!("<p>Navigation attempts without a captured response: {count}</p>"));
+        }
     }
     for f in &bundle.findings {
         let sev_cls = match f.severity.to_ascii_lowercase().as_str() {
@@ -609,6 +648,7 @@ mod tests {
 
         let bundle = ReportBundle {
             scan_job_id: None,
+            scan_coverage: None,
             report_schema_version: REPORT_SCHEMA_VERSION.into(),
             generator: "Spidertron".into(),
             generator_version: "0.1.3".into(),
@@ -647,6 +687,9 @@ mod tests {
             assert!(!txt.contains("SECRET-TOKEN-999"));
             assert!(!txt.contains("PRIVATE-COOKIE"));
         }
+        assert!(!json_out.contains("scan_coverage"));
+        assert!(!html_out.contains("Scan coverage"));
+        assert!(!sarif_out.contains("scan_coverage"));
         // SARIF 2.1.0 structure check
         let sarif_val: serde_json::Value = serde_json::from_str(&sarif_out).unwrap();
         assert_eq!(sarif_val["version"], "2.1.0");

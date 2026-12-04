@@ -2260,6 +2260,11 @@ async fn async_main() -> Result<()> {
                     })),
                 )
                 .await?;
+            if !cli.json && format.eq_ignore_ascii_case("csv") {
+                if let Some(status) = val["scan_coverage"]["status"].as_str() {
+                    eprintln!("Scan status {status}");
+                }
+            }
             if let Some(path) = out {
                 let content = val["content"].as_str().unwrap_or("");
                 std::fs::write(&path, content)?;

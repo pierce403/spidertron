@@ -383,6 +383,10 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
         return subprocess.run([str(cli), "--api-url", api, "--token", token, *args], text=True,
             capture_output=True, cwd=work, timeout=15, env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
     for selected, expected in [(job_id, [finding["id"]]), (empty_job_id, [])]:
+        job = request(project + "/quickscan/" + selected, token)
+        coverage = {"activity": "selected_audit", "status": "completed",
+                    "passive_responses_submitted": job["passive_responses_submitted"], "audit_requests_sent": 0}
+        assert coverage["passive_responses_submitted"] > 0
         for fmt in ("json", "sarif", "csv", "html"):
             path = work / f"report-{selected}.{fmt}"
             result = run("--json", "report", "--job-id", selected, "--format", fmt, "--redact", "--out", str(path))
@@ -391,17 +395,22 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
             content = path.read_bytes().decode()
             assert content == exported["content"] and exported["findings_count"] == len(expected)
             assert exported["redacted"] and selected in exported["filename"]
+            assert exported["scan_coverage"] == coverage
             if fmt == "json":
                 bundle = json.loads(content)
+                assert bundle["scan_coverage"] == coverage
                 assert bundle["scan_job_id"] == selected and [f["id"] for f in bundle["findings"]] == expected
             elif fmt == "sarif":
                 sarif = json.loads(content)["runs"][0]
+                assert sarif["properties"]["scan_coverage"] == coverage
                 assert sarif["properties"]["scan_job_id"] == selected
                 assert [r["fingerprints"]["spidertronFindingId"] for r in sarif["results"]] == expected
             elif fmt == "csv":
                 assert [r["id"] for r in csv.DictReader(io.StringIO(content))] == expected
             else:
                 assert selected in content and (finding["title"] in content) == bool(expected)
+                assert "Scan status <strong>completed</strong>" in content and "Activity selected audit" in content
+                assert "Captured navigation pages" not in content and "No navigation page response" not in content
     pid = project.rsplit("/", 1)[1]
     credential = request(api + "/api/tokens", token, {"name": "Export fixture", "principal": "synthetic-reader",
                          "role": "read_only", "project_ids": [pid]})
@@ -1233,6 +1242,28 @@ def exercise(binary, chrome, cli=None):
                 report = subprocess.run([str(cli), "--api-url", api, "--token", token, "scan-report", job["id"]],
                                         cwd=work, text=True, capture_output=True, timeout=10, check=True)
                 assert "Navigation attempts without a captured response: 1" in report.stdout and hits == before_report
+            before_export = list(hits)
+            coverage = {"activity": "crawl", "status": "incomplete", "pages_by_depth": [1, 1],
+                        "navigation_responses_missing": 1, "audit_requests_sent": 0, "passive_responses_submitted": 0}
+            for fmt in ("json", "sarif", "html"):
+                exported = request(url + "/reports/export", token, {"format": fmt, "redact": True})
+                assert exported["scan_coverage"] == coverage and exported["findings_count"] == 0
+                content = exported["content"]
+                assert target not in content and prefix not in content
+                if fmt == "json":
+                    assert json.loads(content)["scan_coverage"] == coverage
+                elif fmt == "sarif":
+                    assert json.loads(content)["runs"][0]["properties"]["scan_coverage"] == coverage
+                else:
+                    assert "Scan status <strong>incomplete</strong>" in content and "<td>1</td><td>1</td>" in content
+                    assert "Navigation attempts without a captured response: 1" in content
+            if cli:
+                flat = subprocess.run([str(cli), "--api-url", api, "--token", token, "report", "--job-id",
+                                      gap["id"], "--format", "csv"], cwd=work, text=True, capture_output=True,
+                                      timeout=10, check=True)
+                assert flat.stderr.strip() == "Scan status incomplete" and flat.stdout.startswith("id,rule_id,")
+                assert list(csv.DictReader(io.StringIO(flat.stdout))) == []
+            assert hits == before_export
         print("Static and browser branch reports counted one missing child response and retained the HTTP 403 at depth one.")
         if cli:
             def cli_crawl(operation, path, depth, pages):
@@ -1316,6 +1347,9 @@ def exercise(binary, chrome, cli=None):
                 assert "navigation_responses_missing" not in interrupted
                 assert interrupted["phase"] == interrupted["status"] == "interrupted"
                 assert interrupted["error_text"] == stale["error_text"]
+                legacy = request(base + latest["project_id"] + "/quickscan/" + stale["id"] + "/reports/export",
+                                 token, {"format": "json"})["scan_coverage"]
+                assert legacy["status"] == "interrupted" and "navigation_responses_missing" not in legacy
                 assert request(base + empty_project["id"] + "/quickscan", token) == []
                 for record in (historical, dangling):
                     try:

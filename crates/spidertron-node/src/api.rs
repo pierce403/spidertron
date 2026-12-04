@@ -48,7 +48,7 @@ use spidertron_core::payloads::{
 use spidertron_core::replay_groups::{ReplayCollection, ReplayGroupRunResult};
 use spidertron_core::reporting::{
     build_evidence_snapshot, bundle_fingerprint, redact_text, render_report, FindingCollection,
-    RedactionPolicy, ReportBundle, ReportFindingItem, ReportFormat, REPORT_SCHEMA_VERSION,
+    RedactionPolicy, ReportBundle, ReportFindingItem, ReportFormat, ScanCoverage, REPORT_SCHEMA_VERSION,
 };
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
 use spidertron_core::routing::{ListenerSpec, ProtocolOverride, RoutingConfig};
@@ -83,7 +83,7 @@ use spidertron_proxy::{
     save_replay_collections, save_session_workspace_preserving_secrets, save_ws_conversations,
     send_raw_request, ActiveScanRequest, AuditLevel, CrawlEngine, AuthzMatrixRunResult, AuthzMatrixSpec, CaInfo,
     ContentDiscoveryReport, ContentDiscoveryRequest, FuzzCheckpoint, PoolStats, QuickScanJobRecord,
-    QuickScanMode, ReplayRequestParams, ResourcePoolConfig, SelectedAuditTarget, StartFuzzRequest,
+    QuickScanMode, QuickScanOperation, ReplayRequestParams, ResourcePoolConfig, SelectedAuditTarget, StartFuzzRequest,
     StartQuickScanRequest, StartSelectedAuditRequest,
     WsConversation, WsReplayResult,
 };
@@ -4459,6 +4459,23 @@ fn export_findings_report(
         generator_version: spidertron_core::build_info::VERSION.into(),
         project_id: pid.clone(),
         project_name: project_name.clone(),
+        scan_coverage: scan.as_ref().map(|job| {
+            let activity = match (job.operation, job.mode) {
+                (QuickScanOperation::SelectedAudit, _) => "selected_audit",
+                (_, QuickScanMode::Crawl) => "crawl",
+                (_, QuickScanMode::CrawlAndAudit) => "crawl_and_audit",
+            };
+            let measured_depth = job.operation == QuickScanOperation::Crawl
+                && (job.metadata_responses.is_some() || !job.pages_by_depth.is_empty());
+            ScanCoverage {
+                status: job.status.clone(),
+                activity: activity.into(),
+                passive_responses_submitted: job.passive_responses_submitted,
+                audit_requests_sent: job.audit_requests_sent,
+                pages_by_depth: measured_depth.then(|| job.pages_by_depth.clone()),
+                navigation_responses_missing: job.navigation_responses_missing,
+            }
+        }),
         scan_job_id: scan.map(|job| job.id),
         generated_at_ms: now_ms(),
         redacted: policy.is_some(),
@@ -4497,7 +4514,7 @@ fn export_findings_report(
         }),
     );
 
-    Ok(Json(serde_json::json!({
+    let mut response = serde_json::json!({
         "format": fmt,
         "content_type": fmt.content_type(),
         "filename": filename,
@@ -4506,7 +4523,11 @@ fn export_findings_report(
         "redactions_applied": total_redactions,
         "bundle_sha256": fp,
         "content": content,
-    })))
+    });
+    if let Some(coverage) = &bundle.scan_coverage {
+        response["scan_coverage"] = serde_json::json!(coverage);
+    }
+    Ok(Json(response))
 }
 
 // --- PAR-26: Project Portability, Versioned Archives, HAR 1.2 & Burp XML Interchange ---
