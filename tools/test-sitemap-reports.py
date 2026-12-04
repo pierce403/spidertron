@@ -290,6 +290,35 @@ def check_response_selection(project, token, target, hits, tab, database):
     print("Passive branch inspected three saved responses including HTTP 204, excluded two status-only captures and three records without status, and sent zero requests.")
 
 
+
+async def check_busy_project_selection(tab, project, token, node_id, crawl_id, hits):
+    async with site_map(tab) as (evaluate, until):
+        selector = "document.querySelector('.toolbar .pill.ok')?.parentElement.querySelector('select')"
+        await until(f"Array.from({selector}?.options ?? []).some(opt => opt.value === {json.dumps(crawl_id)})",
+                    "historic crawl in project report list")
+        async def select_report(job_id):
+            await evaluate(f"(() => {{ const select = {selector}; select.value = {json.dumps(job_id)}; "
+                           "select.dispatchEvent(new Event('change')); })()")
+        await select_report(crawl_id)
+        before = list(hits)
+        def audit():
+            job = request(project + "/sitemap/audit", token, {"node_id": node_id, "audit_level": "passive"})
+            job_url = project + "/quickscan/" + job["id"]
+            wait_for(lambda: request(job_url, token)["status"] == "completed", "passive audit update")
+            return job["id"]
+        for _ in range(31):
+            newest = audit()
+        await until(f"{selector}?.options[1]?.value === {json.dumps(newest)}", "streamed audit completion")
+        assert await evaluate(f"{selector}.value") == crawl_id, "newer audit updates displaced the selected crawl"
+        assert await evaluate(f"{selector}.options.length") == 32  # Latest option, 30 recent jobs, selected crawl.
+        assert await evaluate("Boolean(document.querySelector('.crawl-depth-report'))")
+        await select_report("")
+        newest = audit()
+        await until(f"{selector}?.options[1]?.value === {json.dumps(newest)}", "following latest audit")
+        assert await evaluate(f"{selector}.options.length") == 31
+        assert hits == before
+        print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
+
 def check_depth_samples(project, token, job):
     assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
     by_depth = []
@@ -415,6 +444,7 @@ def exercise(binary, chrome):
         result = request(url, token)
         assert result["status"] == "completed", result["error_text"]
         check_depth_samples(project, token, result)
+        asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")

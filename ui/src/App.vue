@@ -428,7 +428,8 @@ function onNodeEvent(ev: NodeEvent) {
   } else if (ev.type === "quick_scan_updated") {
     const job = ev.data as QuickScanJobRecord;
     if (job.project_id === activeProjectId.value) {
-      quickscanJobs.value = [job, ...quickscanJobs.value.filter((j) => j.id !== job.id)].slice(0, 30);
+      const ordered = [job, ...quickscanJobs.value.filter(existing => existing.id !== job.id)];
+      quickscanJobs.value = ordered.filter((entry, index) => index < 30 || entry.id === siteMapReportId.value);
       sitemapRefreshTick.value += 1;
     }
   } else if (ev.type === "update_status_changed") {
