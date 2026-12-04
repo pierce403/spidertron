@@ -31,6 +31,11 @@ try {
     assert.match(legacy, /No page depth counts recorded/);
     assert.doesNotMatch(legacy, /depth 0\/3/);
   }
+  const legacyCoverage = await render({ operation: "selected_audit", passive_check_coverage: [
+    { check_id: "passive.security_headers", responses_inspected: 1, findings_created: 1 },
+  ] });
+  assert.match(legacyCoverage, /Individual response samples unavailable/);
+  assert.doesNotMatch(legacyCoverage, /0 signals/);
   const selected = await render({ operation: "selected_audit", pages_by_depth: [] });
   assert.doesNotMatch(selected, /Pages by crawl depth/);
   console.log("Site Map shows populated depths, empty and legacy job records, and omits depth for selected audits.");

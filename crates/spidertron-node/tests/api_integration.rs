@@ -4550,6 +4550,17 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
     assert_eq!(dir_job["passive_responses_submitted"], 2);
     assert_eq!(dir_job["passive_check_coverage"].as_array().unwrap().len(), 2);
     assert!(dir_job["passive_check_coverage"].as_array().unwrap().iter().all(|row| row["responses_inspected"] == 2));
+    for row in dir_job["passive_check_coverage"].as_array().unwrap() {
+        let recent = row["recent_responses"].as_array().unwrap();
+        assert_eq!(recent.len(), 2, "{dir_job}");
+        assert_eq!(row["responses_omitted"], 0);
+        assert_ne!(recent[0]["exchange_id"], recent[1]["exchange_id"]);
+        for sample in recent {
+            let eid = sample["exchange_id"].as_str().unwrap();
+            let saved = node.runtime.store.get_exchange(&pid, eid).unwrap().unwrap();
+            assert!(saved.summary.path.starts_with("/api/"), "{eid}");
+        }
+    }
     assert_eq!(dir_job["audit_requests_sent"], 0);
     assert!(dir_job["findings_count"].as_u64().unwrap() > 0);
     assert_eq!(hits.lock().unwrap().len(), hits_after_crawl, "passive audit sent target traffic");

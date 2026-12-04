@@ -43,6 +43,49 @@ pub struct PassiveCheckCoverage {
     pub check_id: String,
     pub responses_inspected: u32,
     pub findings_created: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signals_detected: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_suppressed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_errors: Option<u32>,
+    #[serde(default)]
+    pub recent_responses: Vec<PassiveResponseCoverage>,
+    #[serde(default)]
+    pub responses_omitted: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PassiveResponseCoverage {
+    pub exchange_id: String,
+    pub signals_detected: u32,
+    pub findings_created: u32,
+    pub findings_suppressed: u32,
+    pub storage_errors: u32,
+}
+
+const MAX_PASSIVE_RESPONSE_SAMPLES: usize = 128;
+
+impl PassiveCheckCoverage {
+    fn new(check_id: &str) -> Self {
+        Self {
+            check_id: check_id.into(), signals_detected: Some(0),
+            findings_suppressed: Some(0), storage_errors: Some(0), ..Self::default()
+        }
+    }
+
+    fn record_response(&mut self, sample: PassiveResponseCoverage) {
+        self.responses_inspected = self.responses_inspected.saturating_add(1);
+        self.signals_detected = self.signals_detected.map(|count| count.saturating_add(sample.signals_detected));
+        self.findings_created = self.findings_created.saturating_add(sample.findings_created);
+        self.findings_suppressed = self.findings_suppressed.map(|count| count.saturating_add(sample.findings_suppressed));
+        self.storage_errors = self.storage_errors.map(|count| count.saturating_add(sample.storage_errors));
+        if self.recent_responses.len() == MAX_PASSIVE_RESPONSE_SAMPLES {
+            self.recent_responses.remove(0);
+            self.responses_omitted = self.responses_omitted.saturating_add(1);
+        }
+        self.recent_responses.push(sample);
+    }
 }
 
 fn cookie_has_flag(set_cookie: &str, flag: &str) -> bool {
@@ -1280,19 +1323,32 @@ pub fn run_passive_checks_with_dedup(
     let mut created = Vec::new();
     for check in checks {
         let before = created.len();
-        for cand in check.inspect(&detail, &decoded_body, &decoded_bytes) {
-            if let Some(ref mut seen) = origin_rule_seen {
-                if is_site_wide_passive_rule(cand.rule_id)
-                    && !seen.insert((origin_key.clone(), cand.rule_id.to_string()))
-                {
+        let candidates = check.inspect(&detail, &decoded_body, &decoded_bytes);
+        let mut sample = PassiveResponseCoverage {
+            signals_detected: candidates.len() as u32,
+            ..Default::default()
+        };
+        for cand in candidates {
+            let site_rule_key = (origin_rule_seen.is_some() && is_site_wide_passive_rule(cand.rule_id))
+                .then(|| (origin_key.clone(), cand.rule_id.to_string()));
+            if origin_rule_seen.as_ref().is_some_and(|seen|
+                site_rule_key.as_ref().is_some_and(|key| seen.contains(key))) {
+                sample.findings_suppressed = sample.findings_suppressed.saturating_add(1);
+                continue;
+            }
+            match store.finding_exists(project_id, exchange_id, cand.rule_id) {
+                Ok(true) => {
+                    if let (Some(seen), Some(key)) = (origin_rule_seen.as_deref_mut(), site_rule_key.as_ref()) {
+                        seen.insert(key.clone());
+                    }
+                    sample.findings_suppressed = sample.findings_suppressed.saturating_add(1);
                     continue;
                 }
-            }
-            if store
-                .finding_exists(project_id, exchange_id, cand.rule_id)
-                .unwrap_or(false)
-            {
-                continue;
+                Err(_) => {
+                    sample.storage_errors = sample.storage_errors.saturating_add(1);
+                    continue;
+                }
+                Ok(false) => {}
             }
             let rec = FindingRecord {
                 id: new_id(),
@@ -1312,20 +1368,29 @@ pub fn run_passive_checks_with_dedup(
                 task_id: task_id.clone(),
                 created_at_ms: now_ms(),
             };
-            if let Ok(saved) = store.insert_finding(&rec) {
-                let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
-                created.push(saved);
+            match store.insert_finding(&rec) {
+                Ok(saved) => {
+                    if let (Some(seen), Some(key)) = (origin_rule_seen.as_deref_mut(), site_rule_key.as_ref()) {
+                        seen.insert(key.clone());
+                    }
+                    let _ = events.send(NodeEvent::FindingRecorded(saved.clone()));
+                    created.push(saved);
+                }
+                Err(_) => {
+                    sample.storage_errors = sample.storage_errors.saturating_add(1);
+                }
             }
         }
         if let Some(ref mut rows) = coverage {
             let row = if let Some(row) = rows.iter_mut().find(|row| row.check_id == check.id()) {
                 row
             } else {
-                rows.push(PassiveCheckCoverage { check_id: check.id().into(), ..Default::default() });
+                rows.push(PassiveCheckCoverage::new(check.id()));
                 rows.last_mut().expect("new passive coverage row")
             };
-            row.responses_inspected = row.responses_inspected.saturating_add(1);
-            row.findings_created = row.findings_created.saturating_add((created.len() - before) as u32);
+            sample.exchange_id = exchange_id.to_string();
+            sample.findings_created = (created.len() - before) as u32;
+            row.record_response(sample);
         }
     }
     created
@@ -2288,6 +2353,37 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 mod tests {
     use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn passive_response_coverage_retains_recent_exchange_samples_and_legacy_rows() {
+        let legacy = serde_json::json!({"check_id":"passive.security_headers",
+            "responses_inspected":2,"findings_created":1});
+        let old: super::PassiveCheckCoverage = serde_json::from_value(legacy).unwrap();
+        assert!(old.recent_responses.is_empty());
+        assert_eq!(old.signals_detected, None);
+        assert!(serde_json::to_value(&old).unwrap().get("signals_detected").is_none());
+        assert_eq!(old.responses_omitted, 0);
+
+        let mut row = super::PassiveCheckCoverage::new("passive.security_headers");
+        for index in 0..130 {
+            row.record_response(super::PassiveResponseCoverage {
+                exchange_id: format!("ex-{index}"),
+                signals_detected: u32::from(matches!(index, 0 | 128 | 129)),
+                findings_created: u32::from(index == 0),
+                findings_suppressed: u32::from(index == 129),
+                storage_errors: u32::from(index == 128),
+            });
+        }
+        assert_eq!(row.responses_inspected, 130);
+        assert_eq!(row.signals_detected, Some(3));
+        assert_eq!(row.findings_created, 1);
+        assert_eq!(row.findings_suppressed, Some(1));
+        assert_eq!(row.storage_errors, Some(1));
+        assert_eq!(row.responses_omitted, 2);
+        assert_eq!(row.recent_responses.len(), 128);
+        assert_eq!(row.recent_responses.first().unwrap().exchange_id, "ex-2");
+        assert_eq!(row.recent_responses.last().unwrap().exchange_id, "ex-129");
+    }
 
     #[test]
     fn apache_status_requires_complete_machine_report() {

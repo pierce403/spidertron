@@ -701,6 +701,27 @@ onMounted(() => {
     <p v-else>No page depth counts recorded.</p>
   </details>
 
+  <details v-if="displayedJob?.passive_check_coverage?.length" :key="displayedJob.id" class="mono passive-evidence">
+    <summary>Passive audit evidence</summary>
+    <section v-for="row in displayedJob.passive_check_coverage" :key="row.check_id">
+      <strong>{{ row.check_id }}</strong> · {{ row.responses_inspected }} responses inspected · {{ row.findings_created }} findings created
+      <span v-if="row.signals_detected != null"> · {{ row.signals_detected }} signals</span>
+      <span v-if="row.findings_suppressed != null"> · {{ row.findings_suppressed }} duplicates suppressed</span>
+      <span v-if="row.storage_errors"> · {{ row.storage_errors }} storage errors</span>
+      <p v-if="row.responses_omitted">{{ row.responses_omitted }} older response samples omitted.</p>
+      <ul v-if="row.recent_responses?.length">
+        <li v-for="(sample, index) in row.recent_responses" :key="index">
+          <button type="button" class="btn" :title="sample.exchange_id" @click="emit('open-exchange', sample.exchange_id)">
+            Inspect {{ sample.exchange_id.slice(0, 10) }}
+          </button>
+          {{ sample.signals_detected }} signals · {{ sample.findings_created }} findings · {{ sample.findings_suppressed }} duplicates
+          <span v-if="sample.storage_errors"> · {{ sample.storage_errors }} storage errors</span>
+        </li>
+      </ul>
+      <p v-else-if="row.responses_inspected">Individual response samples unavailable for this job.</p>
+    </section>
+  </details>
+
   <details
     v-if="displayedJob?.audit_check_coverage?.length"
     class="mono"

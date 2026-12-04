@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 from threading import Thread
@@ -64,7 +65,8 @@ async def site_map(tab):
                 if await evaluate(expression):
                     return
                 await asyncio.sleep(0.1)
-            raise AssertionError(f"Timed out waiting for {description}")
+            status = await evaluate("document.querySelector('.toolbar .pill')?.parentElement?.innerText")
+            raise AssertionError(f"Timed out waiting for {description}; visible job: {status}")
 
         nav = "document.querySelector('button[title*=\"Site Map\"]')"
         await until(f"{nav} !== null", "Site Map navigation")
@@ -107,7 +109,9 @@ async def inspect(tab, target, hits):
         endpoint = """document.querySelector('.tree-label[title$="/mapped"]')"""
         await until(f"Boolean({endpoint})", "saved endpoint")
         await evaluate(f"{endpoint}.closest('.tree-row').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true}}))")
-        await evaluate("[...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === 'Audit passive').click()")
+        passive_button = "[...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === 'Audit passive')"
+        await until(f"Boolean({passive_button}) && !{passive_button}.disabled", "enabled passive audit action")
+        await evaluate(f"{passive_button}.click()")
         await until(f"{report}?.innerText.includes('selected passive audit')", "completed endpoint audit")
         assert not await evaluate("Boolean(document.querySelector('.crawl-depth-report'))")
         await evaluate(f"(() => {{ const select = {selector}; select.value = {json.dumps(crawl_id)}; "
@@ -118,7 +122,48 @@ async def inspect(tab, target, hits):
         await evaluate(f"(() => {{ const select = {selector}; select.value = ''; "
                        "select.dispatchEvent(new Event('change')); })()")
         await until(f"{report}?.innerText.includes('selected passive audit')", "follow latest report")
+        # Repeat the same passive audit to distinguish duplicate signals from a clean response.
+        first_job_id = await evaluate(f"{selector}.options[1].value")
+        await evaluate(f"{endpoint}.closest('.tree-row').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true}}))")
+        await until(f"Boolean({passive_button}) && !{passive_button}.disabled", "enabled passive audit action")
+        await evaluate(f"{passive_button}.click()")
+        try:
+            await until(f"{selector}?.options[1]?.value !== {json.dumps(first_job_id)} && Boolean({report})", "second audit completed")
+        except AssertionError as exc:
+            state = await evaluate("Array.from(document.querySelectorAll('.toolbar select option'), opt => [opt.value,opt.textContent])")
+            raise AssertionError(f"First audit {first_job_id}, visible reports {state}") from exc
+        await evaluate("document.querySelector('.passive-evidence summary').click()")
+        family = "[...document.querySelectorAll('.passive-evidence section')].find(s => s.querySelector('strong').textContent === 'passive.security_headers')"
+        await until(f"{family}?.querySelector('button') && {family}.innerText.includes('duplicates suppressed')", "recorded header check")
+        await evaluate(f"{family}.querySelector('button').click()")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('GET /mapped '))", "original recorded request")
         assert hits == before_audit
+
+
+def check_finding_write_failure(project, token, node_id, database):
+    def audit():
+        queued = request(project + "/sitemap/audit", token, {"audit_level": "passive", "node_id": node_id})
+        url = project + "/quickscan/" + queued["id"]
+        wait_for(lambda: request(url, token)["status"] == "completed", "local passive audit")
+        result = request(url, token)
+        assert result["audit_requests_sent"] == 0
+        return next(row for row in result["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+
+    # Only the disposable fixture database is modified. Both audits read the same saved response.
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fixture_write_failure BEFORE INSERT ON findings "
+                   "BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END")
+        try:
+            failed = audit()
+        finally:
+            db.execute("DROP TRIGGER fixture_write_failure")
+    assert failed["storage_errors"] == failed["signals_detected"] > 0, failed
+    assert failed["findings_suppressed"] == failed["findings_created"] == 0
+    recovered = audit()
+    assert recovered["findings_created"] == failed["storage_errors"] and recovered["storage_errors"] == 0
+    assert recovered["recent_responses"][0]["exchange_id"] == failed["recent_responses"][0]["exchange_id"]
+    assert failed["recent_responses"][0]["storage_errors"] == failed["storage_errors"]
+    print(f"Reported {failed['storage_errors']} failed writes and stored all {recovered['findings_created']} findings on retry.")
 
 
 def exercise(binary, chrome):
@@ -180,14 +225,41 @@ def exercise(binary, chrome):
         tabs = request(f"http://127.0.0.1:{port}/json/list")
         tab = next(t for t in tabs if t["type"] == "page" and t["url"].startswith(ui))
 
-        asyncio.run(inspect(tab, target, hits))
+        try:
+            asyncio.run(inspect(tab, target, hits))
+        except AssertionError:
+            print("Saved jobs:", [(j["id"], j["status"], j["operation"]) for j in request(project + "/quickscan", token)], flush=True)
+            raise
         jobs = request(project + "/quickscan", token)
-        assert len(jobs) == 3
+        assert len(jobs) == 4
         crawl = next(job for job in jobs if job["operation"] == "crawl" and job["id"] != seed["id"])
-        audit = next(job for job in jobs if job["operation"] == "selected_audit")
+        audits = sorted((job for job in jobs if job["operation"] == "selected_audit"),
+                       key=lambda job: job["created_at_ms"])
+        assert len(audits) == 2
+        samples = []
+        for audit in audits:
+            assert audit["passive_responses_submitted"] == 1 and audit["audit_requests_sent"] == 0
+            checks = {row["check_id"]: row for row in audit["passive_check_coverage"]}
+            headers = checks["passive.security_headers"]
+            disclosures = checks["passive.secrets_and_disclosures"]
+            assert headers["responses_inspected"] == disclosures["responses_inspected"] == 1
+            sample, = headers["recent_responses"]
+            clear, = disclosures["recent_responses"]
+            assert clear["exchange_id"] == sample["exchange_id"] and clear["signals_detected"] == 0
+            assert all(headers[key] == sample[key] for key in
+                       ("signals_detected", "findings_created", "findings_suppressed", "storage_errors"))
+            assert headers["signals_detected"] > 0 and headers["storage_errors"] == 0
+            samples.append(sample)
+        first, second = samples
+        assert first["findings_created"] == first["signals_detected"] and first["findings_suppressed"] == 0
+        assert second["findings_created"] == 0 and second["findings_suppressed"] == first["signals_detected"]
+        assert second["exchange_id"] == first["exchange_id"]
         assert crawl["pages_by_depth"] == [2, 1, 1] and crawl["mode"] == "crawl"
-        assert audit["passive_responses_submitted"] == 1 and audit["audit_requests_sent"] == 0
         assert "/too-deep" not in hits and {"/sitemap.xml", "/mapped", "/child", "/grandchild"} <= set(hits)
+        before_retry = list(hits)
+        check_finding_write_failure(project, token, target + "/child", work / "test.db")
+        assert hits == before_retry
+        print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")
 
 
