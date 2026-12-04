@@ -680,6 +680,41 @@ async def check_capped_branch_queue(tab, project, token, target, hits):
     print("Static and browser branch reports counted unrequested navigation and metadata URLs at the page cap, including a single pending child. An empty queue completed at the same cap. Only each seed was fetched.")
 
 
+def check_saved_cli_reports(cli, api, project, token, target, empty_pid, hits, work):
+    def run(*args, check=True):
+        return subprocess.run([str(cli), "--api-url", api, "--token", token, *args], cwd=work,
+            env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"}, capture_output=True, text=True, timeout=15, check=check)
+
+    started = json.loads(run("--json", "quickscan", target + "/read-only-report", "--mode", "crawl",
+                             "--max-pages", "1", "--max-depth", "0", "--no-wait").stdout)
+    wait_for(lambda: request(project + "/quickscan/" + started["id"], token)["status"] != "running", "background CLI crawl")
+    jobs = request(project + "/quickscan", token)
+    before = list(hits)
+    ids = {job["id"] for job in jobs}
+    listing = run("scan-report").stdout.splitlines()
+    assert {line.split()[0] for line in listing} == ids
+    from_json = json.loads(run("--json", "scan-report").stdout)
+    assert {j["id"]: j for j in from_json} == {j["id"]: j for j in jobs}
+    assert "depth=0/0" in run("scan-report", started["id"]).stdout
+    capped = next(j for j in jobs if j["branch_path_prefix"] and "queued navigation URLs 1" in j["error_text"])
+    report = run("scan-report", capped["id"]).stdout
+    assert "Site Map crawl " + capped["id"] in report and "depth=0/2" in report and capped["error_text"] in report
+    assert "Crawl mode crawl" in report and "Job rate limit 50 req/s" in report
+    audited = next(j for j in jobs if j["operation"] == "selected_audit" and j["findings_count"] > 0)
+    report = run("scan-report", audited["id"]).stdout
+    assert "Site Map audit " + audited["id"] in report and "Items processed" in report and "depth=" not in report
+    assert "Audit level passive" in report and "Stored responses only" in report
+    for row in audited["passive_check_coverage"]:
+        expected = f"{row['check_id']} responses={row['responses_inspected']} findings_created={row['findings_created']}"
+        assert expected in report, report
+    assert json.loads(run("--json", "scan-report", audited["id"]).stdout) == audited
+    assert "No saved scan reports" in run("--project", empty_pid, "scan-report").stdout
+    wrong = run("--project", empty_pid, "scan-report", audited["id"], check=False)
+    assert wrong.returncode and "404" in wrong.stderr
+    assert hits == before and {j["id"] for j in request(project + "/quickscan", token)} == ids
+    print("The CLI reopened a --no-wait crawl, a capped branch and a saved passive audit. JSON matched the daemon; a second project could not read the job. Reading reports created no jobs or target requests.")
+
+
 def check_depth_samples(project, token, job):
     assert job["metadata_responses"] == {"discovery": 6, "other": 11}, job["metadata_responses"]
     assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
@@ -835,15 +870,19 @@ def exercise(binary, chrome, cli=None):
         target = serve(Target)
         ui = serve(partial(Static, directory=str(DIST)))
         token = secrets.token_hex(24)
-        logfile = work / "daemon.log"
-        log = stack.enter_context(logfile.open("wb"))
-        daemon = stack.enter_context(subprocess.Popen(
-            [str(binary), "--db", str(work / "test.db"), "--no-auto-update",
-             "--api-addr", "127.0.0.1:0", "--proxy-addr", "127.0.0.1:0"],
-            cwd=work, env={"SPIDERTRON_TOKEN": token, "SPIDERTRON_CHROME": chrome, "HOME": str(work), "TMPDIR": str(work)}, stdout=log, stderr=log))
-        stack.callback(daemon.kill)
-        api = wait_for(lambda: re.search(rb"api=(http://127\.0\.0\.1:\d+), proxy=", logfile.read_bytes()),
-                       "daemon API").group(1).decode()
+        def start_node(log_name):
+            logfile = work / log_name
+            log = stack.enter_context(logfile.open("wb"))
+            daemon = stack.enter_context(subprocess.Popen(
+                [str(binary), "--db", str(work / "test.db"), "--no-auto-update",
+                 "--api-addr", "127.0.0.1:0", "--proxy-addr", "127.0.0.1:0"],
+                cwd=work, env={"SPIDERTRON_TOKEN": token, "SPIDERTRON_CHROME": chrome, "HOME": str(work), "TMPDIR": str(work)}, stdout=log, stderr=log))
+            stack.callback(daemon.kill)
+            api = wait_for(lambda: re.search(rb"api=(http://127\.0\.0\.1:\d+), proxy=", logfile.read_bytes()),
+                           "daemon API").group(1).decode()
+            return daemon, api
+
+        daemon, api = start_node("daemon.log")
         project = api + "/api/projects/" + request(api + "/api/projects", token)["active_project_id"]
         seed = request(project + "/quickscan", token, {"target": target, "mode": "crawl", "max_pages": 1})
         wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] in {"incomplete", "completed"},
@@ -957,8 +996,21 @@ def exercise(binary, chrome, cli=None):
                 assert "Navigation pages by depth: " + rows in output, output
             print("Both CLI crawl commands distinguished metadata-only captures from observed depth. A one-page budget reported depth 0/2 and its stop reason. The domain and branch crawls reported the actual page counts through depth two.")
         asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
+        if cli:
+            check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
         # The cookie fixture leaves the workbench tab on the target origin.
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
+        if cli:
+            latest = request(project + "/quickscan", token)[0]
+            before_restart = list(hits)
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            _, restored_api = start_node("restored-daemon.log")
+            restored = subprocess.check_output([str(cli), "--api-url", restored_api, "--token", token,
+                "--json", "scan-report", latest["id"]], cwd=work, text=True, timeout=10,
+                env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+            assert json.loads(restored) == latest and hits == before_restart
+            print("A restarted daemon returned the same saved job through the CLI without contacting the target.")
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")

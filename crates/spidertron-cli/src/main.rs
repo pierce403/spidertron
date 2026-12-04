@@ -170,6 +170,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_wait: bool,
     },
+    /// List saved project scans, or read one crawl or Site Map audit report
+    ScanReport {
+        /// Job ID from Quickscan, Site Map, or the list of reports
+        job_id: Option<String>,
+    },
     /// Show full raw request & response for an exchange ID
     Show { exchange_id: String },
     /// Replay a raw HTTP request file or stdin through spidertrond
@@ -1061,6 +1066,59 @@ fn print_crawl_response_counts(job: &Value) {
     }
 }
 
+fn scan_report_label(job: &Value) -> &'static str {
+    if job["operation"] == "selected_audit" {
+        "Site Map audit"
+    } else if job["branch_path_prefix"].is_string() {
+        "Site Map crawl"
+    } else {
+        "Quickscan"
+    }
+}
+
+fn print_saved_scan_report(job: &Value) {
+    println!("{} {} [{}] {}", scan_report_label(job), job["id"].as_str().unwrap_or(""),
+        job["status"].as_str().unwrap_or(""), job["seed_url"].as_str().unwrap_or(""));
+    let selected = job["operation"] == "selected_audit";
+    if !selected {
+        if let Some(mode) = job["mode"].as_str() {
+            println!("Crawl mode {mode}");
+        }
+    }
+    if selected || job["mode"] == "crawl_and_audit" {
+        if let Some(level) = job["audit_level"].as_str() {
+            println!("Audit level {level}");
+        }
+    }
+    if selected && job["audit_level"] == "passive" {
+        println!("Stored responses only");
+    } else if let Some(rate) = job["requests_per_second"].as_f64() {
+        println!("Job rate limit {rate} req/s");
+    }
+    if selected {
+        println!("Items processed {}/{}", job["audit_items_done"], job["audit_items_total"]);
+    } else {
+        println!("Pages {}/{} {}", job["pages_crawled"], job["max_pages"], crawl_depth_summary(job));
+        print_crawl_response_counts(job);
+    }
+    println!("New findings {}", job["findings_count"]);
+    if let Some(rows) = job["passive_check_coverage"].as_array() {
+        for row in rows {
+            print!("{} responses={} findings_created={}", row["check_id"].as_str().unwrap_or(""),
+                row["responses_inspected"], row["findings_created"]);
+            for key in ["signals_detected", "findings_suppressed", "storage_errors"] {
+                if let Some(value) = row[key].as_u64() {
+                    print!(" {key}={value}");
+                }
+            }
+            println!();
+        }
+    }
+    if let Some(reason) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
+        println!("Stop reason: {reason}");
+    }
+}
+
 fn print_sitemap_node(node: &Value, depth: usize) {
     let indent = "  ".repeat(depth);
     let kind = node["kind"].as_str().unwrap_or("");
@@ -1688,6 +1746,35 @@ async fn async_main() -> Result<()> {
                 );
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
                     eprintln!("Error: {err}");
+                }
+            }
+        }
+        Commands::ScanReport { job_id } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let base = format!("/api/projects/{pid}/quickscan");
+            if let Some(id) = job_id {
+                if matches!(id.as_str(), "" | "." | "..") {
+                    return Err(anyhow!("expected a scan job ID"));
+                }
+                let job = client.request_json("GET", &format!("{base}/{}", urlencode(&id)), None).await?;
+                if cli.json {
+                    print_output(true, &job);
+                } else {
+                    print_saved_scan_report(&job);
+                }
+            } else {
+                let data = client.request_json("GET", &base, None).await?;
+                if cli.json {
+                    print_output(true, &data);
+                } else {
+                    let jobs = data.as_array().ok_or_else(|| anyhow!("expected a list of scan jobs"))?;
+                    if jobs.is_empty() {
+                        println!("No saved scan reports for this project.");
+                    }
+                    for job in jobs {
+                        println!("{} [{}] {} {}", job["id"].as_str().unwrap_or(""), job["status"].as_str().unwrap_or(""),
+                            scan_report_label(job), job["seed_url"].as_str().unwrap_or(""));
+                    }
                 }
             }
         }
