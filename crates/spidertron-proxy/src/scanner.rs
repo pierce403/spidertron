@@ -1436,29 +1436,31 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
         }
 
         // Detect leaked secret-like tokens in responses
-        let patterns: &[(&str, &str, &str)] = &[
+        type SecretPattern = (&'static str, &'static str, regex::bytes::Regex);
+        static PATTERNS: OnceLock<[SecretPattern; 3]> = OnceLock::new();
+        let patterns = PATTERNS.get_or_init(|| [
             ("passive.leaked_aws_key", "Potential AWS Access Key in response", r"AKIA[0-9A-Z]{16}"),
             ("passive.leaked_private_key", "Private key material in response", r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"),
             ("passive.leaked_secret_token", "Potential secret/API token exposed in response", r#"(?i)(api[_-]?key|secret[_-]?token|bearer_secret)\s*[:=]\s*["']?[A-Za-z0-9_\-]{16,}"#),
-        ];
+        ].map(|(rule, title, pattern)| {
+            (rule, title, regex::bytes::Regex::new(pattern).expect("built-in disclosure pattern"))
+        }));
 
-        for &(rule_id, title, pat) in patterns {
-            if let Ok(re) = Regex::new(pat) {
-                if let Some(m) = re.find(decoded_body) {
-                    out.push(CandidateFinding {
-                        rule_id,
-                        title,
-                        severity: "high",
-                        category: "disclosure",
-                        confidence: "medium",
-                        description: "Response body contains a pattern matching sensitive credential or key material.".into(),
-                        evidence: format!(
-                            "Matched at decoded response-body byte offset {}; value omitted (see linked exchange)",
-                            m.start()
-                        ),
-                        remediation: "Remove embedded credentials/secrets from client-visible responses and rotate exposed keys.",
-                    });
-                }
+        for (rule_id, title, re) in patterns {
+            if let Some(m) = re.find(decoded_bytes) {
+                out.push(CandidateFinding {
+                    rule_id,
+                    title,
+                    severity: "high",
+                    category: "disclosure",
+                    confidence: "medium",
+                    description: "Response body contains a pattern matching sensitive credential or key material.".into(),
+                    evidence: format!(
+                        "Matched at decoded response-body byte offset {}; value omitted (see linked exchange)",
+                        m.start()
+                    ),
+                    remediation: "Remove embedded credentials/secrets from client-visible responses and rotate exposed keys.",
+                });
             }
         }
 

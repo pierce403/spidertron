@@ -1491,6 +1491,56 @@ def check_wide_crawl_pages(tab, project, token, serve, other_project, database, 
     return restore
 
 
+def check_disclosure_byte_offsets(project, token, serve):
+    markers = {
+        "passive.leaked_private_key": b"-----BEGIN PRIVATE KEY-----",
+        "passive.leaked_aws_key": b"AKIAABCDEFGHIJKLMNOP",
+        "passive.leaked_secret_token": b"api_key=TESTSECRETKEY1234567890",
+    }
+    controls = {"text": b"abc ", "binary": bytes([255, 128, 88, 32]), "clean": b"abc "}
+    hits = []
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            case = self.path.rsplit("/", 1)[-1]
+            if case not in controls:
+                self.send_error(404)
+                return
+            hits.append(self.path)
+            data = controls[case] + (b"no matching markers" if case == "clean" else b"\n".join(markers.values()))
+            body = gzip.compress(data)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+    origin = serve(Site) + "/offset"
+    for case in controls:
+        target = origin + "/" + case
+        crawl = request(project + "/quickscan", token, {"target": target, "mode": "crawl", "max_pages": 1, "max_depth": 0})
+        route = project + "/quickscan/" + crawl["id"]
+        wait_for(lambda: request(route, token)["status"] == "completed", "capture byte offsets")
+        exchange = request(route, token)["page_samples_by_depth"][0][0]["exchange_id"]
+        before = list(hits)
+        link = project + "/exchanges/" + exchange
+        wire = request(link, token)["resp_raw_base64"]
+        entity = gzip.decompress(base64.b64decode(wire).partition(b"\r\n\r\n")[2])
+        audit = request(project + "/sitemap/audit", token, {"node_id": target, "audit_level": "passive"})
+        job_url = project + "/quickscan/" + audit["id"]
+        wait_for(lambda: request(job_url, token)["status"] == "completed", "saved offset audit")
+        found = {r["rule_id"]: r for r in request(project + "/findings", token)
+                 if r["exchange_id"] == exchange and r["rule_id"] in markers}
+        assert set(found) == (set() if case == "clean" else set(markers))
+        for rule, finding in found.items():
+            assert f"byte offset {entity.index(markers[rule])};" in finding["evidence"]
+            assert markers[rule].decode() not in finding["evidence"]
+        assert request(job_url, token)["audit_requests_sent"] == 0
+        assert wire == request(link, token)["resp_raw_base64"] and hits == before
+    print("All three disclosure rules linked exact byte offsets in text and non-UTF-8 gzip bodies. The clean control produced no marker findings. Auditing and reading evidence sent zero target requests.")
+
+
 def check_saved_html_charsets(project, token, serve, chrome, work):
     markup = '<!doctype html><title>Café</title><input type="password">'
     le = markup.encode("utf-16-le")
@@ -2323,6 +2373,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         check_report_write_failure(project, token, target, work / "test.db", hits)
         check_throttled_browser_cancel(api + "/api/projects", token, serve)
         asyncio.run(check_passive_body_decoding(tab, project, token, serve, cli, work))
+        check_disclosure_byte_offsets(project, token, serve)
         check_saved_html_charsets(project, token, serve, chrome, work)
         asyncio.run(check_plaintext_password_fields(tab, project, token, serve))
         wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)

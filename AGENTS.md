@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Use byte-regex offsets directly on decompressed entity bytes for disclosure findings. A four-byte prefix beginning with two invalid UTF-8 bytes grew to eight bytes in the display string. The three-rule compressed fixture checks each reported offset against the stored and independently decompressed capture.
+
 - A complete HTTP decompression can still yield UTF-16 HTML. Apply character decoding before checking HTML elements and before displaying the saved HTML text. A Unicode BOM overrides the HTTP charset. Keep decoded entity bytes, raw edit spans, binary signatures and disclosure offsets independent of text transcoding. The loopback browser fixture includes conflicting labels and a wrong-label negative.
 
 - Use the same bounded inspection decoder for saved-message inspection and passive findings. In History, check both the actual decoded text and the render control. A failed or unsupported representation can retain bytes for diagnosis but must not offer HTML rendering or parsed body fields.
