@@ -199,4 +199,43 @@ mod compliance_tests {
         assert_eq!(pg.backend_name(), "postgres");
         run_store_compliance(&pg);
     }
+
+    /// The synchronous PostgreSQL client must also work when the node calls
+    /// ProjectStore from a Tokio current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn postgres_compliance_inside_async_runtime_when_url_configured() {
+        let Ok(url) = std::env::var("SPIDERTRON_TEST_PG_URL") else {
+            return;
+        };
+        let pg = PostgresStore::connect(&url).expect("connect from async runtime");
+        run_store_compliance(&pg);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_to_live_postgres_migration_inside_async_runtime_when_url_configured() {
+        let Ok(url) = std::env::var("SPIDERTRON_TEST_PG_URL") else {
+            return;
+        };
+        let src = SqliteStore::open_in_memory().unwrap();
+        src.set_meta("node_ed25519_secret_hex", "synthetic-test-key").unwrap();
+        run_store_compliance(&src);
+
+        let pg = PostgresStore::connect(&url).expect("connect from async runtime");
+        let report = migrate_store(&src, &pg).unwrap();
+        assert_eq!(report.projects, 2);
+        assert_eq!(report.tasks, 1);
+        assert_eq!(report.exchanges, 1);
+        assert_eq!(report.findings, 1);
+        assert_eq!(report.scope_rules, 1);
+        assert_eq!(pg.get_meta("node_ed25519_secret_hex").unwrap().as_deref(), Some("synthetic-test-key"));
+
+        let p1_name = src.list_projects().unwrap().into_iter().find(|p| p.name.starts_with("p1-")).unwrap().name;
+        let p1 = pg.get_project_by_name(&p1_name).unwrap().unwrap();
+        let exchanges = pg.list_exchanges(&p1.id, &ExchangeFilter::default()).unwrap();
+        assert_eq!(exchanges.len(), 1);
+        let detail = pg.get_exchange(&p1.id, &exchanges[0].id).unwrap().unwrap();
+        assert!(detail.req_raw.ends_with(b"\x00\xffab"));
+        assert_eq!(detail.summary.actor_name, "fabian");
+        assert_eq!(pg.list_findings(&p1.id).unwrap().len(), 1);
+    }
 }

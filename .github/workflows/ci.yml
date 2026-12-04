@@ -127,6 +127,10 @@ jobs:
       - name: Run full workspace unit & loopback integration tests
         run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
 
+      - name: Verify PostgreSQL store and node on a live database
+        if: matrix.target == 'linux-x86_64'
+        run: bash tools/test-postgres-runtime.sh --target ${{ matrix.rust_target }}
+
       - name: Build CLI, daemon & native Tauri v2 desktop binaries
         run: |
           cargo +1.91.1 build --locked --bins --target ${{ matrix.rust_target }}

@@ -178,6 +178,17 @@ async fn control_api_enforces_auth_isolates_projects_and_audits_attributed_actio
 
 #[tokio::test]
 async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
+    check_saved_site_map(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_postgres_node_serves_saved_site_map_when_configured() {
+    if let Ok(url) = std::env::var("SPIDERTRON_TEST_PG_URL") {
+        check_saved_site_map(Some(url)).await;
+    }
+}
+
+async fn check_saved_site_map(database_url: Option<String>) {
     use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
     use spidertron_store::{FindingRecord, NewExchange};
 
@@ -186,7 +197,7 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
         api_addr: "127.0.0.1:0".into(),
         proxy_addr: "127.0.0.1:0".into(),
         db_path: None,
-        database_url: None,
+        database_url,
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "sitemap-proj".into(),
@@ -195,7 +206,9 @@ async fn sitemap_api_builds_tree_filters_scope_and_exports_endpoint_graph() {
     .await
     .unwrap();
 
-    let pid = node.runtime.proxy_ctx.current_project_id();
+    let pid = node.runtime.store
+        .create_project(&format!("sitemap-fixture-{}", new_id()), "", "fixture")
+        .unwrap().id;
 
     let (unauthenticated, _) = http_call(node.api_addr, "GET", "/api/scanner/checks", None, None, None, None).await;
     assert_eq!(unauthenticated, 401);

@@ -241,6 +241,10 @@ jobs:
       - name: Run locked Rust workspace tests
         run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
 
+      - name: Verify PostgreSQL store and node on a live database
+        if: matrix.target == 'linux-x86_64'
+        run: bash tools/test-postgres-runtime.sh --target ${{ matrix.rust_target }}
+
       - name: Build locked release binaries (CLI, daemon, Tauri desktop)
         run: |
           cargo +1.91.1 build --locked --release --bins --target ${{ matrix.rust_target }}

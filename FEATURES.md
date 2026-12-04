@@ -158,6 +158,7 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
   - Supports filtering by host, method, path, status range, content type, source, actor, task, scope, WebSocket flag, and substring/regex search over raw headers and bodies
   - Supports tagging/annotating exchanges and exporting deterministic content-addressed `ScanArtifactEnvelope` JSON
 - **Test Criteria**:
+  - [x] PostgreSQL 16 supports daemon startup, reads, writes and shutdown within the node's Tokio runtime. Live tests cover the store compliance suite, SQLite migration with binary traffic and attribution, and authenticated Site Map and artifact retrieval. The Linux x86_64 CI and release jobs run `bash tools/test-postgres-runtime.sh` with a disposable database.
   - [x] Schema DDL generates cleanly for both SQLite (`BLOB`) and PostgreSQL (`BYTEA`) without SQLite-only keywords (`spidertron-store::schema`)
   - [x] Filter queries accurately match host, method, source, actor, task, scope, and raw body substring/regex patterns (`spidertron-store::sqlite` + live E2E)
   - [x] Retrieving an exchange returns exact raw outbound and inbound bytes identical to wire traffic (`spidertron-store::sqlite` + `spidertron-proxy::integration`)
