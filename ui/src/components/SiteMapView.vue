@@ -641,6 +641,9 @@ onMounted(() => {
       selected {{ displayedJob.audit_level.replace('_', ' ') }} audit ·
       items {{ displayedJob.audit_items_done }}/{{ displayedJob.audit_items_total }} (cap {{ displayedJob.max_audit_items }}) ·
       skipped {{ displayedJob.audit_items_skipped }} ·
+      <span v-if="displayedJob.selected_records_without_status" title="In-scope records examined during selection, including repeated requests">
+        records without HTTP status {{ displayedJob.selected_records_without_status }} ·
+      </span>
       findings {{ displayedJob.findings_count }} ·
       passive submissions {{ displayedJob.passive_responses_submitted }} ·
       passive checks {{ displayedJob.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·

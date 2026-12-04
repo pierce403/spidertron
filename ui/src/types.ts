@@ -341,6 +341,7 @@ export interface QuickScanJobRecord {
   operation: "crawl" | "selected_audit";
   selected_node_id: string | null;
   audit_items_total: number;
+  selected_records_without_status?: number;
   audit_items_done: number;
   audit_items_skipped: number;
   mode: "crawl" | "crawl_and_audit";

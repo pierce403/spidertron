@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 from threading import Thread
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import websockets
@@ -181,15 +183,61 @@ def check_finding_write_failure(project, token, node_id, database, tab):
     print(f"Reported {failed['storage_errors']} failed writes and stored all {recovered['findings_created']} findings on retry.")
 
 
+def check_records_without_status(project, token, target, hits, tab):
+    origin = urlsplit(target)
+    def capture(path):
+        result = request(project + "/replay/oneshot", token, {
+            "target_host": origin.hostname, "target_port": origin.port,
+            "raw_request_text": f"GET {path} HTTP/1.1\r\nHost: {origin.netloc}\r\nConnection: close\r\n\r\n",
+        })
+        return result["exchange"]
+
+    section = "/response-check"
+    good = capture(section + "/ok")
+    older = capture(section + "/mixed")
+    assert good["status_code"] == older["status_code"] == 200
+    for path in (section + "/mixed", section + "/closed", section + "/closed", "/response-check-sibling/closed"):
+        assert capture(path)["status_code"] is None
+
+    before = list(hits)
+    jobs_before = len(request(project + "/quickscan", token))
+    audit_url = project + "/sitemap/audit"
+    try:
+        request(audit_url, token, {"node_id": target + section + "/closed", "audit_level": "passive"})
+    except HTTPError as error:
+        assert error.code == 400
+        body = json.load(error)
+        assert "HTTP response status" in body["error"] and "2 in-scope request records" in body["error"], body
+    else:
+        raise AssertionError("A response-less endpoint unexpectedly started an audit")
+    assert len(request(project + "/quickscan", token)) == jobs_before
+    job = request(audit_url, token, {"node_id": target + section, "audit_level": "passive"})
+    url = project + "/quickscan/" + job["id"]
+    wait_for(lambda: request(url, token)["status"] != "running", "mixed-response branch audit")
+    result = request(url, token)
+    assert result["status"] == "completed" and result["audit_requests_sent"] == 0
+    assert result["selected_records_without_status"] == 3
+    assert result["audit_items_done"] == result["passive_responses_submitted"] == 2
+    for check in result["passive_check_coverage"]:
+        assert {item["exchange_id"] for item in check["recent_responses"]} == {good["id"], older["id"]}
+    asyncio.run(inspect_storage_outcome(tab, "completed", "records without HTTP status 3"))
+    assert hits == before
+    print("Mixed branch audited two saved responses and reported three records without HTTP status. The response-less endpoint reported both failed requests.")
+
+
 def exercise(binary, chrome):
     hits = []
 
     class Target(BaseHTTPRequestHandler):
         def do_GET(self):
             hits.append(self.path)
+            if self.path.endswith("/closed") or (self.path == "/response-check/mixed" and hits.count(self.path) == 2):
+                self.close_connection = True
+                return
             pages = {"/": b"home", "/sitemap.xml": b"<urlset><url><loc>/mapped</loc></url></urlset>",
                      "/mapped": b'<a href="/child">child</a>', "/child": b'<a href="/grandchild">grandchild</a>',
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
+            pages.update({"/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
             self.send_response(200 if self.path in pages else 404)
             self.send_header("Content-Type", "application/xml" if self.path == "/sitemap.xml" else "text/html")
@@ -274,6 +322,7 @@ def exercise(binary, chrome):
         before_retry = list(hits)
         check_finding_write_failure(project, token, target + "/child", work / "test.db", tab)
         assert hits == before_retry
+        check_records_without_status(project, token, target, hits, tab)
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")
 

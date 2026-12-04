@@ -141,6 +141,7 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Count status-less records after origin, path, scope, source, and WebSocket filtering but before method/path/query deduplication. A recent failed request must leave an older usable response selectable.
 - Job completion must account for passive finding writes. Use the recorded per-analyzer error counts when an audit would otherwise finish successfully. Keep cancellation, pause, and existing incomplete reasons intact.
 - Repeating a passive audit over the same stored response can produce signals and zero new findings. Use the response sample to inspect duplicates and open its exact exchange in History. Old records can lack outcome counts.
 - A project refresh waits for multiple API responses. Keep newer job events received during that refresh when applying its job list. A terminal audit status must survive a delayed running snapshot.
