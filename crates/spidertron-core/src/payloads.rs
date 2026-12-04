@@ -1,5 +1,6 @@
 use crate::codec::{apply_single, CodecOp};
 use crate::fuzzer::{parse_template, AttackMode, FuzzCase};
+use crate::wordlist::WordlistIndex;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{Duration, NaiveDate};
@@ -58,8 +59,14 @@ pub enum PayloadSource {
         #[serde(default = "default_extensions")]
         extensions: Vec<String>,
     },
-    /// Loads lines from a local wordlist file (retaining exact whitespace lines).
-    WordlistFile { path: String },
+    /// Reads one payload per line of a local wordlist file, as raw bytes: whitespace is
+    /// kept and the file does not have to be UTF-8. The file is scanned once for its line
+    /// offsets and then read a line at a time.
+    WordlistFile {
+        path: String,
+        #[serde(skip)]
+        index: WordlistIndex,
+    },
     /// Response-derived sequential token chain (requires `concurrency == 1`).
     RecursiveGrep {
         initial_value: String,
@@ -244,6 +251,11 @@ pub fn apply_processor_chain(
 }
 
 impl PayloadSource {
+    /// A wordlist file source whose line index is built on first use.
+    pub fn wordlist_file(path: impl Into<String>) -> Self {
+        PayloadSource::WordlistFile { path: path.into(), index: WordlistIndex::default() }
+    }
+
     pub fn is_recursive_grep(&self) -> bool {
         matches!(self, PayloadSource::RecursiveGrep { .. })
     }
@@ -295,7 +307,7 @@ impl PayloadSource {
                 }
                 Ok(())
             }
-            PayloadSource::WordlistFile { path } => {
+            PayloadSource::WordlistFile { path, .. } => {
                 if !std::path::Path::new(path).exists() {
                     return Err(format!("wordlist file '{path}' not found"));
                 }
@@ -356,10 +368,7 @@ impl PayloadSource {
                 Ok(generate_usernames(base).len() as u128)
             }
             PayloadSource::ExtensionGenerator { extensions, .. } => Ok(extensions.len() as u128),
-            PayloadSource::WordlistFile { path } => {
-                let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-                Ok(txt.lines().count() as u128)
-            }
+            PayloadSource::WordlistFile { path, index } => Ok(index.line_count(path)? as u128),
             PayloadSource::RecursiveGrep { max_iterations, .. } => Ok(*max_iterations as u128),
         }
     }
@@ -471,10 +480,7 @@ impl PayloadSource {
             PayloadSource::ExtensionGenerator { base, extensions } => {
                 Ok(extensions.get(idx as usize).map(|ext| format!("{base}{ext}").into_bytes()))
             }
-            PayloadSource::WordlistFile { path } => {
-                let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-                Ok(txt.lines().nth(idx as usize).map(|l| l.as_bytes().to_vec()))
-            }
+            PayloadSource::WordlistFile { path, index } => index.line(path, idx as u64),
             PayloadSource::RecursiveGrep { initial_value, .. } => {
                 Ok(Some(initial_value.as_bytes().to_vec()))
             }
@@ -911,5 +917,90 @@ mod tests {
         }];
         assert!(validate_payload_specs(&rec_spec, 2).is_err());
         assert_eq!(validate_payload_specs(&rec_spec, 1).unwrap(), true);
+    }
+
+    fn wordlist_specs(list: &crate::wordlist::TempWordlist) -> Vec<PayloadSetSpec> {
+        vec![PayloadSetSpec { source: PayloadSource::wordlist_file(list.path()), processors: Vec::new() }]
+    }
+
+    #[test]
+    fn wordlist_file_payloads_are_the_exact_bytes_of_each_line() {
+        let list = crate::wordlist::TempWordlist::new(b"admin\r\n\xff\xfe\n\n  two words \nlast");
+        let specs = wordlist_specs(&list);
+        let source = &specs[0].source;
+        assert_eq!(source.exact_len().unwrap(), 5);
+        let items: Vec<Vec<u8>> = (0..5).map(|idx| source.item_at(idx).unwrap().unwrap()).collect();
+        assert_eq!(items, [&b"admin"[..], b"\xff\xfe", b"", b"  two words ", b"last"]);
+        assert_eq!(source.item_at(5).unwrap(), None);
+
+        // Requests carry the bytes of the line. Only the displayed payload is lossy text.
+        let template = "POST /login HTTP/1.1\r\nHost: fixture.invalid\r\n\r\nuser=\u{a7}a\u{a7}&pass=\u{a7}b\u{a7}".as_bytes();
+        assert_eq!(estimate_specs_cardinality(template, AttackMode::Sniper, &specs).unwrap(), (10, 2));
+        let case = synthesize_spec_case_at(template, AttackMode::Sniper, &specs, 6, None).unwrap().unwrap();
+        assert!(case.raw_request.ends_with(b"\r\n\r\nuser=a&pass=\xff\xfe"), "{:?}", case.raw_request);
+        assert_eq!(case.payloads, ["\u{fffd}\u{fffd}"]);
+        let case = synthesize_spec_case_at(template, AttackMode::BatteringRam, &specs, 3, None).unwrap().unwrap();
+        assert!(case.raw_request.ends_with(b"user=  two words &pass=  two words "));
+        assert_eq!(synthesize_spec_case_at(template, AttackMode::Sniper, &specs, 10, None).unwrap().map(|case| case.iteration), None);
+
+        // Processors receive the same bytes.
+        let encoded = vec![PayloadSetSpec {
+            source: specs[0].source.clone(),
+            processors: vec![PayloadProcessor::Hash { algorithm: "md5".into() }],
+        }];
+        let case = synthesize_spec_case_at(template, AttackMode::BatteringRam, &encoded, 1, None).unwrap().unwrap();
+        assert_eq!(case.payloads, ["f3b25701fe362ec84616a93a45ce9998"]);
+
+        // The stored form is unchanged: the line index is not part of it.
+        let json = serde_json::to_value(source).unwrap();
+        assert_eq!(json, serde_json::json!({"kind": "wordlist_file", "path": list.path()}));
+        let reopened: PayloadSource = serde_json::from_value(json).unwrap();
+        assert_eq!(reopened.item_at(1).unwrap().unwrap(), b"\xff\xfe");
+
+        let missing = vec![PayloadSetSpec {
+            source: PayloadSource::wordlist_file(format!("{}.missing", list.path())),
+            processors: Vec::new(),
+        }];
+        assert!(validate_payload_specs(&missing, 1).unwrap_err().contains("words.txt.missing"));
+    }
+
+    /// What each case cost before the line index: the whole file read and split four
+    /// times, three for the line count and one for the line.
+    fn reread_whole_file(path: &str, idx: usize) -> Vec<u8> {
+        for _ in 0..3 {
+            std::hint::black_box(std::fs::read_to_string(path).unwrap().lines().count());
+        }
+        std::fs::read_to_string(path).unwrap().lines().nth(idx).unwrap().as_bytes().to_vec()
+    }
+
+    #[test]
+    #[ignore = "measurement: run with --release -- --ignored --nocapture"]
+    fn profile_wordlist_case_synthesis() {
+        let template = "GET /login?user=\u{a7}x\u{a7} HTTP/1.1\r\nHost: fixture.invalid\r\n\r\n".as_bytes();
+        for lines in [2_000usize, 20_000, 200_000, 2_000_000] {
+            let words: String = (0..lines).map(|n| format!("candidate-{n:07}\n")).collect();
+            let list = crate::wordlist::TempWordlist::new(words.as_bytes());
+            let specs = wordlist_specs(&list);
+            let started = std::time::Instant::now();
+            let mut request_bytes = 0usize;
+            for idx in 0..lines as u128 {
+                let case = synthesize_spec_case_at(template, AttackMode::Sniper, &specs, idx, None).unwrap().unwrap();
+                request_bytes += case.raw_request.len();
+            }
+            let indexed = started.elapsed().as_secs_f64();
+            // The quadratic reference is only practical for the two small lists.
+            let reread = (lines <= 20_000).then(|| {
+                let (path, started) = (list.path(), std::time::Instant::now());
+                for idx in 0..lines {
+                    std::hint::black_box(reread_whole_file(&path, idx));
+                }
+                started.elapsed().as_secs_f64()
+            });
+            println!(
+                "{{\"lines\":{lines},\"wordlist_bytes\":{},\"request_bytes\":{request_bytes},\"indexed_ms\":{:.2},\"indexed_us_per_case\":{:.2},\"reread_ms\":{}}}",
+                words.len(), indexed * 1e3, indexed * 1e6 / lines as f64,
+                reread.map_or("null".to_string(), |seconds| format!("{:.2}", seconds * 1e3)),
+            );
+        }
     }
 }

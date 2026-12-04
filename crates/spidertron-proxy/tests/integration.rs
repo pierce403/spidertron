@@ -7880,3 +7880,238 @@ async fn profile_quickscan_progress_checkpoints() {
     }
     target.abort();
 }
+
+#[tokio::test]
+async fn par09_wordlist_file_payloads_reach_the_target_as_exact_bytes() {
+    use spidertron_core::payloads::{PayloadSetSpec, PayloadSource};
+    use std::sync::Mutex as StdMutex;
+
+    // 600 lines pass two recorded offsets of the line index. Three lines are not UTF-8.
+    let mut words: Vec<Vec<u8>> = (0..600).map(|n| format!("word-{n}").into_bytes()).collect();
+    words[3] = b"\xff\xfe\x80".to_vec();
+    words[299] = b"caf\xe9".to_vec();
+    words[599] = b"\xc0\xafetc".to_vec();
+    let dir = std::env::temp_dir().join(format!("spidertron-par09-wordlist-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("words.txt");
+    // Mixed CRLF and LF endings, and no line feed after the last line.
+    let mut file = Vec::new();
+    for (n, word) in words.iter().enumerate() {
+        file.extend_from_slice(word);
+        if n + 1 < words.len() {
+            file.extend_from_slice(if n % 2 == 0 { b"\r\n" } else { b"\n" });
+        }
+    }
+    std::fs::write(&path, &file).unwrap();
+
+    // The target records the bytes between the fixed parts of each request line.
+    let seen: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::new(StdMutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let (mut head, mut buffer) = (Vec::new(), [0u8; 1024]);
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        head.extend_from_slice(&buffer[..read]);
+                    }
+                    let line = head.split(|&byte| byte == b'\r').next().unwrap_or_default();
+                    let item = line
+                        .strip_prefix(b"GET /probe?item=")
+                        .and_then(|rest| rest.strip_suffix(b" HTTP/1.1"))
+                        .unwrap_or(b"<another request line>");
+                    seen.lock().unwrap().push(item.to_vec());
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                });
+            }
+        });
+    }
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let pid = store.create_project("par09-wordlist", "PAR-09", "fabian").unwrap().id;
+    let (events, _) = broadcast::channel::<NodeEvent>(256);
+    let runner = Arc::new(AutomateRunner::new());
+    let request = |name: &str| StartFuzzRequest {
+        project_id: pid.clone(),
+        name: name.into(),
+        target_host: "127.0.0.1".into(),
+        target_port: port,
+        use_tls: false,
+        attack_mode: AttackMode::Sniper,
+        template_raw: format!("GET /probe?item=\u{a7}x\u{a7} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+        payload_sets: Vec::new(),
+        grep_pattern: String::new(),
+        concurrency: 4,
+        delay_ms: 0,
+        auto_content_length: false,
+        attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+        session_id: None,
+        pool_id: None,
+        require_in_scope: false,
+    };
+    let specs = |path: &std::path::Path| {
+        vec![PayloadSetSpec { source: PayloadSource::wordlist_file(path.to_str().unwrap()), processors: Vec::new() }]
+    };
+
+    // A missing wordlist is refused before any request is sent.
+    let refused = runner.start_job_with_specs(Arc::clone(&store), events.clone(), request("missing"), specs(&dir.join("absent.txt")), Vec::new());
+    assert!(refused.unwrap_err().contains("absent.txt"));
+
+    let job = runner
+        .start_job_with_specs(Arc::clone(&store), events.clone(), request("wordlist"), specs(&path), Vec::new())
+        .unwrap();
+    assert_eq!(job.total_requests, 600);
+    for _ in 0..3000 {
+        if store.get_fuzz_job(&pid, &job.id).unwrap().unwrap().status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let finished = store.get_fuzz_job(&pid, &job.id).unwrap().unwrap();
+    assert_eq!((finished.status.as_str(), finished.completed_requests), ("completed", 600));
+
+    // Every line arrived once, byte for byte, and nothing else did.
+    let mut received = seen.lock().unwrap().clone();
+    received.sort();
+    let mut expected = words.clone();
+    expected.sort();
+    assert!(received == expected, "{} requests, {} lines", received.len(), expected.len());
+
+    // The saved request of a non-UTF-8 line holds the same bytes.
+    let results = store.list_fuzz_results(&pid, &job.id).unwrap();
+    assert_eq!(results.len(), 600);
+    for (iteration, word) in [(3, &words[3]), (299, &words[299]), (599, &words[599])] {
+        let result = results.iter().find(|result| result.iteration == iteration).unwrap();
+        let saved = store.get_exchange(&pid, result.exchange_id.as_deref().unwrap()).unwrap().unwrap();
+        let line = [b"GET /probe?item=", word.as_slice(), b" HTTP/1.1\r\n"].concat();
+        assert!(saved.req_raw.starts_with(&line), "iteration {iteration}: {:?}", &saved.req_raw[..line.len().min(saved.req_raw.len())]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn par09_unreadable_wordlist_pauses_the_job_and_resume_sends_the_rest() {
+    use spidertron_core::payloads::{PayloadSetSpec, PayloadSource};
+    use spidertron_proxy::automate::load_fuzz_checkpoint;
+    use std::sync::Mutex as StdMutex;
+
+    let dir = std::env::temp_dir().join(format!("spidertron-par09-wordlist-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("words.txt");
+    let words = b"one\ntwo\nthree\nfour\nfive\nsix\n";
+    std::fs::write(&path, words).unwrap();
+
+    // The target reports the third request and holds its response until released.
+    let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let (arrived, mut third_arrived) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    {
+        let (seen, release) = (Arc::clone(&seen), Arc::clone(&release));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (seen, release, arrived) = (Arc::clone(&seen), Arc::clone(&release), arrived.clone());
+                tokio::spawn(async move {
+                    let (mut head, mut buffer) = (Vec::new(), [0u8; 1024]);
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        head.extend_from_slice(&buffer[..read]);
+                    }
+                    let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                    let item = line.trim_start_matches("GET /probe?item=").trim_end_matches(" HTTP/1.1").to_string();
+                    let third = item == "three";
+                    seen.lock().unwrap().push(item);
+                    if third {
+                        let _ = arrived.send(());
+                        release.notified().await;
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                });
+            }
+        });
+    }
+
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let pid = store.create_project("par09-wordlist-pause", "PAR-09", "fabian").unwrap().id;
+    let (events, _) = broadcast::channel::<NodeEvent>(256);
+    let runner = Arc::new(AutomateRunner::new());
+    let job = runner
+        .start_job_with_specs(
+            Arc::clone(&store),
+            events.clone(),
+            StartFuzzRequest {
+                project_id: pid.clone(),
+                name: "wordlist-pause".into(),
+                target_host: "127.0.0.1".into(),
+                target_port: port,
+                use_tls: false,
+                attack_mode: AttackMode::Sniper,
+                template_raw: format!("GET /probe?item=\u{a7}x\u{a7} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+                payload_sets: Vec::new(),
+                grep_pattern: String::new(),
+                concurrency: 1,
+                delay_ms: 0,
+                auto_content_length: false,
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+                session_id: None,
+                pool_id: None,
+                require_in_scope: false,
+            },
+            vec![PayloadSetSpec { source: PayloadSource::wordlist_file(path.to_str().unwrap()), processors: Vec::new() }],
+            Vec::new(),
+        )
+        .unwrap();
+    async fn settled(store: &Arc<dyn ProjectStore>, pid: &str, job_id: &str) -> (String, i64) {
+        for _ in 0..1500 {
+            let job = store.get_fuzz_job(pid, job_id).unwrap().unwrap();
+            if job.status != "running" {
+                return (job.status, job.completed_requests);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        ("running".into(), -1)
+    }
+    let pause_reason = |store: &Arc<dyn ProjectStore>| {
+        load_fuzz_checkpoint(store.as_ref(), &job.id).unwrap().pause_reason.unwrap_or_default()
+    };
+
+    // The wordlist disappears while the third request is in flight.
+    third_arrived.recv().await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    release.notify_one();
+    assert_eq!(settled(&store, &pid, &job.id).await, ("paused".into(), 3));
+    let reason = pause_reason(&store);
+    assert!(reason.starts_with("payload source failed: ") && reason.contains("words.txt"), "{reason}");
+    assert_eq!(*seen.lock().unwrap(), ["one", "two", "three"]);
+
+    // Resuming without the file pauses again and sends nothing.
+    runner.resume_interrupted_job(Arc::clone(&store), events.clone(), &pid, &job.id, false).unwrap();
+    assert_eq!(settled(&store, &pid, &job.id).await, ("paused".into(), 3));
+    assert!(pause_reason(&store).contains("words.txt"));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // With the file back, the job sends the remaining lines once each.
+    std::fs::write(&path, words).unwrap();
+    runner.resume_interrupted_job(Arc::clone(&store), events.clone(), &pid, &job.id, false).unwrap();
+    assert_eq!(settled(&store, &pid, &job.id).await, ("completed".into(), 6));
+    assert_eq!(*seen.lock().unwrap(), ["one", "two", "three", "four", "five", "six"]);
+    assert_eq!(pause_reason(&store), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -531,13 +531,13 @@ impl AutomateRunner {
                 None
             }
         });
-        let specs_total = if !payload_specs.is_empty() {
-            estimate_specs_cardinality(&job_meta.template_raw, job_meta.attack_mode, &payload_specs)
-                .map(|(t, _)| t)
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        // A payload source that cannot be read pauses the job. Counting it as zero cases
+        // would end the job as completed with requests unsent.
+        let (specs_total, specs_error) =
+            match estimate_specs_cardinality(&job_meta.template_raw, job_meta.attack_mode, &payload_specs) {
+                Ok((total, _)) => (total, None),
+                Err(error) => (0, Some(format!("payload source failed: {error}"))),
+            };
 
         tokio::spawn(async move {
             let mut iter = FuzzCaseIter::starting_at(
@@ -554,7 +554,7 @@ impl AutomateRunner {
             let mut in_flight_iters: BTreeSet<u64> = BTreeSet::new();
             let mut completed_count = initial_cp.completed_requests;
             let mut next_dispatch = initial_cp.next_iteration;
-            let mut policy_pause_reason: Option<String> = None;
+            let mut policy_pause_reason: Option<String> = specs_error;
             let mut manual_paused_emitted = false;
             let mut exhausted = false;
 
@@ -666,7 +666,11 @@ impl AutomateRunner {
                                     break;
                                 }
                                 Ok(None) => continue, // filtered by SkipIfRegex
-                                Err(_) => break,
+                                Err(error) => {
+                                    // Stop at this case so that a resumed job sends it.
+                                    policy_pause_reason = Some(format!("payload source failed: {error}"));
+                                    break;
+                                }
                             }
                         }
                         found

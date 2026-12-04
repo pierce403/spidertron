@@ -149,6 +149,9 @@ cargo test --locked -p spidertron-proxy progress_checkpoint
 # Existing lazy billion-case fuzz-space guard.
 cargo test --locked -p spidertron-core huge_cartesian_space_iterates_lazily_in_o1_memory
 
+# Wordlist line index guards, also included in cargo test --workspace.
+cargo test --locked -p spidertron-core wordlist
+
 # Full behavior, raw-byte, scope, and loopback integration suite.
 cargo test --locked --workspace
 ```
@@ -266,6 +269,45 @@ per checkpoint grow with the audit, and a job lasting many intervals still write
 its ledger many times. After a crash, the saved counters and ledger of an
 interrupted job can trail its last progress by one interval. The planned next step
 stores ledger rows append-only and sends compact progress events.
+
+## Wordlist payloads
+
+A fuzz job builds one request at a time from an index into its payload sources.
+For a wordlist file, each request of a Sniper job used to read the whole file four
+times: three times to count its lines and once to pick the line. A job over a wordlist of N
+lines therefore read N files, and a wordlist that was not valid UTF-8 was refused.
+
+A wordlist source now scans its file once, keeping the byte offset of every 256th
+line, which is eight bytes of memory per 256 lines. Each request seeks to the
+nearest recorded line and reads forward, so it costs the same for the first line
+and the last. The source checks the size and modification time of the file on each
+access and scans again when either has changed. Lines are raw bytes with the
+boundaries of `str::lines`, so text wordlists yield the same payloads as before.
+
+| Wordlist | Cases | Whole file read per case | Line index |
+| --- | ---: | ---: | ---: |
+| 2,000 lines, 36 KB | 2,000 | 166 ms (164–168) | 18 ms (16–18) |
+| 20,000 lines, 360 KB | 20,000 | 14,668 ms (14,637–14,974) | 170 ms (164–171) |
+| 200,000 lines, 3.6 MB | 200,000 | not run | 1,615 ms (1,604–1,655) |
+| 2,000,000 lines, 36 MB | 2,000,000 | not run | 16,794 ms (16,508–16,911) |
+
+Times are for building every request of a one-position Sniper job, without sending
+it: median and range of three optimized-build runs on an Intel Core Ultra 7 165H
+under Linux with Rust 1.91.1 and the wordlist on a local ZFS dataset. The
+whole-file column is a reference in the test that repeats the four reads the old
+code made. The old code itself took 20.1 s for the 20,000-line list on the same
+machine while another build was running. With the index a case costs about 8
+microseconds at every size. The runs do not measure a network filesystem, Windows
+or macOS file opening, or the requests themselves.
+
+```bash
+cargo test --locked --release -p spidertron-core --lib profile_wordlist -- --ignored --nocapture
+```
+
+Remaining cost: each Sniper case still makes four `stat` calls and opens the file
+once.
+A same-size rewrite of the wordlist within one tick of the file system's clock is
+not noticed.
 
 ## Site Map desktop viewport
 
