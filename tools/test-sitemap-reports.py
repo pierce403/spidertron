@@ -533,6 +533,73 @@ async def check_csp_headers(tab, project, token, target, hits, reports):
     print("Chromium fetched the image under the report-only policy and reported the violation to the loopback receiver. With both headers present, the enforced policy blocked the image.")
     print("Passive branch audit linked the empty enforced CSP to its saved HTML response. Chromium loaded the image with the empty policy and blocked it with either restrictive header control.")
 
+# The last field is whether a second HTTP origin can embed the document.
+FRAME_POLICIES = {
+    "wildcard-deny": (["frame-ancestors *"], "DENY", False, True),
+    "wildcard-sameorigin": (["frame-ancestors 'self' *"], "SAMEORIGIN", False, True),
+    "first-wildcard": (["frame-ancestors *; frame-ancestors 'self'"], "DENY", False, True),
+    "first-self": (["frame-ancestors 'self'; frame-ancestors *"], "DENY", False, False),
+    "second-header": (["frame-ancestors *", "frame-ancestors 'self'"], "", False, False),
+    "policy-list": (["frame-ancestors *, frame-ancestors 'none'"], "", False, False),
+    "empty": (["frame-ancestors"], "", False, False),
+    "unsupported": (["frame-ancestors 'unsafe-inline'"], "", False, False),
+    "report-only": (["frame-ancestors *"], "DENY", True, False),
+    "fallback": (["default-src 'self'"], "DENY", False, False),
+    "unprotected": ([], "", False, True),
+}
+
+
+async def check_frame_policies(tab, project, token, target, hits):
+    prefix = "/frame-policy/"
+    exchanges = {}
+    async with site_map(tab) as (evaluate, until):
+        assert await evaluate("location.origin") != target
+        for case, (_, _, _, allowed) in FRAME_POLICIES.items():
+            url = target + prefix + case
+            await evaluate(f"""(() => {{
+                const frame = document.createElement('iframe');
+                frame.id = 'frame-policy-control';
+                frame.onload = () => frame.dataset.loaded = 'yes';
+                frame.src = {json.dumps(url)};
+                document.body.appendChild(frame);
+            }})()""")
+            await until("document.getElementById('frame-policy-control')?.dataset.loaded === 'yes'", case)
+            assert ("/policy-image/frame-" + case + ".svg" in hits) == allowed, case
+            await evaluate("document.getElementById('frame-policy-control').remove()")
+            job = request(project + "/quickscan", token, {"target": url, "mode": "crawl", "max_depth": 0, "max_pages": 1})
+            job_url = project + "/quickscan/" + job["id"]
+            wait_for(lambda: request(job_url, token)["status"] == "completed", case)
+            exchanges[case] = request(job_url, token)["page_samples_by_depth"][0][0]["exchange_id"]
+    print("Chromium verified cross-origin framing for all eleven local policy combinations.")
+    before = list(hits)
+    audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix[:-1], "audit_level": "passive"})
+    job_url = project + "/quickscan/" + audit["id"]
+    wait_for(lambda: request(job_url, token)["status"] == "completed", "frame-policy audit")
+    result = request(job_url, token)
+    assert result["audit_requests_sent"] == 0 and hits == before
+    assert result["passive_responses_submitted"] == len(exchanges)
+    family = next(row for row in result["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+    checks = {sample["exchange_id"]: sample["page_header_checks"]["missing_clickjacking_protection"]
+              for sample in family["recent_responses"]}
+    # Branch audits consolidate this rule per origin. Audit the affected saved
+    # endpoints independently to verify the evidence attached to each finding.
+    for case, (_, _, _, allowed) in FRAME_POLICIES.items():
+        if allowed:
+            audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix + case, "audit_level": "passive"})
+            job_url = project + "/quickscan/" + audit["id"]
+            wait_for(lambda: request(job_url, token)["status"] == "completed", "framing endpoint audit")
+    assert hits == before
+    findings = {f["exchange_id"]: f for f in request(project + "/findings", token)
+                if f["rule_id"] == "passive.missing_clickjacking_protection"}
+    for case, exchange in exchanges.items():
+        allowed = FRAME_POLICIES[case][-1]
+        assert checks[exchange] == allowed, (case, checks[exchange], allowed)
+        assert (exchange in findings) == allowed, case
+        if allowed and case != "unprotected":
+            assert "wildcard" in findings[exchange]["description"] and "'none'" in findings[exchange]["remediation"]
+    print("The saved-response audit agreed with Chromium for every framing control and made zero target requests.")
+
+
 async def check_partitioned_cookie(tab, project, token, target, hits):
     origin = urlsplit(target)
     path = "/partitioned-cookie"
@@ -628,6 +695,21 @@ def exercise(binary, chrome, cli=None):
                 self.send_header("Content-Length", "2")
                 self.end_headers()
                 self.wfile.write(b"{}")
+                return
+            if self.path.startswith("/frame-policy/"):
+                case = self.path.rsplit("/", 1)[1]
+                policies, xfo, report_only, _ = FRAME_POLICIES[case]
+                body = f'<img src="/policy-image/frame-{case}.svg">'.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                if xfo:
+                    self.send_header("X-Frame-Options", xfo)
+                for policy in policies:
+                    name = "Content-Security-Policy-Report-Only" if report_only else "Content-Security-Policy"
+                    self.send_header(name, policy)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if self.path.startswith("/policy-image/"):
                 body = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
@@ -772,6 +854,7 @@ def exercise(binary, chrome, cli=None):
         asyncio.run(check_exchange_findings(tab, project, token, target, hits, empty_project["id"]))
         check_passive_media(project, token, target, hits)
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
+        asyncio.run(check_frame_policies(tab, project, token, target, hits))
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         failed = request(project + "/quickscan", token, {"target": target + "/response-check/closed",
                          "mode": "crawl", "max_pages": 1, "max_depth": 0})

@@ -246,21 +246,23 @@ fn effective_x_frame_options(value: &str) -> bool {
     value.eq_ignore_ascii_case("DENY") || value.eq_ignore_ascii_case("SAMEORIGIN")
 }
 
-fn has_restrictive_frame_ancestors(csp: &str) -> bool {
-    for directive in csp.split(';') {
-        let mut parts = directive.split_ascii_whitespace();
-        if !parts.next().is_some_and(|name| name.eq_ignore_ascii_case("frame-ancestors")) {
-            continue;
+// Each policy is enforced independently. Only the first occurrence of a
+// directive in a policy applies. None leaves the decision to X-Frame-Options.
+fn frame_ancestors_allow_wildcard(policies: &[&str]) -> Option<bool> {
+    let mut wildcard = None;
+    for policy in policies.iter().flat_map(|value| value.split(',')) {
+        for directive in policy.split(';') {
+            let mut tokens = directive.split_ascii_whitespace();
+            if tokens.next().is_some_and(|name| name.eq_ignore_ascii_case("frame-ancestors")) {
+                if !tokens.any(|source| source == "*") {
+                    return Some(false);
+                }
+                wildcard = Some(true);
+                break;
+            }
         }
-        let sources: Vec<_> = parts.collect();
-        if sources.len() == 1 && sources[0].eq_ignore_ascii_case("'none'") {
-            return true;
-        }
-        return !sources.is_empty() && sources.iter().all(|source| {
-            *source != "*" && (!source.starts_with('\'') || source.eq_ignore_ascii_case("'self'"))
-        });
     }
-    false
+    wildcard
 }
 
 fn csp_has_only_empty_enforced_values(policies: &[&str]) -> bool {
@@ -441,10 +443,14 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             });
         }
 
-        if is_html && (200..300).contains(&status) {
-            let policies: Vec<_> = ex.resp_headers.iter()
+        let policies: Vec<_> = if is_html {
+            ex.resp_headers.iter()
                 .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
-                .map(|header| header.value.as_str()).collect();
+                .map(|header| header.value.as_str()).collect()
+        } else {
+            Vec::new()
+        };
+        if is_html && (200..300).contains(&status) {
             if csp_has_only_empty_enforced_values(&policies) {
                 out.push(CandidateFinding {
                     rule_id: "passive.empty_csp",
@@ -495,10 +501,8 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 .filter(|header| header.name.eq_ignore_ascii_case("x-frame-options"))
                 .collect();
             let has_xfo = xfo_headers.len() == 1 && effective_x_frame_options(&xfo_headers[0].value);
-            let has_frame_ancestors = ex.resp_headers.iter()
-                .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
-                .any(|header| has_restrictive_frame_ancestors(&header.value));
-            let missing_protection = !has_xfo && !has_frame_ancestors;
+            let wildcard = frame_ancestors_allow_wildcard(&policies);
+            let missing_protection = wildcard.unwrap_or(!has_xfo);
             if let Some(checks) = checks.as_deref_mut() {
                 checks.missing_clickjacking_protection = Some(missing_protection);
             }
@@ -509,9 +513,13 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                     severity: "low",
                     category: "headers",
                     confidence: "high",
-                    description: "HTML response lacks an effective X-Frame-Options value and a CSP frame-ancestors directive.".into(),
+                    description: if wildcard == Some(true) {
+                        "Every enforced frame-ancestors directive that applies allows the wildcard source. Browsers use these directives even when X-Frame-Options is present."
+                    } else {
+                        "The HTML response has no enforced frame-ancestors directive and lacks a recognized X-Frame-Options policy."
+                    }.into(),
                     evidence: format!("{} {} can potentially be framed cross-origin", ex.summary.method, ex.summary.path),
-                    remediation: "Set Content-Security-Policy: frame-ancestors 'none' (or 'self') and/or X-Frame-Options: DENY.",
+                    remediation: "Set the enforced frame-ancestors directive to 'none', 'self', or the origins allowed to embed this page.",
                 });
             }
         }
@@ -2437,7 +2445,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, has_restrictive_frame_ancestors, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, frame_ancestors_allow_wildcard, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2762,14 +2770,17 @@ mod tests {
     }
 
     #[test]
-    fn frame_ancestors_requires_its_own_restrictive_directive() {
-        assert!(has_restrictive_frame_ancestors("default-src 'self'; frame-ancestors 'none'"));
-        assert!(has_restrictive_frame_ancestors("frame-ancestors 'self' https://partner.example"));
-        assert!(!has_restrictive_frame_ancestors("report-uri https://example.invalid/frame-ancestors"));
-        assert!(!has_restrictive_frame_ancestors("frame-ancestors-extra 'none'"));
-        assert!(!has_restrictive_frame_ancestors("frame-ancestors *"));
-        assert!(!has_restrictive_frame_ancestors("frame-ancestors 'unsafe-inline'"));
-        assert!(!has_restrictive_frame_ancestors("frame-ancestors"));
+    fn frame_ancestors_wildcard_respects_policy_boundaries() {
+        for policy in ["report-uri https://example.invalid/frame-ancestors", "frame-ancestors-extra *"] {
+            assert_eq!(frame_ancestors_allow_wildcard(&[policy]), None);
+        }
+        for policy in ["default-src 'self'; frame-ancestors 'none'", "frame-ancestors",
+            "frame-ancestors 'self' https://partner.example", "frame-ancestors 'unsafe-inline'",
+            "frame-ancestors *; frame-ancestors 'none', frame-ancestors 'self'"] {
+            assert_eq!(frame_ancestors_allow_wildcard(&[policy]), Some(false), "{policy}");
+        }
+        assert_eq!(frame_ancestors_allow_wildcard(&["frAme-ANCESTORS 'self' *; frame-ancestors 'none'", "img-src 'none'"]), Some(true));
+        assert_eq!(frame_ancestors_allow_wildcard(&["frame-ancestors 'self'", "frame-ancestors *"]), Some(false));
     }
 
     #[test]
