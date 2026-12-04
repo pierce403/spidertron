@@ -140,13 +140,28 @@ async def inspect(tab, target, hits):
         assert hits == before_audit
 
 
-def check_finding_write_failure(project, token, node_id, database):
-    def audit():
+async def inspect_storage_outcome(tab, status, reason):
+    async with site_map(tab) as (evaluate, until):
+        badge = "document.querySelector('.toolbar .pill')"
+        await until(f"{badge}?.textContent.trim() === {json.dumps(status.upper())}", "stored audit status")
+        if reason:
+            assert reason in await evaluate(f"{badge}.parentElement.innerText")
+
+
+def check_finding_write_failure(project, token, node_id, database, tab):
+    def audit(expected_status):
         queued = request(project + "/sitemap/audit", token, {"audit_level": "passive", "node_id": node_id})
         url = project + "/quickscan/" + queued["id"]
-        wait_for(lambda: request(url, token)["status"] == "completed", "local passive audit")
+        wait_for(lambda: request(url, token)["status"] != "running", "local passive audit")
         result = request(url, token)
+        assert result["status"] == result["phase"] == expected_status, result
+        assert result["finished_at_ms"] is not None
+        if expected_status == "incomplete":
+            assert "Passive finding storage errors" in result["error_text"]
+        else:
+            assert not result["error_text"]
         assert result["audit_requests_sent"] == 0
+        asyncio.run(inspect_storage_outcome(tab, expected_status, result["error_text"]))
         return next(row for row in result["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
 
     # Only the disposable fixture database is modified. Both audits read the same saved response.
@@ -154,12 +169,12 @@ def check_finding_write_failure(project, token, node_id, database):
         db.execute("CREATE TRIGGER fixture_write_failure BEFORE INSERT ON findings "
                    "BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END")
         try:
-            failed = audit()
+            failed = audit("incomplete")
         finally:
             db.execute("DROP TRIGGER fixture_write_failure")
     assert failed["storage_errors"] == failed["signals_detected"] > 0, failed
     assert failed["findings_suppressed"] == failed["findings_created"] == 0
-    recovered = audit()
+    recovered = audit("completed")
     assert recovered["findings_created"] == failed["storage_errors"] and recovered["storage_errors"] == 0
     assert recovered["recent_responses"][0]["exchange_id"] == failed["recent_responses"][0]["exchange_id"]
     assert failed["recent_responses"][0]["storage_errors"] == failed["storage_errors"]
@@ -257,7 +272,7 @@ def exercise(binary, chrome):
         assert crawl["pages_by_depth"] == [2, 1, 1] and crawl["mode"] == "crawl"
         assert "/too-deep" not in hits and {"/sitemap.xml", "/mapped", "/child", "/grandchild"} <= set(hits)
         before_retry = list(hits)
-        check_finding_write_failure(project, token, target + "/child", work / "test.db")
+        check_finding_write_failure(project, token, target + "/child", work / "test.db", tab)
         assert hits == before_retry
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")

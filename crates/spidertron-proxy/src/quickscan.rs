@@ -2766,6 +2766,13 @@ impl QuickScanRunner {
             j.pages_crawled = pages_crawled;
             j.urls_discovered = urls_discovered;
             j.findings_count = findings_count;
+            let errors: u64 = j.passive_check_coverage.iter()
+                .filter_map(|check| check.storage_errors).map(u64::from).sum();
+            let (status, error_text) = if errors > 0 && status == "completed" {
+                ("incomplete", format!("Passive finding storage errors: {errors}"))
+            } else {
+                (status, error_text)
+            };
             j.status = status.into();
             j.phase = status.into();
             if !error_text.is_empty() {
