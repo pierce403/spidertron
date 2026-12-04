@@ -25,7 +25,7 @@ use spidertron_store::{ExchangeSummary, ProjectStore};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -1513,9 +1513,71 @@ impl QuickScanRunner {
     }
 }
 
+/// Longest gap between published snapshots of a running job. The first update, every
+/// status or phase change, and every settled state publish immediately. Other progress
+/// coalesces into one trailing snapshot per interval, so the saved report and the event
+/// feed can trail the live record by at most this long.
+pub const PROGRESS_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Progress publication work since the runner started: counts and serialized sizes only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct QuickScanProgressStats {
+    /// Mutations applied to live job records.
+    pub updates: u64,
+    /// Durable report writes, including the initial record of each job.
+    pub report_saves: u64,
+    /// Total serialized size of those writes.
+    pub report_bytes: u64,
+    /// Job snapshots sent to event subscribers by progress updates.
+    pub events: u64,
+}
+
+#[derive(Default)]
+struct ProgressCounters {
+    updates: AtomicU64,
+    report_saves: AtomicU64,
+    report_bytes: AtomicU64,
+    events: AtomicU64,
+}
+
+impl ProgressCounters {
+    fn saved(&self, bytes: usize) {
+        self.report_saves.fetch_add(1, Ordering::Relaxed);
+        self.report_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// What subscribers and the store last saw of one running job.
+#[derive(Default)]
+struct ProgressCheckpoint {
+    status: String,
+    phase: String,
+    published_at: Option<tokio::time::Instant>,
+    /// The live record is newer than the published snapshot.
+    dirty: bool,
+    /// A trailing publication task is waiting for the interval to elapse.
+    scheduled: bool,
+}
+
+impl ProgressCheckpoint {
+    fn published(&mut self, job: &QuickScanJobRecord, at: tokio::time::Instant) {
+        if self.status != job.status { self.status.clone_from(&job.status); }
+        if self.phase != job.phase { self.phase.clone_from(&job.phase); }
+        self.published_at = Some(at);
+        self.dirty = false;
+    }
+}
+
+type JobTable = RwLock<HashMap<String, QuickScanJobRecord>>;
+type CheckpointTable = Mutex<HashMap<String, ProgressCheckpoint>>;
+
 pub struct QuickScanRunner {
     report_store: OnceLock<Arc<dyn ProjectStore>>,
-    jobs: RwLock<HashMap<String, QuickScanJobRecord>>,
+    // Shared with trailing checkpoint tasks. Lock order: jobs, then checkpoints.
+    jobs: Arc<JobTable>,
+    checkpoints: Arc<CheckpointTable>,
+    progress: Arc<ProgressCounters>,
+    checkpoint_interval: std::time::Duration,
     controls: Mutex<HashMap<String, Arc<QuickScanControl>>>,
     oast: Arc<OastManager>,
 }
@@ -1528,10 +1590,54 @@ impl QuickScanRunner {
     pub fn with_oast(oast: Arc<OastManager>) -> Self {
         Self {
             report_store: OnceLock::new(),
-            jobs: RwLock::new(HashMap::new()),
+            jobs: Arc::new(RwLock::new(HashMap::new())),
+            checkpoints: Arc::new(Mutex::new(HashMap::new())),
+            progress: Arc::new(ProgressCounters::default()),
+            checkpoint_interval: PROGRESS_CHECKPOINT_INTERVAL,
             controls: Mutex::new(HashMap::new()),
             oast,
         }
+    }
+
+    /// Measurement hook: a zero interval publishes every update, as releases before
+    /// progress checkpoints did.
+    #[doc(hidden)]
+    pub fn with_progress_interval(mut self, interval: std::time::Duration) -> Self {
+        self.checkpoint_interval = interval;
+        self
+    }
+
+    pub fn progress_stats(&self) -> QuickScanProgressStats {
+        QuickScanProgressStats {
+            updates: self.progress.updates.load(Ordering::Relaxed),
+            report_saves: self.progress.report_saves.load(Ordering::Relaxed),
+            report_bytes: self.progress.report_bytes.load(Ordering::Relaxed),
+            events: self.progress.events.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Save coalesced progress that has not reached its checkpoint. A graceful stop calls
+    /// this so the next start recovers interrupted jobs from their latest counters.
+    pub fn checkpoint_pending_reports(&self) -> usize {
+        let Some(store) = self.report_store.get() else {
+            return 0;
+        };
+        let jobs = self.jobs.read().unwrap();
+        let checkpoints = self.checkpoints.lock().unwrap();
+        let mut saved = 0;
+        for job in checkpoints.iter()
+            .filter(|(_, checkpoint)| checkpoint.dirty)
+            .filter_map(|(id, _)| jobs.get(id))
+        {
+            match Self::save_report(store.as_ref(), job) {
+                Ok(bytes) => {
+                    self.progress.saved(bytes);
+                    saved += 1;
+                }
+                Err(error) => tracing::error!(job_id = %job.id, %error, "Could not save crawl report"),
+            }
+        }
+        saved
     }
 
     /// Bind the durable reader before recovering the daemon's live jobs.
@@ -1633,16 +1739,18 @@ impl QuickScanRunner {
         recovered
     }
 
-    fn save_report(store: &dyn ProjectStore, job: &QuickScanJobRecord) -> Result<(), String> {
+    /// Returns the serialized size of the saved report.
+    fn save_report(store: &dyn ProjectStore, job: &QuickScanJobRecord) -> Result<usize, String> {
         let json = serde_json::to_string(job).map_err(|e| e.to_string())?;
         store
             .save_crawl_report_at(&job.project_id, &job.id, &job.status, job.created_at_ms, &json)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(json.len())
     }
 
     fn register_job(&self, store: &Arc<dyn ProjectStore>, job: &QuickScanJobRecord) -> Result<(), String> {
         self.report_store.get_or_init(|| Arc::clone(store));
-        Self::save_report(store.as_ref(), job)?;
+        self.progress.saved(Self::save_report(store.as_ref(), job)?);
         self.jobs.write().unwrap().insert(job.id.clone(), job.clone());
         self.prune_old_jobs();
         Ok(())
@@ -1826,20 +1934,77 @@ impl QuickScanRunner {
         Ok(existing)
     }
 
+    /// Apply one mutation to the live record, which the read API always serves. The first
+    /// update, a status or phase change, and a settled state publish at once. Other
+    /// progress waits for the job's next checkpoint.
     fn update_job(
         &self,
         store: &dyn ProjectStore,
         events: &broadcast::Sender<NodeEvent>,
         job_id: &str,
         mutate: impl FnOnce(&mut QuickScanJobRecord),
-    ) -> Option<QuickScanJobRecord> {
-        let snap = {
-            let mut guard = self.jobs.write().unwrap();
-            let job = guard.get_mut(job_id)?;
-            mutate(job);
-            // Serialize persistence with mutation so an older snapshot cannot overwrite a terminal result.
-            if let Err(error) = Self::save_report(store, job) {
-                tracing::error!(%job_id, %error, "Could not save crawl report");
+    ) {
+        self.update_job_at(store, events, job_id, tokio::time::Instant::now(), mutate);
+    }
+
+    fn update_job_at(
+        &self,
+        store: &dyn ProjectStore,
+        events: &broadcast::Sender<NodeEvent>,
+        job_id: &str,
+        now: tokio::time::Instant,
+        mutate: impl FnOnce(&mut QuickScanJobRecord),
+    ) {
+        let mut jobs = self.jobs.write().unwrap();
+        let Some(job) = jobs.get_mut(job_id) else {
+            return;
+        };
+        mutate(job);
+        self.progress.updates.fetch_add(1, Ordering::Relaxed);
+        let mut checkpoints = self.checkpoints.lock().unwrap();
+        if job.finished_at_ms.is_some() || job.status != "running" {
+            checkpoints.remove(job_id);
+            Self::publish_snapshot(store, events, &self.progress, job);
+            return;
+        }
+        if !checkpoints.contains_key(job_id) {
+            checkpoints.insert(job_id.to_string(), ProgressCheckpoint::default());
+        }
+        let Some(checkpoint) = checkpoints.get_mut(job_id) else {
+            return;
+        };
+        let unchanged = checkpoint.status == job.status && checkpoint.phase == job.phase;
+        let pending = checkpoint.published_at
+            .map(|at| at + self.checkpoint_interval)
+            .filter(|due| unchanged && now < *due);
+        if let Some(due) = pending {
+            checkpoint.dirty = true;
+            if checkpoint.scheduled {
+                return;
+            }
+            if self.schedule_trailing_checkpoint(store, events, job_id, due) {
+                checkpoint.scheduled = true;
+                return;
+            }
+            // No runtime, or a caller-owned store: publish now so progress is never left unsaved.
+        }
+        Self::publish_snapshot(store, events, &self.progress, job);
+        checkpoint.published(job, now);
+    }
+
+    /// Save and broadcast one snapshot. Callers hold the job table lock, so snapshots of a
+    /// job reach the store and subscribers in mutation order and an older snapshot cannot
+    /// replace a terminal result.
+    fn publish_snapshot(
+        store: &dyn ProjectStore,
+        events: &broadcast::Sender<NodeEvent>,
+        progress: &ProgressCounters,
+        job: &mut QuickScanJobRecord,
+    ) {
+        match Self::save_report(store, job) {
+            Ok(bytes) => progress.saved(bytes),
+            Err(error) => {
+                tracing::error!(job_id = %job.id, %error, "Could not save crawl report");
                 if job.finished_at_ms.is_some() {
                     if job.status == "completed" {
                         job.status = "incomplete".into();
@@ -1848,15 +2013,92 @@ impl QuickScanRunner {
                     let detail = format!("Failed to save crawl report: {error}");
                     if !job.error_text.is_empty() { job.error_text.push(' '); }
                     job.error_text.push_str(&detail);
-                    if let Err(error) = Self::save_report(store, job) {
-                        tracing::error!(%job_id, %error, "Could not persist failed report write");
+                    match Self::save_report(store, job) {
+                        Ok(bytes) => progress.saved(bytes),
+                        Err(error) => tracing::error!(job_id = %job.id, %error, "Could not persist failed report write"),
                     }
                 }
             }
-            job.clone()
+        }
+        progress.events.fetch_add(1, Ordering::Relaxed);
+        let _ = events.send(NodeEvent::QuickScanUpdated(job.clone()));
+    }
+
+    /// Start the task that publishes coalesced progress once the interval has elapsed. It
+    /// needs a runtime and the runner's own store handle. Without either the caller
+    /// publishes immediately.
+    fn schedule_trailing_checkpoint(
+        &self,
+        store: &dyn ProjectStore,
+        events: &broadcast::Sender<NodeEvent>,
+        job_id: &str,
+        due: tokio::time::Instant,
+    ) -> bool {
+        let Some(shared) = self.report_store.get()
+            .filter(|shared| std::ptr::addr_eq(Arc::as_ptr(shared), store as *const dyn ProjectStore))
+        else {
+            return false;
         };
-        let _ = events.send(NodeEvent::QuickScanUpdated(snap.clone()));
-        Some(snap)
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        // Weak handles, so a waiting task never keeps the job table or the store open
+        // after the runner has gone.
+        let jobs = Arc::downgrade(&self.jobs);
+        let checkpoints = Arc::downgrade(&self.checkpoints);
+        let progress = Arc::downgrade(&self.progress);
+        let (store, events, job_id) = (Arc::downgrade(shared), events.clone(), job_id.to_string());
+        let interval = self.checkpoint_interval;
+        runtime.spawn(async move {
+            let mut due = due;
+            loop {
+                tokio::time::sleep_until(due).await;
+                let (Some(jobs), Some(checkpoints), Some(progress), Some(store)) =
+                    (jobs.upgrade(), checkpoints.upgrade(), progress.upgrade(), store.upgrade())
+                else {
+                    return;
+                };
+                match Self::publish_trailing_checkpoint(
+                    &jobs, &checkpoints, &progress, store.as_ref(), &events, &job_id, interval,
+                    tokio::time::Instant::now(),
+                ) {
+                    Some(later) => due = later,
+                    None => return,
+                }
+            }
+        });
+        true
+    }
+
+    /// Publish the live record if it is still newer than its last snapshot. Returns a later
+    /// deadline when a status or phase change has published since the task was scheduled.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_trailing_checkpoint(
+        jobs: &JobTable,
+        checkpoints: &CheckpointTable,
+        progress: &ProgressCounters,
+        store: &dyn ProjectStore,
+        events: &broadcast::Sender<NodeEvent>,
+        job_id: &str,
+        interval: std::time::Duration,
+        now: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        let mut jobs = jobs.write().unwrap();
+        let mut checkpoints = checkpoints.lock().unwrap();
+        // A settled job dropped its checkpoint when it published its final snapshot.
+        let checkpoint = checkpoints.get_mut(job_id)?;
+        let due = checkpoint.published_at.map(|at| at + interval).filter(|due| now < *due);
+        if checkpoint.dirty && due.is_some() {
+            return due;
+        }
+        checkpoint.scheduled = false;
+        if checkpoint.dirty {
+            if let Some(job) = jobs.get_mut(job_id) {
+                Self::publish_snapshot(store, events, progress, job);
+                checkpoint.published(job, now);
+            }
+        }
+        None
     }
 
     fn record_audit_skips(
@@ -3730,5 +3972,258 @@ mod crawl_limit_tests {
         assert_eq!(queued_page_limit_reason("crawl", 1, queue.iter(), &depths).as_deref(),
             Some("crawl page limit of 1 reached (queued navigation URLs 1, metadata URLs 1, shallowest queued navigation depth 1)"));
         assert_eq!(queued_page_limit_reason("crawl", 1, queue[..1].iter(), &depths), None);
+    }
+}
+
+#[cfg(test)]
+mod progress_checkpoint_tests {
+    use super::*;
+    use spidertron_store::SqliteStore;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    struct Fixture {
+        store: Arc<dyn ProjectStore>,
+        project: String,
+        events: broadcast::Sender<NodeEvent>,
+        feed: broadcast::Receiver<NodeEvent>,
+        runner: QuickScanRunner,
+    }
+
+    impl Fixture {
+        fn new(runner: QuickScanRunner) -> Self {
+            let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+            let project = store.create_project("checkpoints", "", "fixture").unwrap().id;
+            let (events, feed) = broadcast::channel(64);
+            Self { store, project, events, feed, runner }
+        }
+
+        fn start_job(&self) -> QuickScanJobRecord {
+            let job: QuickScanJobRecord = serde_json::from_value(serde_json::json!({
+                "id": new_id(), "project_id": self.project, "target_input": "http://fixture.invalid/",
+                "seed_url": "http://fixture.invalid/", "host": "fixture.invalid", "scope_rule_ids": [],
+                "scope_added": false, "status": "running", "phase": "crawling", "max_pages": 10,
+                "max_depth": 1, "pages_crawled": 0, "urls_discovered": 0, "findings_count": 0,
+                "current_url": "", "error_text": "", "actor_name": "fixture", "actor_kind": "human",
+                "task_id": null, "created_at_ms": now_ms(), "finished_at_ms": null,
+            })).unwrap();
+            self.runner.register_job(&self.store, &job).unwrap();
+            job
+        }
+
+        fn update(&self, job: &QuickScanJobRecord, at: Instant, mutate: impl FnOnce(&mut QuickScanJobRecord)) {
+            self.runner.update_job_at(self.store.as_ref(), &self.events, &job.id, at, mutate);
+        }
+
+        fn finish(&self, job: &QuickScanJobRecord, pages: u32, status: &str, error: &str, finished: Option<i64>) {
+            self.runner.finish_job(self.store.as_ref(), &self.events, &job.id, pages, pages, 0, status, error.into(), finished);
+        }
+
+        /// What the trailing task does when it wakes at `at`.
+        fn trailing(&self, job: &QuickScanJobRecord, at: Instant) -> Option<Instant> {
+            QuickScanRunner::publish_trailing_checkpoint(
+                &self.runner.jobs, &self.runner.checkpoints, &self.runner.progress, self.store.as_ref(),
+                &self.events, &job.id, self.runner.checkpoint_interval, at)
+        }
+
+        fn saved(&self, job: &QuickScanJobRecord) -> QuickScanJobRecord {
+            serde_json::from_str(&self.store.crawl_report(&job.project_id, &job.id).unwrap().unwrap()).unwrap()
+        }
+
+        fn live(&self, job: &QuickScanJobRecord) -> QuickScanJobRecord {
+            self.runner.get_job(&job.project_id, &job.id).unwrap()
+        }
+
+        fn published(&mut self) -> Vec<QuickScanJobRecord> {
+            let mut jobs = Vec::new();
+            while let Ok(event) = self.feed.try_recv() {
+                if let NodeEvent::QuickScanUpdated(job) = event {
+                    jobs.push(job);
+                }
+            }
+            jobs
+        }
+
+        /// Updates, saved reports and events so far.
+        fn work(&self) -> (u64, u64, u64) {
+            let stats = self.runner.progress_stats();
+            (stats.updates, stats.report_saves, stats.events)
+        }
+
+        fn task_scheduled(&self, job: &QuickScanJobRecord) -> bool {
+            self.runner.checkpoints.lock().unwrap().get(&job.id).is_some_and(|checkpoint| checkpoint.scheduled)
+        }
+    }
+
+    // These tests never yield, so a scheduled trailing task cannot run on their
+    // current-thread runtime. They call its publication step with explicit times.
+    #[tokio::test]
+    async fn running_progress_coalesces_into_one_trailing_checkpoint_per_interval() {
+        let mut fixture = Fixture::new(QuickScanRunner::new());
+        let job = fixture.start_job();
+        let interval = PROGRESS_CHECKPOINT_INTERVAL;
+        let moment = Duration::from_millis(1);
+        let start = Instant::now();
+
+        // The first update publishes. The burst behind it shares one trailing checkpoint.
+        for page in 1..=1000 {
+            fixture.update(&job, start, |job| job.pages_crawled = page);
+        }
+        assert_eq!(fixture.work(), (1000, 2, 1));
+        assert!(fixture.task_scheduled(&job));
+        assert_eq!((fixture.saved(&job).pages_crawled, fixture.live(&job).pages_crawled), (1, 1000));
+        assert_eq!(fixture.published().iter().map(|job| job.pages_crawled).collect::<Vec<_>>(), [1]);
+        // Waking early changes nothing. At the deadline the task publishes the latest record.
+        assert_eq!(fixture.trailing(&job, start + interval - moment), Some(start + interval));
+        assert_eq!(fixture.work(), (1000, 2, 1));
+        assert_eq!(fixture.trailing(&job, start + interval), None);
+        assert_eq!(fixture.work(), (1000, 3, 2));
+        assert!(!fixture.task_scheduled(&job));
+        assert_eq!(fixture.saved(&job).pages_crawled, 1000);
+        assert_eq!(fixture.published().iter().map(|job| job.pages_crawled).collect::<Vec<_>>(), [1000]);
+
+        // An update one interval after the last snapshot publishes without a task.
+        fixture.update(&job, start + interval * 2, |job| job.pages_crawled = 1001);
+        assert_eq!(fixture.work(), (1001, 4, 3));
+        assert!(!fixture.task_scheduled(&job));
+
+        // A phase change publishes inside the interval and restarts it for later progress.
+        let changed = start + interval * 2 + moment;
+        fixture.update(&job, changed, |job| job.pages_crawled = 1002);
+        assert!(fixture.task_scheduled(&job));
+        fixture.update(&job, changed, |job| job.phase = "auditing".into());
+        fixture.update(&job, changed, |job| job.audit_requests_sent = 7);
+        assert_eq!(fixture.work(), (1004, 5, 4));
+        let report = fixture.saved(&job);
+        assert_eq!((report.phase.as_str(), report.pages_crawled, report.audit_requests_sent), ("auditing", 1002, 0));
+        // The task scheduled before the phase change wakes a moment early and waits.
+        assert_eq!(fixture.trailing(&job, start + interval * 3), Some(changed + interval));
+        assert_eq!(fixture.work(), (1004, 5, 4));
+        assert_eq!(fixture.trailing(&job, changed + interval), None);
+        assert_eq!(fixture.work(), (1004, 6, 5));
+        assert_eq!(fixture.saved(&job).audit_requests_sent, 7);
+
+        // A task that finds nothing new clears itself, and later progress schedules another.
+        let later = changed + interval + moment;
+        fixture.update(&job, later, |job| job.audit_requests_sent = 8);
+        fixture.update(&job, later, |job| job.phase = "crawling".into());
+        assert_eq!(fixture.work(), (1006, 7, 6));
+        assert!(fixture.task_scheduled(&job));
+        assert_eq!(fixture.trailing(&job, later + interval), None);
+        assert_eq!(fixture.work(), (1006, 7, 6));
+        assert!(!fixture.task_scheduled(&job));
+        fixture.update(&job, later + moment, |job| job.audit_requests_sent = 9);
+        assert!(fixture.task_scheduled(&job));
+
+        // A terminal state publishes at once and leaves the pending task nothing to add.
+        fixture.finish(&job, 1003, "completed", "", Some(now_ms()));
+        assert_eq!(fixture.work(), (1008, 8, 7));
+        assert!(fixture.runner.checkpoints.lock().unwrap().is_empty());
+        assert_eq!(fixture.trailing(&job, later + interval * 4), None);
+        assert_eq!(fixture.work(), (1008, 8, 7));
+        let last = fixture.published().pop().unwrap();
+        assert_eq!((last.status.as_str(), last.pages_crawled, last.audit_requests_sent), ("completed", 1003, 9));
+        let report = fixture.saved(&job);
+        assert_eq!(serde_json::to_value(&report).unwrap(), serde_json::to_value(fixture.live(&job)).unwrap());
+        assert!(report.finished_at_ms.is_some() && fixture.runner.progress_stats().report_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn paused_jobs_and_graceful_stops_do_not_wait_for_a_checkpoint() {
+        let mut fixture = Fixture::new(QuickScanRunner::new());
+        let start = Instant::now();
+
+        // A pause leaves the job unfinished and still has to reach the store immediately.
+        let paused = fixture.start_job();
+        fixture.update(&paused, start, |job| job.pages_crawled = 1);
+        fixture.update(&paused, start, |job| job.pages_crawled = 2);
+        fixture.finish(&paused, 3, "paused", "scope revoked", None);
+        let report = fixture.saved(&paused);
+        assert_eq!((report.status.as_str(), report.pages_crawled, report.error_text.as_str(), report.finished_at_ms),
+            ("paused", 3, "scope revoked", None));
+        assert_eq!(fixture.published().last().unwrap().status, "paused");
+        assert_eq!(fixture.work(), (3, 3, 2));
+        assert_eq!(fixture.trailing(&paused, start + PROGRESS_CHECKPOINT_INTERVAL), None);
+        assert_eq!(fixture.work(), (3, 3, 2));
+        assert!(fixture.published().is_empty());
+        // A late update to a paused job cannot be deferred.
+        fixture.update(&paused, start, |job| job.audit_checks_skipped = 4);
+        assert_eq!(fixture.saved(&paused).audit_checks_skipped, 4);
+
+        // A graceful stop saves progress that is still waiting for its checkpoint.
+        let stopping = fixture.start_job();
+        fixture.update(&stopping, start, |job| job.pages_crawled = 4);
+        fixture.update(&stopping, start, |job| job.pages_crawled = 5);
+        assert_eq!(fixture.saved(&stopping).pages_crawled, 4);
+        assert_eq!(fixture.runner.checkpoint_pending_reports(), 1);
+        let report = fixture.saved(&stopping);
+        assert_eq!((report.status.as_str(), report.pages_crawled), ("running", 5));
+    }
+
+    #[tokio::test]
+    async fn caller_owned_stores_and_zero_intervals_publish_every_update() {
+        // The trailing task can only write through the runner's own store handle.
+        let mut fixture = Fixture::new(QuickScanRunner::new());
+        let other: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+        fixture.runner.restore(other);
+        let job = fixture.start_job();
+        let start = Instant::now();
+        for page in 1..=5 {
+            fixture.update(&job, start, |job| job.pages_crawled = page);
+            assert_eq!(fixture.saved(&job).pages_crawled, page);
+        }
+        assert_eq!(fixture.published().len(), 5);
+        assert!(!fixture.task_scheduled(&job));
+
+        let mut fixture = Fixture::new(QuickScanRunner::new().with_progress_interval(Duration::ZERO));
+        let job = fixture.start_job();
+        for page in 1..=5 {
+            fixture.update(&job, start, |job| job.pages_crawled = page);
+            assert_eq!(fixture.saved(&job).pages_crawled, page);
+        }
+        assert_eq!(fixture.work(), (5, 6, 5));
+        assert_eq!(fixture.published().len(), 5);
+        assert!(!fixture.task_scheduled(&job));
+    }
+
+    #[test]
+    fn updates_outside_a_runtime_publish_immediately() {
+        let mut fixture = Fixture::new(QuickScanRunner::new());
+        let job = fixture.start_job();
+        let start = Instant::now();
+        for page in 1..=3 {
+            fixture.update(&job, start, |job| job.pages_crawled = page);
+            assert_eq!(fixture.saved(&job).pages_crawled, page);
+        }
+        assert_eq!(fixture.published().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_publishes_coalesced_progress() {
+        let mut fixture = Fixture::new(QuickScanRunner::new().with_progress_interval(Duration::from_millis(20)));
+        let job = fixture.start_job();
+        let start = Instant::now();
+        fixture.update(&job, start, |job| job.pages_crawled = 1);
+        fixture.update(&job, start, |job| job.pages_crawled = 2);
+        fixture.update(&job, start, |job| job.pages_crawled = 3);
+        assert_eq!((fixture.work(), fixture.saved(&job).pages_crawled), ((3, 2, 1), 1));
+        // Wait for the task itself. The deadline only bounds a broken build.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while fixture.saved(&job).pages_crawled != 3 {
+            assert!(std::time::Instant::now() < deadline, "trailing checkpoint never published");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fixture.work(), (3, 3, 2));
+        assert!(!fixture.task_scheduled(&job));
+        assert_eq!(fixture.published().iter().map(|job| job.pages_crawled).collect::<Vec<_>>(), [1, 3]);
+
+        // A task that is still waiting does not keep the store open once the runner is gone.
+        let later = Instant::now() + Duration::from_secs(60);
+        fixture.update(&job, later, |job| job.pages_crawled = 4);
+        fixture.update(&job, later, |job| job.pages_crawled = 5);
+        assert!(fixture.task_scheduled(&job));
+        let store = Arc::downgrade(&fixture.store);
+        drop(fixture);
+        assert!(store.upgrade().is_none());
     }
 }

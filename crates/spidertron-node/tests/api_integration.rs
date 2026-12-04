@@ -214,6 +214,92 @@ async fn live_postgres_node_searches_deep_history_when_configured() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_checkpoints_selected_audit_progress() {
+    check_job_progress_checkpoints(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_postgres_node_checkpoints_job_progress_when_configured() {
+    if let Ok(url) = std::env::var("SPIDERTRON_TEST_PG_URL") {
+        check_job_progress_checkpoints(Some(url)).await;
+    }
+}
+
+/// A node audit of recorded responses saves and broadcasts checkpoints instead of every
+/// update, and its saved report ends equal to the job the API returns.
+async fn check_job_progress_checkpoints(database_url: Option<String>) {
+    use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
+    use spidertron_proxy::quickscan::PROGRESS_CHECKPOINT_INTERVAL;
+    use spidertron_store::NewExchange;
+    const ITEMS: usize = 300;
+    let token = "progress-fixture";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url, auth_token: Some(token.into()), upstream_proxy: None,
+        default_project_name: "progress-fixture".into(), no_auto_update: true,
+    }).await.unwrap();
+    let store = &node.runtime.store;
+    let pid = store.create_project(&format!("progress-fixture-{}", new_id()), "", "fixture").unwrap().id;
+    let body = "<!doctype html><title>item</title><p>recorded</p>";
+    let mut exchange = NewExchange {
+        id: new_id(), project_id: pid.clone(), scheme: "http".into(), host: "recorded.test".into(),
+        port: 80, method: "GET".into(), path: String::new(), query: String::new(), http_version: "HTTP/1.1".into(),
+        status_code: Some(200), content_type: "text/html".into(), duration_ms: 1, req_raw: Vec::new(),
+        resp_raw: format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes(),
+        req_original_raw: Vec::new(), resp_original_raw: Vec::new(), interim_responses_raw: Vec::new(),
+        req_headers: Vec::new(),
+        resp_headers: vec![spidertron_core::http::RawHeader { name: "Content-Type".into(), value: "text/html".into() }],
+        source: TrafficSource::Proxy, attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+        parent_exchange_id: None, in_scope: true, intercepted: false, modified: false, is_websocket: false,
+        tags: Vec::new(), notes: String::new(), error_text: String::new(), attempt_state: "completed".into(),
+        failure_stage: String::new(), transforms: Vec::new(), truncated: false, created_at_ms: now_ms(),
+    };
+    for item in 0..ITEMS {
+        exchange.id = new_id();
+        exchange.path = format!("/items/{item}");
+        exchange.req_raw = format!("GET /items/{item} HTTP/1.1\r\nHost: recorded.test\r\n\r\n").into_bytes();
+        store.insert_exchange(&exchange).unwrap();
+    }
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scope"), Some(token), None, None,
+        Some(r#"{"rule_type":"include","host_pattern":"recorded.test","enabled":true}"#)).await;
+    assert_eq!(code, 200, "{body}");
+    let (code, tree) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{tree}");
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let request = serde_json::json!({"node_id": tree["roots"][0]["id"], "audit_level": "passive", "max_audit_items": ITEMS});
+
+    let started = std::time::Instant::now();
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/audit"),
+        Some(token), None, None, Some(&request.to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let mut job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = job["id"].as_str().unwrap().to_string();
+    for _ in 0..12_000 {
+        if job["status"] != "running" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{id}"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200, "{body}");
+        job = serde_json::from_str(&body).unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!((&job["audit_items_done"], &job["passive_responses_submitted"]), (&serde_json::json!(ITEMS), &serde_json::json!(ITEMS)));
+    let saved: serde_json::Value = serde_json::from_str(&store.crawl_report(&pid, &id).unwrap().unwrap()).unwrap();
+    assert_eq!(saved, job);
+
+    // The job mutates its record at least once per item. The node publishes the initial
+    // record, the first update, one snapshot per elapsed interval and the terminal state.
+    let stats = node.runtime.quickscan.progress_stats();
+    let intervals = (elapsed.as_millis() / PROGRESS_CHECKPOINT_INTERVAL.as_millis()) as u64;
+    println!("{stats:?} in {elapsed:?}");
+    assert!(stats.updates >= ITEMS as u64, "{stats:?}");
+    assert!(stats.report_saves <= intervals + 3, "{stats:?} in {elapsed:?}");
+    assert!(stats.events <= intervals + 2, "{stats:?} in {elapsed:?}");
+    node.shutdown();
+}
+
 async fn check_deep_history(database_url: Option<String>) {
     use spidertron_core::attribution::{new_id, ActorAttribution, ActorKind, TrafficSource};
     use spidertron_store::NewExchange;

@@ -24,6 +24,9 @@ conversion, and slow WebView rendering need different remedies.
 | 5 | Scope/rewrite matching and passive checks compile regexes repeatedly; transport builds TLS configuration and Replay opens new connections. | Repeated setup may matter after larger sources of repeated work are removed. | Profile first, then cache only demonstrated hot work with explicit rule/TLS revisions and bounded eviction. Connection reuse must preserve raw framing, identity, routing, and deliberate race-test semantics. |
 
 The first two rows have targeted fixes and regression guards in this contribution.
+The Quickscan progress row has a first slice:
+[progress checkpoints](#quickscan-progress-checkpoints) bound how often a running
+job is saved and broadcast, while each snapshot still carries the whole check ledger.
 The other rows are planned work. The SQLite work counters establish a database
 execution improvement; they do not establish an end-to-end desktop speedup or a
 PostgreSQL performance result.
@@ -140,6 +143,9 @@ cd ..
 # SQL work/body-read guards, also included in cargo test --workspace.
 cargo test --locked -p spidertron-store performance -- --nocapture
 
+# Quickscan progress checkpoint guards, also included in cargo test --workspace.
+cargo test --locked -p spidertron-proxy progress_checkpoint
+
 # Existing lazy billion-case fuzz-space guard.
 cargo test --locked -p spidertron-core huge_cartesian_space_iterates_lazily_in_o1_memory
 
@@ -211,6 +217,55 @@ large-project, PostgreSQL, disk-pressure, or native responsiveness requirements.
 - [SQLite query-plan guide](https://www.sqlite.org/eqp.html): index diagnosis and unstable plan text.
 - [rusqlite 0.32.1 statement counters](https://docs.rs/rusqlite/0.32.1/rusqlite/enum.StatementStatus.html): VM work, scan, and sort counters.
 - [PostgreSQL EXPLAIN guide](https://www.postgresql.org/docs/current/using-explain.html): actual execution and machine-readable plan analysis.
+
+## Quickscan progress checkpoints
+
+Before this change every mutation of a running job serialized the whole job record,
+wrote it to the store and broadcast it as a `quick_scan_updated` event. The record
+contains the active-check ledger, so each save grew with the audit, and the node's
+2,048-event replay buffer and every `/api/ws` client received the same snapshots.
+
+A running job now publishes through checkpoints. The runner's live record is always
+current and the job endpoints return it. The first update, each status or phase
+change, and every paused or terminal state are saved and sent immediately. Other
+progress shares one saved report and one event per 250 ms, and a trailing task
+publishes the latest record within one interval. A graceful stop saves pending
+progress first.
+
+Two synthetic jobs compare per-update publication with checkpoints. Both end with
+the same report, and in both the terminal event is the last one sent.
+
+| Job | Progress updates | Publication | Reports saved | Report bytes written | Events | Elapsed, median (range) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Crawl and basic active audit of 150 loopback pages, 2,703 ledger records, 744,920-byte final report | 391 | every update | 392 | 129,281,420 | 391 | 1,092 ms (1,021–2,203) |
+| | | checkpoints | 6–9 | 1,672,252–3,115,587 | 5–8 | 813 ms (735–1,385) |
+| Passive audit of 400 recorded responses, 75,456-byte final report | 402 | every update | 403 | 25,703,520 | 402 | 161 ms (133–248) |
+| | | checkpoints | 3 | 80,026 | 2 | 86 ms (70–136) |
+
+Counts with per-update publication are identical in every run. Checkpoint counts
+follow elapsed time, so they vary with the machine. These are six optimized-build
+samples on an Intel Core Ultra 7 165H (22 logical CPUs) under Linux with Rust
+1.91.1, an in-memory SQLite store and one event subscriber, while other builds were
+running on the same machine. Elapsed time is informational. The runs do not measure
+disk latency, PostgreSQL, WebSocket transfer or desktop rendering.
+
+```bash
+cargo test --locked --release -p spidertron-proxy --test integration progress_checkpoints \
+  -- --include-ignored --nocapture --test-threads=1
+```
+
+Each run prints one JSON record per job and publication mode. The same test target
+holds the default guard: with checkpoints, a 400-item audit may save one report per
+elapsed interval plus the initial record, the first update and the terminal state,
+whatever the item count. A 300-item audit started through a node's API meets the
+same bound on SQLite and, in `tools/test-postgres-runtime.sh`, on PostgreSQL 16.
+One local PostgreSQL run applied 302 updates and saved 6 reports in 818 ms.
+
+Remaining cost: a checkpoint still serializes and sends the whole ledger, so bytes
+per checkpoint grow with the audit, and a job lasting many intervals still writes
+its ledger many times. After a crash, the saved counters and ledger of an
+interrupted job can trail its last progress by one interval. The planned next step
+stores ledger rows append-only and sends compact progress events.
 
 ## Site Map desktop viewport
 

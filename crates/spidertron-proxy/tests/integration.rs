@@ -7669,3 +7669,214 @@ async fn par16_multi_identity_authz_matrix_distinguishes_violations_shared_acces
 
     srv.abort();
 }
+
+struct ProgressRun {
+    stats: spidertron_proxy::quickscan::QuickScanProgressStats,
+    elapsed: std::time::Duration,
+    job: spidertron_proxy::QuickScanJobRecord,
+    saved: spidertron_proxy::QuickScanJobRecord,
+    published: Vec<spidertron_proxy::QuickScanJobRecord>,
+}
+
+impl ProgressRun {
+    /// Publication work of one finished job: counts, sizes and elapsed time only.
+    fn measurement(&self, scenario: &str, publication: &str) -> serde_json::Value {
+        serde_json::json!({
+            "scenario": scenario, "publication": publication, "status": self.job.status,
+            "elapsed_ms": self.elapsed.as_millis() as u64, "updates": self.stats.updates,
+            "report_saves": self.stats.report_saves, "report_bytes": self.stats.report_bytes,
+            "events": self.stats.events,
+            "final_report_bytes": serde_json::to_string(&self.saved).unwrap().len(),
+            "audit_coverage_records": self.job.audit_check_coverage.len(),
+        })
+    }
+}
+
+fn progress_fixture_store(host: &str) -> (Arc<dyn ProjectStore>, String) {
+    let store: Arc<dyn ProjectStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let project = store.create_project("progress-checkpoints", "PERF-05", "fabian").unwrap();
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project.id.clone(), rule_type: ScopeRuleType::Include, scheme: None,
+        host_pattern: host.into(), port: None, path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "fabian").unwrap();
+    (store, project.id)
+}
+
+async fn finish_progress_run(
+    runner: Arc<spidertron_proxy::QuickScanRunner>,
+    store: Arc<dyn ProjectStore>,
+    mut feed: broadcast::Receiver<NodeEvent>,
+    started: std::time::Instant,
+    job: spidertron_proxy::QuickScanJobRecord,
+) -> ProgressRun {
+    let deadline = started + std::time::Duration::from_secs(180);
+    let job = loop {
+        let live = runner.get_job(&job.project_id, &job.id).unwrap();
+        if live.status != "running" {
+            break live;
+        }
+        assert!(std::time::Instant::now() < deadline, "job still running: {live:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    };
+    let elapsed = started.elapsed();
+    let stats = runner.progress_stats();
+    let saved = serde_json::from_str(&store.crawl_report(&job.project_id, &job.id).unwrap().unwrap()).unwrap();
+    let mut published = Vec::new();
+    loop {
+        match feed.try_recv() {
+            Ok(NodeEvent::QuickScanUpdated(snapshot)) => published.push(snapshot),
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(missed)) => panic!("event feed dropped {missed} events"),
+            Err(_) => break,
+        }
+    }
+    ProgressRun { stats, elapsed, job, saved, published }
+}
+
+/// Passive audit of recorded responses: one progress update per item and no target traffic.
+async fn audit_recorded_responses(runner: spidertron_proxy::QuickScanRunner, items: usize) -> ProgressRun {
+    use spidertron_core::sitemap::SiteMapNodeKind;
+    use spidertron_proxy::{AuditLevel, SelectedAuditTarget, StartSelectedAuditRequest};
+    use spidertron_store::NewExchange;
+    let (store, project) = progress_fixture_store("recorded.test");
+    let body = "<!doctype html><title>item</title><p>recorded</p>";
+    let mut exchange = NewExchange {
+        id: new_id(), project_id: project.clone(), scheme: "http".into(), host: "recorded.test".into(),
+        port: 80, method: "GET".into(), path: String::new(), query: String::new(), http_version: "HTTP/1.1".into(),
+        status_code: Some(200), content_type: "text/html".into(), duration_ms: 1, req_raw: Vec::new(),
+        resp_raw: format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes(),
+        req_original_raw: vec![], resp_original_raw: vec![], interim_responses_raw: vec![], req_headers: vec![],
+        resp_headers: vec![spidertron_core::http::RawHeader { name: "Content-Type".into(), value: "text/html".into() }],
+        source: TrafficSource::Proxy, attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+        parent_exchange_id: None, in_scope: true, intercepted: false, modified: false, is_websocket: false,
+        tags: vec![], notes: String::new(), error_text: String::new(), attempt_state: "completed".into(),
+        failure_stage: String::new(), transforms: vec![], truncated: false, created_at_ms: now_ms(),
+    };
+    for item in 0..items {
+        exchange.id = new_id();
+        exchange.path = format!("/items/{item}");
+        exchange.req_raw = format!("GET /items/{item} HTTP/1.1\r\nHost: recorded.test\r\n\r\n").into_bytes();
+        store.insert_exchange(&exchange).unwrap();
+    }
+    let (events, feed) = broadcast::channel::<NodeEvent>(items * 8 + 256);
+    let runner = Arc::new(runner);
+    let started = std::time::Instant::now();
+    let job = runner.start_selected_audit(Arc::clone(&store), events, StartSelectedAuditRequest {
+        project_id: project,
+        target: SelectedAuditTarget {
+            node_id: "http://recorded.test:80".into(), kind: SiteMapNodeKind::Host, scheme: "http".into(),
+            host: "recorded.test".into(), port: 80, path: "/".into(),
+        },
+        audit_level: AuditLevel::Passive, max_audit_items: 5000, max_audit_requests: 5000,
+        requests_per_second: None, allow_state_changing: false,
+        attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+    }).unwrap();
+    finish_progress_run(runner, store, feed, started, job).await
+}
+
+/// The final report and event stream are the same with and without checkpoints, while
+/// the number of saved and broadcast snapshots follows elapsed time instead of item count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_audit_progress_checkpoints_bound_report_writes_and_keep_the_final_report() {
+    use spidertron_proxy::quickscan::PROGRESS_CHECKPOINT_INTERVAL;
+    use spidertron_proxy::QuickScanRunner;
+    const ITEMS: usize = 400;
+    // A zero interval publishes every update, as releases before progress checkpoints did.
+    let every_update = audit_recorded_responses(
+        QuickScanRunner::new().with_progress_interval(std::time::Duration::ZERO), ITEMS).await;
+    let checkpointed = audit_recorded_responses(QuickScanRunner::new(), ITEMS).await;
+    println!("{}", every_update.measurement("recorded_passive_audit", "every_update"));
+    println!("{}", checkpointed.measurement("recorded_passive_audit", "checkpointed"));
+
+    for run in [&every_update, &checkpointed] {
+        assert_eq!(run.job.status, "completed", "{:?}", run.job);
+        assert_eq!((run.job.audit_items_done, run.job.passive_responses_submitted), (ITEMS as u32, ITEMS as u32));
+        // The saved report is the live record, and subscribers saw the terminal snapshot last.
+        assert_eq!(serde_json::to_value(&run.saved).unwrap(), serde_json::to_value(&run.job).unwrap());
+        let last = run.published.last().unwrap();
+        assert_eq!(serde_json::to_value(last).unwrap(), serde_json::to_value(&run.job).unwrap());
+        assert!(run.published.windows(2).all(|pair| pair[0].audit_items_done <= pair[1].audit_items_done
+            && pair[0].finished_at_ms.is_none()));
+        assert!(run.stats.updates >= ITEMS as u64);
+        // The job start event precedes the snapshots published by progress updates.
+        assert_eq!(run.published.len() as u64, run.stats.events + 1);
+    }
+    // Both runs audit the same records, so their results match apart from identity and time.
+    assert_eq!(every_update.stats.updates, checkpointed.stats.updates);
+    assert_eq!(every_update.job.findings_count, checkpointed.job.findings_count);
+    assert_eq!(serde_json::to_value(&every_update.job.passive_check_coverage).unwrap()["0"]["responses_inspected"],
+        serde_json::to_value(&checkpointed.job.passive_check_coverage).unwrap()["0"]["responses_inspected"]);
+
+    // Baseline: one saved report and one event per update, plus the initial record.
+    assert_eq!(every_update.stats.report_saves, every_update.stats.updates + 1);
+    assert_eq!(every_update.stats.events, every_update.stats.updates);
+    // Checkpointed: the initial record, the first update, one snapshot per elapsed interval and
+    // the terminal state. A slow host raises this limit by taking longer; item count never does.
+    let intervals = (checkpointed.elapsed.as_millis() / PROGRESS_CHECKPOINT_INTERVAL.as_millis()) as u64;
+    assert!(checkpointed.stats.report_saves <= intervals + 3, "{:?} in {:?}", checkpointed.stats, checkpointed.elapsed);
+    assert!(checkpointed.stats.events <= intervals + 2, "{:?} in {:?}", checkpointed.stats, checkpointed.elapsed);
+}
+
+/// Opt-in measurement of a crawl with a growing active-audit ledger on a loopback target.
+/// Prints one JSON record per publication mode. Elapsed time is informational.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement: run with --ignored --nocapture"]
+async fn profile_quickscan_progress_checkpoints() {
+    use spidertron_proxy::{AuditLevel, QuickScanRunner, StartQuickScanRequest};
+    const PAGES: usize = 150;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let Ok(Some(request)) = read_raw_http_request(&mut socket, &mut buffer).await else {
+                    return;
+                };
+                let line = String::from_utf8_lossy(request.split(|byte| *byte == b'\r').next().unwrap_or_default()).to_string();
+                let path = line.split(' ').nth(1).unwrap_or("/");
+                let (status, body) = if path == "/" {
+                    ("200 OK", (0..PAGES).map(|page|
+                        format!("<a href=\"/item/{page}?a=1&amp;b=2&amp;c=3&amp;d=4&amp;e=5&amp;f=6\">{page}</a>")).collect::<String>())
+                } else if path.starts_with("/item/") {
+                    ("200 OK", "<!doctype html><title>item</title><p>fixed</p>".to_string())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    for (publication, runner) in [
+        ("every_update", QuickScanRunner::new().with_progress_interval(std::time::Duration::ZERO)),
+        ("checkpointed", QuickScanRunner::new()),
+    ] {
+        let (store, project) = progress_fixture_store("127.0.0.1");
+        let (events, feed) = broadcast::channel::<NodeEvent>(65_536);
+        let runner = Arc::new(runner);
+        let started = std::time::Instant::now();
+        let job = runner.start_job(Arc::clone(&store), events, StartQuickScanRequest {
+            project_id: project, target: format!("http://127.0.0.1:{port}/"), branch_path_prefix: None,
+            additional_seed_urls: Vec::new(), include_subdomains: false, max_pages: PAGES as u32 + 40,
+            max_audit_requests: 5000, max_depth: 1, concurrency: 4, delay_ms: 0, mode: Default::default(),
+            engine: Default::default(), allow_state_changing: false, audit_level: AuditLevel::BasicActive,
+            requests_per_second: None, attribution: ActorAttribution::new("fabian", ActorKind::Agent, None),
+            session_id: None, pool_id: None,
+        }).unwrap();
+        let run = finish_progress_run(runner, store, feed, started, job).await;
+        assert_eq!(run.job.status, "completed", "{:?}", run.job.error_text);
+        // Three checks on six query fields of each page, and on one field of the queryless root.
+        assert_eq!(run.job.audit_requests_sent as usize, PAGES * 18 + 3);
+        assert_eq!(run.job.audit_check_coverage.len(), PAGES * 18 + 3);
+        assert_eq!(serde_json::to_value(&run.saved).unwrap(), serde_json::to_value(&run.job).unwrap());
+        println!("{}", run.measurement("crawl_basic_active_150_pages", publication));
+    }
+    target.abort();
+}

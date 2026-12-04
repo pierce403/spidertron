@@ -912,6 +912,8 @@ impl RunningNode {
     }
 
     pub fn shutdown(mut self) {
+        // Crawl progress newer than its last checkpoint would otherwise be lost to recovery.
+        self.runtime.quickscan.checkpoint_pending_reports();
         self.runtime.oast.stop_listener();
         self.runtime.shutdown_extra_listeners();
         if let Some(h) = self.event_sync_task.take() {
