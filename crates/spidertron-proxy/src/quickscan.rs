@@ -471,18 +471,31 @@ impl BrowserCrawlContext {
             browser.fail_request(&request.id).await?;
             return Ok(BrowserDispatch::Blocked);
         }
+        let mut cancelled = self.control.cancel_tx.subscribe();
         if self.control.cancelled.load(Ordering::SeqCst) {
             browser.fail_request(&request.id).await?;
             return Ok(BrowserDispatch::Blocked);
         }
 
-        let lease = global_pool_manager().acquire_lease(
-            self.store.as_ref(), &self.project_id, self.pool_id.as_deref(),
-            &url.scheme, &url.host, url.port, &url.path, true,
-        ).await.map_err(|reason| reason.to_string())?;
-        if let Some(gate) = self.rate_gate.as_deref() {
-            gate.wait().await;
-        }
+        // Leave a request already on the wire to the existing capture path. A
+        // paused browser request can still be stopped while it waits for admission.
+        let lease = tokio::select! {
+            biased;
+            _ = cancelled.changed() => {
+                browser.fail_request(&request.id).await?;
+                return Ok(BrowserDispatch::Blocked);
+            }
+            result = async {
+                let lease = global_pool_manager().acquire_lease(
+                    self.store.as_ref(), &self.project_id, self.pool_id.as_deref(),
+                    &url.scheme, &url.host, url.port, &url.path, true,
+                ).await?;
+                if let Some(gate) = self.rate_gate.as_deref() {
+                    gate.wait().await;
+                }
+                Ok::<_, PoolBlockReason>(lease)
+            } => result.map_err(|reason| reason.to_string())?,
+        };
         let live_rules = self.store.list_scope_rules(&self.project_id).map_err(|e| e.to_string())?;
         if self.control.cancelled.load(Ordering::SeqCst)
             || !is_in_scope(&live_rules, &url.scheme, &url.host, url.port, &url.path, false)

@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- To test browser cancellation during throttling, wait for the fixture pool's second reservation while the target has received only the seed. Pool statistics count a reservation before pacing completes. Check the terminal job status, target log, and released lease independently. The Site Map report fixture exercises both job and pool rate limits this way.
+
 - A zero active-audit request count can accompany captured security metadata in Crawl + audit. Keep the History link on the stable exchange ID and the display path free of query data. A failed store insert has sequence zero and cannot supply a History link. Verify both scanning engines against a fixture with a real response and 404 controls, then compare target hits before and after opening the evidence.
 
 - Static and browser jobs share the initial metadata list. Crawl may enqueue the navigation discovery documents. Keep implicit security metadata requests exclusive to Crawl + audit. The Site Map Chromium harness checks actual target paths in addition to report counts, since a failed request can disappear from captured-response totals.

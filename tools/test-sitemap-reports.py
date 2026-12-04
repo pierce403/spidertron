@@ -1103,6 +1103,56 @@ async def check_frame_policies(tab, project, token, target, hits):
     print("The saved-response audit agreed with Chromium for every framing control and made zero target requests.")
 
 
+def check_throttled_browser_cancel(projects, token, serve):
+    hits = []
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            body = b'<img src="/queued.png">' if self.path == "/entry" else b"image"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html" if self.path == "/entry" else "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    target = serve(Target)
+    pid = request(projects, token, {"name": "Browser cancellation", "activate": False})["id"]
+    project = f"{projects}/{pid}"
+    # Exercise each pacing mechanism independently. A pool reservation lets the
+    # test observe when Chromium's second request is actually waiting.
+    for source in ("job", "pool"):
+        hits.clear()
+        pool = {"id": source}
+        options = {"requests_per_second": 0.1} if source == "job" else {}
+        if source == "pool":
+            pool["max_requests_per_second"] = 0.1
+        request(project + "/pools", token, [pool], method="PUT")
+
+        def stats():
+            return next(row for row in request(project + "/pools/stats", token) if row["pool_id"] == source)
+
+        job = request(project + "/quickscan", token, {"target": target + "/entry", "mode": "crawl",
+                      "engine": "browser", "max_depth": 1, "pool_id": source, **options})
+        report = project + "/quickscan/" + job["id"]
+
+        def waiting():
+            state = stats()
+            return state["requests_dispatched"] >= 2 and state["current_in_flight"] > 0
+
+        wait_for(waiting, f"browser image waiting for {source} rate limit")
+        assert hits == ["/entry"], hits
+        request(report + "/cancel", token, {})
+        wait_for(lambda: request(report, token)["status"] == "cancelled",
+                 f"cancelled browser job during {source} pacing", timeout=3)
+        assert stats()["current_in_flight"] == 0 and hits == ["/entry"], (stats(), hits)
+
+    print("Browser cancellation interrupted both the job and pool ten-second rate waits. Each target saw only the entry request and each pool released its reservation.")
+
+
 def check_wide_crawl_pages(tab, project, token, serve, other_project, database, cli=None):
     hits = []
     class WideSite(BaseHTTPRequestHandler):
@@ -1951,6 +2001,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
         if cli:
             check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
+        check_throttled_browser_cancel(api + "/api/projects", token, serve)
         asyncio.run(check_plaintext_password_fields(tab, project, token, serve))
         wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)
         # The cookie fixture leaves the workbench tab on the target origin.
