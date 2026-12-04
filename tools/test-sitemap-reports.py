@@ -346,9 +346,9 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
 
-async def check_empty_policy(tab, project, token, target, hits):
+async def check_csp_headers(tab, project, token, target, hits, reports):
     prefix = "/policy-fixture/"
-    outcomes = ["empty", "protected", "mixed", "report-only", "error", "json"]
+    outcomes = ["empty", "protected", "mixed", "absent", "report-only", "both", "error", "json"]
     def findings():
         return [f for f in request(project + "/findings", token) if f["rule_id"] == "passive.empty_csp"]
     for case in outcomes:
@@ -364,16 +364,41 @@ async def check_empty_policy(tab, project, token, target, hits):
     result = request(url, token)
     assert result["status"] == "completed" and result["passive_responses_submitted"] == len(outcomes)
     assert result["audit_requests_sent"] == 0 and hits == before
+    samples = {}
     for case in outcomes[1:]:
         audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix + case, "audit_level": "passive"})
         url = project + "/quickscan/" + audit["id"]
         wait_for(lambda: request(url, token)["status"] == "completed", "individual CSP negative control")
+        job = request(url, token)
+        family = next(check for check in job["passive_check_coverage"] if check["check_id"] == "passive.security_headers")
+        sample, = family["recent_responses"]
+        samples[case] = sample
+        if case in {"report-only", "both"}:
+            assert sample["report_only_csp_present"] is True
+            assert sample["page_header_checks"]["missing_csp"] == (case == "report-only")
+            async with site_map(tab) as (evaluate, until):
+                selector = "document.querySelector('.toolbar .pill.ok')?.parentElement.querySelector('select')"
+                await until(f"{selector}?.options[1]?.value === {json.dumps(job['id'])}", "selected CSP audit")
+                await evaluate("document.querySelector('.passive-evidence').open = true")
+                await evaluate("document.querySelector('.page-header-checks').open = true")
+                text = await evaluate("document.querySelector('.page-header-checks').innerText")
+                expected = "Report-only header only" if case == "report-only" else "Enforced and report-only headers present"
+                assert expected in text, text
+
     assert hits == before
+    assert samples["absent"]["report_only_csp_present"] is False
+    assert samples["absent"]["page_header_checks"]["missing_csp"] is True
+    rows = {f["exchange_id"]: f for f in request(project + "/findings", token) if f["rule_id"] == "passive.missing_csp"}
+    report_only = rows[samples["report-only"]["exchange_id"]]
+    assert report_only["title"] == "Report-only CSP header without an enforced CSP header"
+    assert "/policy-reports" not in report_only["evidence"]
+    assert rows[samples["absent"]["exchange_id"]]["title"] == "Missing Content-Security-Policy header"
+    assert samples["both"]["exchange_id"] not in rows
     finding, = findings()
     source = request(project + "/exchanges/" + finding["exchange_id"], token)["summary"]
     assert source["path"] == prefix + "empty"
     async with site_map(tab) as (evaluate, until):
-        for case in ["empty", "protected", "mixed", "report-only"]:
+        for case in ["empty", "protected", "mixed", "report-only", "both"]:
             await evaluate(f"""(() => {{
               const frame = document.createElement('iframe');
               frame.id = 'csp-control';
@@ -384,6 +409,8 @@ async def check_empty_policy(tab, project, token, target, hits):
             await until("document.getElementById('csp-control')?.dataset.loaded === 'yes'", "CSP frame load")
             assert ("/policy-image/" + case + ".svg" in hits) == (case in {"empty", "report-only"}), case
             await evaluate("document.getElementById('csp-control').remove()")
+    wait_for(lambda: (prefix + "report-only", "report", "img-src") in reports, "Chromium report-only image violation")
+    print("Chromium fetched the image under the report-only policy and reported the violation to the loopback receiver. With both headers present, the enforced policy blocked the image.")
     print("Passive branch audit linked the empty enforced CSP to its saved HTML response. Chromium loaded the image with the empty policy and blocked it with either restrictive header control.")
 
 async def check_partitioned_cookie(tab, project, token, target, hits):
@@ -428,8 +455,22 @@ def check_depth_samples(project, token, job):
 def exercise(binary, chrome):
     hits = []
     arrivals = []
+    reports = []
 
     class Target(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/policy-reports":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 16384:
+                self.send_error(400)
+                return
+            report = json.loads(self.rfile.read(length))["csp-report"]
+            reports.append((urlsplit(report["document-uri"]).path, report["disposition"], report["effective-directive"]))
+            self.send_response(204)
+            self.end_headers()
+
         def do_GET(self):
             arrivals.append(time.monotonic())
             hits.append(self.path)
@@ -459,10 +500,10 @@ def exercise(binary, chrome):
                 self.send_response(404 if case == "error" else 200)
                 if case in {"empty", "mixed", "error", "json"}:
                     self.send_header("Content-Security-Policy", " ; , ; ")
-                if case in {"protected", "mixed"}:
+                if case in {"protected", "mixed", "both"}:
                     self.send_header("Content-Security-Policy", "img-src 'none'")
-                if case == "report-only":
-                    self.send_header("Content-Security-Policy-Report-Only", "img-src 'none'")
+                if case in {"report-only", "both"}:
+                    self.send_header("Content-Security-Policy-Report-Only", "img-src 'none'; report-uri /policy-reports")
                 self.send_header("Content-Type", "application/json" if case == "json" else "text/html")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -580,7 +621,7 @@ def exercise(binary, chrome):
         assert result["status"] == "completed", result["error_text"]
         check_depth_samples(project, token, result)
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
-        asyncio.run(check_empty_policy(tab, project, token, target, hits))
+        asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")

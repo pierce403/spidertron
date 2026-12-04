@@ -749,6 +749,9 @@ onMounted(() => {
             <ul>
               <li v-for="(label, rule) in pageHeaderLabels" :key="rule">
                 {{ label }} · {{ sample.page_header_checks[rule] == null ? 'Not applicable' : sample.page_header_checks[rule] ? 'Signal detected' : 'No signal' }}
+                <span v-if="rule === 'missing_csp' && sample.report_only_csp_present">
+                  · {{ sample.page_header_checks.missing_csp ? 'Report-only header only' : 'Enforced and report-only headers present' }}
+                </span>
               </li>
             </ul>
           </details>

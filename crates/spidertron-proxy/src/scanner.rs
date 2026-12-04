@@ -68,6 +68,8 @@ pub struct PassiveResponseCoverage {
     pub storage_errors: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_header_checks: Option<PageHeaderChecks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_only_csp_present: Option<bool>,
 }
 
 /// Each applicable predicate records whether it found a missing or ineffective header.
@@ -382,7 +384,6 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
 
     fn inspect_with_coverage(&self, ex: &ExchangeDetail, decoded_body: &str, _decoded_bytes: &[u8],
         coverage: Option<&mut PassiveResponseCoverage>) -> Vec<CandidateFinding> {
-        let mut checks = coverage.map(|sample| sample.page_header_checks.insert(PageHeaderChecks::default()));
         let mut out = Vec::new();
         let ct = ex.summary.content_type.to_ascii_lowercase();
         let is_html = ct.contains("text/html");
@@ -390,19 +391,30 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         let status = ex.summary.status_code.unwrap_or(0);
 
         let missing_csp = is_html.then(|| header_value(&ex.resp_headers, "content-security-policy").is_none());
-        if let Some(checks) = checks.as_deref_mut() {
-            checks.missing_csp = missing_csp;
-        }
+        let report_only = is_html.then(|| header_value(&ex.resp_headers, "content-security-policy-report-only").is_some());
+        let mut checks = coverage.map(|sample| {
+            sample.report_only_csp_present = report_only;
+            sample.page_header_checks.insert(PageHeaderChecks { missing_csp, ..Default::default() })
+        });
         if missing_csp == Some(true) {
+            let (title, evidence, remediation) = if report_only == Some(true) {
+                ("Report-only CSP header without an enforced CSP header",
+                 "The response included Content-Security-Policy-Report-Only and omitted Content-Security-Policy.".to_owned(),
+                 "Deploy the tested directives in a Content-Security-Policy response header.")
+            } else {
+                ("Missing Content-Security-Policy header",
+                 format!("{} {} returned text/html without CSP", ex.summary.method, ex.summary.path),
+                 "Set a strict Content-Security-Policy header on HTML responses.")
+            };
             out.push(CandidateFinding {
                 rule_id: "passive.missing_csp",
-                title: "Missing Content-Security-Policy header",
+                title,
                 severity: "low",
                 category: "headers",
                 confidence: "high",
-                description: "HTML response does not declare a Content-Security-Policy header.".into(),
-                evidence: format!("{} {} returned text/html without CSP", ex.summary.method, ex.summary.path),
-                remediation: "Set a strict Content-Security-Policy header on HTML responses.",
+                description: "The HTML response has no enforced CSP header.".into(),
+                evidence,
+                remediation,
             });
         }
 
@@ -2429,6 +2441,7 @@ mod tests {
                 findings_suppressed: u32::from(index == 129),
                 storage_errors: u32::from(index == 128),
                 page_header_checks: None,
+                report_only_csp_present: None,
             });
         }
         assert_eq!(row.responses_inspected, 130);

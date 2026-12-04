@@ -382,6 +382,7 @@ export interface QuickScanJobRecord {
       findings_created: number;
       findings_suppressed: number;
       storage_errors: number;
+      report_only_csp_present?: boolean;
       page_header_checks?: {
         missing_csp: boolean | null;
         missing_clickjacking_protection: boolean | null;
