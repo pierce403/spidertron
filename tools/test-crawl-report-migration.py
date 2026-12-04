@@ -1,0 +1,146 @@
+"""Run the saved-report migration against the disposable SPIDERTRON_TEST_PG_URL."""
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+def verify(binary, database_url):
+    project = "crawl-migration-" + secrets.token_hex(8)
+    token = secrets.token_hex(24)
+    http = build_opener(ProxyHandler({}))
+    hits = []
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            pages = {
+                "/section/": b"<a href='nested/'>Next</a>",
+                "/section/nested/": b"<a href='last'>Next</a>",
+                "/section/nested/last": b"<input type=password>",
+                "/existing/": b"Existing page",
+            }
+            body = pages.get(self.path, b"Missing")
+            self.send_response(200 if self.path in pages else 404)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def api(origin, path, payload=None):
+        data = None if payload is None else json.dumps(payload).encode()
+        req = Request(origin + path, data=data, headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json",
+        })
+        with http.open(req, timeout=10) as response:
+            return json.load(response)
+
+    with ExitStack() as cleanup:
+        tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        db = tmp / "source.db"
+        env = dict(os.environ, HOME=str(tmp), SPIDERTRON_TOKEN=token)
+        env.pop("SPIDERTRON_DATABASE_URL", None)
+        site = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Site))
+        Thread(target=site.serve_forever, daemon=True).start()
+        cleanup.callback(site.shutdown)
+
+        def start(name, postgres=False):
+            log = tmp / (name + ".log")
+            output = cleanup.enter_context(log.open("wb"))
+            process_env = dict(env, SPIDERTRON_DATABASE_URL=database_url) if postgres else env
+            proc = subprocess.Popen([
+                binary, "--db", db, "--project", project, "--no-auto-update",
+                "--api-addr", "127.0.0.1:0", "--proxy-addr", "127.0.0.1:0",
+            ], cwd=tmp, env=process_env, stdout=output, stderr=output)
+
+            def stop():
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=10)
+
+            cleanup.callback(stop)
+            for _ in range(200):
+                match = re.search(rb"api=(http://127\.0\.0\.1:\d+)", log.read_bytes())
+                if match:
+                    return stop, match[1].decode()
+                assert proc.poll() is None, "daemon exited during startup"
+                time.sleep(.05)
+            raise RuntimeError("daemon startup timed out")
+
+        def run_job(origin, action, payload):
+            pid = api(origin, "/api/projects")["active_project_id"]
+            route = f"/api/projects/{pid}/quickscan"
+            job = api(origin, f"/api/projects/{pid}/{action}", payload)
+            for _ in range(200):
+                job = api(origin, route + "/" + job["id"])
+                if job["status"] != "running":
+                    break
+                time.sleep(.05)
+            assert job["status"] == "completed", job["status"]
+            return pid, job
+
+        target = f"http://127.0.0.1:{site.server_port}"
+        def crawl(origin, path):
+            return run_job(origin, "quickscan", {"target": target + path, "mode": "crawl", "max_depth": 2})
+
+        stop, origin = start("source")
+        src, job = crawl(origin, "/section/")
+        assert job["pages_by_depth"] == [1, 1, 1]
+        samples = job["page_samples_by_depth"]
+        last_id = samples[2][0]["exchange_id"]
+        raw = api(origin, f"/api/projects/{src}/exchanges/{last_id}")["resp_raw_base64"]
+        observed = list(hits)
+        _, audit = run_job(origin, "sitemap/audit", {"node_id": target + "/section/nested", "audit_level": "passive"})
+        assert hits == observed and audit["audit_requests_sent"] == 0
+        def findings_at(node, pid):
+            return [f for f in api(node, f"/api/projects/{pid}/findings") if f["rule_id"] == "passive.cleartext_password_form"]
+        findings = findings_at(origin, src)
+        assert len(findings) == 1 and findings[0]["exchange_id"] == last_id
+        stop()
+
+        stop, origin = start("existing", postgres=True)
+        dst, existing = crawl(origin, "/existing/")
+        stop()
+        before = list(hits)
+        result = subprocess.run([
+            binary, "--db", db, "--no-auto-update", "--migrate-to-postgres", database_url,
+        ], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, "one-shot database migration failed"
+        report = json.loads(result.stdout.split(" -> PostgreSQL: ", 1)[1])
+        assert (report["quickscan_reports"], report["crawl_depth_captures"]) == (2, 3)
+
+        _, origin = start("migrated", postgres=True)
+        assert api(origin, "/api/status")["storage_backend"] == "postgres"
+        route = f"/api/projects/{dst}/quickscan/"
+        assert api(origin, route + existing["id"]) == existing
+        saved = api(origin, route + job["id"])
+        assert saved["project_id"] == dst != src and saved["pages_by_depth"] == [1, 1, 1]
+        imported_audit = api(origin, route + audit["id"])
+        assert imported_audit == dict(audit, project_id=dst)
+        imported_findings = findings_at(origin, dst)
+        assert len(imported_findings) == 1
+        assert imported_findings[0]["id"] == findings[0]["id"] and imported_findings[0]["exchange_id"] == last_id
+        for depth, group in enumerate(saved["page_samples_by_depth"]):
+            sample = group[0]
+            page = api(origin, route + job["id"] + f"/pages/{depth}?limit=1")["pages"][0]
+            assert sample["exchange_id"] == page["exchange_id"] == samples[depth][0]["exchange_id"]
+            assert sample["sequence_num"] == page["sequence_num"] > samples[depth][0]["sequence_num"]
+        assert api(origin, f"/api/projects/{dst}/exchanges/{last_id}")["resp_raw_base64"] == raw
+        assert hits == before
+        print("Reopened all three reports, verified remapped depth links, the branch finding and its original response bytes.")
+
+
+if __name__ == "__main__":
+    verify(Path(sys.argv[1]).resolve(), os.environ["SPIDERTRON_TEST_PG_URL"])

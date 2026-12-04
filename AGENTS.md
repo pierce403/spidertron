@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Quickscan reports live under a project-specific metadata key. A destination project can have a different ID and existing exchanges can shift every sequence. The migration CLI fixture starts with a report in each database and reopens both through the authenticated API after import. Use separate Cargo target directories for simultaneous workspace suites from different worktrees. Sharing the directory can break rustdoc's dependencies during an otherwise passing run.
+
 - **Large capture migrations:** History queries return a bounded view. For migration, walk exchange IDs oldest first by project sequence up to the last capture present when copying starts. Load each exchange separately so the batch size bounds memory and parent captures precede their children. Run `migration_pages_all_exchanges_past_old_five_thousand_limit` against SQLite and via `bash tools/test-postgres-runtime.sh` against PostgreSQL.
 
 - The synchronous PostgreSQL client drives an internal Tokio runtime when connecting, querying and dropping. Keep connection use inside the store's `with_client` boundary, including crawl capture indexing. `bash tools/test-postgres-runtime.sh` runs the store checks and an authenticated Site Map fixture against disposable PostgreSQL 16 on loopback. An unconfigured workspace test run skips the live cases.

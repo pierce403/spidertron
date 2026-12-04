@@ -644,6 +644,32 @@ impl ProjectStore for SqliteStore {
         Ok(rows)
     }
 
+    fn save_migrated_crawl_reports(
+        &self,
+        project_id: &str,
+        previous: Option<&str>,
+        json: &str,
+        captures: &[(String, u32, i64)],
+    ) -> StoreResult<()> {
+        let key = crate::quickscan_jobs_key(project_id);
+        let mut connection = self.lock()?;
+        let tx = connection.transaction().map_err(map_db)?;
+        let updated = match previous {
+            Some(old) => tx.execute("UPDATE node_meta SET value=?2 WHERE key=?1 AND value=?3", params![key, json, old]),
+            None => tx.execute("INSERT INTO node_meta(key,value) VALUES (?1,?2) ON CONFLICT DO NOTHING", params![key, json]),
+        }.map_err(map_db)?;
+        if updated != 1 {
+            return Err(StoreError::Conflict("destination Quickscan reports changed during migration".into()));
+        }
+        {
+            let mut insert = tx.prepare("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES (?1,?2,?3,?4)").map_err(map_db)?;
+            for (job, depth, sequence) in captures {
+                insert.execute(params![project_id, job, depth, sequence]).map_err(map_db)?;
+            }
+        }
+        tx.commit().map_err(map_db)
+    }
+
     fn index_crawl_capture(&self, project_id: &str, job_id: &str, depth: u32, sequence_num: i64) -> StoreResult<()> {
         self.lock()?.execute("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES (?1,?2,?3,?4) ON CONFLICT DO NOTHING",
             params![project_id, job_id, depth, sequence_num]).map_err(map_db)?;

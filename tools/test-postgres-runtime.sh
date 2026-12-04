@@ -18,4 +18,4 @@ done
 docker exec "$container" pg_isready -q -h 127.0.0.1 -U postgres
 
 cargo test --locked "$@" -p spidertron-store --lib compliance_tests -- --test-threads=1
-cargo test --locked "$@" -p spidertron-node --test api_integration live_postgres_node_serves_saved_site_map_when_configured
+cargo test --locked "$@" -p spidertron-node --test api_integration live_postgres_node_ -- --test-threads=1

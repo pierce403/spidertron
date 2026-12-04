@@ -18,6 +18,10 @@ pub struct MigrationReport {
     pub fuzz_results: usize,
     pub findings: usize,
     pub actions: usize,
+    #[serde(default)]
+    pub quickscan_reports: usize,
+    #[serde(default)]
+    pub crawl_depth_captures: usize,
 }
 
 const NODE_META_KEYS: &[&str] = &["node_ed25519_secret_hex", "ca_cert_pem", "ca_key_pem"];
@@ -37,6 +41,7 @@ pub fn migrate_store(
         }
     }
 
+    let mut taken_report_ids = None;
     let projects = src.list_projects()?;
     for proj in projects {
         let dst_proj = match dst.get_project_by_name(&proj.name)? {
@@ -44,6 +49,10 @@ pub fn migrate_store(
             None => dst.create_project(&proj.name, &proj.description, &proj.created_by)?,
         };
         report.projects += 1;
+
+        let mut saved_reports = crate::migrate_reports::ReportMigration::prepare(
+            src, &proj.id, dst, &dst_proj.id, &mut taken_report_ids,
+        )?;
 
         // 1. Tasks (preserve exact task IDs so all attributions & references stay intact)
         let mut task_id_map: HashMap<String, String> = HashMap::new();
@@ -126,7 +135,10 @@ pub fn migrate_store(
                     truncated: detail.summary.truncated,
                     created_at_ms: detail.summary.created_at_ms,
                 };
-                dst.insert_exchange(&new_ex)?;
+                let inserted = dst.insert_exchange(&new_ex)?;
+                if let Some(reports) = &mut saved_reports {
+                    reports.record_exchange(&id, inserted.sequence_num);
+                }
                 report.exchanges += 1;
 
                 // 4. WebSocket frames attached to this exchange
@@ -192,6 +204,11 @@ pub fn migrate_store(
             act.task_id = act.task_id.and_then(|t| task_id_map.get(&t).cloned());
             dst.record_action(&act)?;
             report.actions += 1;
+        }
+        if let Some(reports) = saved_reports {
+            let (jobs, pages) = reports.finish(dst, &dst_proj.id)?;
+            report.quickscan_reports += jobs;
+            report.crawl_depth_captures += pages;
         }
     }
 

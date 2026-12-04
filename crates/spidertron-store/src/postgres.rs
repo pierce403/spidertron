@@ -630,6 +630,31 @@ impl ProjectStore for PostgresStore {
         })
     }
 
+    fn save_migrated_crawl_reports(
+        &self,
+        project_id: &str,
+        previous: Option<&str>,
+        json: &str,
+        captures: &[(String, u32, i64)],
+    ) -> StoreResult<()> {
+        let key = crate::quickscan_jobs_key(project_id);
+        self.with_client(|client| {
+            let mut tx = client.transaction().map_err(map_pg)?;
+            let updated = match previous {
+                Some(old) => tx.execute("UPDATE node_meta SET value=$2 WHERE key=$1 AND value=$3", &[&key, &json, &old]),
+                None => tx.execute("INSERT INTO node_meta(key,value) VALUES ($1,$2) ON CONFLICT DO NOTHING", &[&key, &json]),
+            }.map_err(map_pg)?;
+            if updated != 1 {
+                return Err(StoreError::Conflict("destination Quickscan reports changed during migration".into()));
+            }
+            let insert = tx.prepare("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES ($1,$2,$3,$4)").map_err(map_pg)?;
+            for (job, depth, sequence) in captures {
+                tx.execute(&insert, &[&project_id, &job, &(*depth as i32), &sequence]).map_err(map_pg)?;
+            }
+            tx.commit().map_err(map_pg)
+        })
+    }
+
     fn index_crawl_capture(&self, project_id: &str, job_id: &str, depth: u32, sequence_num: i64) -> StoreResult<()> {
         self.with_client(|c| {
             c.execute("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",

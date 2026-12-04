@@ -54,6 +54,14 @@ pub trait ProjectStore: Send + Sync {
     ) -> StoreResult<Vec<(i64, String)>>;
     /// Newest-first origin page; `before_sequence` is an exclusive cursor.
     fn list_origin_exchange_summaries_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>>;
+    /// Atomically merge migrated reports and depth links if the destination metadata is unchanged.
+    fn save_migrated_crawl_reports(
+        &self,
+        project_id: &str,
+        previous: Option<&str>,
+        json: &str,
+        captures: &[(String, u32, i64)],
+    ) -> StoreResult<()>;
     fn index_crawl_capture(&self, project_id: &str, job_id: &str, depth: u32, sequence_num: i64) -> StoreResult<()>;
     fn list_crawl_captures(&self, project_id: &str, job_id: &str, depth: u32, after: i64, limit: usize) -> StoreResult<Vec<CrawlPageCapture>>;
     fn update_exchange_annotation(&self, project_id: &str, exchange_id: &str, tags: &[String], notes: &str) -> StoreResult<()>;

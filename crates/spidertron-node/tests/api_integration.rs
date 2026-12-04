@@ -188,6 +188,20 @@ async fn live_postgres_node_serves_saved_site_map_when_configured() {
     }
 }
 
+#[test]
+fn live_postgres_node_reopens_migrated_crawl_reports_when_configured() {
+    if std::env::var_os("SPIDERTRON_TEST_PG_URL").is_some() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/test-crawl-report-migration.py");
+        let outcome = std::process::Command::new("python3")
+            .arg(script)
+            .arg(env!("CARGO_BIN_EXE_spidertrond"))
+            .status()
+            .expect("start the loopback crawl migration fixture");
+        assert!(outcome.success());
+    }
+}
+
 async fn check_saved_site_map(database_url: Option<String>) {
     use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
     use spidertron_store::{FindingRecord, NewExchange};

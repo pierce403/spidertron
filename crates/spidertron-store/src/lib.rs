@@ -1,4 +1,6 @@
 pub mod migrate;
+mod migrate_reports;
+pub use migrate_reports::quickscan_jobs_key;
 pub mod models;
 pub mod postgres;
 pub mod schema;
@@ -133,6 +135,17 @@ mod compliance_tests {
         assert!(store.migration_exchange_ids(&p1.id, 0, cursor - 1).unwrap().is_empty());
         assert!(store.migration_exchange_ids(&p2.id, 0, cursor).unwrap().is_empty());
 
+        // A concurrent metadata write or an invalid index row must leave the previous report intact.
+        let key = quickscan_jobs_key(&p2.id);
+        let original = r#"[{"id":"existing"}]"#;
+        store.set_meta(&key, original).unwrap();
+        assert!(store.save_migrated_crawl_reports(&p2.id, None, "[]", &[]).is_err());
+        assert!(store.save_migrated_crawl_reports(&p2.id, Some("stale"), "[]", &[]).is_err());
+        assert!(store.save_migrated_crawl_reports(&p2.id, Some(original), "[]", &[("missing".into(), 0, 999)]).is_err());
+        assert_eq!(store.get_meta(&key).unwrap().as_deref(), Some(original));
+        // This project is also used as a migration source below.
+        store.set_meta(&key, "[]").unwrap();
+
         let finding = store.insert_finding(&FindingRecord {
             id: new_id(), project_id: p1.id.clone(), exchange_id: Some(ex.id.clone()),
             rule_id: "fixture.branch".into(), title: "Branch finding".into(),
@@ -250,9 +263,35 @@ mod compliance_tests {
             .unwrap();
         }
 
+        // Cross an index page boundary. The report also contains a stale sample and
+        // a legacy sibling without depth fields, both found in previously saved projects.
+        let job = new_id();
+        for sequence in 1..=257 {
+            src.index_crawl_capture(&project.id, &job, 1, sequence).unwrap();
+        }
+        let first_id = format!("{run_id}-migration-00000");
+        let reports = serde_json::json!([
+            {"id": job, "project_id": project.id, "indexed_pages_by_depth": [0,257],
+             "future_field": {"version": 7}, "page_samples_by_depth": [[],[
+                 {"exchange_id":first_id,"sequence_num":888}, {"exchange_id":"deleted","sequence_num":1}]]},
+            {"id":new_id(), "project_id":project.id}
+        ]);
+        src.set_meta(&quickscan_jobs_key(&project.id), &reports.to_string()).unwrap();
+
         let report = migrate_store(&src, dst.as_ref()).unwrap();
         assert_eq!(report.exchanges, TOTAL);
         let copied = dst.get_project_by_name(&project.name).unwrap().unwrap();
+        assert_eq!((report.quickscan_reports, report.crawl_depth_captures), (2, 257));
+        let value = dst.get_meta(&quickscan_jobs_key(&copied.id)).unwrap().unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(saved[0]["project_id"], copied.id);
+        assert_eq!(saved[0]["future_field"], reports[0]["future_field"]);
+        assert_eq!(saved[0]["page_samples_by_depth"][1], serde_json::json!([{"exchange_id":first_id,"sequence_num":1}]));
+        assert!(saved[1].get("page_samples_by_depth").is_none());
+        assert!(saved[1].get("indexed_pages_by_depth").is_none());
+        let last_index = dst.list_crawl_captures(&copied.id, &job, 1, 256, 10).unwrap();
+        assert_eq!(last_index.len(), 1);
+        assert_eq!(last_index[0].sequence_num, 257);
         let mut before = None;
         let mut count = 0;
         loop {
@@ -286,6 +325,24 @@ mod compliance_tests {
         );
         assert!(last.resp_raw.ends_with(b"\x00\xff"));
         assert_eq!(last.summary.actor_name, "synthetic");
+    }
+
+    #[test]
+    fn migration_rejects_conflicting_job_ids_and_foreign_source_reports() {
+        let src = SqliteStore::open_in_memory().unwrap();
+        let dst = SqliteStore::open_in_memory().unwrap();
+        let from = src.create_project("from", "", "fixture").unwrap();
+        let other = dst.create_project("other", "", "fixture").unwrap();
+        let existing = serde_json::json!([{"id":"job", "project_id":other.id}]).to_string();
+        dst.set_meta(&quickscan_jobs_key(&other.id), &existing).unwrap();
+        for (id, owner) in [("job", from.id.as_str()), ("another", "wrong-project")] {
+            let input = serde_json::json!([{"id":id, "project_id":owner}]).to_string();
+            src.set_meta(&quickscan_jobs_key(&from.id), &input).unwrap();
+            assert!(migrate_store(&src, &dst).is_err());
+            let to = dst.get_project_by_name("from").unwrap().unwrap();
+            assert!(dst.get_meta(&quickscan_jobs_key(&to.id)).unwrap().is_none());
+            assert_eq!(dst.get_meta(&quickscan_jobs_key(&other.id)).unwrap().as_deref(), Some(existing.as_str()));
+        }
     }
 
     /// Runs full `PostgresStore` compliance + SQLite-to-PostgreSQL migration test

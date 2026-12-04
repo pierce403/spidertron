@@ -30,7 +30,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
-const META_QUICKSCAN_PREFIX: &str = "quickscan_jobs:";
 pub const DEFAULT_AUDIT_REQUEST_LIMIT: u32 = 5_000;
 pub const MAX_AUDIT_REQUEST_LIMIT: u32 = 5_000;
 pub const MAX_CRAWL_PAGES: u32 = 5_000;
@@ -1502,7 +1501,7 @@ impl QuickScanRunner {
             return 0;
         };
         for project in projects {
-            let key = format!("{META_QUICKSCAN_PREFIX}{}", project.id);
+            let key = spidertron_store::quickscan_jobs_key(&project.id);
             let Some(json) = store.get_meta(&key).ok().flatten() else {
                 continue;
             };
@@ -1549,7 +1548,7 @@ impl QuickScanRunner {
     fn persist_project_jobs(&self, store: &dyn ProjectStore, project_id: &str) {
         let mut list = self.list_jobs(project_id);
         list.truncate(50);
-        let key = format!("{META_QUICKSCAN_PREFIX}{project_id}");
+        let key = spidertron_store::quickscan_jobs_key(project_id);
         if let Ok(json) = serde_json::to_string(&list) {
             let _ = store.set_meta(&key, &json);
         }
