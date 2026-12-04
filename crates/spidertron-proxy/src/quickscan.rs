@@ -913,24 +913,7 @@ impl QuickScanRunner {
                                         &live_rules, &mut visited, &mut query_counts, &mut queue);
                                     if pages_crawled == 1 && response_url == target.url && max_depth >= 1
                                         && branch_path_prefix.as_deref().is_none_or(|prefix| prefix == "/") {
-                                        enqueue_candidates(vec![
-                                            response_url.with_path("/robots.txt"),
-                                            response_url.with_path("/sitemap.xml"),
-                                            response_url.with_path("/sitemap_index.xml"),
-                                            response_url.with_path("/sitemap.xml.gz"),
-                                            response_url.with_path("/.well-known/security.txt"),
-                                            response_url.with_path("/.git/config"),
-                                            response_url.with_path("/.git/HEAD"),
-                                            response_url.with_path("/.git/index"),
-                                            response_url.with_path("/.env"),
-                                            response_url.with_path("/.htpasswd"),
-                                            response_url.with_path("/web.config"),
-                                            response_url.with_path("/appsettings.json"),
-                                            response_url.with_path("/actuator/env"),
-                                            response_url.with_path("/phpinfo.php"),
-                                            CrawlUrl { query: "auto".into(), ..response_url.with_path("/server-status") },
-                                            response_url.with_path("/openapi.json"),
-                                            response_url.with_path("/swagger.json")],
+                                        enqueue_candidates(initial_metadata_urls(&response_url, mode),
                                             0, max_depth, &target.url.host, target.url.port, include_subdomains,
                                             &live_rules, &mut visited, &mut query_counts, &mut queue);
                                     }
@@ -2570,27 +2553,8 @@ impl QuickScanRunner {
 
             // Seed standard discovery endpoints on the working origin if max_depth >= 1.
             if max_depth >= 1 && branch_prefix.as_deref().is_none_or(|prefix| prefix == "/") {
-                let well_known = [
-                    active_seed.with_path("/robots.txt"),
-                    active_seed.with_path("/sitemap.xml"),
-                    active_seed.with_path("/sitemap_index.xml"),
-                    active_seed.with_path("/sitemap.xml.gz"),
-                    active_seed.with_path("/.well-known/security.txt"),
-                    active_seed.with_path("/.git/config"),
-                    active_seed.with_path("/.git/HEAD"),
-                    active_seed.with_path("/.git/index"),
-                    active_seed.with_path("/.env"),
-                    active_seed.with_path("/.htpasswd"),
-                    active_seed.with_path("/web.config"),
-                    active_seed.with_path("/appsettings.json"),
-                    active_seed.with_path("/actuator/env"),
-                    active_seed.with_path("/phpinfo.php"),
-                    CrawlUrl { query: "auto".into(), ..active_seed.with_path("/server-status") },
-                    active_seed.with_path("/openapi.json"),
-                    active_seed.with_path("/swagger.json"),
-                ];
                 enqueue_candidates(
-                    well_known.into_iter().collect(),
+                    initial_metadata_urls(&active_seed, mode),
                     0,
                     max_depth,
                     &target.url.host,
@@ -3288,6 +3252,32 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path.ends_with(".xml.gz")
         || is_text_sitemap_path(&path)
         || path.ends_with(".map")
+}
+
+fn initial_metadata_urls(seed: &CrawlUrl, mode: QuickScanMode) -> Vec<CrawlUrl> {
+    let mut urls = vec![
+        seed.with_path("/robots.txt"),
+        seed.with_path("/sitemap.xml"),
+        seed.with_path("/sitemap_index.xml"),
+        seed.with_path("/sitemap.xml.gz"),
+    ];
+    if mode == QuickScanMode::CrawlAndAudit {
+        urls.extend([
+            seed.with_path("/.well-known/security.txt"),
+            seed.with_path("/.git/config"),
+            seed.with_path("/.git/HEAD"),
+            seed.with_path("/.git/index"),
+            seed.with_path("/.env"),
+            seed.with_path("/.htpasswd"),
+            seed.with_path("/web.config"),
+            seed.with_path("/appsettings.json"),
+            seed.with_path("/actuator/env"),
+            seed.with_path("/phpinfo.php"),
+            CrawlUrl { query: "auto".into(), ..seed.with_path("/server-status") },
+        ]);
+    }
+    urls.extend([seed.with_path("/openapi.json"), seed.with_path("/swagger.json")]);
+    urls
 }
 
 fn is_crawl_discovery_metadata(url: &CrawlUrl) -> bool {

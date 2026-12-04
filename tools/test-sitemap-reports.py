@@ -249,7 +249,7 @@ async def inspect(tab, target, hits, arrivals, empty_project_id):
         statuses = await evaluate("Array.from(document.querySelectorAll('.crawl-depth-report tbody tr'), row => row.cells[2].innerText.trim())")
         assert statuses == ["200 × 2", "200 × 1", "403 × 1"], statuses
         breakdown = await evaluate("document.querySelector('.crawl-capture-counts').innerText")
-        assert "navigation pages 4" in breakdown and "discovery metadata 6" in breakdown and "other metadata 11" in breakdown, breakdown
+        assert "navigation pages 4" in breakdown and "discovery metadata 6" in breakdown and "other metadata 0" in breakdown, breakdown
         before_inspection = list(hits)
         samples = ".crawl-depth-report tbody tr:last-child button"
         assert await evaluate(f"document.querySelectorAll('{samples}').length") == 1
@@ -1512,7 +1512,7 @@ def check_saved_cli_reports(cli, api, project, token, target, empty_pid, hits, w
 
 
 def check_depth_samples(project, token, job):
-    assert job["metadata_responses"] == {"discovery": 6, "other": 11}, job["metadata_responses"]
+    assert job["metadata_responses"] == {"discovery": 6, "other": 0}, job["metadata_responses"]
     assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
     by_depth = []
     for count, samples in zip(job["pages_by_depth"], job["page_samples_by_depth"], strict=True):
@@ -1780,6 +1780,10 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
             assert (f"passive.{rule}" in findings) == signal, (rule, signal, findings)
         assert crawl["pages_by_depth"] == [2, 1, 1] and crawl["mode"] == "crawl"
         assert "/too-deep" not in hits and {"/sitemap.xml", "/mapped", "/child", "/grandchild"} <= set(hits)
+        audit_only_paths = {"/.well-known/security.txt", "/.git/config", "/.git/HEAD", "/.git/index",
+                           "/.env", "/.htpasswd", "/web.config", "/appsettings.json", "/actuator/env",
+                           "/phpinfo.php", "/server-status?auto"}
+        assert audit_only_paths.isdisjoint(hits), hits
         before_retry = list(hits)
         check_finding_write_failure(project, token, target + "/child", work / "test.db", tab)
         assert hits == before_retry
@@ -1793,6 +1797,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         wait_for(lambda: request(url, token)["status"] != "running", "rendered crawl depth samples")
         result = request(url, token)
         assert result["status"] == "completed", result["error_text"]
+        assert audit_only_paths.isdisjoint(hits[before_browser:]), hits[before_browser:]
         check_depth_samples(project, token, result)
         if cli:
             before = list(hits)
@@ -1808,7 +1813,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
             print("The CLI showed the saved depth-two HTTP 403 in both static and browser reports with zero target requests.")
         assert "/render-only-metadata.xml" in hits[before_browser:]
         assert result["browser_requests_sent"] > sum(result["pages_by_depth"]) + sum(result["metadata_responses"].values())
-        print("Static and browser jobs each captured four navigation pages, six discovery metadata responses and eleven other metadata responses. The browser also fetched a metadata-like subresource outside those counts.")
+        print("Static and browser jobs each captured four navigation pages, six discovery metadata responses and zero automatic audit metadata requests. The browser also fetched a metadata-like subresource outside those counts.")
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
         asyncio.run(check_exchange_findings(tab, project, token, target, hits, empty_project["id"], cli, work))
         check_passive_media(project, token, target, hits)

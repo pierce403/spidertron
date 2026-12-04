@@ -430,32 +430,34 @@ async fn static_quickscan_reaches_application_page_before_terminal_metadata() {
         upstream_proxy: None, default_project_name: "crawl-priority".into(), no_auto_update: true,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
-    let body = serde_json::json!({
-        "target": format!("http://127.0.0.1:{port}/"),
-        "mode": "crawl", "max_pages": 8, "max_depth": 1, "concurrency": 1,
-    }).to_string();
-    let (code, started) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
-        Some(token), None, None, Some(&body)).await;
-    assert_eq!(code, 200, "{started}");
-    let mut job: serde_json::Value = serde_json::from_str(&started).unwrap();
-    let id = job["id"].as_str().unwrap().to_string();
-    for _ in 0..120 {
-        if job["status"] != "running" { break; }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let (code, response) = http_call(node.api_addr, "GET",
-            &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
-        assert_eq!(code, 200);
-        job = serde_json::from_str(&response).unwrap();
+    for (mode, expected_status) in [("crawl", "completed"), ("crawl_and_audit", "incomplete")] {
+        hits.lock().unwrap().clear();
+        let body = serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"),
+            "mode": mode, "max_pages": 8, "max_depth": 1, "concurrency": 1,
+        }).to_string();
+        let (code, started) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+            Some(token), None, None, Some(&body)).await;
+        assert_eq!(code, 200, "{started}");
+        let mut job: serde_json::Value = serde_json::from_str(&started).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..120 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, response) = http_call(node.api_addr, "GET",
+                &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200);
+            job = serde_json::from_str(&response).unwrap();
+        }
+        assert_eq!(job["status"], expected_status, "{job}");
+        assert_eq!(job["pages_crawled"], 8);
+        assert_eq!(job["depth_reached"], 1);
+        let hits = hits.lock().unwrap();
+        assert!(hits.contains(&"/app".to_string()), "{hits:?}");
+        assert!(hits.contains(&"/sitemap.xml".to_string()), "{hits:?}");
+        assert!(!hits.contains(&"/.git/config".to_string()), "{hits:?}");
+        assert!(!hits.contains(&"/.env".to_string()), "{hits:?}");
     }
-    assert_eq!(job["status"], "incomplete", "{job}");
-    assert_eq!(job["pages_crawled"], 8);
-    assert_eq!(job["depth_reached"], 1);
-    let hits = hits.lock().unwrap();
-    assert!(hits.contains(&"/app".to_string()), "{hits:?}");
-    assert!(hits.contains(&"/sitemap.xml".to_string()), "{hits:?}");
-    assert!(!hits.contains(&"/.git/config".to_string()), "{hits:?}");
-    assert!(!hits.contains(&"/.env".to_string()), "{hits:?}");
-    drop(hits);
     node.shutdown();
     server.abort();
 }

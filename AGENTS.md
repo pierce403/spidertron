@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Static and browser jobs share the initial metadata list. Crawl may enqueue the navigation discovery documents. Keep implicit security metadata requests exclusive to Crawl + audit. The Site Map Chromium harness checks actual target paths in addition to report counts, since a failed request can disappear from captured-response totals.
+
 - Keep crawl depth validation at job admission and before the Site Map handler reads the tree. The HTML depth field is limited to 0–8, and the CLI and API must agree. The existing branch fixture can check invalid launches without allocating scope or sending target traffic, then exercise both valid boundary depths.
 
 - Quickscan reports live under a project-specific metadata key. A destination project can have a different ID and existing exchanges can shift every sequence. The migration CLI fixture starts with a report in each database and reopens both through the authenticated API after import. Use separate Cargo target directories for simultaneous workspace suites from different worktrees. Sharing the directory can break rustdoc's dependencies during an otherwise passing run.
