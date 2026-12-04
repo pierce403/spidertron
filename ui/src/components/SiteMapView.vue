@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import ScanOwaspEvidence from "./ScanOwaspEvidence.vue";
 import EnforcedCspEvidence from "./EnforcedCspEvidence.vue";
 import { createCoalescedRefresh } from "../coalescedRefresh";
 import type {
@@ -770,6 +771,12 @@ onMounted(() => {
     </p>
     <p v-else>No page depth counts recorded.</p>
   </details>
+
+  <ScanOwaspEvidence
+    v-if="displayedJob && displayedJob.status !== 'running'"
+    :key="`owasp:${projectId}:${displayedJob.id}`"
+    :client="client" :project-id="projectId" :job-id="displayedJob.id"
+  />
 
   <details v-if="displayedJob?.passive_check_coverage?.length" :key="displayedJob.id" class="mono passive-evidence">
     <summary>Passive audit evidence</summary>

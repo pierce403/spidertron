@@ -29,10 +29,10 @@ DIST = Path(__file__).resolve().parents[1] / "ui" / "dist"
 HTTP = build_opener(ProxyHandler({}))
 
 
-def request(url, token="", payload=None):
+def request(url, token="", payload=None, method=None):
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"} if token else {}
     body = None if payload is None else json.dumps(payload).encode()
-    with HTTP.open(Request(url, data=body, headers=headers), timeout=5) as response:
+    with HTTP.open(Request(url, data=body, headers=headers, method=method), timeout=5) as response:
         return json.load(response)
 
 
@@ -408,6 +408,7 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
                 assert bundle["scan_coverage"] == coverage
                 model = bundle["owasp_evidence"]
                 rows = owasp_categories(model)
+                assert request(project + "/quickscan/" + selected + "/owasp-evidence", token) == model
                 header = next(row for row in job["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
                 for rule, counts in header["header_check_totals"].items():
                     assert rows["A02"]["passive." + rule]["header_observations"] == counts
@@ -432,6 +433,22 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
     credential = request(api + "/api/tokens", token, {"name": "Export fixture", "principal": "synthetic-reader",
                          "role": "read_only", "project_ids": [pid]})
     reader = credential["token"]
+    evidence_url = project + "/quickscan/" + job_id + "/owasp-evidence"
+    original = request(evidence_url, reader)
+    try:
+        request(project + "/findings/" + finding["id"], token, {"status": "false_positive"}, method="PATCH")
+        filtered = owasp_categories(request(evidence_url, reader))
+        rule = filtered["A02"][finding["rule_id"]]
+        assert not rule.get("exported_finding_ids") and rule["header_observations"]["signal"] == 1
+    finally:
+        request(project + "/findings/" + finding["id"], token, {"status": finding["status"]}, method="PATCH")
+    assert request(evidence_url, reader) == original
+    try:
+        request(api + "/api/projects/" + other_pid + "/quickscan/" + job_id + "/owasp-evidence", reader)
+    except HTTPError as error:
+        assert error.code == 403
+    else:
+        raise AssertionError("Scoped read-only credential read another project's OWASP evidence")
     empty = request(project + "/quickscan/" + empty_job_id + "/reports/export", reader, {"format": "json"})
     assert json.loads(empty["content"])["findings"] == []
     try:
@@ -530,6 +547,19 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
             await until(f"{rows}.some(el => el.innerText.includes('passive.secrets_and_disclosures · Signals 0 · Findings created 0'))",
                         "second passive check ran without a signal")
         await check_samples(job["id"], 1)
+        evidence = "document.querySelector('.scan-owasp-evidence')"
+        async def verify_panel(finding_count):
+            await until(f"{evidence} && !{evidence}.open", "closed evidence view for selected job")
+            await evaluate(f"{evidence}.querySelector('summary').click()")
+            await until(f"{evidence}.querySelectorAll('tbody tr').length === 10", "ten saved OWASP categories")
+            rows = f"{evidence}.querySelector('[data-category=A02]')"
+            rule = f"[...{rows}.querySelectorAll('li')].find(el => el.querySelector('code').textContent === 'passive.missing_x_content_type_options')"
+            line = " ".join((await evaluate(f"{rule}.innerText")).split())
+            label = "finding" if finding_count == 1 else "findings"
+            assert f"{finding_count} {label} · 1 signal" in line, line
+            empty = await evaluate(f"{evidence}.querySelector('[data-category=A05] td').innerText")
+            assert empty == "No mapped evidence", empty
+        await verify_panel(1)
         expected = [f for f in request(project + "/findings", token) if f["exchange_id"] == first["exchange_id"]]
         finding, = expected
         await evaluate(f"{pane}.querySelector('summary').click()")
@@ -539,7 +569,9 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
         duplicate = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
         await until(f"{inspections}?.querySelector('h4')?.innerText.includes({json.dumps(duplicate['id'][:8])})"
                     f" && {inspections}.innerText.includes('Duplicates suppressed 1')", "repeat audit retained duplicate evidence")
+        await verify_panel(0)
         assert hits == before
+        print("Site Map displayed all ten OWASP categories. A saved response produced one MIME-header finding, and its repeat audit retained the signal with zero new findings. Opening both views made zero target requests.")
         second = capture()
         before = list(hits)
         repeat = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
@@ -1502,7 +1534,10 @@ def exercise(binary, chrome, cli=None):
                 def saved_evidence(report_id):
                     result = request(restored_api + "/api/projects/" + latest["project_id"] + "/quickscan/" + report_id
                                      + "/reports/export", token, {"format": "json", "redact": True})
-                    return json.loads(result["content"])["owasp_evidence"]
+                    summary = request(restored_api + "/api/projects/" + latest["project_id"] + "/quickscan/" + report_id
+                                      + "/owasp-evidence", token)
+                    assert summary == json.loads(result["content"])["owasp_evidence"]
+                    return summary
                 old = owasp_categories(saved_evidence(previous["id"]))
                 assert all("header_observations" not in rule for rules in old.values() for rule in rules.values())
                 summary = saved_evidence(ledger["id"])
@@ -1525,6 +1560,12 @@ def exercise(binary, chrome, cli=None):
                 assert legacy["status"] == "interrupted" and "navigation_responses_missing" not in legacy
                 assert request(base + empty_project["id"] + "/quickscan", token) == []
                 for record in (historical, dangling):
+                    try:
+                        request(base + latest["project_id"] + "/quickscan/" + record["id"] + "/owasp-evidence", token)
+                    except HTTPError as error:
+                        assert error.code == 409
+                    else:
+                        raise AssertionError("A damaged job produced a misleading OWASP evidence view")
                     try:
                         request(base + latest["project_id"] + "/quickscan/" + record["id"] + "/reports/export", token, {"format": "json"})
                     except HTTPError as error:

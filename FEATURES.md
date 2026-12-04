@@ -689,6 +689,7 @@ These requirements extend the implemented baselines above. Their market evidence
 - **Priority**: P1; correct existing confidence labels before broad scanner claims
 - **Dependencies**: PAR-01, PAR-05, PAR-08, PAR-10; discovery via PAR-11/PAR-12
 - **Properties**:
+  - Open **OWASP Top 10 evidence** on a finished Site Map job to review its saved findings, header observations, check outcomes and unmapped counts by category. The project-scoped read API returns the same evidence as the default job export without creating an export or fetching exchange snapshots.
   - In a saved HTML report, each mapped finding links to its evidence card. The destination stays inside the downloaded file. Rules with observations alone have no finding link.
   - Job-scoped JSON, SARIF and HTML reports group recorded evidence under all ten OWASP Top 10:2025 categories. Mapping version 1 uses exact rule IDs, retained whole-job header outcomes, saved check statuses, and the findings included in the export. A category with no mapped evidence remains unassessed. The report counts unmapped findings and check entries and preserves the original confidence on each finding. [OWASP Top 10:2025](https://top10.owasp.org/2025/)
   - Maintain a versioned check registry mapping each researched vendor issue/check class to a Spidertron check, planned check, or documented unsupported/manual disposition. Include upstream references, status, prerequisites, evidence type, and fixtures; a family heading cannot mark every issue covered.

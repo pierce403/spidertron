@@ -46,6 +46,7 @@ use spidertron_core::payloads::{
     preview_workload, FuzzExtractColumn, FuzzWorkloadPreview, PayloadSetSpec,
 };
 use spidertron_core::replay_groups::{ReplayCollection, ReplayGroupRunResult};
+use spidertron_core::reporting::owasp::{HeaderObservations, OwaspEvidence};
 use spidertron_core::reporting::{
     build_evidence_snapshot, bundle_fingerprint, redact_text, render_report, FindingCollection,
     RedactionPolicy, ReportBundle, ReportFindingItem, ReportFormat, ScanCoverage, REPORT_SCHEMA_VERSION,
@@ -88,7 +89,7 @@ use spidertron_proxy::{
     WsConversation, WsReplayResult,
 };
 use spidertron_store::{
-    ActionFilter, ExchangeFilter, ReplayEntry, ReplaySession, TaskRecord,
+    ActionFilter, ExchangeFilter, FindingRecord, ReplayEntry, ReplaySession, TaskRecord,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -339,6 +340,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/findings/{fid}", patch(update_finding_status))
         .route("/api/projects/{pid}/reports/export", post(export_report_handler))
         .route("/api/projects/{pid}/quickscan/{jid}/reports/export", post(export_scan_report_handler))
+        .route("/api/projects/{pid}/quickscan/{jid}/owasp-evidence", get(scan_owasp_evidence_handler))
         // Project Portability, Versioned Archives, HAR 1.2 & Burp XML Interchange (PAR-26)
         .route("/api/projects/{pid}/archive/export", post(export_project_archive))
         .route("/api/archive/import", post(import_project_archive))
@@ -4334,14 +4336,48 @@ async fn export_scan_report_handler(
     export_findings_report(rt, pid, headers, body, Some(job))
 }
 
-fn owasp_scan_evidence(job: &QuickScanJobRecord, items: &[ReportFindingItem]) -> spidertron_core::reporting::owasp::OwaspEvidence {
-    use spidertron_core::reporting::owasp::{HeaderObservations, OwaspEvidence};
+async fn scan_owasp_evidence_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+) -> Result<Json<OwaspEvidence>, ApiErr> {
+    let job = rt.quickscan.get_job(&pid, &jid)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))?;
+    let findings = scan_report_findings(&rt, &pid, &job)?;
+    let included = findings.iter().filter(|f| f.status != "false_positive");
+    Ok(Json(owasp_scan_evidence(&job, included.map(|f| (&f.rule_id, &f.id)))))
+}
+
+fn scan_report_findings(rt: &NodeRuntime, pid: &str, job: &QuickScanJobRecord) -> Result<Vec<FindingRecord>, ApiErr> {
+    let ids: HashSet<_> = job.passive_check_coverage.iter().flat_map(|row| &row.finding_ids)
+        .chain(job.audit_check_coverage.iter().flat_map(|row| &row.finding_ids))
+        .collect();
+    if ids.len() != job.findings_count as usize {
+        return Err(err_resp(StatusCode::CONFLICT,
+            format!("scan report links {} of {} new findings", ids.len(), job.findings_count)));
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut findings = rt.store.list_findings(pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    findings.retain(|f| ids.contains(&f.id));
+    if findings.len() != ids.len() {
+        return Err(err_resp(StatusCode::CONFLICT,
+            format!("project contains {} of {} findings linked by this scan", findings.len(), ids.len())));
+    }
+    Ok(findings)
+}
+
+fn owasp_scan_evidence<'a>(
+    job: &QuickScanJobRecord,
+    findings: impl Iterator<Item = (&'a String, &'a String)>,
+) -> OwaspEvidence {
     use spidertron_proxy::CheckCoverageStatus;
 
     let mut evidence = OwaspEvidence::default();
-    for item in items {
-        if let Some(row) = evidence.rule_mut(&item.rule_id) {
-            row.exported_finding_ids.push(item.id.clone());
+    for (rule, id) in findings {
+        if let Some(row) = evidence.rule_mut(rule) {
+            row.exported_finding_ids.push(id.clone());
         } else {
             evidence.unmapped_findings += 1;
         }
@@ -4391,18 +4427,7 @@ fn export_findings_report(
         .unwrap_or_else(|| pid.clone());
 
     let mut allowed_ids: Option<std::collections::HashSet<String>> = None;
-    if let Some(job) = &scan {
-        let ids: std::collections::HashSet<_> = job.passive_check_coverage.iter()
-            .flat_map(|row| &row.finding_ids)
-            .chain(job.audit_check_coverage.iter().flat_map(|row| &row.finding_ids))
-            .cloned()
-            .collect();
-        if ids.len() != job.findings_count as usize {
-            return Err(err_resp(StatusCode::CONFLICT,
-                format!("scan report links {} of {} new findings", ids.len(), job.findings_count)));
-        }
-        allowed_ids = Some(ids);
-    } else if let Some(ref cid) = body.collection_id {
+    if let Some(ref cid) = body.collection_id {
         let cols = load_finding_collections(rt.store.as_ref(), &pid);
         let col = cols
             .into_iter()
@@ -4419,20 +4444,14 @@ fn export_findings_report(
         None
     };
 
-    let all_findings = if allowed_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+    let all_findings = if let Some(job) = &scan {
+        scan_report_findings(&rt, &pid, job)?
+    } else if allowed_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
         Vec::new()
     } else {
         rt.store.list_findings(&pid)
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
-
-    if let (Some(_), Some(ids)) = (&scan, &allowed_ids) {
-        let found = all_findings.iter().filter(|finding| ids.contains(&finding.id)).count();
-        if found != ids.len() {
-            return Err(err_resp(StatusCode::CONFLICT,
-                format!("project contains {found} of {} findings linked by this scan", ids.len())));
-        }
-    }
 
     let mut items = Vec::new();
     let mut total_redactions = 0usize;
@@ -4516,7 +4535,7 @@ fn export_findings_report(
                 navigation_responses_missing: job.navigation_responses_missing,
             }
         }),
-        owasp_evidence: scan.as_ref().map(|job| owasp_scan_evidence(job, &items)),
+        owasp_evidence: scan.as_ref().map(|job| owasp_scan_evidence(job, items.iter().map(|f| (&f.rule_id, &f.id)))),
         scan_job_id: scan.map(|job| job.id),
         generated_at_ms: now_ms(),
         redacted: policy.is_some(),
