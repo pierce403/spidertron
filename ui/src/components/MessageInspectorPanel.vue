@@ -59,6 +59,9 @@ async function parseNow() {
     inspected.value = await props.client.post<InspectedMessage>("/api/inspector/parse", {
       raw_base64: props.rawBase64,
     });
+    if (activeSubTab.value === "render" && !inspected.value.renderable_html) {
+      activeSubTab.value = "decoded";
+    }
   } catch (err) {
     emit("notify", `Inspector parse failed: ${String(err)}`);
   } finally {
@@ -277,12 +280,13 @@ async function applySmartDecodedBackToSpan() {
         <div v-if="inspected.decoded_body_error" class="pill err" style="white-space: normal">
           {{ inspected.decoded_body_error }}
         </div>
+        <div v-if="inspected.decoded_body_failed">Showing fallback bytes because body decoding failed.</div>
         <pre class="code-view">{{
           inspected.decoded_body_pretty || inspected.decoded_body_text || "(empty body)"
         }}</pre>
       </template>
 
-      <template v-else-if="activeSubTab === 'render'">
+      <template v-else-if="activeSubTab === 'render' && inspected.renderable_html">
         <div class="pill warn" style="white-space: normal">
           Isolated sandbox preview (<code>sandbox=""</code>: scripts, forms, popups, and same-origin access strictly blocked).
         </div>

@@ -532,7 +532,68 @@ fn read_bounded_decoder<R: Read>(
     }
 }
 
-/// Produce a bounded decoded/decompressed body view for pretty inspection & passive scanning.
+// HTTP deflate uses a zlib wrapper, but older servers also send bare DEFLATE.
+// Check the wrapper before decoding so a checksum error cannot fall back to raw.
+fn inflate_saved_body(input: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let wrapped = input.get(..2).is_some_and(|header| {
+        header[0] & 0x0f == 8
+            && header[0] >> 4 <= 7
+            && u16::from_be_bytes([header[0], header[1]]) % 31 == 0
+    });
+    let mut decoder = Decompress::new(wrapped);
+    let mut body = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let start = decoder.total_in() as usize;
+        let space = buffer.len().min((limit - body.len()).saturating_add(1));
+        let status = decoder
+            .decompress(&input[start..], &mut buffer[..space], FlushDecompress::None)
+            .ok()?;
+        let written = decoder.total_out() as usize - body.len();
+        if written > limit - body.len() {
+            body.extend_from_slice(&buffer[..limit - body.len()]);
+            return Some((body, true));
+        }
+        body.extend_from_slice(&buffer[..written]);
+        if status == Status::StreamEnd {
+            return (decoder.total_in() as usize == input.len()).then_some((body, false));
+        }
+        if decoder.total_in() as usize == start && written == 0 {
+            return None;
+        }
+    }
+}
+
+/// Decode a stored representation for the message inspector or passive checks.
+pub fn inspected_body_view_bounded(
+    raw: &[u8],
+    headers: &[RawHeader],
+    body_offset: usize,
+    max_decoded_bytes: usize,
+) -> Result<DecodedBodyView, &'static str> {
+    for (name, supported) in [
+        ("transfer-encoding", &["chunked"][..]),
+        ("content-encoding", &["identity", "gzip", "deflate"][..]),
+    ] {
+        let mut fields = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+        if let Some(header) = fields.next() {
+            if fields.next().is_some()
+                || !supported
+                    .iter()
+                    .any(|value| header.value.trim().eq_ignore_ascii_case(value))
+            {
+                return Err(name);
+            }
+        }
+    }
+    Ok(body_view_with_deflate(raw, headers, body_offset, max_decoded_bytes, |input, limit| {
+        inflate_saved_body(input, limit).ok_or_else(|| "Invalid or incomplete HTTP deflate stream".to_string())
+    }))
+}
+
+/// Produce a bounded decompressed body view using the original wire decoder.
 /// Always leaves stored `raw` wire bytes completely untouched and bounds decompression
 /// independently from compressed input length.
 pub fn decoded_body_view_bounded(
@@ -540,6 +601,18 @@ pub fn decoded_body_view_bounded(
     headers: &[RawHeader],
     body_offset: usize,
     max_decoded_bytes: usize,
+) -> DecodedBodyView {
+    body_view_with_deflate(raw, headers, body_offset, max_decoded_bytes, |input, limit| {
+        read_bounded_decoder(DeflateDecoder::new(input), limit)
+    })
+}
+
+fn body_view_with_deflate(
+    raw: &[u8],
+    headers: &[RawHeader],
+    body_offset: usize,
+    max_decoded_bytes: usize,
+    decode_deflate: impl FnOnce(&[u8], usize) -> Result<(Vec<u8>, bool), String>,
 ) -> DecodedBodyView {
     let slice = if body_offset <= raw.len() {
         &raw[body_offset..]
@@ -583,7 +656,7 @@ pub fn decoded_body_view_bounded(
             }
         }
     } else if enc.contains("deflate") {
-        match read_bounded_decoder(DeflateDecoder::new(unchunked.as_slice()), max_decoded_bytes) {
+        match decode_deflate(&unchunked, max_decoded_bytes) {
             Ok((bytes, truncated)) => {
                 return DecodedBodyView {
                     decoding_failed: error.is_some(),
@@ -633,6 +706,48 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    #[test]
+    fn saved_deflate_requires_stream_end_and_bounds_both_formats() {
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write;
+
+        let page = vec![b'a'; 20_000];
+        let mut wrapped = ZlibEncoder::new(Vec::new(), Compression::default());
+        wrapped.write_all(&page).unwrap();
+        let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw.write_all(&page).unwrap();
+        let wrapped = wrapped.finish().unwrap();
+        for data in [&wrapped, &raw.finish().unwrap()] {
+            for limit in [0, 7, 8192, 19_999, 20_000, 30_000] {
+                let (decoded, truncated) = super::inflate_saved_body(data, limit).unwrap();
+                assert_eq!(decoded, page[..limit.min(page.len())]);
+                assert_eq!(truncated, limit < page.len());
+            }
+            assert!(super::inflate_saved_body(&data[..data.len() - 1], page.len()).is_none());
+            let mut trailing = data.clone();
+            trailing.push(0);
+            assert!(super::inflate_saved_body(&trailing, page.len()).is_none());
+        }
+        let mut chunked = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            wrapped.len()
+        ).into_bytes();
+        chunked.extend_from_slice(&wrapped);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let response = parse_raw_response(&chunked).unwrap();
+        let view = inspected_body_view_bounded(
+            &chunked, &response.headers, response.body_offset, page.len(),
+        ).unwrap();
+        assert!(!view.decoding_failed);
+        assert!(!view.truncated);
+        assert_eq!(view.bytes, page);
+
+        let mut corrupt = wrapped;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(super::inflate_saved_body(&corrupt, page.len()).is_none());
+    }
 
     #[test]
     fn preserves_duplicate_and_odd_cased_headers() {

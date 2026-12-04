@@ -574,6 +574,7 @@ These requirements extend the implemented baselines above. Their market evidence
 - **Priority**: P0 for lossless editing; richer inspection follows
 - **Dependencies**: PAR-01
 - **Properties**:
+  - The saved-message inspector and passive checks decode zlib-wrapped and bare HTTP deflate with the same byte limit and validation. Decoded/Pretty identifies fallback bytes on a coding failure. HTML render and structured body views require a usable representation. A valid bounded prefix remains inspectable with a truncation warning.
   - Uses one byte-preserving message model (`crates/spidertron-core/src/inspector.rs`) for Raw/Hex/Pretty/Sandboxed-Render and structured headers, cookies, query/form parameters, JSON/GraphQL, XML, multipart, and bounded decoded-body views.
   - Preserves untouched spans on field edits (`apply_span_edit`, `POST /api/inspector/edit`) with explicit re-encoding chains and `Content-Length`/newline controls; treats malformed encodings, charsets, binary payloads, and compressed/chunked derived fields explicitly without mangling originals.
   - Provides arbitrary and exchange-pair comparison (`crates/spidertron-core/src/comparer.rs`, `POST /api/compare`, `spidertron compare`, `ComparerView.vue`, and Replay inline diff) using insertion/deletion-aware Myers diffs in line, word, byte, and structured HTTP modes, hunk navigation, and volatile-field masking that preserves originals.

@@ -1186,6 +1186,7 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
 
     target = serve(Target)
     reports = {}
+    captures = {}
     async with site_map(tab) as (evaluate, until):
         for case, (_, wire_body, expected) in controls.items():
             complete = expected == "complete"
@@ -1198,10 +1199,19 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
             route = project + "/quickscan/"
             wait_for(lambda: request(route + crawl["id"], token)["status"] != "running", "encoded capture")
             saved = request(route + crawl["id"], token)
+            captures[case] = saved
             exchange = saved["page_samples_by_depth"][0][0]["exchange_id"]
             exchange_url = project + "/exchanges/" + exchange
             stored = request(exchange_url, token)["resp_raw_base64"]
             assert base64.b64decode(stored).partition(b"\r\n\r\n")[2] == wire_body
+            inspected = request(project.split("/api/projects/")[0] + "/api/inspector/parse", token, {"raw_base64": stored})
+            assert inspected["decoded_body_failed"] == (not complete)
+            assert inspected["renderable_html"] == complete
+            if complete:
+                assert inspected["decoded_body_text"].encode() == html
+                assert base64.b64decode(inspected["decoded_body_base64"]) == html
+            else:
+                assert inspected["decoded_body_error"] and inspected["decoded_body_pretty"] is None
             before = hits.copy()
             audit = request(project + "/sitemap/audit", token, {"node_id": url, "audit_level": "passive"})
             wait_for(lambda: request(route + audit["id"], token)["status"] != "running", "encoded response audit")
@@ -1256,6 +1266,32 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
             else:
                 assert len(list(csv.DictReader(io.StringIO(export["content"])))) == export["findings_count"]
         assert hits == before
+        for case in ("wrapped", "bad-checksum"):
+            saved = captures[case]
+            job_id = json.dumps(saved["id"])
+            select = "document.querySelector('.toolbar.mono label select')"
+            await until(f"[...({select}?.options ?? [])].some(o=>o.value === {job_id})", "encoded crawl report")
+            await evaluate(f"(() => {{const s={select};s.value={job_id};s.dispatchEvent(new Event('change'))}})()")
+            seq = saved["page_samples_by_depth"][0][0]["sequence_num"]
+            button = f"document.querySelector('button[aria-label=\"Open request #{seq} at depth 0 in History\"]')"
+            await until(f"!!{button}", "encoded capture link")
+            await evaluate(f"{button}.click()")
+            panel = "document.querySelector('button[title^=\"Send response to Comparer Left\"]')?.closest('.panel')"
+            def tab_button(label):
+                return f"[...({panel}?.querySelectorAll('button') ?? [])].find(b => b.textContent.trim() === {json.dumps(label)})"
+            await until(f"!!{tab_button('Inspector')}", "response inspector")
+            await evaluate(f"{tab_button('Inspector')}.click()")
+            await until(f"!!{tab_button('Decoded / Pretty')}", "decoded view")
+            await evaluate(f"{tab_button('Decoded / Pretty')}.click()")
+            if case == "wrapped":
+                await until(f"{panel}?.querySelector('pre')?.textContent === {json.dumps(html.decode())}", "original decoded markup")
+                assert await evaluate(f"!!{tab_button('Sandboxed Render')}")
+            else:
+                await until(f"{panel}?.innerText.includes('Showing fallback bytes')", "failed deflate message")
+                assert not await evaluate(f"!!{tab_button('Sandboxed Render')}")
+            await evaluate("document.querySelector('button[title*=\"Site Map\"]').click()")
+        assert hits == before
+    print("History displayed the original HTML for wrapped deflate. Corrupt deflate displayed a failure and fallback bytes. Neither inspection contacted the target.")
     print("All four branch exports preserved six submitted responses and three incomplete bodies per check. JSON, SARIF and HTML carried the reason breakdown without another target request.")
     print("Chromium and the passive audit decoded gzip and both deflate variants. All six saved responses retained their wire bytes and header findings, with zero additional audit requests.")
 

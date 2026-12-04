@@ -2,7 +2,7 @@ use crate::codec::{
     apply_single_bounded, reencode_layers, CodecOp, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES,
 };
 use crate::http::{
-    decoded_body_view_bounded, find_header_end, has_chunked_encoding, header_value,
+    inspected_body_view_bounded, DecodedBodyView, find_header_end, has_chunked_encoding, header_value,
     parse_raw_request, parse_raw_response, recalculate_content_length_with_trace, RawHeader,
     DEFAULT_MAX_DECODED_BYTES,
 };
@@ -82,6 +82,8 @@ pub struct InspectedMessage {
     pub decoded_body_base64: String,
     pub decoded_body_byte_len: usize,
     pub decoded_body_truncated: bool,
+    #[serde(default)]
+    pub decoded_body_failed: bool,
     pub decoded_body_error: Option<String>,
     pub decoded_body_pretty: Option<String>,
     pub warnings: Vec<String>,
@@ -235,6 +237,7 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
             decoded_body_base64: STANDARD.encode(raw),
             decoded_body_byte_len: raw.len(),
             decoded_body_truncated: false,
+            decoded_body_failed: true,
             decoded_body_error: None,
             decoded_body_pretty: None,
             warnings,
@@ -345,7 +348,13 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
 
     // Decode body (bounded!) while preserving original raw bytes intact.
     let raw_body = &raw[body_offset..];
-    let decoded_view = decoded_body_view_bounded(raw, &parsed_headers, body_offset, max_decoded_bytes);
+    let decoded_view = inspected_body_view_bounded(raw, &parsed_headers, body_offset, max_decoded_bytes)
+        .unwrap_or_else(|field| DecodedBodyView {
+            bytes: raw_body[..raw_body.len().min(max_decoded_bytes)].to_vec(),
+            truncated: raw_body.len() > max_decoded_bytes,
+            decoding_failed: true,
+            error: Some(format!("Unsupported {field} in saved message")),
+        });
     if decoded_view.truncated {
         warnings.push(format!(
             "Decoded body exceeded {max_decoded_bytes}-byte view limit and was truncated for display; original wire bytes are intact."
@@ -362,7 +371,9 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
     } else {
         Some(body_offset)
     };
-    let body_for_parse: &[u8] = if is_compressed_or_chunked {
+    let body_for_parse: &[u8] = if decoded_view.decoding_failed {
+        &[]
+    } else if is_compressed_or_chunked {
         &decoded_view.bytes
     } else {
         raw_body
@@ -420,7 +431,10 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
         );
     }
 
-    let renderable_html = ct_lower.contains("text/html") || ct_lower.contains("application/xhtml+xml");
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    let renderable_html = !decoded_view.decoding_failed
+        && (media_type.eq_ignore_ascii_case("text/html")
+            || media_type.eq_ignore_ascii_case("application/xhtml+xml"));
 
     InspectedMessage {
         kind: kind.to_string(),
@@ -446,6 +460,7 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
         decoded_body_base64: STANDARD.encode(&decoded_view.bytes),
         decoded_body_byte_len: decoded_view.bytes.len(),
         decoded_body_truncated: decoded_view.truncated,
+        decoded_body_failed: decoded_view.decoding_failed,
         decoded_body_error: decoded_view.error,
         decoded_body_pretty,
         warnings,
@@ -1155,6 +1170,27 @@ pub fn apply_span_edit(raw: &[u8], req: &SpanEditRequest) -> Result<SpanEditResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_keeps_fallback_bytes_separate_from_decoded_structures() {
+        let json = br#"{"item":7}"#;
+        for coding in ["deflate", "br", "gzip, deflate"] {
+            let mut raw = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {coding}\r\n\r\n").into_bytes();
+            raw.extend_from_slice(json);
+            let view = inspect_http_message(&raw, 64);
+            assert!(view.decoded_body_failed);
+            assert!(view.decoded_body_error.is_some());
+            assert_eq!(view.decoded_body_base64, STANDARD.encode(json));
+            assert!(view.json_fields.is_empty());
+            assert!(view.decoded_body_pretty.is_none());
+        }
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<h1>Hello</h1>";
+        let prefix = inspect_http_message(raw, 4);
+        assert!(prefix.decoded_body_truncated && prefix.renderable_html);
+        assert!(!prefix.decoded_body_failed);
+        let lookalike = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; note=text/html\r\n\r\n<h1>Hello</h1>";
+        assert!(!inspect_http_message(lookalike, 64).renderable_html);
+    }
 
     #[test]
     fn span_edit_preserves_untouched_binary_and_duplicate_headers_verbatim() {

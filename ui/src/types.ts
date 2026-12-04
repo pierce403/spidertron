@@ -499,6 +499,7 @@ export interface InspectedMessage {
   decoded_body_base64: string;
   decoded_body_byte_len: number;
   decoded_body_truncated: boolean;
+  decoded_body_failed?: boolean;
   decoded_body_error: string | null;
   decoded_body_pretty: string | null;
   warnings: string[];

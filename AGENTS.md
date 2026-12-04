@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Use the same bounded inspection decoder for saved-message inspection and passive findings. In History, check both the actual decoded text and the render control. A failed or unsupported representation can retain bytes for diagnosis but must not offer HTML rendering or parsed body fields.
+
 - Export passive body counts per analyzer. Both built-in analyzers see the same body, so summing them would double the apparent number of affected responses. Persist reason counts before the 128-sample window rolls over. For older reports, use surviving sample reasons and label the remainder unavailable. The saved-coding branch fixture checks six submissions across JSON, SARIF, HTML and the CSV export envelope.
 
 - In Site Map depth reports the eight inline capture links contain sequence numbers. Even a one-page depth needs the on-demand indexed list to show its method, URL and status. The wide synthetic crawl has one starting page and 55 child pages, so its Chromium fixture checks both list sizes and tracks target requests while browsing them.
