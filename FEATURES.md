@@ -1109,15 +1109,17 @@ These requirements extend the implemented baselines above. Their market evidence
 
 ### PostgreSQL Storage Backend Driver
 - **Stability**: in-progress
-- **Description**: Native `PostgresStore` implementation of `ProjectStore` (`postgres://...`) using the PostgreSQL-compatible SQL schema, plus `migrate_store` SQLite-to-PostgreSQL migration via `spidertrond --migrate-to-postgres`. The shared compliance fixture passes on live PostgreSQL 17.12; large-dataset performance and live-destination migration remain unverified under PAR-30/PERF-02.
+- **Description**: Native `PostgresStore` implementation of `ProjectStore` (`postgres://...`) using the PostgreSQL-compatible SQL schema, plus `migrate_store` SQLite-to-PostgreSQL migration via `spidertrond --migrate-to-postgres`. The store compliance suite has run against PostgreSQL 17.12 and 16. Bulk migration throughput and disk-pressure behavior remain open under PAR-30/PERF-02.
 - **Dependencies**: Raw-Byte Request/Response History & PostgreSQL-Compatible Store
 - **Properties**:
   - Connects via `StorageConfig::Postgres` (`--database-url` / `SPIDERTRON_DATABASE_URL`) and applies `migration_statements(SqlDialect::Postgres)` (`BYTEA` raw blobs)
   - Implements full `ProjectStore` parity across projects, tasks, raw exchanges, WebSocket frames, replay, scope/rewrite rules, fuzz jobs/results, findings, and named action audits
   - Migrates existing SQLite databases (`node_meta`, projects, tasks, exact raw outbound/inbound bytes, attributions, audits) via `migrate_store` and `spidertrond --migrate-to-postgres <URL>`
+  - Copies exchanges oldest first in batches of 1,000 IDs up to the initial per-project sequence limit. Captures arriving later are outside that copy. Saved Quickscan job reports and their depth index still require separate migration support.
 - **Test Criteria**:
   - [x] `PostgresStore` and `spidertrond --database-url` / `--migrate-to-postgres` compile cleanly across workspace and Tauri desktop builds
   - [x] SQLite → SQLite `migrate_store` roundtrip preserves node identity, binary request/response bytes, actor attributions, tasks, and scope rules (`sqlite_compliance_and_lossless_migration_roundtrip`); this does not verify a live PostgreSQL destination
+  - [x] A 5,001-capture synthetic migration verifies the count, earliest and latest captures, parent IDs across page boundaries, attribution and binary response bytes (`migration_pages_all_exchanges_past_old_five_thousand_limit`). The live PostgreSQL release check runs the same fixture.
   - [x] `SPIDERTRON_TEST_PG_URL` compliance suite verified against a temporary live PostgreSQL 17.12 instance, including first/deep project and exact-origin summary pages, cursor exclusivity, and isolation (`postgres_compliance_when_url_configured`, 2026-12-01).
 
 ### Hybrid libp2p Node Discovery & Crawling

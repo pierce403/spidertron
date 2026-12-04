@@ -67,18 +67,20 @@ pub fn migrate_store(
             report.rewrite_rules += 1;
         }
 
-        // 3. Exchanges in chronological sequence order (preserving exact raw bytes & parent lineage)
-        let mut summaries = src.list_exchanges(
-            &proj.id,
-            &ExchangeFilter {
-                limit: 5000,
-                ..Default::default()
-            },
-        )?;
-        summaries.sort_by_key(|s| s.sequence_num);
-
-        for sum in &summaries {
-            if let Some(detail) = src.get_exchange(&proj.id, &sum.id)? {
+        // Capture the project high-water mark so live arrivals cannot extend a migration.
+        let through_sequence = src.list_project_exchange_summaries_page(&proj.id, None, 1)?
+            .first().map_or(0, |last| last.sequence_num);
+        let mut after_sequence = 0;
+        while after_sequence < through_sequence {
+            let page = src.migration_exchange_ids(&proj.id, after_sequence, through_sequence)?;
+            if page.is_empty() {
+                break;
+            }
+            for (sequence, id) in page {
+                after_sequence = sequence;
+                let detail = src.get_exchange(&proj.id, &id)?.ok_or_else(|| {
+                    crate::StoreError::NotFound(format!("exchange {id} disappeared during migration"))
+                })?;
                 let mapped_task = detail
                     .summary
                     .task_id
@@ -128,7 +130,7 @@ pub fn migrate_store(
                 report.exchanges += 1;
 
                 // 4. WebSocket frames attached to this exchange
-                for mut f in src.list_ws_frames(&proj.id, &sum.id)? {
+                for mut f in src.list_ws_frames(&proj.id, &id)? {
                     f.project_id = dst_proj.id.clone();
                     f.task_id = f.task_id.and_then(|t| task_id_map.get(&t).cloned());
                     dst.insert_ws_frame(&f)?;

@@ -596,6 +596,28 @@ impl ProjectStore for SqliteStore {
         Ok(rows)
     }
 
+    fn migration_exchange_ids(
+        &self,
+        project_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+    ) -> StoreResult<Vec<(i64, String)>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT sequence_num, id FROM exchanges
+             WHERE project_id = ?1 AND sequence_num > ?2 AND sequence_num <= ?3
+             ORDER BY sequence_num LIMIT 1000",
+        ).map_err(map_db)?;
+        let rows = statement
+            .query_map(params![project_id, after_sequence, through_sequence], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(map_db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db)?;
+        Ok(rows)
+    }
+
     fn list_origin_exchange_summaries_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
         let conn = self.lock()?;
         let cap = limit.clamp(1, 1000) as i64;

@@ -589,6 +589,23 @@ impl ProjectStore for PostgresStore {
         })
     }
 
+    fn migration_exchange_ids(
+        &self,
+        project_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+    ) -> StoreResult<Vec<(i64, String)>> {
+        self.with_client(|c| {
+            let rows = c.query(
+                "SELECT sequence_num, id FROM exchanges
+                 WHERE project_id = $1 AND sequence_num > $2 AND sequence_num <= $3
+                 ORDER BY sequence_num LIMIT 1000",
+                &[&project_id, &after_sequence, &through_sequence],
+            ).map_err(map_pg)?;
+            Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+        })
+    }
+
     fn list_origin_exchange_summaries_page(&self, project_id: &str, scheme: &str, host: &str, port: u16, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
         self.with_client(|c| {
             let cap = limit.clamp(1, 1000) as i64;

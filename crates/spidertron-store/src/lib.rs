@@ -127,6 +127,12 @@ mod compliance_tests {
         assert!(store.list_origin_exchange_summaries_page(&p1.id, "https", "demo.local", 8443, None, 1).unwrap().is_empty());
         assert!(store.list_project_exchange_summaries_page(&p2.id, None, 1).unwrap().is_empty());
 
+        let cursor = ex.sequence_num;
+        assert_eq!(store.migration_exchange_ids(&p1.id, 0, cursor).unwrap(), vec![(cursor, ex.id.clone())]);
+        assert!(store.migration_exchange_ids(&p1.id, cursor, cursor + 1).unwrap().is_empty());
+        assert!(store.migration_exchange_ids(&p1.id, 0, cursor - 1).unwrap().is_empty());
+        assert!(store.migration_exchange_ids(&p2.id, 0, cursor).unwrap().is_empty());
+
         let finding = store.insert_finding(&FindingRecord {
             id: new_id(), project_id: p1.id.clone(), exchange_id: Some(ex.id.clone()),
             rule_id: "fixture.branch".into(), title: "Branch finding".into(),
@@ -186,6 +192,100 @@ mod compliance_tests {
         let detail = dst.get_exchange(&p1.id, &list[0].id).unwrap().unwrap();
         assert!(detail.req_raw.ends_with(b"\x00\xffab"));
         assert_eq!(detail.summary.actor_name, "fabian");
+    }
+
+    #[test]
+    fn migration_pages_all_exchanges_past_old_five_thousand_limit() {
+        const TOTAL: usize = 5_001;
+        let src = SqliteStore::open_in_memory().unwrap();
+        let dst: Box<dyn ProjectStore> = match std::env::var("SPIDERTRON_TEST_PG_URL") {
+            Ok(url) => Box::new(PostgresStore::connect(&url).unwrap()),
+            Err(_) => Box::new(SqliteStore::open_in_memory().unwrap()),
+        };
+        let run_id = new_id();
+        let project = src
+            .create_project(&format!("large-migration-{run_id}"), "", "synthetic")
+            .unwrap();
+        for index in 0..TOTAL {
+            let id = format!("{run_id}-migration-{index:05}");
+            let parent_exchange_id =
+                (index > 0).then(|| format!("{run_id}-migration-{:05}", index - 1));
+            src.insert_exchange(&NewExchange {
+                id,
+                project_id: project.id.clone(),
+                scheme: "http".into(),
+                host: "synthetic.invalid".into(),
+                port: 80,
+                method: "GET".into(),
+                path: format!("/item/{index:05}"),
+                query: String::new(),
+                http_version: "HTTP/1.1".into(),
+                status_code: Some(200),
+                content_type: "text/plain".into(),
+                duration_ms: 1,
+                req_raw: format!("GET /item/{index:05} HTTP/1.1\r\nHost: synthetic.invalid\r\n\r\n")
+                    .into_bytes(),
+                resp_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\x00\xff".to_vec(),
+                req_original_raw: Vec::new(),
+                resp_original_raw: Vec::new(),
+                interim_responses_raw: Vec::new(),
+                req_headers: Vec::new(),
+                resp_headers: Vec::new(),
+                source: TrafficSource::Proxy,
+                attribution: ActorAttribution::new("synthetic", ActorKind::Engine, None),
+                parent_exchange_id,
+                in_scope: true,
+                intercepted: false,
+                modified: false,
+                is_websocket: false,
+                tags: Vec::new(),
+                notes: String::new(),
+                error_text: String::new(),
+                attempt_state: "completed".into(),
+                failure_stage: String::new(),
+                transforms: Vec::new(),
+                truncated: false,
+                created_at_ms: index as i64,
+            })
+            .unwrap();
+        }
+
+        let report = migrate_store(&src, dst.as_ref()).unwrap();
+        assert_eq!(report.exchanges, TOTAL);
+        let copied = dst.get_project_by_name(&project.name).unwrap().unwrap();
+        let mut before = None;
+        let mut count = 0;
+        loop {
+            let page = dst
+                .list_project_exchange_summaries_page(&copied.id, before, 1_000)
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            assert!(page
+                .windows(2)
+                .all(|pair| pair[0].sequence_num > pair[1].sequence_num));
+            before = page.last().map(|item| item.sequence_num);
+            count += page.len();
+        }
+        assert_eq!(count, TOTAL);
+        for index in [0, 999, 1000, 4999] {
+            let id = format!("{run_id}-migration-{index:05}");
+            let saved = dst.get_exchange(&copied.id, &id).unwrap().unwrap();
+            assert_eq!(saved.summary.path, format!("/item/{index:05}"));
+            let parent = (index > 0).then(|| format!("{run_id}-migration-{:05}", index - 1));
+            assert_eq!(saved.summary.parent_exchange_id, parent);
+        }
+        let last = dst
+            .get_exchange(&copied.id, &format!("{run_id}-migration-05000"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            last.summary.parent_exchange_id.as_deref(),
+            Some(format!("{run_id}-migration-04999").as_str())
+        );
+        assert!(last.resp_raw.ends_with(b"\x00\xff"));
+        assert_eq!(last.summary.actor_name, "synthetic");
     }
 
     /// Runs full `PostgresStore` compliance + SQLite-to-PostgreSQL migration test
