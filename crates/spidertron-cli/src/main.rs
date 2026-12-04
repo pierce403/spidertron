@@ -174,6 +174,15 @@ enum Commands {
     ScanReport {
         /// Job ID from Quickscan, Site Map, or the list of reports
         job_id: Option<String>,
+        /// List saved navigation requests at this depth of a finished crawl
+        #[arg(long, requires = "job_id")]
+        depth: Option<u32>,
+        /// Continue after this exchange sequence number
+        #[arg(long, requires = "depth", value_parser = clap::value_parser!(i64).range(0..))]
+        after: Option<i64>,
+        /// Number of saved requests per page (default 50)
+        #[arg(long, requires = "depth", value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: Option<u16>,
     },
     /// Show full raw request & response for an exchange ID
     Show { exchange_id: String },
@@ -1163,6 +1172,37 @@ fn print_passive_evidence(job: &Value) {
     }
 }
 
+fn print_depth_pages(id: &str, depth: u32, data: Value) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct SavedRequest {
+        sequence_num: i64,
+        exchange_id: String,
+        status_code: Option<u16>,
+        method: String,
+        #[serde(flatten)]
+        url: spidertron_core::crawl::CrawlUrl,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Page {
+        captured: u32,
+        pages: Vec<SavedRequest>,
+        next_after: Option<i64>,
+    }
+
+    let page: Page = serde_json::from_value(data)?;
+    println!("Scan {} · depth {} · {} captured · {} on this page", id.escape_debug(), depth, page.captured, page.pages.len());
+    for row in page.pages {
+        let status = row.status_code.map(|s| s.to_string()).unwrap_or_else(|| "no status".into());
+        println!("#{} [{}] {} {} · exchange {}", row.sequence_num, status, row.method.escape_debug(),
+            row.url.display_url().escape_debug(), row.exchange_id.escape_debug());
+    }
+    if let Some(cursor) = page.next_after {
+        println!("Next page with --after {cursor}");
+    }
+    Ok(())
+}
+
 fn print_saved_scan_report(job: &Value) {
     println!("{} {} [{}] {}", scan_report_label(job), job["id"].as_str().unwrap_or(""),
         job["status"].as_str().unwrap_or(""), job["seed_url"].as_str().unwrap_or(""));
@@ -1828,14 +1868,25 @@ async fn async_main() -> Result<()> {
                 }
             }
         }
-        Commands::ScanReport { job_id } => {
+        Commands::ScanReport { job_id, depth, after, limit } => {
             let pid = client.resolve_project_id(&cli.project).await?;
             let base = format!("/api/projects/{pid}/quickscan");
             if let Some(id) = job_id {
                 if matches!(id.as_str(), "" | "." | "..") {
                     return Err(anyhow!("expected a scan job ID"));
                 }
-                let job = client.request_json("GET", &format!("{base}/{}", urlencode(&id)), None).await?;
+                let job_url = format!("{base}/{}", urlencode(&id));
+                if let Some(depth) = depth {
+                    let path = format!("{job_url}/pages/{depth}?after={}&limit={}", after.unwrap_or(0), limit.unwrap_or(50));
+                    let page = client.request_json("GET", &path, None).await?;
+                    if cli.json {
+                        print_output(true, &page);
+                    } else {
+                        print_depth_pages(&id, depth, page)?;
+                    }
+                    return Ok(());
+                }
+                let job = client.request_json("GET", &job_url, None).await?;
                 if cli.json {
                     print_output(true, &job);
                 } else {

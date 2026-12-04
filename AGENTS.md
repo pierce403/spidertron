@@ -141,6 +141,9 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- On this build host a temporary checkout can hit its quota while `df /tmp` still shows free space. An isolated checkout under ignored `target/worktrees/` works with a disk-backed Cargo target and temp directory. Run pnpm from `ui/` there so Corepack finds the repository’s pinned pnpm version.
+- CLI `scan-report --depth` uses the same exclusive exchange sequence cursor as the desktop. Reuse the returned cursor: interleaved metadata and other traffic can leave gaps between the sequence numbers of navigation requests.
+
 - Crawl depth counts include every captured navigation response. Keep the eight inline samples and store the full request index separately, keyed by project, job, depth and exchange sequence. Adding every request to the job event would retransmit the growing list on each update. Metadata and browser subresources do not belong to the navigation index.
 
 - Saved Site Map audits store their selected node ID, while saved branch crawls store their seed origin and branch path separately. Match both representations when listing reports for a node. Domain Quickscans belong on their seed origin’s host row, including when the seed has a non-root path.

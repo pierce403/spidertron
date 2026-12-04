@@ -960,7 +960,7 @@ async def check_frame_policies(tab, project, token, target, hits):
     print("The saved-response audit agreed with Chromium for every framing control and made zero target requests.")
 
 
-def check_wide_crawl_pages(tab, project, token, serve, other_project, database):
+def check_wide_crawl_pages(tab, project, token, serve, other_project, database, cli=None):
     hits = []
     class WideSite(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1025,6 +1025,27 @@ def check_wide_crawl_pages(tab, project, token, serve, other_project, database):
         size = 50 if engine == "static" else 5
         first = request(url + f"/pages/1?limit={size}", token)
         second = request(url + f"/pages/1?limit={size}&after={first['next_after']}", token)
+        if cli:
+            def run(*args, check=True):
+                return subprocess.run([str(cli), "--api-url", project.split("/api/projects/")[0], "--token", token, *args],
+                    capture_output=True, text=True, timeout=10, check=check,
+                    env={"HOME": str(database.parent), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+            command = ["scan-report", job["id"], "--depth", "1", "--limit", str(size)]
+            following = [*command, "--after", str(first["next_after"])]
+            assert json.loads(run("--json", *command).stdout) == first
+            assert json.loads(run("--json", *following).stdout) == second
+            assert f"Next page with --after {first['next_after']}" in run(*command).stdout
+            text = run(*following).stdout
+            assert "Next page" not in text and f"{count} captured" in text
+            for row in second["pages"]:
+                assert f"#{row['sequence_num']} [200] GET {target}{row['path']}?{row['query']} · exchange {row['exchange_id']}" in text
+            if engine == "static":
+                for invalid in [("scan-report", "--depth", "1"), ("scan-report", job["id"], "--after", "2"),
+                                ("scan-report", job["id"], "--depth", "1", "--limit", "0")]:
+                    assert run(*invalid, check=False).returncode != 0
+                wrong = run("--project", other_project.rsplit("/", 1)[1], *command, check=False)
+                assert wrong.returncode != 0 and "404" in wrong.stderr
+            print(f"CLI matched both {engine} depth pages and printed the exact saved URLs and exchange IDs.")
         pages = first["pages"] + second["pages"]
         assert len(pages) == len({p["exchange_id"] for p in pages}) == count
         assert [p["sequence_num"] for p in pages] == sorted(p["sequence_num"] for p in pages)
@@ -1640,7 +1661,7 @@ def exercise(binary, chrome, cli=None):
         asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
         if cli:
             check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
-        wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db")
+        wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)
         # The cookie fixture leaves the workbench tab on the target origin.
         check_cookie_domain(project, token, serve)
         asyncio.run(check_cookie_attributes(tab, project, token, target, hits))
