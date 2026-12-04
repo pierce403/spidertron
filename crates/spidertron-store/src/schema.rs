@@ -22,6 +22,9 @@ impl StorageConfig {
     }
 }
 
+pub(crate) const REPORT_RECENCY_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_crawl_reports_recent
+    ON crawl_reports(project_id, created_at_ms DESC, job_id DESC)";
+
 /// Generate standard SQL-92 / PostgreSQL-compatible DDL.
 ///
 /// Portability guarantees:
@@ -126,6 +129,7 @@ pub fn migration_statements(dialect: SqlDialect) -> Vec<String> {
             job_id TEXT PRIMARY KEY,
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             status TEXT NOT NULL,
+            created_at_ms BIGINT,
             report_json TEXT NOT NULL
         )".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_crawl_reports_project_status ON crawl_reports(project_id, status)".to_string(),

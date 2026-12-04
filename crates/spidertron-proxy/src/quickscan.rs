@@ -1636,7 +1636,7 @@ impl QuickScanRunner {
     fn save_report(store: &dyn ProjectStore, job: &QuickScanJobRecord) -> Result<(), String> {
         let json = serde_json::to_string(job).map_err(|e| e.to_string())?;
         store
-            .save_crawl_report(&job.project_id, &job.id, &job.status, &json)
+            .save_crawl_report_at(&job.project_id, &job.id, &job.status, job.created_at_ms, &json)
             .map_err(|e| e.to_string())
     }
 
@@ -1663,16 +1663,49 @@ impl QuickScanRunner {
     }
 
     pub fn saved_jobs(&self, project: &str) -> Result<Vec<QuickScanJobRecord>, String> {
+        self.project_jobs(project, None)
+    }
+
+    pub fn recent_jobs(&self, project: &str, count: usize) -> Result<Vec<QuickScanJobRecord>, String> {
+        self.project_jobs(project, Some(count))
+    }
+
+    fn project_jobs(&self, project: &str, recent: Option<usize>) -> Result<Vec<QuickScanJobRecord>, String> {
         let mut jobs = HashMap::new();
         if let Some(store) = self.report_store.get() {
             for job in Self::legacy_reports(store.as_ref(), project)? {
                 jobs.insert(job.id.clone(), job);
             }
-            for (id, json) in store.crawl_reports(project, false).map_err(|e| e.to_string())? {
+            let mut add_row = |(id, json): (String, String)| {
                 if let Ok(job) = serde_json::from_str::<QuickScanJobRecord>(&json) {
                     if job.id == id && job.project_id == project {
                         jobs.insert(id, job);
+                        return true;
                     }
+                }
+                false
+            };
+            if let Some(limit) = recent {
+                let mut offset = 0;
+                let mut valid = 0;
+                while valid < limit {
+                    let rows = store.recent_crawl_reports(project, limit as i64, offset)
+                        .map_err(|e| e.to_string())?;
+                    let read = rows.len();
+                    for row in rows {
+                        valid += usize::from(add_row(row));
+                    }
+                    if read < limit {
+                        break;
+                    }
+                    offset += read as i64;
+                }
+                for row in store.crawl_reports(project, true).map_err(|e| e.to_string())? {
+                    add_row(row);
+                }
+            } else {
+                for row in store.crawl_reports(project, false).map_err(|e| e.to_string())? {
+                    add_row(row);
                 }
             }
         }
@@ -1691,6 +1724,14 @@ impl QuickScanRunner {
                 .cmp(&a.created_at_ms)
                 .then_with(|| b.id.cmp(&a.id))
         });
+        if let Some(limit) = recent {
+            // A long-running job must remain visible and cancellable after newer jobs finish.
+            let mut index = 0;
+            out.retain(|job| {
+                index += 1;
+                index <= limit || job.status == "running"
+            });
+        }
         Ok(out)
     }
 

@@ -11,7 +11,7 @@ import time
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -21,6 +21,7 @@ def verify(binary, database_url):
     token = secrets.token_hex(24)
     http = build_opener(ProxyHandler({}))
     hits = []
+    entered, resume = Event(), Event()
 
     class Site(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -28,7 +29,11 @@ def verify(binary, database_url):
 
         def do_GET(self):
             hits.append(self.path)
+            if self.path == "/held":
+                entered.set()
+                resume.wait(10)
             pages = {
+                "/held": b"Done",
                 "/section/": b"<a href='nested/'>Next</a>",
                 "/section/nested/": b"<a href='last'>Next</a>",
                 "/section/nested/last": b"<input type=password>",
@@ -124,12 +129,35 @@ def verify(binary, database_url):
             assert fixture.execute("SELECT COUNT(*) FROM fixture_completed_updates").fetchone() == (0,)
         assert len(ids) == 102 and {item["id"] for item in api(origin, route)} == ids
         assert api(origin, route + "/" + job["id"]) == job and hits == observed
+        def check_recent(origin, route):
+            all_reports = api(origin, route)
+            for count in (1, 30, 100):
+                assert api(origin, route + f"?recent={count}") == all_reports[:count]
+            for invalid in (0, 101):
+                try:
+                    api(origin, route + f"?recent={invalid}")
+                except HTTPError as error:
+                    assert error.code == 400
+                else:
+                    raise AssertionError("invalid recent count accepted")
+        check_recent(origin, route)
         stop()
+        # Exercise an existing database created before report timestamps were indexed.
+        with sqlite3.connect(db) as fixture:
+            fixture.execute("DROP INDEX idx_crawl_reports_recent")
+            fixture.execute("ALTER TABLE crawl_reports DROP COLUMN created_at_ms")
         stop, origin = start("source-restarted")
         assert {item["id"] for item in api(origin, route)} == ids
         assert api(origin, route + "/" + job["id"]) == job and hits == observed
+        check_recent(origin, route)
+        with sqlite3.connect(db) as fixture:
+            plan = fixture.execute("EXPLAIN QUERY PLAN SELECT job_id,report_json FROM crawl_reports WHERE project_id=? "
+                                   "ORDER BY created_at_ms DESC,job_id DESC LIMIT ?", (src, 30)).fetchall()
+            assert any("idx_crawl_reports_recent" in row[-1] for row in plan), plan
+            assert fixture.execute("SELECT count(*) FROM crawl_reports WHERE created_at_ms IS NULL").fetchone() == (0,)
         other = api(origin, "/api/projects", {"name": "retention-isolation", "activate": False})["id"]
         assert api(origin, f"/api/projects/{other}/quickscan") == []
+        assert api(origin, f"/api/projects/{other}/quickscan?recent=30") == []
         try:
             api(origin, f"/api/projects/{other}/quickscan/" + job["id"])
         except HTTPError as error:
@@ -153,6 +181,7 @@ def verify(binary, database_url):
         assert api(origin, "/api/status")["storage_backend"] == "postgres"
         route = f"/api/projects/{dst}/quickscan/"
         assert {item["id"] for item in api(origin, route.rstrip("/"))} == ids | {existing["id"]}
+        check_recent(origin, route.rstrip("/"))
         assert api(origin, route + existing["id"]) == existing
         saved = api(origin, route + job["id"])
         assert saved["project_id"] == dst != src and saved["pages_by_depth"] == [1, 1, 1]
@@ -168,6 +197,20 @@ def verify(binary, database_url):
             assert sample["sequence_num"] == page["sequence_num"] > samples[depth][0]["sequence_num"]
         assert api(origin, f"/api/projects/{dst}/exchanges/{last_id}")["resp_raw_base64"] == raw
         assert hits == before
+        blocked = api(origin, route.rstrip("/"), {"target": target + "/held", "mode": "crawl", "max_pages": 1, "max_depth": 0})
+        try:
+            assert entered.wait(5), "target never received held request"
+            _, newer = run_job(origin, "sitemap/audit", {"node_id": target + "/section/nested", "audit_level": "passive"})
+            recent = api(origin, route.rstrip("/") + "?recent=1")
+            assert [(r["id"], r["status"]) for r in recent] == [(newer["id"], "completed"), (blocked["id"], "running")]
+        finally:
+            resume.set()
+        for _ in range(200):
+            if api(origin, route + blocked["id"])["status"] != "running":
+                break
+            time.sleep(.05)
+        assert [r["id"] for r in api(origin, route.rstrip("/") + "?recent=1")] == [newer["id"]]
+        assert hits == before + ["/held"]
         print("Reopened 102 SQLite reports after restart and all 103 PostgreSQL reports after migration, with the remapped depth links, branch finding and original response bytes intact.")
 
 

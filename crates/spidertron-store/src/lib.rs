@@ -16,6 +16,14 @@ pub use traits::{ProjectStore, StoreError, StoreResult};
 
 use std::sync::Arc;
 
+pub(crate) fn report_created_at(json: &str) -> i64 {
+    #[derive(serde::Deserialize)]
+    struct Timestamp {
+        created_at_ms: i64,
+    }
+    serde_json::from_str::<Timestamp>(json).map_or(0, |report| report.created_at_ms)
+}
+
 /// Open either a local SQLite database or a PostgreSQL database behind the unified `ProjectStore` trait.
 pub fn open_store(config: &StorageConfig) -> StoreResult<Arc<dyn ProjectStore>> {
     match config {

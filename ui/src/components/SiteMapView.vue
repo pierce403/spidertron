@@ -28,6 +28,7 @@ const props = defineProps<{
   projectId: string;
   projectFindings: FindingRecord[] | null;
   quickscanJobs: QuickScanJobRecord[];
+  allReports?: boolean;
   refreshTick: number;
 }>();
 
@@ -39,6 +40,7 @@ const emit = defineEmits<{
   (e: "send-to-automate", detail: ExchangeDetail): void;
   (e: "run-active-scan", exchangeId: string, allowStateChanging: boolean): void;
   (e: "refresh-all"): void;
+  (e: "toggle-report-list"): void;
   (e: "notify", msg: string): void;
 }>();
 
@@ -691,6 +693,8 @@ onMounted(() => {
         <option v-for="job in projectJobs" :key="job.id" :value="job.id">{{ reportLabel(job) }}</option>
       </select>
     </label>
+    <button v-if="allReports || projectJobs.length >= 30" class="btn" type="button"
+      @click="emit('toggle-report-list')">{{ allReports ? 'Show recent reports' : 'Show all reports' }}</button>
     <button
       v-if="displayedJob && displayedJob.status === 'running'"
       type="button"

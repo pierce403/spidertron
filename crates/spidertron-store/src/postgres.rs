@@ -45,6 +45,25 @@ impl PostgresStore {
                 let alter = format!("ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS {col_name} {col_def}");
                 client.batch_execute(&alter).map_err(map_pg)?;
             }
+            let mut tx = client.transaction().map_err(map_pg)?;
+            tx.batch_execute("ALTER TABLE crawl_reports ADD COLUMN IF NOT EXISTS created_at_ms BIGINT").map_err(map_pg)?;
+            // An older database can contain damaged JSON. Backfill in bounded batches
+            // and leave the saved bytes intact so one bad report cannot prevent startup.
+            let mut after = None::<String>;
+            loop {
+                let rows = tx.query("SELECT job_id,report_json FROM crawl_reports WHERE created_at_ms IS NULL
+                    AND ($1::text IS NULL OR job_id>$1) ORDER BY job_id LIMIT 64", &[&after]).map_err(map_pg)?;
+                if rows.is_empty() { break; }
+                for row in rows {
+                    let id: String = row.get(0);
+                    let json: &str = row.get(1);
+                    tx.execute("UPDATE crawl_reports SET created_at_ms=$2 WHERE job_id=$1",
+                        &[&id, &crate::report_created_at(json)]).map_err(map_pg)?;
+                    after = Some(id);
+                }
+            }
+            tx.batch_execute(crate::schema::REPORT_RECENCY_INDEX).map_err(map_pg)?;
+            tx.commit().map_err(map_pg)?;
             Ok(Self { client: Mutex::new(Some(client)) })
         })
     }
@@ -100,14 +119,14 @@ impl ProjectStore for PostgresStore {
         "postgres"
     }
 
-    fn save_crawl_report(&self, project: &str, id: &str, status: &str, json: &str) -> StoreResult<()> {
+    fn save_crawl_report_at(&self, project: &str, id: &str, status: &str, created_at_ms: i64, json: &str) -> StoreResult<()> {
         self.with_client(|c| {
             let count = c
                 .execute(
-                    "INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES ($1,$2,$3,$4)
-                ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, report_json=excluded.report_json
+                    "INSERT INTO crawl_reports(project_id,job_id,status,report_json,created_at_ms) VALUES ($1,$2,$3,$4,$5)
+                ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, report_json=excluded.report_json, created_at_ms=excluded.created_at_ms
                 WHERE crawl_reports.project_id=excluded.project_id",
-                    &[&project, &id, &status, &json],
+                    &[&project, &id, &status, &json, &created_at_ms],
                 )
                 .map_err(map_pg)?;
             if count == 0 {
@@ -142,6 +161,14 @@ impl ProjectStore for PostgresStore {
                 .into_iter()
                 .map(|row| (row.get(0), row.get(1)))
                 .collect())
+        })
+    }
+
+    fn recent_crawl_reports(&self, project: &str, limit: i64, offset: i64) -> StoreResult<Vec<(String, String)>> {
+        self.with_client(|client| {
+            Ok(client.query("SELECT job_id,report_json FROM crawl_reports WHERE project_id=$1
+                ORDER BY created_at_ms DESC,job_id DESC LIMIT $2 OFFSET $3", &[&project, &limit, &offset])
+                .map_err(map_pg)?.into_iter().map(|row| (row.get(0), row.get(1))).collect())
         })
     }
 
@@ -695,8 +722,8 @@ impl ProjectStore for PostgresStore {
             }
             let insert = tx.prepare("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES ($1,$2,$3,$4)").map_err(map_pg)?;
             for (id, status, snapshot) in snapshots {
-                tx.execute("INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES ($1,$2,$3,$4)",
-                    &[&project_id,id,status,snapshot]).map_err(map_pg)?;
+                tx.execute("INSERT INTO crawl_reports(project_id,job_id,status,report_json,created_at_ms) VALUES ($1,$2,$3,$4,$5)",
+                    &[&project_id,id,status,snapshot,&crate::report_created_at(snapshot)]).map_err(map_pg)?;
             }
             for (job, depth, sequence) in captures {
                 tx.execute(&insert, &[&project_id, &job, &(*depth as i32), &sequence]).map_err(map_pg)?;

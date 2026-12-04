@@ -66,6 +66,20 @@ impl SqliteStore {
             }
         }
 
+        let tx = conn.unchecked_transaction().map_err(map_db)?;
+        let has_timestamp: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('crawl_reports') WHERE name='created_at_ms')",
+            [], |row| row.get(0),
+        ).map_err(map_db)?;
+        if !has_timestamp {
+            tx.execute("ALTER TABLE crawl_reports ADD COLUMN created_at_ms BIGINT", []).map_err(map_db)?;
+        }
+        tx.execute("UPDATE crawl_reports SET created_at_ms=CASE WHEN json_valid(report_json)
+            THEN CASE WHEN json_type(report_json,'$.created_at_ms')='integer' THEN json_extract(report_json,'$.created_at_ms') ELSE 0 END
+            ELSE 0 END WHERE created_at_ms IS NULL", []).map_err(map_db)?;
+        tx.execute(crate::schema::REPORT_RECENCY_INDEX, []).map_err(map_db)?;
+        tx.commit().map_err(map_db)?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -113,14 +127,14 @@ impl ProjectStore for SqliteStore {
         "sqlite"
     }
 
-    fn save_crawl_report(&self, project: &str, id: &str, status: &str, json: &str) -> StoreResult<()> {
+    fn save_crawl_report_at(&self, project: &str, id: &str, status: &str, created_at_ms: i64, json: &str) -> StoreResult<()> {
         let count = self
             .lock()?
             .execute(
-                "INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES (?1,?2,?3,?4)
-            ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, report_json=excluded.report_json
+                "INSERT INTO crawl_reports(project_id,job_id,status,report_json,created_at_ms) VALUES (?1,?2,?3,?4,?5)
+            ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, report_json=excluded.report_json, created_at_ms=excluded.created_at_ms
             WHERE crawl_reports.project_id=excluded.project_id",
-                params![project, id, status, json],
+                params![project, id, status, json, created_at_ms],
             )
             .map_err(map_db)?;
         if count == 0 {
@@ -153,6 +167,14 @@ impl ProjectStore for SqliteStore {
         let rows = stmt
             .query_map([project], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(map_db)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db)
+    }
+
+    fn recent_crawl_reports(&self, project: &str, limit: i64, offset: i64) -> StoreResult<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT job_id,report_json FROM crawl_reports WHERE project_id=?1
+            ORDER BY created_at_ms DESC,job_id DESC LIMIT ?2 OFFSET ?3").map_err(map_db)?;
+        let rows = stmt.query_map(params![project, limit, offset], |row| Ok((row.get(0)?, row.get(1)?))).map_err(map_db)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(map_db)
     }
 
@@ -706,9 +728,9 @@ impl ProjectStore for SqliteStore {
             return Err(StoreError::Conflict("destination Quickscan reports changed during migration".into()));
         }
         {
-            let mut insert = tx.prepare("INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES (?1,?2,?3,?4)").map_err(map_db)?;
+            let mut insert = tx.prepare("INSERT INTO crawl_reports(project_id,job_id,status,report_json,created_at_ms) VALUES (?1,?2,?3,?4,?5)").map_err(map_db)?;
             for (id, status, snapshot) in snapshots {
-                insert.execute(params![project_id,id,status,snapshot]).map_err(map_db)?;
+                insert.execute(params![project_id,id,status,snapshot,crate::report_created_at(snapshot)]).map_err(map_db)?;
             }
         }
         {

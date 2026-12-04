@@ -23,9 +23,14 @@ pub trait ProjectStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
 
     // Node metadata (identity, CA cert/key, settings)
-    fn save_crawl_report(&self, project: &str, id: &str, status: &str, json: &str) -> StoreResult<()>;
+    fn save_crawl_report(&self, project: &str, id: &str, status: &str, json: &str) -> StoreResult<()> {
+        self.save_crawl_report_at(project, id, status, crate::report_created_at(json), json)
+    }
+    fn save_crawl_report_at(&self, project: &str, id: &str, status: &str, created_at_ms: i64, json: &str) -> StoreResult<()>;
     fn crawl_report(&self, project: &str, id: &str) -> StoreResult<Option<String>>;
     fn crawl_reports(&self, project: &str, running_only: bool) -> StoreResult<Vec<(String, String)>>;
+
+    fn recent_crawl_reports(&self, project: &str, limit: i64, offset: i64) -> StoreResult<Vec<(String, String)>>;
 
     fn get_meta(&self, key: &str) -> StoreResult<Option<String>>;
     fn set_meta(&self, key: &str, value: &str) -> StoreResult<()>;

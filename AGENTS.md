@@ -141,6 +141,9 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Large project report lists:** The desktop requests `quickscan?recent=30` on refresh. Keep the full project list accessible through **Show all reports** and the unparameterized API. SQLite and PostgreSQL order by the indexed creation timestamp and job ID. The fixture in `tools/test-crawl-report-migration.py` exercises cold reads after upgrading an unindexed SQLite archive, migrated PostgreSQL rows and an unrelated empty project. Fetching one recent page still needs to keep an older running job cancellable and a selected archived job readable.
+
+
 - For crawl report retention, exercise both the former 50-report disk limit and the 100-job live cache. The migration fixture creates 102 reports from one crawl and saved-response audits, restarts SQLite, then checks all report IDs and depth links on a PostgreSQL destination with an existing report. Keep modern snapshots individually addressable and preserve the raw fields of interrupted legacy reports.
 
 - For a previously crawled Site Map branch, compare the supplied starting URL count with captured pages by depth. In the synthetic four-URL branch, every known URL started at depth zero. Adding a new two-link chain produced four pages at depth zero and one each at depths one and two. Preserve that distinction in UI and CLI reports.

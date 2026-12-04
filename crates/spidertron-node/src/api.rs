@@ -3350,11 +3350,22 @@ async fn trigger_active_scan(
 
 // --- Quickscan (Domain -> Auto-Scope -> Crawl -> Basic Checks) ---
 
+#[derive(Deserialize)]
+struct QuickScanListQuery {
+    recent: Option<usize>,
+}
+
 async fn list_quickscans(
     State(rt): State<Arc<NodeRuntime>>,
     Path(pid): Path<String>,
+    Query(query): Query<QuickScanListQuery>,
 ) -> Result<Json<Vec<QuickScanJobRecord>>, ApiErr> {
-    rt.quickscan.saved_jobs(&pid).map(Json).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))
+    let jobs = match query.recent {
+        None => rt.quickscan.saved_jobs(&pid),
+        Some(count @ 1..=100) => rt.quickscan.recent_jobs(&pid, count),
+        Some(_) => return Err(err_resp(StatusCode::BAD_REQUEST, "recent must be between 1 and 100")),
+    };
+    jobs.map(Json).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 #[derive(Deserialize)]

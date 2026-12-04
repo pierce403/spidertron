@@ -164,7 +164,9 @@ function openReportFindings(job: QuickScanJobRecord) {
 watch(activeView, view => {
   if (view !== "scanner") findingsReport.value = null;
 });
+const showAllReports = ref(false);
 watch(activeProjectId, () => {
+  showAllReports.value = false;
   siteMapReportId.value = "";
   findingsProjectId.value = null;
   findingsReport.value = null;
@@ -354,6 +356,20 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+async function toggleReportList() {
+  const pid = activeProjectId.value;
+  const all = !showAllReports.value;
+  showAllReports.value = all;
+  try {
+    await refreshProjectData();
+  } catch (error) {
+    if (pid === activeProjectId.value && showAllReports.value === all) {
+      showAllReports.value = !all;
+      notify(`Could not load saved reports: ${String(error)}`);
+    }
+  }
+}
+
 async function refreshProjectData() {
   const pid = activeProjectId.value;
   if (!pid) return;
@@ -366,7 +382,7 @@ async function refreshProjectData() {
     client.get<PendingInterceptView[]>(`/api/projects/${pid}/intercept`),
     client.get<ReplaySession[]>(`/api/projects/${pid}/replay`),
     client.get<FindingRecord[]>(`/api/projects/${pid}/findings`),
-    client.get<QuickScanJobRecord[]>(`/api/projects/${pid}/quickscan`),
+    client.get<QuickScanJobRecord[]>(`/api/projects/${pid}/quickscan${showAllReports.value ? "" : "?recent=30"}`),
     client.get<unknown[]>(`/api/projects/${pid}/scope`).catch(() => []),
     client.get<{ sessions?: unknown[] }>(`/api/projects/${pid}/sessions/workspace`).catch(() => ({ sessions: [] })),
     client.get<unknown[]>(`/api/projects/${pid}/pools`).catch(() => []),
@@ -395,7 +411,10 @@ async function refreshProjectData() {
       return !stored || job.status !== "running" || stored.status === "running";
     });
     for (const job of updates) snapshot.delete(job.id);
-    quickscanJobs.value = [...updates, ...snapshot.values()];
+    const merged = [...updates, ...snapshot.values()];
+    const selected = quickscanJobs.value.find(job => job.id === siteMapReportId.value && job.project_id === pid);
+    if (selected && !merged.some(job => job.id === selected.id)) merged.push(selected);
+    quickscanJobs.value = merged;
   }
   scopeCount.value = Array.isArray(scopes) ? scopes.length : 0;
   sessionsCount.value = Array.isArray(sessWs?.sessions) ? sessWs.sessions.length : 0;
@@ -472,7 +491,7 @@ function onNodeEvent(ev: NodeEvent) {
     const job = ev.data as QuickScanJobRecord;
     if (job.project_id === activeProjectId.value) {
       const ordered = [job, ...quickscanJobs.value.filter(existing => existing.id !== job.id)];
-      quickscanJobs.value = ordered.filter((entry, index) => index < 30 || entry.id === siteMapReportId.value);
+      quickscanJobs.value = ordered.filter((entry, index) => showAllReports.value || index < 30 || entry.status === "running" || entry.id === siteMapReportId.value);
       sitemapRefreshTick.value += 1;
     }
   } else if (ev.type === "update_status_changed") {
@@ -1000,6 +1019,8 @@ onBeforeUnmount(() => {
           :project-findings="findingsProjectId === activeProjectId ? findings : null"
           v-model:report-job-id="siteMapReportId"
           :quickscan-jobs="quickscanJobs"
+          :all-reports="showAllReports"
+          @toggle-report-list="toggleReportList"
           :refresh-tick="sitemapRefreshTick"
           @open-exchange="openExchangeFromChild"
           @select-report="selectSiteMapReport"

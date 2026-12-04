@@ -582,6 +582,15 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         counts = await evaluate("[...document.querySelectorAll('.crawl-depth-report tbody tr')].map(row=>Number(row.cells[1].textContent))")
         assert counts == [2, 1, 1] and hits == before
         assert {j["id"] for j in request(project + "/quickscan", token)} == job_ids
+        assert await evaluate("performance.getEntriesByType('resource').some(r=>r.name.endsWith('/quickscan?recent=30'))")
+        def toggle_button(label):
+            return f"[...document.querySelectorAll('.toolbar button')].find(b => b.textContent.trim() === {json.dumps(label)})"
+        await evaluate(toggle_button("Show all reports") + ".click()")
+        await until(f"{selector}.options.length === {len(job_ids) + 1}", "complete project report list")
+        await evaluate(toggle_button("Show recent reports") + ".click()")
+        await until(f"{selector}.options.length === 32 && {selector}.value === {json.dumps(crawl_id)}", "recent list with selected archived crawl")
+        assert await evaluate(f"{selector}.options[1].value") == newest, "an archived selection displaced the latest job"
+        assert hits == before
         await select_report("")
         await evaluate("[...document.querySelectorAll('.tabs-row .tab-chip')].find(b=>b.textContent.trim().startsWith('Exchanges (')).click()")
         print("From the host context menu Chromium reopened an evicted crawl with depth counts [2, 1, 1]. The endpoint listed its own audits, with zero new jobs or target requests.")
