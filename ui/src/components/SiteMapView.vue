@@ -691,16 +691,23 @@ onMounted(() => {
 
   <details
     v-if="displayedJob && displayedJob.operation !== 'selected_audit'"
-    :key="displayedJob.id"
+    :key="`depth:${displayedJob.id}`"
     class="mono crawl-depth-report"
     style="padding: 4px 10px; font-size: 11.5px"
   >
     <summary>Pages by crawl depth</summary>
     <table v-if="displayedJob.pages_by_depth?.length" class="grid">
-      <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th></tr></thead>
+      <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th>
+        <th v-if="displayedJob.page_samples_by_depth?.length" scope="col">Saved requests (up to 8 per depth)</th>
+      </tr></thead>
       <tbody>
         <tr v-for="(count, depth) in displayedJob.pages_by_depth" :key="depth">
           <td>{{ depth }}</td><td>{{ count }}</td>
+          <td v-if="displayedJob.page_samples_by_depth?.length">
+            <button v-for="sample in displayedJob.page_samples_by_depth[depth]" :key="sample.exchange_id"
+              class="btn" type="button" :aria-label="`Open request #${sample.sequence_num} at depth ${depth} in History`"
+              @click="emit('open-exchange', sample.exchange_id)">#{{ sample.sequence_num }}</button>
+          </td>
         </tr>
       </tbody>
     </table>

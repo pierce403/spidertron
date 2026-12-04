@@ -25,6 +25,9 @@ try {
   const report = observed.match(/<details[^>]*crawl-depth-report[\s\S]*?<\/details>/)[0];
   const cells = Array.from(report.matchAll(/<td\b[^>]*>(\d+)<\/td>/g), match => Number(match[1]));
   assert.deepEqual(cells, [0, 2, 1, 0, 2, 1]);
+  assert.doesNotMatch(report, /in History/);
+  const withSample = await render({ pages_by_depth: [1], page_samples_by_depth: [[{ exchange_id: "saved", sequence_num: 41 }]] });
+  assert.match(withSample, /Open request #41 at depth 0 in History/);
   for (const job of [{}, { pages_by_depth: [] }]) {
     const legacy = await render(job);
     assert.match(legacy, /depth limit 3/);

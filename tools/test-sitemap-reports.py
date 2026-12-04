@@ -101,9 +101,20 @@ async def inspect(tab, target, hits):
         await evaluate(f"{submit}.click()")
         await until("document.querySelector('.toolbar .pill.ok')?.textContent.trim() === 'COMPLETED'", "completed crawl")
         await evaluate("document.querySelector('.crawl-depth-report summary').click()")
-        table = "Array.from(document.querySelectorAll('.crawl-depth-report tbody tr'), row => [...row.cells].map(c => Number(c.innerText)))"
+        table = "Array.from(document.querySelectorAll('.crawl-depth-report tbody tr'), row => [Number(row.cells[0].innerText), Number(row.cells[1].innerText)])"
         rows = await evaluate(table)
         assert rows == [[0, 2], [1, 1], [2, 1]], rows
+        before_inspection = list(hits)
+        samples = ".crawl-depth-report tbody tr:last-child button"
+        assert await evaluate(f"document.querySelectorAll('{samples}').length") == 1
+        await evaluate(f"document.querySelector('{samples}').click()")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('GET /grandchild '))",
+                    "depth-two request in History")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('/too-deep'))",
+                    "depth-two response in History")
+        await evaluate("""document.querySelector('button[title*="Site Map"]').click()""")
+        await until("Boolean(document.querySelector('.crawl-depth-report'))", "return to saved crawl report")
+        assert hits == before_inspection
         report = "document.querySelector('.toolbar .pill.ok')?.parentElement"
         selector = f"{report}.querySelector('select')"
         crawl_id = await evaluate(f"{selector}.options[1].value")
@@ -248,6 +259,19 @@ def check_response_selection(project, token, target, hits, tab, database):
     print("Passive branch inspected three saved responses including HTTP 204, excluded two status-only captures and three records without status, and sent zero requests.")
 
 
+def check_depth_samples(project, token, job):
+    by_depth = []
+    for count, samples in zip(job["pages_by_depth"], job["page_samples_by_depth"], strict=True):
+        assert len(samples) == min(count, 8)
+        paths = []
+        for sample in samples:
+            saved = request(project + "/exchanges/" + sample["exchange_id"], token)["summary"]
+            assert saved["sequence_num"] == sample["sequence_num"]
+            paths.append(saved["path"])
+        by_depth.append(sorted(paths))
+    assert by_depth == [["/", "/mapped"], ["/child"], ["/grandchild"]], by_depth
+
+
 def exercise(binary, chrome):
     hits = []
 
@@ -294,7 +318,7 @@ def exercise(binary, chrome):
         daemon = stack.enter_context(subprocess.Popen(
             [str(binary), "--db", str(work / "test.db"), "--no-auto-update",
              "--api-addr", "127.0.0.1:0", "--proxy-addr", "127.0.0.1:0"],
-            cwd=work, env={"SPIDERTRON_TOKEN": token}, stdout=log, stderr=log))
+            cwd=work, env={"SPIDERTRON_TOKEN": token, "SPIDERTRON_CHROME": chrome, "HOME": str(work)}, stdout=log, stderr=log))
         stack.callback(daemon.kill)
         api = wait_for(lambda: re.search(rb"api=(http://127\.0\.0\.1:\d+), proxy=", logfile.read_bytes()),
                        "daemon API").group(1).decode()
@@ -350,6 +374,15 @@ def exercise(binary, chrome):
         check_finding_write_failure(project, token, target + "/child", work / "test.db", tab)
         assert hits == before_retry
         check_response_selection(project, token, target, hits, tab, work / "test.db")
+        check_depth_samples(project, token, crawl)
+        browser_job = request(project + "/quickscan", token, {"target": target, "mode": "crawl", "engine": "browser",
+                                                               "max_depth": 2, "max_pages": 100, "requests_per_second": 20})
+        url = project + "/quickscan/" + browser_job["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", "rendered crawl depth samples")
+        result = request(url, token)
+        assert result["status"] == "completed", result["error_text"]
+        check_depth_samples(project, token, result)
+        print("Static and browser crawls retained the original exchanges at depths 0, 1, and 2; opening the depth-two sample rendered its saved HTTP request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")
 

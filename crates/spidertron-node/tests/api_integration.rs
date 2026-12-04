@@ -1979,6 +1979,17 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     assert!(job["pages_crawled"].as_u64().unwrap() > 250, "{job}");
     assert_eq!(hits.lock().unwrap().len(), 260);
     assert!(hits.lock().unwrap().contains("/entry/259"));
+    assert!(job["pages_by_depth"][0].as_u64().unwrap() > 250);
+    let samples = job["page_samples_by_depth"][0].as_array().unwrap();
+    assert_eq!(samples.len(), 8);
+    let ids: HashSet<_> = samples.iter().map(|sample| sample["exchange_id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 8);
+    for sample in samples {
+        let detail = node.runtime.store.get_exchange(&pid, sample["exchange_id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(sample["sequence_num"].as_i64(), Some(detail.summary.sequence_num));
+        assert!(detail.summary.path == "/" || detail.summary.path.starts_with("/entry/"));
+    }
+
 
     let (code, tree_body) = http_call(node.api_addr, "GET",
         &format!("/api/projects/{pid}/sitemap"), Some(token), None, None, None).await;
@@ -2625,6 +2636,15 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
     assert_eq!(job["depth_reached"], 1, "{job}");
     assert!(job["pages_by_depth"][0].as_u64().unwrap() >= 1, "{job}");
     assert!(job["pages_by_depth"][1].as_u64().unwrap() >= 1, "{job}");
+    for (depth, count) in job["pages_by_depth"].as_array().unwrap().iter().enumerate() {
+        let samples = job["page_samples_by_depth"][depth].as_array().unwrap();
+        assert_eq!(samples.len(), count.as_u64().unwrap().min(8) as usize);
+        for sample in samples {
+            let detail = node.runtime.store.get_exchange(&pid, sample["exchange_id"].as_str().unwrap()).unwrap().unwrap();
+            assert_eq!(sample["sequence_num"].as_i64(), Some(detail.summary.sequence_num));
+            assert!(!detail.resp_raw.is_empty());
+        }
+    }
     assert!(job["browser_requests_sent"].as_u64().unwrap() >= 3, "{job}");
     assert_eq!(job["browser_tabs_activated"], 1, "{job}");
     assert_eq!(job["browser_get_forms_submitted"], 3, "{job}");

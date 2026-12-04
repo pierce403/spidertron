@@ -6484,6 +6484,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         pages_crawled: 3,
         depth_reached: 2,
         pages_by_depth: vec![1, 1, 1],
+        page_samples_by_depth: Vec::new(),
         urls_discovered: 7,
         findings_count: 1,
         passive_responses_submitted: 0,
@@ -6500,6 +6501,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     legacy_qs.as_object_mut().unwrap().remove("max_audit_requests");
     legacy_qs.as_object_mut().unwrap().remove("depth_reached");
     legacy_qs.as_object_mut().unwrap().remove("pages_by_depth");
+    legacy_qs.as_object_mut().unwrap().remove("page_samples_by_depth");
     legacy_qs.as_object_mut().unwrap().remove("passive_responses_submitted");
     legacy_qs.as_object_mut().unwrap().remove("passive_check_coverage");
     legacy_qs.as_object_mut().unwrap().remove("selected_records_without_status");
@@ -6508,6 +6510,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     assert_eq!(recovered_legacy.max_audit_requests, 5000);
     assert_eq!(recovered_legacy.depth_reached, 0);
     assert!(recovered_legacy.pages_by_depth.is_empty());
+    assert!(recovered_legacy.page_samples_by_depth.is_empty());
     assert_eq!(recovered_legacy.passive_responses_submitted, 0);
     assert!(recovered_legacy.passive_check_coverage.is_empty());
     assert_eq!(recovered_legacy.selected_records_without_status, 0);

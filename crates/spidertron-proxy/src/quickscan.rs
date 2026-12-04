@@ -257,6 +257,8 @@ pub struct QuickScanJobRecord {
     pub depth_reached: u32,
     #[serde(default)]
     pub pages_by_depth: Vec<u32>,
+    #[serde(default)]
+    pub page_samples_by_depth: Vec<Vec<CrawlPageSample>>,
     pub urls_discovered: u32,
     pub findings_count: u32,
     #[serde(default)]
@@ -272,16 +274,40 @@ pub struct QuickScanJobRecord {
     pub finished_at_ms: Option<i64>,
 }
 
-fn record_page_depth(pages_by_depth: &mut Vec<u32>, depth: u32) {
-    let index = depth as usize;
-    if pages_by_depth.len() <= index {
-        pages_by_depth.resize(index + 1, 0);
-    }
-    pages_by_depth[index] = pages_by_depth[index].saturating_add(1);
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlPageSample {
+    pub exchange_id: String,
+    pub sequence_num: i64,
 }
 
-fn reached_depth(pages_by_depth: &[u32]) -> u32 {
-    pages_by_depth.len().saturating_sub(1) as u32
+#[derive(Default)]
+struct CrawlDepthReport {
+    counts: Vec<u32>,
+    samples: Vec<Vec<CrawlPageSample>>,
+}
+
+impl CrawlDepthReport {
+    fn record(&mut self, depth: u32, exchange: &ExchangeSummary) {
+        const SAMPLES_PER_DEPTH: usize = 8;
+        let index = depth as usize;
+        if self.counts.len() <= index {
+            self.counts.resize(index + 1, 0);
+            self.samples.resize_with(index + 1, Vec::new);
+        }
+        self.counts[index] = self.counts[index].saturating_add(1);
+        if exchange.sequence_num > 0 && self.samples[index].len() < SAMPLES_PER_DEPTH {
+            self.samples[index].push(CrawlPageSample {
+                exchange_id: exchange.id.clone(),
+                sequence_num: exchange.sequence_num,
+            });
+        }
+    }
+
+    fn write_to(&self, job: &mut QuickScanJobRecord) {
+        job.depth_reached = self.counts.len().saturating_sub(1) as u32;
+        job.pages_by_depth.clone_from(&self.counts);
+        job.page_samples_by_depth.clone_from(&self.samples);
+    }
 }
 
 struct QuickScanControl {
@@ -693,7 +719,7 @@ impl QuickScanRunner {
             );
         }
         let mut pages_crawled = 0u32;
-        let mut pages_by_depth = Vec::new();
+        let mut depth_report = CrawlDepthReport::default();
         let mut requests_sent = 0u32;
         let mut requests_blocked = 0u32;
         let mut tabs_activated = 0u32;
@@ -786,7 +812,7 @@ impl QuickScanRunner {
                                     if response_url == url {
                                         main_response_seen = true;
                                         if !main_page_counted && !is_crawl_metadata(&url) {
-                                            record_page_depth(&mut pages_by_depth, depth);
+                                            depth_report.record(depth, &outcome.exchange);
                                             main_page_counted = true;
                                         }
                                     }
@@ -838,8 +864,7 @@ impl QuickScanRunner {
                         }
                         self.update_job(store.as_ref(), &events, &job_id, |job| {
                             job.browser_requests_sent = requests_sent;
-                            job.depth_reached = reached_depth(&pages_by_depth);
-                            job.pages_by_depth = pages_by_depth.clone();
+                            depth_report.write_to(job);
                             job.browser_requests_blocked = requests_blocked;
                             job.urls_discovered = visited.len() as u32;
                             job.findings_count = findings_count;
@@ -1307,8 +1332,7 @@ impl QuickScanRunner {
             }
             self.update_job(store.as_ref(), &events, &job_id, |job| {
                 job.pages_crawled = pages_crawled;
-                job.depth_reached = reached_depth(&pages_by_depth);
-                job.pages_by_depth = pages_by_depth.clone();
+                depth_report.write_to(job);
                 job.urls_discovered = visited.len() as u32;
                 job.findings_count = findings_count;
                 job.passive_responses_submitted = passive_responses_submitted;
@@ -1678,6 +1702,7 @@ impl QuickScanRunner {
             pages_crawled: 0,
             depth_reached: 0,
             pages_by_depth: Vec::new(),
+            page_samples_by_depth: Vec::new(),
             urls_discovered: 0,
             findings_count: 0,
             passive_responses_submitted: 0,
@@ -2098,6 +2123,7 @@ impl QuickScanRunner {
             pages_crawled: 0,
             depth_reached: 0,
             pages_by_depth: Vec::new(),
+            page_samples_by_depth: Vec::new(),
             urls_discovered: 1,
             findings_count: 0,
             passive_responses_submitted: 0,
@@ -2218,7 +2244,7 @@ impl QuickScanRunner {
         let mut audit_candidates: Vec<String> = Vec::new();
 
         let mut pages_crawled: u32 = 0;
-        let mut pages_by_depth = Vec::new();
+        let mut depth_report = CrawlDepthReport::default();
         let mut findings_count: u32 = 0;
         let mut passive_responses_submitted = 0u32;
         let mut passive_check_coverage = Vec::new();
@@ -2371,7 +2397,7 @@ impl QuickScanRunner {
         // Analyze seed response + enqueue discovered links and well-known discovery endpoints
         if !first_outcome.raw_response.is_empty() {
             if !is_crawl_metadata(&active_seed) {
-                record_page_depth(&mut pages_by_depth, 0);
+                depth_report.record(0, &first_outcome.exchange);
             }
             if mode == QuickScanMode::CrawlAndAudit {
                 let found = run_passive_checks_with_dedup(
@@ -2467,8 +2493,7 @@ impl QuickScanRunner {
 
         self.update_job(store.as_ref(), &events, &job_id, |j| {
             j.pages_crawled = pages_crawled;
-            j.depth_reached = reached_depth(&pages_by_depth);
-            j.pages_by_depth = pages_by_depth.clone();
+            depth_report.write_to(j);
             j.urls_discovered = visited.len() as u32;
             j.findings_count = findings_count;
             j.passive_responses_submitted = passive_responses_submitted;
@@ -2584,7 +2609,7 @@ impl QuickScanRunner {
 
                         if !outcome.raw_response.is_empty() {
                             if !is_crawl_metadata(&url) {
-                                record_page_depth(&mut pages_by_depth, depth);
+                                depth_report.record(depth, &outcome.exchange);
                             }
                             if mode == QuickScanMode::CrawlAndAudit {
                                 let found = run_passive_checks_with_dedup(
@@ -2635,8 +2660,7 @@ impl QuickScanRunner {
 
             self.update_job(store.as_ref(), &events, &job_id, |j| {
                 j.pages_crawled = pages_crawled;
-                j.depth_reached = reached_depth(&pages_by_depth);
-                j.pages_by_depth = pages_by_depth.clone();
+                depth_report.write_to(j);
                 j.urls_discovered = visited.len() as u32;
                 j.findings_count = findings_count;
                 j.passive_responses_submitted = passive_responses_submitted;

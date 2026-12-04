@@ -363,6 +363,7 @@ export interface QuickScanJobRecord {
   pages_crawled: number;
   depth_reached: number;
   pages_by_depth: number[];
+  page_samples_by_depth?: Array<Array<{ exchange_id: string; sequence_num: number }>>;
   urls_discovered: number;
   findings_count: number;
   passive_responses_submitted: number;
