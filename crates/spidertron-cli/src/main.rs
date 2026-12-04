@@ -1032,7 +1032,26 @@ fn print_output(json_mode: bool, val: &Value) {
     }
 }
 
+fn crawl_depth_summary(job: &Value) -> String {
+    let limit = job["max_depth"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
+    let reached = job["pages_by_depth"].as_array().and_then(|counts|
+        counts.iter().rposition(|n| n.as_u64().is_some_and(|n| n > 0)));
+    if let Some(depth) = reached {
+        format!("depth={depth}/{limit}")
+    } else if job["metadata_responses"].is_object() {
+        format!("observed_depth=none depth_limit={limit}")
+    } else {
+        format!("observed_depth=unrecorded depth_limit={limit}")
+    }
+}
+
 fn print_crawl_response_counts(job: &Value) {
+    if let Some(counts) = job["pages_by_depth"].as_array().filter(|counts| !counts.is_empty()) {
+        let rows: Vec<_> = counts.iter().enumerate()
+            .filter_map(|(depth, value)| value.as_u64().map(|count| format!("{depth}={count}")))
+            .collect();
+        println!("Navigation pages by depth: {}", rows.join(", "));
+    }
     if let (Some(discovery), Some(other), Some(depths)) = (
         job["metadata_responses"]["discovery"].as_u64(), job["metadata_responses"]["other"].as_u64(),
         job["pages_by_depth"].as_array(),
@@ -1613,13 +1632,12 @@ async fn async_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&job)?);
             } else {
                 println!(
-                    "Site Map crawl {} [{}] {} | pages={}/{} depth={}/{} findings={} passive_submissions={}",
+                    "Site Map crawl {} [{}] {} | pages={}/{} {} findings={} passive_submissions={}",
                     jid, job["status"].as_str().unwrap_or(""),
                     job["seed_url"].as_str().unwrap_or(""),
                     job["pages_crawled"].as_u64().unwrap_or(0),
                     job["max_pages"].as_u64().unwrap_or(0),
-                    job["depth_reached"].as_u64().unwrap_or(0),
-                    job["max_depth"].as_u64().unwrap_or(0),
+                    crawl_depth_summary(&job),
                     job["findings_count"].as_u64().unwrap_or(0),
                     job["passive_responses_submitted"].as_u64().unwrap_or(0),
                 );
@@ -2570,14 +2588,13 @@ async fn async_main() -> Result<()> {
             } else {
                 let host = job["host"].as_str().unwrap_or("");
                 println!(
-                    "Quickscan {} [{}] -> {} | pages={}/{} depth={}/{} discovered={} findings={} passive_submissions={} scope_added={}",
+                    "Quickscan {} [{}] -> {} | pages={}/{} {} discovered={} findings={} passive_submissions={} scope_added={}",
                     jid,
                     job["status"].as_str().unwrap_or(""),
                     job["seed_url"].as_str().unwrap_or(""),
                     job["pages_crawled"].as_u64().unwrap_or(0),
                     job["max_pages"].as_u64().unwrap_or(0),
-                    job["depth_reached"].as_u64().unwrap_or(0),
-                    job["max_depth"].as_u64().unwrap_or(0),
+                    crawl_depth_summary(&job),
                     job["urls_discovered"].as_u64().unwrap_or(0),
                     job["findings_count"].as_u64().unwrap_or(0),
                     job["passive_responses_submitted"].as_u64().unwrap_or(0),
@@ -3040,4 +3057,19 @@ async fn async_main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod crawl_report_tests {
+    use super::*;
+
+    #[test]
+    fn observed_depth_requires_a_captured_navigation_page() {
+        assert_eq!(crawl_depth_summary(&json!({"max_depth": 3, "depth_reached": 0})),
+            "observed_depth=unrecorded depth_limit=3");
+        assert_eq!(crawl_depth_summary(&json!({"max_depth": 3, "pages_by_depth": [],
+            "metadata_responses": {"discovery": 1, "other": 0}})), "observed_depth=none depth_limit=3");
+        assert_eq!(crawl_depth_summary(&json!({"max_depth": 3, "pages_by_depth": [1]})), "depth=0/3");
+        assert_eq!(crawl_depth_summary(&json!({"max_depth": 3, "pages_by_depth": [1, 0, 2]})), "depth=2/3");
+    }
 }

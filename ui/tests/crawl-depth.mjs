@@ -32,6 +32,10 @@ try {
   assert.match(await render({ requests_per_second: 0.1 }), /Job rate limit 0\.1 req\/s/);
   assert.doesNotMatch(observed, /Captured responses/);
   const breakdown = await render({ pages_by_depth: [], metadata_responses: { discovery: 1, other: 0 } });
+  assert.match(breakdown, /Only metadata responses have been captured/);
+  assert.doesNotMatch(breakdown, /depth 0\/3/);
+  assert.match(await render({ pages_by_depth: [], metadata_responses: { discovery: 0, other: 0 } }),
+    /No navigation page response has been captured/);
   assert.match(breakdown, /navigation pages 0/);
   assert.match(breakdown, /discovery metadata 1/);
   assert.match(breakdown, /other metadata 0/);

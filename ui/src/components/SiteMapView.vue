@@ -752,6 +752,11 @@ onMounted(() => {
         </tr>
       </tbody>
     </table>
+    <p v-else-if="displayedJob.metadata_responses">
+      {{ displayedJob.metadata_responses.discovery || displayedJob.metadata_responses.other
+        ? "Only metadata responses have been captured. No navigation depth has been observed."
+        : "No navigation page response has been captured." }}
+    </p>
     <p v-else>No page depth counts recorded.</p>
   </details>
 

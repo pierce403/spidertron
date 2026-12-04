@@ -634,6 +634,18 @@ async def check_partitioned_cookie(tab, project, token, target, hits):
         assert "chip_accepted" in names and "chip_rejected" not in names, names
     print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit identified header #2 without contacting the target.")
 
+async def check_empty_depth_report(tab, job_id, message):
+    async with site_map(tab) as (evaluate, until):
+        selector = "document.querySelector('.toolbar.mono label select')"
+        await until(f"[...({selector}?.options ?? [])].some(o => o.value === {json.dumps(job_id)})", "saved crawl in report selector")
+        await evaluate(f"(() => {{ const el = {selector}; el.value = {json.dumps(job_id)}; el.dispatchEvent(new Event('change')); }})()")
+        panel = "document.querySelector('.crawl-depth-report')"
+        await until(f"{panel}?.textContent.includes({json.dumps(message)})", "empty depth explanation for the selected crawl")
+        await evaluate(f"{panel}.open = true")
+        assert message in await evaluate(f"{panel}.innerText")
+        assert not await evaluate(f"Boolean({panel}.querySelector('tbody tr'))")
+
+
 def check_depth_samples(project, token, job):
     assert job["metadata_responses"] == {"discovery": 6, "other": 11}, job["metadata_responses"]
     assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
@@ -681,6 +693,9 @@ def exercise(binary, chrome, cli=None):
             pages = {"/": b"<script>fetch(['render-only','metadata.xml'].join('-'))</script>", "/sitemap.xml": b"<urlset><url><loc>/mapped</loc></url></urlset>",
                      "/mapped": b'<a href="/child">child</a>', "/child": b'<a href="/grandchild">grandchild</a>',
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
+            pages.update({"/depth-report": b'<a href="/depth-report/child">Child</a>',
+                          "/depth-report/child": b'<a href="/depth-report/grandchild">Grandchild</a>',
+                          "/depth-report/grandchild": b"Done"})
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
             if self.path == "/repeat-response":
@@ -783,7 +798,7 @@ def exercise(binary, chrome, cli=None):
         daemon = stack.enter_context(subprocess.Popen(
             [str(binary), "--db", str(work / "test.db"), "--no-auto-update",
              "--api-addr", "127.0.0.1:0", "--proxy-addr", "127.0.0.1:0"],
-            cwd=work, env={"SPIDERTRON_TOKEN": token, "SPIDERTRON_CHROME": chrome, "HOME": str(work)}, stdout=log, stderr=log))
+            cwd=work, env={"SPIDERTRON_TOKEN": token, "SPIDERTRON_CHROME": chrome, "HOME": str(work), "TMPDIR": str(work)}, stdout=log, stderr=log))
         stack.callback(daemon.kill)
         api = wait_for(lambda: re.search(rb"api=(http://127\.0\.0\.1:\d+), proxy=", logfile.read_bytes()),
                        "daemon API").group(1).decode()
@@ -864,7 +879,6 @@ def exercise(binary, chrome, cli=None):
         check_passive_media(project, token, target, hits)
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_frame_policies(tab, project, token, target, hits))
-        asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         failed = request(project + "/quickscan", token, {"target": target + "/response-check/closed",
                          "mode": "crawl", "max_pages": 1, "max_depth": 0})
         failed_url = project + "/quickscan/" + failed["id"]
@@ -872,13 +886,36 @@ def exercise(binary, chrome, cli=None):
         failed = request(failed_url, token)
         assert failed["pages_crawled"] == 1 and not failed["pages_by_depth"]
         assert failed["metadata_responses"] == {"discovery": 0, "other": 0}
+        asyncio.run(check_empty_depth_report(tab, failed["id"], "No navigation page response has been captured."))
         if cli:
+            def cli_crawl(operation, path, depth, pages):
+                result = subprocess.run([str(cli), "--api-url", api, "--token", token, operation,
+                    target + path, "--mode", "crawl", "--max-depth", str(depth), "--max-pages", str(pages),
+                    "--requests-per-second", "50"], cwd=work, env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"},
+                    capture_output=True, text=True, timeout=30, check=True)
+                return result.stdout, result.stderr
+
             for operation in ("quickscan", "sitemap-crawl"):
-                output = subprocess.check_output([str(cli), "--api-url", api, "--token", token,
-                    operation, target + "/sitemap.xml", "--mode", "crawl", "--max-depth", "0", "--max-pages", "1"],
-                    cwd=work, env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"}, text=True, timeout=30)
+                output, _ = cli_crawl(operation, "/sitemap.xml", 0, 1)
                 assert "navigation_pages=0 discovery_metadata=1 other_metadata=0" in output, output
-            print("CLI domain and Site Map reports both counted a sitemap-only capture with zero navigation pages.")
+                assert "observed_depth=none depth_limit=0" in output and "Navigation pages by depth:" not in output, output
+            metadata_job = re.search(r"Site Map crawl (\S+) \[", output).group(1)
+            asyncio.run(check_empty_depth_report(tab, metadata_job, "Only metadata responses have been captured."))
+            limited_output, reason = cli_crawl("quickscan", "/depth-report", 2, 1)
+            assert "[incomplete]" in limited_output and "depth=0/2" in limited_output and "page limit" in reason, (limited_output, reason)
+            assert "Navigation pages by depth: 0=1" in limited_output, limited_output
+            for operation in ("sitemap-crawl", "quickscan"):
+                output, _ = cli_crawl(operation, "/depth-report", 2, 50)
+                assert "depth=2/2" in output and "[completed]" in output, output
+                job_id = re.search(r"(?:Site Map crawl|Quickscan) (\S+) \[", output).group(1)
+                job = request(project + "/quickscan/" + job_id, token)
+                counts = job["pages_by_depth"]
+                assert len(counts) == 3 and all(n > 0 for n in counts), job
+                rows = ", ".join(f"{depth}={count}" for depth, count in enumerate(counts))
+                assert "Navigation pages by depth: " + rows in output, output
+            print("Both CLI crawl commands distinguished metadata-only captures from observed depth. A one-page budget reported depth 0/2 and its stop reason. The domain and branch crawls reported the actual page counts through depth two.")
+        # The cookie fixture leaves the workbench tab on the target origin.
+        asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")
