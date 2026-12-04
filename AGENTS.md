@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Use the static HTML document tree when checking captured password fields. Chromium treats the first duplicate type attribute as effective, decodes character references, and excludes template contents from document queries. The 18-page loopback fixture in `tools/test-sitemap-reports.py` compares both domain and selected-directory passive audits with Chromium. The old expression missed two password fields and flagged ten controls.
+
 - On this build host a temporary checkout can hit its quota while `df /tmp` still shows free space. An isolated checkout under ignored `target/worktrees/` works with a disk-backed Cargo target and temp directory. Run pnpm from `ui/` there so Corepack finds the repository’s pinned pnpm version.
 - CLI `scan-report --depth` uses the same exclusive exchange sequence cursor as the desktop. Reuse the returned cursor: interleaved metadata and other traffic can leave gaps between the sequence numbers of navigation requests.
 

@@ -372,6 +372,22 @@ fn csp_allows_arbitrary_inline_scripts(policies: &[&str]) -> bool {
     explicitly_allowed
 }
 
+/// Inspect the static document with the same scripting-enabled parse mode as the browser.
+fn has_html_password_input(html: &str) -> bool {
+    use html5ever::tendril::TendrilSink;
+    static INPUT: OnceLock<Regex> = OnceLock::new();
+    if !INPUT.get_or_init(|| Regex::new(r"(?i-u)<input[\t\n\x0C\r />]").expect("input start tag")).is_match(html) {
+        return false;
+    }
+    let document = html5ever::parse_document(dom_query::Document::default(), Default::default()).one(html);
+    let contains_password = document.root().descendants_it().any(|node| {
+        node.qual_name_ref().is_some_and(|name|
+            name.ns == html5ever::ns!(html) && name.local == html5ever::local_name!("input"))
+            && node.attr("type").is_some_and(|value| value.eq_ignore_ascii_case("password"))
+    });
+    contains_password
+}
+
 fn mixed_content_tag(html: &str) -> Option<&'static str> {
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
     static ATTR_RE: OnceLock<Regex> = OnceLock::new();
@@ -680,19 +696,17 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
                 remediation: "Redirect HTTP traffic to HTTPS and enable HSTS.",
             });
 
-            if let Ok(pw_re) = Regex::new(r#"(?i)<input\b[^>]*\btype\s*=\s*["']?password["']?"#) {
-                if pw_re.is_match(decoded_body) {
-                    out.push(CandidateFinding {
-                        rule_id: "passive.cleartext_password_form",
-                        title: "Password input rendered over unencrypted HTTP",
-                        severity: "high",
-                        category: "transport",
-                        confidence: "high",
-                        description: "An HTML page served over plaintext HTTP includes a password input field.".into(),
-                        evidence: format!("http://{}:{}{} contains <input type=\"password\">", ex.summary.host, ex.summary.port, ex.summary.path),
-                        remediation: "Serve all authentication pages and form submissions exclusively over HTTPS.",
-                    });
-                }
+            if has_html_password_input(decoded_body) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.cleartext_password_form",
+                    title: "Password input in an unencrypted HTTP page",
+                    severity: "high",
+                    category: "transport",
+                    confidence: "high",
+                    description: "The HTML document served over plaintext HTTP contains a password input field.".into(),
+                    evidence: "The saved HTTP response contains an HTML input whose type is password.".into(),
+                    remediation: "Serve authentication pages and form submissions exclusively over HTTPS.",
+                });
             }
         }
 
@@ -2524,6 +2538,25 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 mod tests {
     use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, x_frame_options_block_cross_origin, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, frame_ancestors_allow_wildcard, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
+
+    #[test]
+    fn plaintext_password_check_requires_an_html_password_control() {
+        for html in [
+            "<input title='1 > 0' TYPE='pass&#119;ord'>",
+            "<input type=PASSWORD type=text>",
+            "<svg><foreignObject><input type=password></foreignObject></svg>",
+        ] {
+            assert!(super::has_html_password_input(html), "{html}");
+        }
+        for html in [
+            "<input type=text type=password>", "<input data-type=password>",
+            "<!-- <input type=password> -->", "<template><input type=password></template>",
+            "<textarea><input type=password></textarea>", "<svg><input type='password'/></svg>",
+            "<noscript><input type=password></noscript>",
+        ] {
+            assert!(!super::has_html_password_input(html), "{html}");
+        }
+    }
 
     #[test]
     fn passive_response_coverage_retains_recent_exchange_samples_and_legacy_rows() {

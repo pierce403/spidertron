@@ -4034,10 +4034,12 @@ version = "0.1.155"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "dom_query 0.30.0",
  "flate2",
  "futures-util",
  "h2",
  "hex",
+ "html5ever 0.40.1",
  "http",
  "mime",
  "rcgen",

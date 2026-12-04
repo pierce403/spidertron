@@ -1080,6 +1080,95 @@ def check_wide_crawl_pages(tab, project, token, serve, other_project, database, 
     return restore
 
 
+async def check_plaintext_password_fields(tab, project, token, serve):
+    cases = {
+        "plain": ("<input type=password value='fixture-private'>", True),
+        "mixed-case": ("<INPUT TYPE='PaSsWoRd'>", True),
+        "entity": ("<input type='pass&#119;ord'>", True),
+        "quoted-delimiter": ("<input title='2 > 1' type=password>", True),
+        "first-password": ("<input type=password TYPE=text>", True),
+        "html-in-svg": ("<svg><foreignObject><input type=password></foreignObject></svg>", True),
+        "text": ("<input type=text>", False),
+        "first-text": ("<input type=text TYPE=password>", False),
+        "data-attribute": ("<input data-type=password>", False),
+        "attribute-text": ("""<input title=" type=password " type=text>""", False),
+        "prefix": ("<input type=password-reset>", False),
+        "whitespace": ("<input type=' password '>", False),
+        "comment": ("<!-- <input type=password> -->", False),
+        "text-area": ("<textarea><input type=password></textarea>", False),
+        "script-data": ("<script type='application/json'>\"<input type=password>\"</script>", False),
+        "template": ("<template><input type=password></template>", False),
+        "noscript": ("<noscript><input type=password></noscript>", False),
+        "svg": ("<svg><input type='password'/></svg>", False),
+    }
+    prefix = "/password-check/"
+    hits = []
+    class FormSite(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/":
+                status = 200
+                body = "".join(f'<a href="{prefix}{case}">{case}</a>' for case in cases)
+            elif self.path.startswith(prefix) and self.path[len(prefix):] in cases:
+                status, body = 200, cases[self.path[len(prefix):]][0]
+            else:
+                status, body = 404, "Missing"
+            raw = ("<!doctype html><body>" + body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def log_message(self, *args):
+            pass
+    origin = serve(FormSite)
+    async with site_map(tab) as (evaluate, until):
+        await evaluate("(()=>{const frame=document.createElement('iframe');frame.id='fixture-password-dom';document.body.append(frame)})()")
+        frame = "document.querySelector('#fixture-password-dom')"
+        try:
+            for case, (markup, expected) in cases.items():
+                html = "<!doctype html><title>" + case + "</title><body>" + markup
+                await evaluate(f"{frame}.srcdoc={json.dumps(html)}")
+                await until(f"{frame}.contentDocument?.title === {json.dumps(case)}", "parsed " + case)
+                observed = await evaluate(f"[...{frame}.contentDocument.querySelectorAll('input')].some(el => el instanceof {frame}.contentWindow.HTMLInputElement && el.type === 'password')")
+                assert observed == expected, (case, observed, expected)
+        finally:
+            await evaluate(f"{frame}.remove()")
+
+    def completed(job):
+        url = project + "/quickscan/" + job["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", "synthetic password-field job", timeout=45)
+        result = request(url, token)
+        assert result["status"] == "completed", result["error_text"]
+        return result
+
+    def validate(job, name):
+        linked = {fid for family in job["passive_check_coverage"] for fid in family.get("finding_ids", [])}
+        found = [f for f in request(project + "/findings", token)
+                 if f["id"] in linked and f["rule_id"] == "passive.cleartext_password_form"]
+        paths = {request(project + "/exchanges/" + f["exchange_id"], token)["summary"]["path"] for f in found}
+        expected_paths = {prefix + key for key, (_, expected) in cases.items() if expected}
+        print(f"{name}: {len(found)} findings; missed={sorted(expected_paths-paths)}; unexpected={sorted(paths-expected_paths)}", flush=True)
+        assert paths == expected_paths and len(found) == len(paths)
+        assert all("fixture-private" not in f["evidence"] and origin not in f["evidence"] for f in found)
+        safe_report = json.loads(request(project + "/quickscan/" + job["id"] + "/reports/export",
+            token, {"format": "json", "redact": True})["content"])
+        rows = owasp_categories(safe_report["owasp_evidence"])
+        assert set(rows["A04"]["passive.cleartext_password_form"]["exported_finding_ids"]) == {f["id"] for f in found}
+
+    settings = {"target": origin, "max_depth": 1, "max_pages": 64, "requests_per_second": 50}
+    captured = completed(request(project + "/quickscan", token, dict(settings, mode="crawl")))
+    assert captured["pages_by_depth"] == [1, len(cases)] and captured["passive_responses_submitted"] == 0
+    before = list(hits)
+    audit = completed(request(project + "/sitemap/audit", token, {"node_id": origin + prefix.rstrip("/"), "audit_level": "passive"}))
+    validate(audit, "Selected directory")
+    assert hits == before and audit["audit_requests_sent"] == 0
+    domain = completed(request(project + "/quickscan", token, dict(settings, mode="crawl_and_audit", audit_level="passive")))
+    validate(domain, "Domain crawl + passive audit")
+    assert domain["audit_requests_sent"] == 0
+    print(f"Both audit paths agreed with Chromium on {len(cases)} static HTML controls. The selected directory audit sent zero target requests.")
+
+
 def check_cookie_domain(project, token, serve):
     class CookieSite(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1661,6 +1750,7 @@ def exercise(binary, chrome, cli=None):
         asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
         if cli:
             check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
+        asyncio.run(check_plaintext_password_fields(tab, project, token, serve))
         wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)
         # The cookie fixture leaves the workbench tab on the target origin.
         check_cookie_domain(project, token, serve)
