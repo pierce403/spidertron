@@ -84,8 +84,11 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
   - Builds locked `--release` CLI, daemon, Vue UI (`pnpm --frozen-lockfile`), and Linux Tauri v2 desktop binaries with reproducible `SOURCE_DATE_EPOCH`
   - Enforces tag-to-binary version match (`v$(spidertron --version)`) and required `docs/RELEASE-v<version>.md` release notes
   - Runs both `tools/release-smoke.py` and `spidertron-core::updater::tests::packaged_update_smoke` against the exact packaged tarball BEFORE publishing via least-privilege `publish` job (`gh release create --verify-tag --latest`)
+  - After a failed release attempt, `.github/workflows/release-rerun.yml` reruns the failed jobs when every unsuccessful job was cancelled because no hosted runner took it, up to three times per run. A job that ran and did not succeed is left for a person unless the repository variable `RELEASE_RERUN_FAILED_ONCE` is `true`; then the first such attempt of a run is rerun once and reported as a warning that names the job and step. The workflow may write to Actions and to nothing else, and the six-target gate is unchanged
 - **Test Criteria**:
   - [x] `.github/workflows/release.yml`, `docs/UPDATES.md`, and `docs/RELEASE-v0.1.0.md` pass syntax, site, and packaging checks locally
+  - [x] `python3 tools/test-release-rerun.py` runs the rerun script against a stand-in `gh` with recorded job lists: sixteen cases of no runner, real failures, both, attempt limits and the opt-in, a refused rerun, a non-numeric run identifier, and the workflow's trigger name, permissions and inputs. Replayed over the 100 release runs before 2026-12-04, the rules rerun the 8 attempts without a runner and leave the other 12 alone; with the opt-in they rerun 18 of the 20
+  - [ ] A rerun started by the workflow is observed on `main` for a job without a runner, and the event is seen to fire again after that rerun fails
   - [x] Tagged release `v0.1.0` built, verified (`release-smoke.py` + `packaged_update_smoke`), and published `spidertron-linux-x86_64.tar.gz` (16.26 MiB) + `.sha256` live on GitHub Releases (run `46271027964`), verified live with `install.sh` and `spidertron update --check`
 
 ### Project Website (spidertron.org)

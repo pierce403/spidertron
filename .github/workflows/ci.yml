@@ -27,6 +27,9 @@ jobs:
           python3 tools/check-site.py
           python3 tools/test-gzip-release.py
 
+      - name: Check which failed release runs are rerun automatically
+        run: python3 tools/test-release-rerun.py
+
       - uses: actions/setup-node@v4
         with:
           node-version: "24"

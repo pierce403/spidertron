@@ -87,11 +87,24 @@ removing.
 | 16 | `sqlite.rs::list_ws_frames` returns every frame of a conversation, each with raw, base64 and text copies, without a limit or cursor. | Memory and response size for long conversations. | Frames are paged with an exclusive cursor, and conversation replay still sees every frame in order. | Not measured |
 
 Outside the product, releases are the limit on how fast a change reaches operators.
-Features are released one at a time and a release run takes about 27 minutes. Of the
-last 100 release runs on 2026-12-04, 16 needed a rerun before they published, most
-often because no hosted macOS arm64 runner was assigned within fifteen minutes. A
-failed run holds every queued feature until someone reruns its failed job. A bounded
-automatic rerun for that case is planned.
+Features are released one at a time and a release run takes about 27 minutes. A failed
+run holds every queued feature until its failed jobs are rerun. In the last 100 release
+runs on 2026-12-04, 20 attempts failed:
+
+| Attempts | Cause |
+|---:|---|
+| 8 | No hosted macOS arm64 runner was assigned within fifteen minutes |
+| 7 | One of four tests failed and passed on the rerun |
+| 3 | The Ubuntu ports mirror was mid-sync during `apt-get update` |
+| 1 | An artifact upload timed out |
+| 1 | The version push was repeated in a rerun |
+
+Most failures were rerun within a minute. One test failure waited 7.5 hours, which is
+most of the 8.3 hours the queue spent waiting for reruns over those runs.
+`.github/workflows/release-rerun.yml` now reruns the first case without a person. It
+reruns the others once when the repository variable `RELEASE_RERUN_FAILED_ONCE` is
+`true`, and that is off until someone decides that a test failing once may be retried
+before anyone has looked at it.
 
 ## Workload matrix
 

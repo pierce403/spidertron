@@ -1,0 +1,41 @@
+name: Release — Automatic Rerun
+
+# Features are released one at a time, so a failed release run holds every queued
+# feature until its failed jobs are rerun. GitHub cancels a job that waits fifteen
+# minutes for a hosted runner, and that job ran none of the project's code: its attempt
+# is rerun here, up to three times. A job that ran and did not succeed is left for a
+# person unless the repository variable RELEASE_RERUN_FAILED_ONCE is `true`.
+# tools/release-rerun.py holds the rules and tools/test-release-rerun.py checks them.
+
+on:
+  workflow_run:
+    workflows: ["Release — Build, Verify & Publish"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: Rerun failed release jobs
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # The script comes from the default branch, not from the commit of the failed run.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/release-rerun.py
+          sparse-checkout-cone-mode: false
+
+      - name: Rerun the failed jobs when the rules allow it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RERUN_FAILED_ONCE: ${{ vars.RELEASE_RERUN_FAILED_ONCE }}
+        run: python3 tools/release-rerun.py
