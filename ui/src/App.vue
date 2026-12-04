@@ -150,6 +150,7 @@ const replaySessions = ref<ReplaySession[]>([]);
 const activeReplaySessionId = ref<string | null>(null);
 const findings = ref<FindingRecord[]>([]);
 const quickscanJobs = ref<QuickScanJobRecord[]>([]);
+let quickscanRefreshVersion = 0;
 const sitemapRefreshTick = ref(0);
 const automateDraft = ref<{ host: string; port: number; useTls: boolean; raw: string } | null>(null);
 const comparerLeftSeed = ref<ComparerSeed | null>(null);
@@ -319,6 +320,8 @@ function formatBytes(n: number): string {
 async function refreshProjectData() {
   const pid = activeProjectId.value;
   if (!pid) return;
+  const refreshVersion = ++quickscanRefreshVersion;
+  const jobsAtStart = new Map(quickscanJobs.value.map(job => [job.id, job]));
   const [, taskList, qList, repList, findList, qsList, scopes, sessWs, pools] = await Promise.all([
     historyRefresh.flush(),
     client.get<TaskRecord[]>(`/api/projects/${pid}/tasks`),
@@ -338,7 +341,17 @@ async function refreshProjectData() {
     activeReplaySessionId.value = repList[0].id;
   }
   findings.value = findList;
-  quickscanJobs.value = qsList;
+  if (refreshVersion === quickscanRefreshVersion) {
+    const snapshot = new Map(qsList.map(job => [job.id, job]));
+    // A job may finish over WebSocket while the other project requests are still loading.
+    const updates = quickscanJobs.value.filter(job => {
+      if (job.project_id !== pid || jobsAtStart.get(job.id) === job) return false;
+      const stored = snapshot.get(job.id);
+      return !stored || job.status !== "running" || stored.status === "running";
+    });
+    for (const job of updates) snapshot.delete(job.id);
+    quickscanJobs.value = [...updates, ...snapshot.values()];
+  }
   scopeCount.value = Array.isArray(scopes) ? scopes.length : 0;
   sessionsCount.value = Array.isArray(sessWs?.sessions) ? sessWs.sessions.length : 0;
   poolsCount.value = Array.isArray(pools) ? pools.length : 0;

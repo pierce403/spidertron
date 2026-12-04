@@ -325,7 +325,7 @@ test("shipped Site Map discards an in-flight failure and follow-up work on unmou
   assert.deepEqual(f.notifications, []);
 });
 
-test("shipped filtered History refreshes during event traffic and rejects superseded queries", async (t) => {
+function appFixture(t, extraResponse = () => undefined) {
   const clock = new FakeClock();
   const originals = Object.fromEntries(["window", "Document", "ShadowRoot", "localStorage", "WebSocket", "fetch"].map((key) => [key, globalThis[key]]));
   globalThis.Document = class {};
@@ -343,6 +343,8 @@ test("shipped filtered History refreshes during event traffic and rejects supers
       requests.push({ url, ...pending });
       return response(await pending.promise);
     }
+    const extra = extraResponse(path);
+    if (extra !== undefined) return response(await extra);
     if (path === "/api/status") return response({ version: "test", build_revision: "0000000", peer_layer: { mode: "local" } });
     if (path === "/api/projects") return response({ active_project_id: "project-a", projects: [{ id: "project-a", name: "Fixture" }] });
     if (path === "/api/update") return response(null);
@@ -354,6 +356,38 @@ test("shipped filtered History refreshes during event traffic and rejects supers
     view.unmount();
     for (const [key, value] of Object.entries(originals)) globalThis[key] = value;
   });
+  return { view, clock, requests, get socket() { return socket; } };
+}
+
+test("completed job evidence survives a late running snapshot", async (t) => {
+  const running = {
+    id: "audited", project_id: "project-a", status: "running", operation: "selected_audit",
+    audit_level: "passive", passive_responses_submitted: 0, passive_check_coverage: [],
+    seed_url: "https://example.test/page", created_at_ms: 1,
+  };
+  const older = { ...running, id: "older", status: "completed", seed_url: "https://example.test/older" };
+  const f = appFixture(t, path => {
+    if (path.endsWith("/quickscan")) return [running, older];
+    if (path.endsWith("/sitemap")) return emptyTree();
+  });
+  await settle();
+  assert.equal(f.requests.length, 1);
+  const done = { ...running, status: "completed", passive_responses_submitted: 1 };
+  f.socket.onmessage({ data: JSON.stringify({ type: "quick_scan_updated", data: done }) });
+  f.requests[0].resolve([]);
+  await settle();
+  const nav = findNodes(f.view.root, el => el.type === "button" && el.props.title?.includes("0. Site Map"))[0];
+  nav.props.onClick();
+  await settle();
+  assert.match(textContent(f.view.root), /COMPLETED/);
+  assert.match(textContent(f.view.root), /passive submissions 1/);
+  assert.match(textContent(f.view.root), /example.test\/older/);
+  assert.doesNotMatch(textContent(f.view.root), /Cancel job/);
+});
+
+test("shipped filtered History refreshes during event traffic and rejects superseded queries", async (t) => {
+  const f = appFixture(t);
+  const { view, clock, requests } = f;
   await settle();
   assert.equal(requests.length, 1);
   requests[0].resolve([]);
@@ -366,7 +400,7 @@ test("shipped filtered History refreshes during event traffic and rejects supers
   requests[1].resolve([]);
   await settle();
   for (let i = 0; i < 8; i++) {
-    socket.onmessage({ data: JSON.stringify({ type: "exchange_recorded", data: { project_id: "project-a" } }) });
+    f.socket.onmessage({ data: JSON.stringify({ type: "exchange_recorded", data: { project_id: "project-a" } }) });
     await clock.tick(100);
   }
   assert.equal(requests.length, 3, "actual History event handler must refresh during continuous traffic");
