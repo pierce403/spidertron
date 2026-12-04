@@ -77,9 +77,10 @@ async def site_map(tab):
 
 
 
-async def inspect(tab, target, hits, empty_project_id):
+async def inspect(tab, target, hits, arrivals, empty_project_id):
     async with site_map(tab) as (evaluate, until):
         await until("!!document.querySelector('.tree-row:not([aria-expanded])')", "previously captured root without children")
+        first_arrival = len(arrivals)
         await evaluate("""(() => {
           const field = document.querySelector('input[placeholder^="Domain or URL"]');
           field.value = TARGET;
@@ -91,7 +92,7 @@ async def inspect(tab, target, hits, empty_project_id):
             if (input?.tagName === 'SELECT' && input.querySelector('option[value="crawl"]')) {
               input.value = 'crawl'; input.dispatchEvent(new Event('change'));
             } else if (name === 'Depth' || name === 'Req/s') {
-              input.value = name === 'Depth' ? '2' : '20'; input.dispatchEvent(new Event('input'));
+              input.value = name === 'Depth' ? '2' : '5.5'; input.dispatchEvent(new Event('input'));
             }
           }
         })()""".replace('TARGET', json.dumps(target)))
@@ -100,6 +101,18 @@ async def inspect(tab, target, hits, empty_project_id):
         await until(f"Boolean({project}?.value) && !{submit}.disabled", "project and Quickscan button ready")
         await evaluate(f"{submit}.click()")
         await until("document.querySelector('.toolbar .pill.ok')?.textContent.trim() === 'COMPLETED'", "completed crawl")
+        times = arrivals[first_arrival:]
+        assert len(times) >= 10, times
+        elapsed = times[-1] - times[0]
+        assert elapsed >= (len(times) - 1) / 5.5 - 0.2, (elapsed, len(times))
+        saved_rate = "document.querySelector('.job-rate')?.textContent.trim()"
+        assert await evaluate(saved_rate) == "Job rate limit 5.5 req/s"
+        await evaluate("""(() => {
+          const field = document.querySelector('label[title] input[step="0.1"]');
+          field.value = '17.5'; field.dispatchEvent(new Event('input'));
+        })()""")
+        assert await evaluate(saved_rate) == "Job rate limit 5.5 req/s"
+        print(f"Desktop crawl received {len(times)} GETs over {elapsed:.2f}s at the saved 5.5 req/s limit.")
         await evaluate("document.querySelector('.crawl-depth-report summary').click()")
         table = "Array.from(document.querySelectorAll('.crawl-depth-report tbody tr'), row => [Number(row.cells[0].innerText), Number(row.cells[1].innerText)])"
         rows = await evaluate(table)
@@ -128,11 +141,13 @@ async def inspect(tab, target, hits, empty_project_id):
         await until(f"Boolean({passive_button}) && !{passive_button}.disabled", "enabled passive audit action")
         await evaluate(f"{passive_button}.click()")
         await until(f"{report}?.innerText.includes('selected passive audit')", "completed endpoint audit")
+        assert await evaluate(saved_rate) == "Stored responses only"
         assert not await evaluate("Boolean(document.querySelector('.crawl-depth-report'))")
         await evaluate(f"(() => {{ const select = {selector}; select.value = {json.dumps(crawl_id)}; "
                        "select.dispatchEvent(new Event('change')); })()")
         await until("Boolean(document.querySelector('.crawl-depth-report summary'))", "saved crawl report")
         await evaluate("document.querySelector('.crawl-depth-report summary').click()")
+        assert await evaluate(saved_rate) == "Job rate limit 5.5 req/s"
         assert await evaluate(table) == rows
         await evaluate(f"document.querySelector('{samples}').click()")
         await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('GET /grandchild '))",
@@ -360,9 +375,11 @@ def check_depth_samples(project, token, job):
 
 def exercise(binary, chrome):
     hits = []
+    arrivals = []
 
     class Target(BaseHTTPRequestHandler):
         def do_GET(self):
+            arrivals.append(time.monotonic())
             hits.append(self.path)
             if self.path.endswith("/closed") or (self.path == "/response-check/mixed" and hits.count(self.path) == 2):
                 self.close_connection = True
@@ -433,7 +450,7 @@ def exercise(binary, chrome):
         tab = next(t for t in tabs if t["type"] == "page" and t["url"].startswith(ui))
 
         try:
-            asyncio.run(inspect(tab, target, hits, empty_project["id"]))
+            asyncio.run(inspect(tab, target, hits, arrivals, empty_project["id"]))
         except AssertionError:
             print("Saved jobs:", [(j["id"], j["status"], j["operation"]) for j in request(project + "/quickscan", token)], flush=True)
             raise

@@ -666,6 +666,11 @@ onMounted(() => {
       audit requests {{ displayedJob.audit_requests_sent }}/{{ displayedJob.max_audit_requests }}
       <span v-if="displayedJob.audit_checks_skipped" :title="displayedJob.audit_skip_reasons.join('; ')"> · checks skipped {{ displayedJob.audit_checks_skipped }}</span>
     </span>
+    <span class="muted job-rate">
+      <template v-if="displayedJob.operation === 'selected_audit' && displayedJob.audit_level === 'passive'">Stored responses only</template>
+      <template v-else-if="displayedJob.requests_per_second != null">Job rate limit {{ displayedJob.requests_per_second }} req/s</template>
+      <template v-else>No job rate limit recorded</template>
+    </span>
     <span v-if="displayedJob.scope_added" class="pill ok">+ Scope</span>
     <span
       v-if="displayedJob.status === 'running' && displayedJob.current_url"

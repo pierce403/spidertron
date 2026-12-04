@@ -27,6 +27,9 @@ try {
   assert.deepEqual(cells, [0, 2, 1, 0, 2, 1]);
   assert.doesNotMatch(report, /in History/);
   assert.doesNotMatch(report, /HTTP responses by status/);
+  assert.match(observed, /No job rate limit recorded/);
+  assert.match(await render({ requests_per_second: null }), /No job rate limit recorded/);
+  assert.match(await render({ requests_per_second: 0.1 }), /Job rate limit 0\.1 req\/s/);
   const statuses = await render({ pages_by_depth: [4, 0, 1],
     http_status_counts_by_depth: [{ 200: 2, 403: 1, unavailable: 1 }, {}, { 404: 1 }] });
   assert.match(statuses, /HTTP responses by status/);
@@ -46,7 +49,8 @@ try {
   assert.match(legacyCoverage, /Individual response samples unavailable/);
   assert.doesNotMatch(legacyCoverage, /0 signals/);
   const selected = await render({ operation: "selected_audit", pages_by_depth: [] });
-  assert.doesNotMatch(selected, /Pages by crawl depth/);
+  assert.doesNotMatch(selected, /Pages by crawl depth|Job rate limit/);
+  assert.match(selected, /Stored responses only/);
   console.log("Site Map shows populated depths, empty and legacy job records, and omits depth for selected audits.");
 } finally {
   await server.close();
