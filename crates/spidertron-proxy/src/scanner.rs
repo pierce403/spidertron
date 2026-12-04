@@ -159,7 +159,7 @@ fn authenticated_shared_cache_directive(values: &[&str]) -> Option<&'static str>
     let mut shared_age = false;
     let mut blocked = false;
     for value in values {
-        for directive in split_cache_directives(value).into_iter().take(64) {
+        for directive in split_http_list(value).take(64) {
             let directive = directive.trim();
             if directive.eq_ignore_ascii_case("no-store") || directive.eq_ignore_ascii_case("private") {
                 blocked = true;
@@ -179,23 +179,21 @@ fn authenticated_shared_cache_directive(values: &[&str]) -> Option<&'static str>
     else if shared_age { Some("s-maxage") } else { None }
 }
 
-fn split_cache_directives(value: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
+fn split_http_list(value: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut escaped = false;
-    for (index, byte) in value.bytes().enumerate() {
-        if escaped { escaped = false; continue; }
-        if quoted && byte == b'\\' { escaped = true; continue; }
-        if byte == b'"' { quoted = !quoted; continue; }
-        if byte == b',' && !quoted {
-            out.push(&value[start..index]);
-            if out.len() == 64 { return out; }
-            start = index + 1;
+    value.split(move |ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == ',' {
+            return true;
         }
-    }
-    out.push(&value[start..]);
-    out
+        false
+    })
 }
 
 fn hsts_max_age(value: &str) -> Option<u64> {
@@ -241,9 +239,22 @@ fn unsafe_referrer_policy(values: &[&str]) -> bool {
     unsafe_url
 }
 
-fn effective_x_frame_options(value: &str) -> bool {
-    let value = value.trim();
-    value.eq_ignore_ascii_case("DENY") || value.eq_ignore_ascii_case("SAMEORIGIN")
+fn x_frame_options_block_cross_origin(value: &str) -> bool {
+    let mut allow_all = false;
+    let mut other = false;
+    for token in split_http_list(value) {
+        let token = token.trim_matches([' ', '\t']);
+        if token.eq_ignore_ascii_case("deny") || token.eq_ignore_ascii_case("sameorigin") {
+            return true;
+        }
+        if token.eq_ignore_ascii_case("allowall") {
+            allow_all = true;
+        } else {
+            other = true;
+        }
+    }
+    // A lone legacy ALLOWALL permits framing. A conflict involving it blocks.
+    allow_all && other
 }
 
 // Each policy is enforced independently. Only the first occurrence of a
@@ -497,12 +508,13 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         }
 
         if is_html {
-            let xfo_headers: Vec<_> = ex.resp_headers.iter()
-                .filter(|header| header.name.eq_ignore_ascii_case("x-frame-options"))
-                .collect();
-            let has_xfo = xfo_headers.len() == 1 && effective_x_frame_options(&xfo_headers[0].value);
             let wildcard = frame_ancestors_allow_wildcard(&policies);
-            let missing_protection = wildcard.unwrap_or(!has_xfo);
+            let missing_protection = wildcard.unwrap_or_else(|| {
+                let values: Vec<_> = ex.resp_headers.iter()
+                    .filter(|header| header.name.eq_ignore_ascii_case("x-frame-options"))
+                    .map(|header| header.value.as_str()).collect();
+                !x_frame_options_block_cross_origin(&values.join(", "))
+            });
             if let Some(checks) = checks.as_deref_mut() {
                 checks.missing_clickjacking_protection = Some(missing_protection);
             }
@@ -2445,7 +2457,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, effective_x_frame_options, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, frame_ancestors_allow_wildcard, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, x_frame_options_block_cross_origin, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, frame_ancestors_allow_wildcard, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2784,12 +2796,15 @@ mod tests {
     }
 
     #[test]
-    fn x_frame_options_requires_one_supported_policy_value() {
-        assert!(effective_x_frame_options("DENY"));
-        assert!(effective_x_frame_options(" sameorigin "));
-        assert!(!effective_x_frame_options("ALLOW-FROM https://example.com"));
-        assert!(!effective_x_frame_options("DENY, SAMEORIGIN"));
-        assert!(!effective_x_frame_options("not-deny"));
+    fn x_frame_options_evaluates_combined_header_values() {
+        for value in ["DENY", " sameorigin ", "DENY, deny", "DENY, SAMEORIGIN", "junk, deny",
+            "ALLOWALL, invalid", r#""a,b", SAMEORIGIN"#] {
+            assert!(x_frame_options_block_cross_origin(value), "{value}");
+        }
+        for value in ["", "ALLOW-FROM https://example.com", "not-deny", "allowall, ALLOWALL",
+            "invalid, other", r#""junk, DENY, more""#, r#""quoted\"value, DENY, still quoted""#] {
+            assert!(!x_frame_options_block_cross_origin(value), "{value}");
+        }
     }
 
     #[test]

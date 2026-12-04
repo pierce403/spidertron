@@ -535,17 +535,26 @@ async def check_csp_headers(tab, project, token, target, hits, reports):
 
 # The last field is whether a second HTTP origin can embed the document.
 FRAME_POLICIES = {
-    "wildcard-deny": (["frame-ancestors *"], "DENY", False, True),
-    "wildcard-sameorigin": (["frame-ancestors 'self' *"], "SAMEORIGIN", False, True),
-    "first-wildcard": (["frame-ancestors *; frame-ancestors 'self'"], "DENY", False, True),
-    "first-self": (["frame-ancestors 'self'; frame-ancestors *"], "DENY", False, False),
-    "second-header": (["frame-ancestors *", "frame-ancestors 'self'"], "", False, False),
-    "policy-list": (["frame-ancestors *, frame-ancestors 'none'"], "", False, False),
-    "empty": (["frame-ancestors"], "", False, False),
-    "unsupported": (["frame-ancestors 'unsafe-inline'"], "", False, False),
-    "report-only": (["frame-ancestors *"], "DENY", True, False),
-    "fallback": (["default-src 'self'"], "DENY", False, False),
-    "unprotected": ([], "", False, True),
+    "wildcard-deny": (["frame-ancestors *"], ["DENY"], False, True),
+    "wildcard-sameorigin": (["frame-ancestors 'self' *"], ["SAMEORIGIN"], False, True),
+    "first-wildcard": (["frame-ancestors *; frame-ancestors 'self'"], ["DENY"], False, True),
+    "first-self": (["frame-ancestors 'self'; frame-ancestors *"], ["DENY"], False, False),
+    "second-header": (["frame-ancestors *", "frame-ancestors 'self'"], [], False, False),
+    "policy-list": (["frame-ancestors *, frame-ancestors 'none'"], [], False, False),
+    "empty": (["frame-ancestors"], [], False, False),
+    "unsupported": (["frame-ancestors 'unsafe-inline'"], [], False, False),
+    "report-only": (["frame-ancestors *"], ["DENY"], True, False),
+    "fallback": (["default-src 'self'"], ["DENY"], False, False),
+    "unprotected": ([], [], False, True),
+    "repeated-deny": ([], ["DENY", "deny"], False, False),
+    "combined-sameorigin": ([], ["SAMEORIGIN, sameorigin"], False, False),
+    "conflicting": ([], ["DENY", "SAMEORIGIN"], False, False),
+    "deny-and-unknown": ([], ["unknown, DENY"], False, False),
+    "allowall-and-unknown": ([], ["ALLOWALL", "unknown"], False, False),
+    "allowall-only": ([], ["ALLOWALL", "allowall"], False, True),
+    "unknown-only": ([], ["unknown", "other"], False, True),
+    "quoted-comma": ([], ['"invalid, DENY, value"'], False, True),
+    "precedence-over-conflict": (["frame-ancestors *"], ["DENY", "SAMEORIGIN"], False, True),
 }
 
 
@@ -570,7 +579,7 @@ async def check_frame_policies(tab, project, token, target, hits):
             job_url = project + "/quickscan/" + job["id"]
             wait_for(lambda: request(job_url, token)["status"] == "completed", case)
             exchanges[case] = request(job_url, token)["page_samples_by_depth"][0][0]["exchange_id"]
-    print("Chromium verified cross-origin framing for all eleven local policy combinations.")
+    print(f"Chromium verified cross-origin framing for all {len(FRAME_POLICIES)} local policy combinations.")
     before = list(hits)
     audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix[:-1], "audit_level": "passive"})
     job_url = project + "/quickscan/" + audit["id"]
@@ -595,7 +604,7 @@ async def check_frame_policies(tab, project, token, target, hits):
         allowed = FRAME_POLICIES[case][-1]
         assert checks[exchange] == allowed, (case, checks[exchange], allowed)
         assert (exchange in findings) == allowed, case
-        if allowed and case != "unprotected":
+        if allowed and FRAME_POLICIES[case][0]:
             assert "wildcard" in findings[exchange]["description"] and "'none'" in findings[exchange]["remediation"]
     print("The saved-response audit agreed with Chromium for every framing control and made zero target requests.")
 
@@ -702,8 +711,8 @@ def exercise(binary, chrome, cli=None):
                 body = f'<img src="/policy-image/frame-{case}.svg">'.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
-                if xfo:
-                    self.send_header("X-Frame-Options", xfo)
+                for value in xfo:
+                    self.send_header("X-Frame-Options", value)
                 for policy in policies:
                     name = "Content-Security-Policy-Report-Only" if report_only else "Content-Security-Policy"
                     self.send_header(name, policy)
