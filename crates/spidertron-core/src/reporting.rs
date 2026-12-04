@@ -518,6 +518,7 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
          .sev-critical,.sev-high{{background:#7f1d1d;color:#fecaca}} .sev-medium{{background:#78350f;color:#fde68a}} .sev-low,.sev-info{{background:#1e3a5f;color:#bfdbfe}}\
          pre{{background:#0d0f12;border:1px solid #2b303b;padding:.75rem;border-radius:6px;overflow-x:auto;font-size:.82rem;white-space:pre-wrap;word-break:break-word}}\
          .owasp-evidence{{border-collapse:collapse;width:100%;font-size:.92rem}} .owasp-evidence th,.owasp-evidence td{{text-align:left;vertical-align:top;padding:.4rem;border-bottom:1px solid #888}} .owasp-evidence ul{{margin:0;padding-left:1rem}}\
+         .owasp-evidence a{{color:#9acaff}} .card:target{{outline:2px solid #ff7a18;scroll-margin:1rem}}\
          @media print{{body{{background:#fff;color:#111}} .card{{background:#fff;border-color:#ccc}} pre{{background:#f5f5f5;color:#111}}}}\
          </style></head><body>\
          <h1>Spidertron Report: {}</h1>\
@@ -557,6 +558,9 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
     }
     if let Some(evidence) = &bundle.owasp_evidence {
         use std::fmt::Write;
+        let cards: std::collections::HashMap<_, _> = bundle.findings.iter().enumerate()
+            .map(|(index, finding)| (finding.id.as_str(), (index + 1, finding.title.as_str())))
+            .collect();
         out.push_str("<h2>OWASP Top 10 evidence</h2><p>Spidertron groups recorded observations by the <a href=\"https://top10.owasp.org/2025/\">OWASP Top 10:2025</a>. Each row describes specific checks. Whole-category coverage requires separate review.</p>");
         out.push_str("<table class=\"owasp-evidence\"><thead><tr><th scope=\"col\">Category</th><th scope=\"col\">Recorded evidence</th></tr></thead><tbody>");
         for category in &evidence.categories {
@@ -573,6 +577,11 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
                     if let Some(c) = &observed.recorded_checks {
                         let _ = write!(out, " · recorded checks ({} completed, {} skipped, {} incomplete, {} errors)", c.completed, c.skipped, c.incomplete, c.error);
                     }
+                    for id in &observed.exported_finding_ids {
+                        if let Some((number, title)) = cards.get(id.as_str()) {
+                            let _ = write!(out, " · <a href=\"#finding-{number}\">Finding {number} — {}</a>", html_escape(title));
+                        }
+                    }
                     out.push_str("</li>");
                 }
                 out.push_str("</ul>");
@@ -581,7 +590,7 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
         }
         let _ = write!(out, "</tbody></table><p>{} exported findings and {} check entries fall outside this mapping.</p>", evidence.unmapped_findings, evidence.unmapped_check_entries);
     }
-    for f in &bundle.findings {
+    for (index, f) in bundle.findings.iter().enumerate() {
         let sev_cls = match f.severity.to_ascii_lowercase().as_str() {
             "critical" => "sev-critical",
             "high" => "sev-high",
@@ -590,13 +599,14 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
             _ => "sev-info",
         };
         out.push_str(&format!(
-            "<section class=\"card\" data-finding-id=\"{}\">\
+            "<section class=\"card\" id=\"finding-{}\" tabindex=\"-1\" data-finding-id=\"{}\">\
              <div><span class=\"badge {}\">{}</span><span class=\"badge\">{}</span><span class=\"badge\">{}</span></div>\
              <h2>{}</h2>\
              <p><strong>Rule:</strong> <code>{}</code> · <strong>ID:</strong> <code>{}</code> · <strong>Actor:</strong> {}</p>\
              <p>{}</p>\
              <p><strong>Evidence:</strong></p><pre>{}</pre>\
              <p><strong>Remediation:</strong> {}</p>",
+            index + 1,
             html_escape(&f.id),
             sev_cls,
             html_escape(&f.severity),
@@ -739,5 +749,22 @@ mod tests {
         // HTML strictly escapes raw script tags in evidence
         assert!(!html_out.contains("<script>alert(1)</script>"));
         assert!(html_out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        let mut mapped = bundle;
+        let mut second = mapped.findings[0].clone();
+        second.id = "other#\"target".into();
+        second.title = "Header <test>".into();
+        mapped.findings.push(second);
+        let mut evidence = owasp::OwaspEvidence::default();
+        let rule = evidence.rule_mut("passive.missing_csp").unwrap();
+        rule.exported_finding_ids = vec![mapped.findings[1].id.clone(), mapped.findings[0].id.clone()];
+        for finding in &mut mapped.findings {
+            finding.rule_id = "passive.missing_csp".into();
+        }
+        mapped.owasp_evidence = Some(evidence);
+        let html = export_report_html(&mapped);
+        assert!(html.contains(r##"href="#finding-2">Finding 2 — Header &lt;test&gt;</a>"##));
+        assert!(html.contains(r##"href="#finding-1">Finding 1 — Reflected XSS in &lt;q&gt;</a>"##));
+        assert!(html.contains(r#"id="finding-2" tabindex="-1" data-finding-id="other#&quot;target""#));
     }
 }

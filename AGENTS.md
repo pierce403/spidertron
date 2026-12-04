@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Saved HTML report fragment links use export-local card numbers. Match the rule’s finding IDs against the included cards and escape link titles. The downloaded file must support ordinary fragment navigation offline.
+
 - For OWASP report mapping, use exact rule IDs and the edition named by the report. Preserve skipped, incomplete, error and inapplicable outcomes. A repeat audit can record signals while exporting zero new findings, and older per-response samples cannot establish whole-job check counts.
 
 - Verify HttpOnly cookie controls with browser cookie storage. JavaScript cannot see a correctly accepted HttpOnly cookie. Include the cookie’s declared path when looking up a wrong-path control so a path mismatch cannot masquerade as browser rejection.

@@ -456,6 +456,30 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
     print("CLI job exports matched the single new finding and the empty repeat audit across JSON, SARIF, CSV, and HTML. Unknown and wrong-project jobs wrote no files.")
 
 
+async def verify_html_finding_link(evaluate, until, report, finding):
+    markup = json.dumps(report.read_text())
+    # A blob frame lets Chromium navigate the exact exported bytes as a standalone document.
+    await evaluate(f"""(() => {{
+        const frame = document.createElement('iframe');
+        frame.id = 'fixture-html-report';
+        frame.src = URL.createObjectURL(new Blob([{markup}], {{type: 'text/html'}}));
+        document.body.append(frame);
+    }})()""")
+    frame = "document.querySelector('#fixture-html-report')"
+    doc = frame + ".contentDocument"
+    link = doc + ".querySelector('.owasp-evidence a[href^=\"#finding-\"]')"
+    try:
+        await until(f"!!{link}", "OWASP evidence link in downloaded report")
+        assert finding["title"] in await evaluate(f"{link}.textContent")
+        await evaluate(f"{link}.click()")
+        await until(f"{doc}.querySelector(':target')?.dataset.findingId === {json.dumps(finding['id'])}",
+                    "fragment opened the original finding card")
+        assert finding["evidence"] in await evaluate(f"{doc}.querySelector(':target').innerText")
+        assert await evaluate(f"{doc}.activeElement === {doc}.querySelector(':target')")
+    finally:
+        await evaluate(f"(() => {{ const frame = {frame}; URL.revokeObjectURL(frame.src); frame.remove(); }})()")
+
+
 async def download_json(evaluate, until, job_id):
     # Read the blob passed to Chrome by the actual download action.
     await evaluate("""(() => {
@@ -566,6 +590,11 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
 
         if cli:
             check_job_exports(cli, project, token, work, empty_project_id, job["id"], duplicate["id"], finding)
+            await verify_html_finding_link(evaluate, until, work / f"report-{job['id']}.html", finding)
+            assert 'href="#finding-' not in (work / f"report-{duplicate['id']}.html").read_text()
+            assert hits == before
+            print("Chromium followed the saved OWASP link to its focused evidence card. The repeat audit had no finding link. Neither report contacted the target.")
+
         await open_report(job["id"])
         assert len(request(project + "/findings", token)) > 1
         report_rows = "document.querySelectorAll('tr:has(td select)')"
