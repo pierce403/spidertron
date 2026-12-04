@@ -23,6 +23,10 @@ pub trait ProjectStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
 
     // Node metadata (identity, CA cert/key, settings)
+    fn save_crawl_report(&self, project: &str, id: &str, status: &str, json: &str) -> StoreResult<()>;
+    fn crawl_report(&self, project: &str, id: &str) -> StoreResult<Option<String>>;
+    fn crawl_reports(&self, project: &str, running_only: bool) -> StoreResult<Vec<(String, String)>>;
+
     fn get_meta(&self, key: &str) -> StoreResult<Option<String>>;
     fn set_meta(&self, key: &str, value: &str) -> StoreResult<()>;
 
@@ -60,6 +64,16 @@ pub trait ProjectStore: Send + Sync {
         project_id: &str,
         previous: Option<&str>,
         json: &str,
+        captures: &[(String, u32, i64)],
+    ) -> StoreResult<()> {
+        self.save_migrated_crawl_report_rows(project_id, previous, json, &[], captures)
+    }
+    fn save_migrated_crawl_report_rows(
+        &self,
+        project_id: &str,
+        previous: Option<&str>,
+        json: &str,
+        snapshots: &[(String, String, String)],
         captures: &[(String, u32, i64)],
     ) -> StoreResult<()>;
     fn index_crawl_capture(&self, project_id: &str, job_id: &str, depth: u32, sequence_num: i64) -> StoreResult<()>;

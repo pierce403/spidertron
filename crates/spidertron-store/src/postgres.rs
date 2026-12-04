@@ -100,6 +100,51 @@ impl ProjectStore for PostgresStore {
         "postgres"
     }
 
+    fn save_crawl_report(&self, project: &str, id: &str, status: &str, json: &str) -> StoreResult<()> {
+        self.with_client(|c| {
+            let count = c
+                .execute(
+                    "INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES ($1,$2,$3,$4)
+                ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, report_json=excluded.report_json
+                WHERE crawl_reports.project_id=excluded.project_id",
+                    &[&project, &id, &status, &json],
+                )
+                .map_err(map_pg)?;
+            if count == 0 {
+                return Err(StoreError::Conflict(
+                    "crawl report belongs to another project".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn crawl_report(&self, project: &str, id: &str) -> StoreResult<Option<String>> {
+        self.with_client(|c| {
+            Ok(c.query_opt(
+                "SELECT report_json FROM crawl_reports WHERE project_id=$1 AND job_id=$2",
+                &[&project, &id],
+            )
+            .map_err(map_pg)?
+            .map(|row| row.get(0)))
+        })
+    }
+
+    fn crawl_reports(&self, project: &str, running_only: bool) -> StoreResult<Vec<(String, String)>> {
+        let sql = if running_only {
+            "SELECT job_id,report_json FROM crawl_reports WHERE project_id=$1 AND status='running'"
+        } else {
+            "SELECT job_id,report_json FROM crawl_reports WHERE project_id=$1"
+        };
+        self.with_client(|c| {
+            Ok(c.query(sql, &[&project])
+                .map_err(map_pg)?
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect())
+        })
+    }
+
     fn get_meta(&self, key: &str) -> StoreResult<Option<String>> {
         self.with_client(|c| {
             let row = c
@@ -630,11 +675,12 @@ impl ProjectStore for PostgresStore {
         })
     }
 
-    fn save_migrated_crawl_reports(
+    fn save_migrated_crawl_report_rows(
         &self,
         project_id: &str,
         previous: Option<&str>,
         json: &str,
+        snapshots: &[(String, String, String)],
         captures: &[(String, u32, i64)],
     ) -> StoreResult<()> {
         let key = crate::quickscan_jobs_key(project_id);
@@ -648,6 +694,10 @@ impl ProjectStore for PostgresStore {
                 return Err(StoreError::Conflict("destination Quickscan reports changed during migration".into()));
             }
             let insert = tx.prepare("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES ($1,$2,$3,$4)").map_err(map_pg)?;
+            for (id, status, snapshot) in snapshots {
+                tx.execute("INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES ($1,$2,$3,$4)",
+                    &[&project_id,id,status,snapshot]).map_err(map_pg)?;
+            }
             for (job, depth, sequence) in captures {
                 tx.execute(&insert, &[&project_id, &job, &(*depth as i32), &sequence]).map_err(map_pg)?;
             }

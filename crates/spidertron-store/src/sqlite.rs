@@ -113,6 +113,49 @@ impl ProjectStore for SqliteStore {
         "sqlite"
     }
 
+    fn save_crawl_report(&self, project: &str, id: &str, status: &str, json: &str) -> StoreResult<()> {
+        let count = self
+            .lock()?
+            .execute(
+                "INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES (?1,?2,?3,?4)
+            ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, report_json=excluded.report_json
+            WHERE crawl_reports.project_id=excluded.project_id",
+                params![project, id, status, json],
+            )
+            .map_err(map_db)?;
+        if count == 0 {
+            return Err(StoreError::Conflict(
+                "crawl report belongs to another project".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn crawl_report(&self, project: &str, id: &str) -> StoreResult<Option<String>> {
+        self.lock()?
+            .query_row(
+                "SELECT report_json FROM crawl_reports WHERE project_id=?1 AND job_id=?2",
+                params![project, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db)
+    }
+
+    fn crawl_reports(&self, project: &str, running_only: bool) -> StoreResult<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let sql = if running_only {
+            "SELECT job_id,report_json FROM crawl_reports WHERE project_id=?1 AND status='running'"
+        } else {
+            "SELECT job_id,report_json FROM crawl_reports WHERE project_id=?1"
+        };
+        let mut stmt = conn.prepare(sql).map_err(map_db)?;
+        let rows = stmt
+            .query_map([project], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(map_db)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db)
+    }
+
     fn get_meta(&self, key: &str) -> StoreResult<Option<String>> {
         let conn = self.lock()?;
         conn.query_row(
@@ -644,11 +687,12 @@ impl ProjectStore for SqliteStore {
         Ok(rows)
     }
 
-    fn save_migrated_crawl_reports(
+    fn save_migrated_crawl_report_rows(
         &self,
         project_id: &str,
         previous: Option<&str>,
         json: &str,
+        snapshots: &[(String, String, String)],
         captures: &[(String, u32, i64)],
     ) -> StoreResult<()> {
         let key = crate::quickscan_jobs_key(project_id);
@@ -660,6 +704,12 @@ impl ProjectStore for SqliteStore {
         }.map_err(map_db)?;
         if updated != 1 {
             return Err(StoreError::Conflict("destination Quickscan reports changed during migration".into()));
+        }
+        {
+            let mut insert = tx.prepare("INSERT INTO crawl_reports(project_id,job_id,status,report_json) VALUES (?1,?2,?3,?4)").map_err(map_db)?;
+            for (id, status, snapshot) in snapshots {
+                insert.execute(params![project_id,id,status,snapshot]).map_err(map_db)?;
+            }
         }
         {
             let mut insert = tx.prepare("INSERT INTO crawl_page_captures(project_id,job_id,depth,sequence_num) VALUES (?1,?2,?3,?4)").map_err(map_db)?;

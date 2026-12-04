@@ -1764,8 +1764,8 @@ async fn list_site_map_reports(
     State(rt): State<Arc<NodeRuntime>>,
     Path(pid): Path<String>,
     Query(query): Query<SiteMapReportsQuery>,
-) -> Json<Vec<spidertron_proxy::quickscan::NodeReportSummary>> {
-    Json(rt.quickscan.list_node_reports(&pid, &query.node_id))
+) -> Result<Json<Vec<spidertron_proxy::quickscan::NodeReportSummary>>, ApiErr> {
+    rt.quickscan.saved_node_reports(&pid, &query.node_id).map(Json).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 #[derive(Deserialize)]
@@ -3353,8 +3353,8 @@ async fn trigger_active_scan(
 async fn list_quickscans(
     State(rt): State<Arc<NodeRuntime>>,
     Path(pid): Path<String>,
-) -> Json<Vec<QuickScanJobRecord>> {
-    Json(rt.quickscan.list_jobs(&pid))
+) -> Result<Json<Vec<QuickScanJobRecord>>, ApiErr> {
+    rt.quickscan.saved_jobs(&pid).map(Json).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 #[derive(Deserialize)]
@@ -3373,7 +3373,7 @@ async fn list_crawl_depth_pages(
     if after < 0 || !(1..=100).contains(&limit) {
         return Err(err_resp(StatusCode::BAD_REQUEST, "after must be nonnegative and limit must be 1–100"));
     }
-    let job = rt.quickscan.get_job(&pid, &jid)
+    let job = rt.quickscan.saved_job(&pid, &jid).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))?;
     if job.status == "running" || job.indexed_pages_by_depth.is_none() {
         return Err(err_resp(StatusCode::CONFLICT, "this job has no finished crawl page index"));
@@ -3393,7 +3393,7 @@ async fn get_quickscan(
     Path((pid, jid)): Path<(String, String)>,
 ) -> Result<Json<QuickScanJobRecord>, ApiErr> {
     rt.quickscan
-        .get_job(&pid, &jid)
+        .saved_job(&pid, &jid).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map(Json)
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))
 }
@@ -4379,7 +4379,7 @@ async fn export_scan_report_handler(
     if body.collection_id.is_some() || !body.finding_ids.is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "a scan export cannot also select a collection or finding IDs"));
     }
-    let job = rt.quickscan.get_job(&pid, &jid)
+    let job = rt.quickscan.saved_job(&pid, &jid).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))?;
     export_findings_report(rt, pid, headers, body, Some(job))
 }
@@ -4388,7 +4388,7 @@ async fn scan_owasp_evidence_handler(
     State(rt): State<Arc<NodeRuntime>>,
     Path((pid, jid)): Path<(String, String)>,
 ) -> Result<Json<OwaspEvidence>, ApiErr> {
-    let job = rt.quickscan.get_job(&pid, &jid)
+    let job = rt.quickscan.saved_job(&pid, &jid).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))?;
     let findings = scan_report_findings(&rt, &pid, &job)?;
     let included = findings.iter().filter(|f| f.status != "false_positive");

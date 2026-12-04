@@ -11,6 +11,7 @@ pub(crate) struct ReportMigration {
     previous: Option<String>,
     existing: Vec<Value>,
     jobs: Vec<Value>,
+    legacy_count: usize,
     // Only retain sequences for exchanges referenced by the saved reports.
     sequences: HashMap<String, Option<i64>>,
     captures: Vec<(String, u32, String)>,
@@ -32,10 +33,16 @@ impl ReportMigration {
         dst_project: &str,
         taken_ids: &mut Option<HashSet<String>>,
     ) -> StoreResult<Option<Self>> {
-        let Some(json) = src.get_meta(&quickscan_jobs_key(src_project))? else {
-            return Ok(None);
-        };
-        let mut jobs = records(&json)?;
+        let raw = src.get_meta(&quickscan_jobs_key(src_project))?;
+        let mut jobs = records(raw.as_deref().unwrap_or("[]"))?;
+        let legacy_count = jobs.len();
+        for (id, json) in src.crawl_reports(src_project, false)? {
+            let job: Value = serde_json::from_str(&json).map_err(|_| invalid("invalid stored report JSON"))?;
+            if job["id"].as_str() != Some(id.as_str()) || job["status"].as_str().is_none() {
+                return Err(invalid("invalid stored report identity or status"));
+            }
+            jobs.push(job);
+        }
         if jobs.is_empty() {
             return Ok(None);
         }
@@ -48,6 +55,7 @@ impl ReportMigration {
             None => {
                 let mut ids = HashSet::new();
                 for project in dst.list_projects()? {
+                    ids.extend(dst.crawl_reports(&project.id, false)?.into_iter().map(|(id, _)| id));
                     if let Some(json) = dst.get_meta(&quickscan_jobs_key(&project.id))? {
                         // The runtime also ignores an unreadable unrelated project list.
                         if let Ok(jobs) = records(&json) {
@@ -116,6 +124,7 @@ impl ReportMigration {
             previous,
             existing,
             jobs,
+            legacy_count,
             sequences,
             captures,
         }))
@@ -165,10 +174,14 @@ impl ReportMigration {
             rows.push((job, depth, sequence));
         }
         let counts = (self.jobs.len(), rows.len());
+        let snapshots: Vec<_> = self.jobs.drain(self.legacy_count..).map(|job| {
+            // Identity and status were validated during preparation.
+            (job["id"].as_str().unwrap().to_owned(), job["status"].as_str().unwrap().to_owned(), job.to_string())
+        }).collect();
         self.existing.extend(self.jobs);
         let json =
             serde_json::to_string(&self.existing).map_err(|_| invalid("serialization failed"))?;
-        dst.save_migrated_crawl_reports(project, self.previous.as_deref(), &json, &rows)?;
+        dst.save_migrated_crawl_report_rows(project, self.previous.as_deref(), &json, &snapshots, &rows)?;
         Ok(counts)
     }
 }

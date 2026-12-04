@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
@@ -1514,6 +1514,7 @@ impl QuickScanRunner {
 }
 
 pub struct QuickScanRunner {
+    report_store: OnceLock<Arc<dyn ProjectStore>>,
     jobs: RwLock<HashMap<String, QuickScanJobRecord>>,
     controls: Mutex<HashMap<String, Arc<QuickScanControl>>>,
     oast: Arc<OastManager>,
@@ -1526,21 +1527,77 @@ impl QuickScanRunner {
 
     pub fn with_oast(oast: Arc<OastManager>) -> Self {
         Self {
+            report_store: OnceLock::new(),
             jobs: RwLock::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             oast,
         }
     }
 
-    /// Load persisted Quickscan records from `ProjectStore` on startup and transition any
-    /// stale `"running"` jobs into `"interrupted"` so incomplete work is never falsely reported
-    /// as completed across daemon restarts.
+    /// Bind the durable reader before recovering the daemon's live jobs.
+    pub fn restore(&self, store: Arc<dyn ProjectStore>) -> usize {
+        self.report_store.get_or_init(|| Arc::clone(&store));
+        self.load_and_recover(store.as_ref())
+    }
+
+    /// Recover the three state fields without reserializing the rest of a legacy record.
+    fn recover_record(
+        raw: &mut serde_json::Value,
+        project: &str,
+        id: Option<&str>,
+    ) -> Option<(QuickScanJobRecord, bool)> {
+        let mut job = QuickScanJobRecord::deserialize(&*raw).ok()?;
+        if job.project_id != project || id.is_some_and(|stored| stored != job.id) {
+            return None;
+        }
+        let interrupted = job.status == "running";
+        if interrupted {
+            job.status = "interrupted".into();
+            job.phase = "interrupted".into();
+            raw["status"] = job.status.clone().into();
+            raw["phase"] = job.phase.clone().into();
+            if job.error_text.is_empty() {
+                job.error_text = "interrupted by node restart".into();
+                raw["error_text"] = job.error_text.clone().into();
+            }
+        }
+        Some((job, interrupted))
+    }
+
     pub fn load_and_recover(&self, store: &dyn ProjectStore) -> usize {
-        let mut recovered = 0usize;
+        let mut recovered = 0;
         let Ok(projects) = store.list_projects() else {
             return 0;
         };
+        // A daemon reads completed records on demand. The borrowed-store API also
+        // supports standalone callers that have no store handle after recovery.
+        let bound = self.report_store.get().is_some();
         for project in projects {
+            let rows = store.crawl_reports(&project.id, bound).unwrap_or_else(|error| {
+                tracing::error!(%error, "Could not read crawl reports during recovery");
+                Vec::new()
+            });
+            for (id, json) in rows {
+                let Ok(mut raw) = serde_json::from_str(&json) else {
+                    continue;
+                };
+                let Some((job, interrupted)) = Self::recover_record(&mut raw, &project.id, Some(&id)) else {
+                    continue;
+                };
+                if interrupted {
+                    if let Err(error) =
+                        store.save_crawl_report(&project.id, &id, &job.status, &raw.to_string())
+                    {
+                        tracing::error!(%id, %error, "Could not persist interrupted crawl report");
+                        self.jobs.write().unwrap().insert(id, job);
+                        continue;
+                    }
+                    recovered += 1;
+                }
+                if !bound {
+                    self.jobs.write().unwrap().insert(id, job);
+                }
+            }
             let key = spidertron_store::quickscan_jobs_key(&project.id);
             let Some(json) = store.get_meta(&key).ok().flatten() else {
                 continue;
@@ -1548,66 +1605,110 @@ impl QuickScanRunner {
             let Ok(mut records) = serde_json::from_str::<Vec<serde_json::Value>>(&json) else {
                 continue;
             };
-            let mut changed = false;
-            let mut jobs = Vec::new();
-            for record in &mut records {
-                let Ok(mut job) = QuickScanJobRecord::deserialize(&*record) else {
-                    continue;
-                };
-                if job.project_id != project.id {
-                    continue;
-                }
-                if job.status == "running" {
-                    job.status = "interrupted".into();
-                    job.phase = "interrupted".into();
-                    record["status"] = job.status.clone().into();
-                    record["phase"] = job.phase.clone().into();
-                    if job.error_text.is_empty() {
-                        job.error_text = "interrupted by node restart".into();
-                        record["error_text"] = job.error_text.clone().into();
+            let mut interrupted = Vec::new();
+            for raw in &mut records {
+                if let Some((job, changed)) = Self::recover_record(raw, &project.id, None) {
+                    if !bound {
+                        self.jobs.write().unwrap().insert(job.id.clone(), job.clone());
                     }
-                    recovered += 1;
-                    changed = true;
-                }
-                jobs.push(job);
-            }
-            if changed {
-                // Keep unreadable siblings, unknown fields and legacy omissions on disk.
-                if let Ok(updated_json) = serde_json::to_string(&records) {
-                    let _ = store.set_meta(&key, &updated_json);
+                    if changed {
+                        interrupted.push(job);
+                    }
                 }
             }
-            let mut guard = self.jobs.write().unwrap();
-            for job in jobs {
-                guard.insert(job.id.clone(), job);
+            if !interrupted.is_empty() {
+                let updated = serde_json::Value::Array(records).to_string();
+                match store.set_meta(&key, &updated) {
+                    Ok(()) => recovered += interrupted.len(),
+                    Err(error) => {
+                        tracing::error!(%error, "Could not persist interrupted legacy crawl reports");
+                        let mut jobs = self.jobs.write().unwrap();
+                        for job in interrupted {
+                            jobs.insert(job.id.clone(), job);
+                        }
+                    }
+                }
             }
         }
         recovered
     }
 
-    fn persist_project_jobs(&self, store: &dyn ProjectStore, project_id: &str) {
-        let mut list = self.list_jobs(project_id);
-        list.truncate(50);
-        let key = spidertron_store::quickscan_jobs_key(project_id);
-        if let Ok(json) = serde_json::to_string(&list) {
-            let _ = store.set_meta(&key, &json);
+    fn save_report(store: &dyn ProjectStore, job: &QuickScanJobRecord) -> Result<(), String> {
+        let json = serde_json::to_string(job).map_err(|e| e.to_string())?;
+        store
+            .save_crawl_report(&job.project_id, &job.id, &job.status, &json)
+            .map_err(|e| e.to_string())
+    }
+
+    fn register_job(&self, store: &Arc<dyn ProjectStore>, job: &QuickScanJobRecord) -> Result<(), String> {
+        self.report_store.get_or_init(|| Arc::clone(store));
+        Self::save_report(store.as_ref(), job)?;
+        self.jobs.write().unwrap().insert(job.id.clone(), job.clone());
+        self.prune_old_jobs();
+        Ok(())
+    }
+
+    fn legacy_reports(store: &dyn ProjectStore, project: &str) -> Result<Vec<QuickScanJobRecord>, String> {
+        let json = store
+            .get_meta(&spidertron_store::quickscan_jobs_key(project))
+            .map_err(|e| e.to_string())?;
+        let records = json
+            .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+            .unwrap_or_default();
+        Ok(records
+            .into_iter()
+            .filter_map(|raw| serde_json::from_value::<QuickScanJobRecord>(raw).ok())
+            .filter(|job| job.project_id == project)
+            .collect())
+    }
+
+    pub fn saved_jobs(&self, project: &str) -> Result<Vec<QuickScanJobRecord>, String> {
+        let mut jobs = HashMap::new();
+        if let Some(store) = self.report_store.get() {
+            for job in Self::legacy_reports(store.as_ref(), project)? {
+                jobs.insert(job.id.clone(), job);
+            }
+            for (id, json) in store.crawl_reports(project, false).map_err(|e| e.to_string())? {
+                if let Ok(job) = serde_json::from_str::<QuickScanJobRecord>(&json) {
+                    if job.id == id && job.project_id == project {
+                        jobs.insert(id, job);
+                    }
+                }
+            }
         }
-    }
-
-    pub fn list_jobs(&self, project_id: &str) -> Vec<QuickScanJobRecord> {
-        let guard = self.jobs.read().unwrap();
-        let mut out: Vec<QuickScanJobRecord> = guard
+        for job in self
+            .jobs
+            .read()
+            .unwrap()
             .values()
-            .filter(|j| j.project_id == project_id)
-            .cloned()
-            .collect();
-        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
-        out
+            .filter(|j| j.project_id == project)
+        {
+            jobs.insert(job.id.clone(), job.clone());
+        }
+        let mut out: Vec<_> = jobs.into_values().collect();
+        out.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(out)
     }
 
-    pub fn list_node_reports(&self, project_id: &str, node_id: &str) -> Vec<NodeReportSummary> {
-        let jobs = self.jobs.read().unwrap();
-        let mut reports: Vec<_> = jobs.values().filter(|job| job.project_id == project_id)
+    pub fn list_jobs(&self, project: &str) -> Vec<QuickScanJobRecord> {
+        self.saved_jobs(project).unwrap_or_else(|error| {
+            tracing::error!(%error, "Could not list crawl reports");
+            Vec::new()
+        })
+    }
+
+    pub fn saved_node_reports(
+        &self,
+        project_id: &str,
+        node_id: &str,
+    ) -> Result<Vec<NodeReportSummary>, String> {
+        let jobs = self.saved_jobs(project_id)?;
+        let reports = jobs
+            .iter()
             .filter(|job| match job.operation {
                 QuickScanOperation::SelectedAudit => job.selected_node_id.as_deref() == Some(node_id),
                 QuickScanOperation::Crawl => {
@@ -1620,22 +1721,55 @@ impl QuickScanRunner {
                 }
             })
             .map(|job| NodeReportSummary {
-                id: job.id.clone(), created_at_ms: job.created_at_ms, operation: job.operation,
-                mode: job.mode, engine: job.engine, branch_crawl: job.branch_path_prefix.is_some() && job.operation == QuickScanOperation::Crawl,
-                audit_level: job.audit_level, status: job.status.clone(),
+                id: job.id.clone(),
+                created_at_ms: job.created_at_ms,
+                operation: job.operation,
+                mode: job.mode,
+                engine: job.engine,
+                branch_crawl: job.branch_path_prefix.is_some() && job.operation == QuickScanOperation::Crawl,
+                audit_level: job.audit_level,
+                status: job.status.clone(),
                 findings_count: job.findings_count,
-            }).collect();
-        drop(jobs);
-        reports.sort_unstable_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| b.id.cmp(&a.id)));
-        reports
+            })
+            .collect();
+        Ok(reports)
     }
 
-    pub fn get_job(&self, project_id: &str, job_id: &str) -> Option<QuickScanJobRecord> {
-        let guard = self.jobs.read().unwrap();
-        guard
-            .get(job_id)
-            .filter(|j| j.project_id == project_id)
-            .cloned()
+    pub fn list_node_reports(&self, project: &str, node: &str) -> Vec<NodeReportSummary> {
+        self.saved_node_reports(project, node).unwrap_or_else(|error| {
+            tracing::error!(%error, "Could not list Site Map reports");
+            Vec::new()
+        })
+    }
+
+    pub fn saved_job(&self, project: &str, id: &str) -> Result<Option<QuickScanJobRecord>, String> {
+        if let Some(job) = self
+            .jobs
+            .read()
+            .unwrap()
+            .get(id)
+            .filter(|job| job.project_id == project)
+        {
+            return Ok(Some(job.clone()));
+        }
+        let Some(store) = self.report_store.get() else {
+            return Ok(None);
+        };
+        if let Some(json) = store.crawl_report(project, id).map_err(|e| e.to_string())? {
+            return Ok(serde_json::from_str::<QuickScanJobRecord>(&json)
+                .ok()
+                .filter(|job| job.id == id && job.project_id == project));
+        }
+        Ok(Self::legacy_reports(store.as_ref(), project)?
+            .into_iter()
+            .find(|job| job.id == id))
+    }
+
+    pub fn get_job(&self, project: &str, id: &str) -> Option<QuickScanJobRecord> {
+        self.saved_job(project, id).unwrap_or_else(|error| {
+            tracing::error!(%error, "Could not read crawl report");
+            None
+        })
     }
 
     pub fn cancel(&self, project_id: &str, job_id: &str) -> Result<QuickScanJobRecord, String> {
@@ -1662,9 +1796,24 @@ impl QuickScanRunner {
             let mut guard = self.jobs.write().unwrap();
             let job = guard.get_mut(job_id)?;
             mutate(job);
+            // Serialize persistence with mutation so an older snapshot cannot overwrite a terminal result.
+            if let Err(error) = Self::save_report(store, job) {
+                tracing::error!(%job_id, %error, "Could not save crawl report");
+                if job.finished_at_ms.is_some() {
+                    if job.status == "completed" {
+                        job.status = "incomplete".into();
+                        job.phase = job.status.clone();
+                    }
+                    let detail = format!("Failed to save crawl report: {error}");
+                    if !job.error_text.is_empty() { job.error_text.push(' '); }
+                    job.error_text.push_str(&detail);
+                    if let Err(error) = Self::save_report(store, job) {
+                        tracing::error!(%job_id, %error, "Could not persist failed report write");
+                    }
+                }
+            }
             job.clone()
         };
-        self.persist_project_jobs(store, &snap.project_id);
         let _ = events.send(NodeEvent::QuickScanUpdated(snap.clone()));
         Some(snap)
     }
@@ -1869,9 +2018,7 @@ impl QuickScanRunner {
             created_at_ms: now_ms(),
             finished_at_ms: None,
         };
-        self.jobs.write().unwrap().insert(job_id.clone(), initial.clone());
-        self.prune_old_jobs();
-        self.persist_project_jobs(store.as_ref(), &req.project_id);
+        self.register_job(&store, &initial)?;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let ctrl = Arc::new(QuickScanControl {
             cancelled: AtomicBool::new(false),
@@ -2300,12 +2447,7 @@ impl QuickScanRunner {
             finished_at_ms: None,
         };
 
-        {
-            let mut guard = self.jobs.write().unwrap();
-            guard.insert(job_id.clone(), initial.clone());
-        }
-        self.prune_old_jobs();
-        self.persist_project_jobs(store.as_ref(), &req.project_id);
+        self.register_job(&store, &initial)?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let ctrl = Arc::new(QuickScanControl {

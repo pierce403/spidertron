@@ -834,7 +834,7 @@ impl RunningNode {
         // PAR-10 restart recovery: never label interrupted jobs as completed and never silently
         // re-dispatch state-changing work on startup.
         let recovered_fuzz = AutomateRunner::recover_interrupted_jobs(store.as_ref());
-        let recovered_qs = quickscan.load_and_recover(store.as_ref());
+        let recovered_qs = quickscan.restore(Arc::clone(&store));
         if recovered_fuzz > 0 || recovered_qs > 0 {
             warn!(
                 "recovered interrupted jobs after restart | fuzz={} | quickscan={}",

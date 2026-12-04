@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- For crawl report retention, exercise both the former 50-report disk limit and the 100-job live cache. The migration fixture creates 102 reports from one crawl and saved-response audits, restarts SQLite, then checks all report IDs and depth links on a PostgreSQL destination with an existing report. Keep modern snapshots individually addressable and preserve the raw fields of interrupted legacy reports.
+
 - For a previously crawled Site Map branch, compare the supplied starting URL count with captured pages by depth. In the synthetic four-URL branch, every known URL started at depth zero. Adding a new two-link chain produced four pages at depth zero and one each at depths one and two. Preserve that distinction in UI and CLI reports.
 
 - A missing sitemap can explain an empty crawl depth. Test a linked XML path that closes before headers alongside one that returns an HTTP 404. Both engines should record exactly one missing metadata response and one captured metadata response. Preserve the original browser timeout or seed transport error when one is available.

@@ -141,7 +141,9 @@ mod compliance_tests {
         store.set_meta(&key, original).unwrap();
         assert!(store.save_migrated_crawl_reports(&p2.id, None, "[]", &[]).is_err());
         assert!(store.save_migrated_crawl_reports(&p2.id, Some("stale"), "[]", &[]).is_err());
-        assert!(store.save_migrated_crawl_reports(&p2.id, Some(original), "[]", &[("missing".into(), 0, 999)]).is_err());
+        let snapshot = ("atomic-test".into(), "completed".into(), "{}".into());
+        assert!(store.save_migrated_crawl_report_rows(&p2.id, Some(original), "[]", &[snapshot], &[("missing".into(), 0, 999)]).is_err());
+        assert!(store.crawl_report(&p2.id, "atomic-test").unwrap().is_none());
         assert_eq!(store.get_meta(&key).unwrap().as_deref(), Some(original));
         // This project is also used as a migration source below.
         store.set_meta(&key, "[]").unwrap();

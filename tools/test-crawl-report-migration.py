@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
@@ -108,6 +110,32 @@ def verify(binary, database_url):
             return [f for f in api(node, f"/api/projects/{pid}/findings") if f["rule_id"] == "passive.cleartext_password_form"]
         findings = findings_at(origin, src)
         assert len(findings) == 1 and findings[0]["exchange_id"] == last_id
+        # A later job must not rewrite a finished crawl's response or coverage evidence.
+        with sqlite3.connect(db) as fixture:
+            fixture.execute("CREATE TABLE fixture_completed_updates(job_id TEXT)")
+            fixture.execute("CREATE TRIGGER fixture_record_updates AFTER UPDATE ON crawl_reports WHEN old.status='completed' "
+                            "BEGIN INSERT INTO fixture_completed_updates VALUES (old.job_id); END")
+        ids = {job["id"], audit["id"]}
+        for _ in range(100):
+            _, repeat = run_job(origin, "sitemap/audit", {"node_id": target + "/section/nested", "audit_level": "passive"})
+            ids.add(repeat["id"])
+        route = f"/api/projects/{src}/quickscan"
+        with sqlite3.connect(db) as fixture:
+            assert fixture.execute("SELECT COUNT(*) FROM fixture_completed_updates").fetchone() == (0,)
+        assert len(ids) == 102 and {item["id"] for item in api(origin, route)} == ids
+        assert api(origin, route + "/" + job["id"]) == job and hits == observed
+        stop()
+        stop, origin = start("source-restarted")
+        assert {item["id"] for item in api(origin, route)} == ids
+        assert api(origin, route + "/" + job["id"]) == job and hits == observed
+        other = api(origin, "/api/projects", {"name": "retention-isolation", "activate": False})["id"]
+        assert api(origin, f"/api/projects/{other}/quickscan") == []
+        try:
+            api(origin, f"/api/projects/{other}/quickscan/" + job["id"])
+        except HTTPError as error:
+            assert error.code == 404
+        else:
+            raise AssertionError("another project opened the archived crawl")
         stop()
 
         stop, origin = start("existing", postgres=True)
@@ -119,11 +147,12 @@ def verify(binary, database_url):
         ], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, "one-shot database migration failed"
         report = json.loads(result.stdout.split(" -> PostgreSQL: ", 1)[1])
-        assert (report["quickscan_reports"], report["crawl_depth_captures"]) == (2, 3)
+        assert (report["quickscan_reports"], report["crawl_depth_captures"]) == (102, 3)
 
         _, origin = start("migrated", postgres=True)
         assert api(origin, "/api/status")["storage_backend"] == "postgres"
         route = f"/api/projects/{dst}/quickscan/"
+        assert {item["id"] for item in api(origin, route.rstrip("/"))} == ids | {existing["id"]}
         assert api(origin, route + existing["id"]) == existing
         saved = api(origin, route + job["id"])
         assert saved["project_id"] == dst != src and saved["pages_by_depth"] == [1, 1, 1]
@@ -139,7 +168,7 @@ def verify(binary, database_url):
             assert sample["sequence_num"] == page["sequence_num"] > samples[depth][0]["sequence_num"]
         assert api(origin, f"/api/projects/{dst}/exchanges/{last_id}")["resp_raw_base64"] == raw
         assert hits == before
-        print("Reopened all three reports, verified remapped depth links, the branch finding and its original response bytes.")
+        print("Reopened 102 SQLite reports after restart and all 103 PostgreSQL reports after migration, with the remapped depth links, branch finding and original response bytes intact.")
 
 
 if __name__ == "__main__":

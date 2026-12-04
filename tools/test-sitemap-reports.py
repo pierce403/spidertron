@@ -341,6 +341,35 @@ async def inspect_storage_outcome(tab, status, reason):
             assert reason in await evaluate(f"{badge}.parentElement.innerText")
 
 
+def check_report_write_failure(project, token, target, database, hits):
+    route = project + "/quickscan"
+    options = {"target": target + "/child", "mode": "crawl", "max_pages": 1, "max_depth": 0}
+    before = list(hits)
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER reject_report_start BEFORE INSERT ON crawl_reports BEGIN SELECT RAISE(FAIL,'fixture report insertion'); END")
+        try:
+            request(route, token, options)
+        except HTTPError as exc:
+            assert "fixture report insertion" in exc.read().decode()
+        else:
+            raise AssertionError("job started without storage")
+        finally:
+            db.execute("DROP TRIGGER reject_report_start")
+        assert hits == before
+        db.execute("CREATE TRIGGER reject_report_completion BEFORE UPDATE ON crawl_reports WHEN new.status='completed' BEGIN SELECT RAISE(FAIL,'fixture report completion'); END")
+        try:
+            job = request(route, token, options)
+            report_url = route + "/" + job["id"]
+            wait_for(lambda: request(report_url, token)["status"] != "running", "failed report write")
+            report = request(report_url, token)
+            assert report["status"] == report["phase"] == "incomplete" and "fixture report completion" in report["error_text"]
+            stored = db.execute("SELECT report_json FROM crawl_reports WHERE job_id=?", (job["id"],)).fetchone()
+            assert json.loads(stored[0]) == report
+        finally:
+            db.execute("DROP TRIGGER reject_report_completion")
+    assert hits[len(before):] == ["/child"]
+
+
 def check_finding_write_failure(project, token, node_id, database, tab):
     def audit(expected_status):
         queued = request(project + "/sitemap/audit", token, {"audit_level": "passive", "node_id": node_id})
@@ -2052,6 +2081,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         asyncio.run(check_capped_branch_queue(tab, project, token, target, hits))
         if cli:
             check_saved_cli_reports(cli, api, project, token, target, empty_project["id"], hits, work)
+        check_report_write_failure(project, token, target, work / "test.db", hits)
         check_throttled_browser_cancel(api + "/api/projects", token, serve)
         asyncio.run(check_plaintext_password_fields(tab, project, token, serve))
         wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)
@@ -2063,7 +2093,8 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         if cli:
             browser.terminate()
             browser.wait(timeout=10)
-            latest = request(project + "/quickscan", token)[0]
+            persisted = request(project + "/quickscan", token)
+            latest = persisted[0]
             before_restart = list(hits)
             daemon.terminate()
             daemon.wait(timeout=10)
@@ -2082,7 +2113,10 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
             previous["passive_check_coverage"] = [{k: v for k, v in family.items() if k != "header_check_totals"}
                                                   for family in previous["passive_check_coverage"]]
             with sqlite3.connect(work / "test.db") as db:
-                reports = json.loads(db.execute("SELECT value FROM node_meta WHERE key=?", (key,)).fetchone()[0])
+                reports = []
+                interrupted_row = dict(latest, id="interrupted-row", status="running", phase="crawl", error_text="", fixture_extension=True)
+                db.execute("INSERT INTO crawl_reports(project_id, job_id, status, report_json) VALUES (?,?,?,?)",
+                           (latest["project_id"], interrupted_row["id"], "running", json.dumps(interrupted_row)))
                 historical = dict(latest, id="unlinked-report", findings_count=1, passive_check_coverage=[], audit_check_coverage=[])
                 dangling = dict(historical, id="missing-finding", passive_check_coverage=[
                     {"check_id": "passive.security_headers", "responses_inspected": 1, "findings_created": 1,
@@ -2094,8 +2128,9 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                     for rule, status in [("active.boolean_sqli_string", s) for s in ("completed", "skipped", "incomplete", "error")]
                     + [("active.unix_path_traversal_read", "skipped"), ("future.unknown", "completed")]]
                 reports.extend([damaged, misplaced, historical, dangling, previous, ledger, stale])
-                db.execute("UPDATE node_meta SET value=? WHERE key=?", (json.dumps(reports), key))
-            expected_ids = {row["id"] for row in reports} - {damaged["id"], misplaced["id"]}
+                db.execute("INSERT INTO node_meta(key,value) VALUES (?,?)", (key, json.dumps(reports)))
+            expected_ids = {row["id"] for row in persisted + reports} - {damaged["id"], misplaced["id"]}
+            expected_ids.add(interrupted_row["id"])
             for attempt in range(2):
                 restored_daemon, restored_api = start_node(f"restored-daemon-{attempt}.log")
                 restored = subprocess.run([str(cli), "--api-url", restored_api, "--token", token,
@@ -2142,6 +2177,9 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                     seed = urlsplit(branch["seed_url"])
                     node = seed.scheme + "://" + seed.netloc + branch["branch_path_prefix"]
                     assert branch["id"] in {j["id"] for j in node_reports(base + latest["project_id"], token, node)}
+                recovered = next(job for job in jobs if job["id"] == interrupted_row["id"])
+                assert recovered["status"] == recovered["phase"] == "interrupted"
+                assert recovered["error_text"] == "interrupted by node restart"
                 assert {job["id"] for job in jobs} == expected_ids
                 assert {job["id"]: job for job in jobs if job["id"] in reviewed_policies} == reviewed_policies
                 interrupted = next(job for job in jobs if job["id"] == stale["id"])
@@ -2176,6 +2214,8 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
                 restored_daemon.wait(timeout=10)
             with sqlite3.connect(work / "test.db") as db:
                 saved = json.loads(db.execute("SELECT value FROM node_meta WHERE key=?", (key,)).fetchone()[0])
+                row_status, row_json = db.execute("SELECT status,report_json FROM crawl_reports WHERE job_id=?", (interrupted_row["id"],)).fetchone()
+                assert row_status == "interrupted" and json.loads(row_json) == dict(interrupted_row, status="interrupted", phase="interrupted", error_text="interrupted by node restart")
             assert saved == reports[:-1] + [dict(stale, phase="interrupted", status="interrupted")]
             print("Across two daemon restarts, the CLI returned the original report, a stale legacy report retained its stop detail, and damaged and misplaced entries stayed out of both project views. Recovery preserved extra stored fields and sent zero target requests.")
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
