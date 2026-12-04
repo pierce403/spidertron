@@ -27,7 +27,8 @@ The first two rows have targeted fixes and regression guards in this contributio
 The Quickscan progress row has a first slice:
 [progress checkpoints](#quickscan-progress-checkpoints) bound how often a running
 job is saved and broadcast, while each snapshot still carries the whole check ledger.
-The other rows are planned work. The SQLite work counters establish a database
+The other rows are planned work, and a [second audit](#source-audit-of-2026-12-04)
+continues the list from row 6. The SQLite work counters establish a database
 execution improvement; they do not establish an end-to-end desktop speedup or a
 PostgreSQL performance result.
 
@@ -62,6 +63,35 @@ The changed SQL also passed the shared compliance fixture against a temporary
 live PostgreSQL 17.12 server with `SPIDERTRON_TEST_PG_URL` set, covering both
 cursor branches, exclusive boundaries, and project/origin isolation. This is
 functional coverage, not a PostgreSQL scale or query-plan measurement.
+
+### Source audit of 2026-12-04
+
+A second reading of the source at `2ee35ca`, after the first two rows above, the
+progress checkpoints and the wordlist index. Each row was confirmed in the named
+function. Only the first has been measured; the others are candidates, in the order
+they will be measured, and a row is dropped if its measurement shows no cost worth
+removing.
+
+| Order | Source evidence | Work to measure and remove | Acceptance condition | State |
+| --- | --- | --- | --- | --- |
+| 6 | `schema.rs` declares the seven message columns of `exchanges` before `source`, the actor, flag, tag, note and timestamp columns that every summary query selects. | SQLite stores a row's columns in declaration order and follows a large value's overflow pages to reach the columns after it. A History or Site Map listing therefore reads one page per four kibibytes of every listed message, although it selects no message. | Listing work is independent of message size on new and existing project files. Rows, row identifiers, references and indexes are unchanged. A page-count guard fails if a listing column is declared after a message column. | Measured: a 64-row page takes 0.13 ms over 16 KiB responses, 5.5 ms over 256 KiB and 23 ms over 1 MiB, with the same VM steps. Next change. |
+| 7 | `quickscan.rs::enqueue_candidates_with_variant_limit` finds the insertion point of each candidate by scanning the queue from the front, lowercasing every queued path twice, then inserts into the middle of the `VecDeque`. | Work per discovered URL grows with the length of the queue. One sitemap can add 5,000 locations. | Enqueueing costs the same for a short and a long queue. Fetch order is unchanged: discovery documents, then pages, then terminal probes, each in arrival order, with depth promotion as before. | Not measured |
+| 8 | `sqlite.rs::finding_exists` counts every matching row, and no index covers `(project_id, exchange_id, rule_id)`: the lookup reads the project's findings. `scanner.rs::run_passive_checks_with_dedup` calls it for each candidate finding. | Passive audit work per response grows with the number of findings in the project. | A VM-work guard bounds the lookup on a project with 20,000 findings. The same findings are created and suppressed. | Not measured |
+| 9 | Scope rules are read from the store before each request or candidate at 47 call sites, 26 of them in `quickscan.rs` and 6 in `proxy.rs`. `scope.rs::pattern_matches` compiles a regular expression for each evaluation of a regex rule, and `glob_match` allocates two lowercase strings and two character vectors for each evaluation of a glob rule. | A store read under the connection mutex and repeated pattern setup for every proxied request, crawl candidate and probe. | A scope change or revocation still applies to the next request on every path: a reused rule set is checked against a revision on each use, never against a timer. Revocation fixtures cover each path that reuses rules. | Not measured |
+| 10 | `ExchangeDetail::from_parts` encodes four messages as base64 and as lossy text on every `get_exchange`. Twelve scanner baseline loads and the passive check entry point use only the raw bytes, and the passive check reads back the exchange the proxy has just inserted. The detail API also serializes each raw `Vec<u8>` as a JSON array of numbers next to the base64 and text copies. | Several copies of every message for internal readers, and a detail response several times the size of the message. This extends row 4. | Internal readers get raw bytes without presentation copies. The detail response for a 1 MiB body is measured before and after. Every field the desktop and CLI read is still served. | Not measured |
+| 11 | `rewrite.rs::replace_bytes_literal` copies a message one byte at a time and returns a full copy when nothing matched. A regex rule is compiled for each message. | Copies and compilation per enabled rule for messages that no rule changes. | A message that no rule changes is not copied. Rewritten bytes are identical, including for input that is not UTF-8. | Not measured |
+| 12 | `sessions.rs::is_invalid` and `extract_token_from_response` compile operator patterns for each response. `discovery.rs::extract_passive_surface` compiles fixed patterns on each call. | Pattern compilation on each request of a session-bound crawl and each surface extraction. This extends row 5. | Fixed patterns are compiled once. Operator patterns are reused by pattern text within a bound, with the same matches and the same handling of invalid patterns. | Not measured |
+| 13 | `events.rs::NodeEvent` carries whole records. `WsFrameRecorded` holds the raw, base64 and text copies of a frame payload. The broadcast channel clones an event for each subscriber and the 2,048-entry sequenced log retains it. | Memory and copying per frame under WebSocket traffic, and per job update as described under progress checkpoints. | Event bytes per frame are bounded independently of payload size, and a client can still fetch the full frame. Cursor replay and resync behave as before. | Not measured |
+| 14 | `App.vue::onNodeEvent` rebuilds the 1,000-row History array for each matching `exchange_recorded` event. For each `finding_recorded` event it searches every loaded finding, and the findings list has no bound. | Work per event that grows with the loaded lists, during the bursts a scan produces. This extends row 4. | Work per event is independent of list length under the 100-events-per-second workload. Ordering, de-duplication and selection are unchanged. | Not measured |
+| 15 | `sqlite.rs` opens one connection with default page cache, memory mapping and temporary storage, and prepares each of its statements on every call. `idx_exchanges_project_seq` repeats the index that `UNIQUE(project_id, sequence_num)` already creates, so each insert maintains both. | Statement preparation per call, a second identical index on every insert, and cache behavior on project files larger than the default cache. | Settings and the dropped index are chosen from measurements on a large file. The VM-work guards show unchanged query plans. | Not measured |
+| 16 | `sqlite.rs::list_ws_frames` returns every frame of a conversation, each with raw, base64 and text copies, without a limit or cursor. | Memory and response size for long conversations. | Frames are paged with an exclusive cursor, and conversation replay still sees every frame in order. | Not measured |
+
+Outside the product, releases are the limit on how fast a change reaches operators.
+Features are released one at a time and a release run takes about 27 minutes. Of the
+last 100 release runs on 2026-12-04, 16 needed a rerun before they published, most
+often because no hosted macOS arm64 runner was assigned within fifteen minutes. A
+failed run holds every queued feature until someone reruns its failed job. A bounded
+automatic rerun for that case is planned.
 
 ## Workload matrix
 
