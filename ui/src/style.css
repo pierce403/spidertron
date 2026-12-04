@@ -480,9 +480,13 @@ dialog.modal::backdrop {
   font-size: 12px;
 }
 
+.main-pane:has(.sitemap-split) {
+  overflow-y: auto;
+}
+
 .sitemap-split {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 0;
+  min-height: min(320px, 55vh);
   display: grid;
   grid-template-columns: minmax(290px, 38%) minmax(0, 62%);
   gap: 10px;

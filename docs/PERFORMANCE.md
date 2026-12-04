@@ -211,3 +211,16 @@ large-project, PostgreSQL, disk-pressure, or native responsiveness requirements.
 - [SQLite query-plan guide](https://www.sqlite.org/eqp.html): index diagnosis and unstable plan text.
 - [rusqlite 0.32.1 statement counters](https://docs.rs/rusqlite/0.32.1/rusqlite/enum.StatementStatus.html): VM work, scan, and sort counters.
 - [PostgreSQL EXPLAIN guide](https://www.postgresql.org/docs/current/using-explain.html): actual execution and machine-readable plan analysis.
+
+## Site Map desktop viewport
+
+A disposable SQLite project with one origin, 100 directories, and 100,000 distinct saved endpoints had 100,101 expanded tree rows. Both engines reached the last endpoint with End, selected its neighbor, and returned to a directory after opening its context menu and scrolling it offscreen. Collapsing the tree left one mounted row. The desktop bundle used the published Linux v0.1.138 daemon for these runs.
+
+| Engine | Tree viewport | Mounted rows at end | Open | Expand all | End to last row |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Chromium | 194 px | 11 | 918 ms | 36 ms | 35 ms |
+| WebKitGTK 4.1 | 493 px | 22 | 1,749 ms | 138 ms | 57 ms |
+
+Times are single local measurements through two animation frames. The two engines ran with different viewport heights. Chromium reported 1.46 MB of used JS heap after garbage collection before opening the tree, 41.90 MB after collapse, and 3.53 MB one second after leaving the Site Map. The Linux WebKitGTK run measured row and focus behavior in an ephemeral WebView. Native heap recovery and compositor traces remain open.
+
+Build the UI and run `python3 tools/test-sitemap-reports.py /path/to/spidertrond --tree-viewport chromium`. For the Linux native engine use `xvfb-run -a python3 tools/test-sitemap-reports.py /path/to/spidertrond --tree-viewport webkit`.

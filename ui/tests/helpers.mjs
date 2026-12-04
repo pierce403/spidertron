@@ -71,6 +71,12 @@ export async function settle() {
   for (let i = 0; i < 8; i++) await nextTick();
 }
 
+// This in-memory Vue renderer has a fixed viewport. Browser fixtures exercise resizing and scrolling.
+globalThis.ResizeObserver = class {
+  observe(element) { element.clientHeight = 600; element.scrollTop = 0; }
+  disconnect() {}
+};
+
 function node(type, text = "") {
   return {
     type, text, children: [], parent: null, props: {}, value: "",

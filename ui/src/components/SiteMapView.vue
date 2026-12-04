@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import SiteMapTreeRows from "./SiteMapTreeRows.vue";
 import CrawlDepthPages from "./CrawlDepthPages.vue";
 import NodeReportHistory from "./NodeReportHistory.vue";
 import ScanOwaspEvidence from "./ScanOwaspEvidence.vue";
@@ -170,6 +171,7 @@ async function cancelQuickscan(jobId: string) {
 function openNodeMenu(node: SiteMapNode, event: MouseEvent | KeyboardEvent) {
   const row = event.currentTarget;
   if (!(row instanceof HTMLElement)) return;
+  row.focus({ preventScroll: true });
   const rect = row.getBoundingClientRect();
   const usePointer = event instanceof MouseEvent && (event.clientX !== 0 || event.clientY !== 0);
   const x = usePointer ? event.clientX : rect.left + 24;
@@ -250,7 +252,7 @@ async function startSelectedAudit(node: SiteMapNode, auditLevel: "passive" | "ba
 const hostFilter = ref("");
 const inScopeOnly = ref(false);
 const loadingTree = ref(false);
-const tree = ref<SiteMapTree>({
+const tree = shallowRef<SiteMapTree>({
   total_hosts: 0,
   total_nodes: 0,
   total_exchanges: 0,
@@ -932,98 +934,103 @@ onMounted(() => {
         <span>Target Site Map</span>
         <span class="muted">Host → Directory → Endpoint · Right-click to audit</span>
       </div>
-      <div class="tree-list" role="tree" aria-label="Target Site Map">
-        <div
-          v-for="row in flatRows"
-          :key="row.node.id"
-          class="tree-row"
-          :class="{ selected: selectedNodeId === row.node.id }"
-          role="treeitem"
-          tabindex="0"
-          aria-haspopup="menu"
-          :aria-expanded="row.hasChildren ? row.isExpanded : undefined"
-          :style="{ paddingLeft: `${8 + row.depth * 16}px` }"
-          @click="selectNode(row.node)"
-          @contextmenu.prevent.stop="openNodeMenu(row.node, $event)"
-          @keydown.shift.f10.prevent="openNodeMenu(row.node, $event)"
-        >
-          <button
-            v-if="row.hasChildren"
-            type="button"
-            class="tree-toggle"
-            :aria-label="row.isExpanded ? 'Collapse' : 'Expand'"
-            @click.stop="toggleExpand(row.node.id)"
+      <SiteMapTreeRows :rows="flatRows">
+        <template #default="{ row }">
+          <div
+            class="tree-row"
+            :class="{ selected: selectedNodeId === row.node.id }"
+            role="treeitem"
+            :aria-level="row.depth + 1"
+            :aria-selected="row.node.id === selectedNodeId"
+            @keydown.enter.self.prevent="selectNode(row.node)"
+            tabindex="0"
+            aria-haspopup="menu"
+            :aria-expanded="row.hasChildren ? row.isExpanded : undefined"
+            :style="{ paddingLeft: `${8 + row.depth * 16}px` }"
+            @click="selectNode(row.node)"
+            @contextmenu.prevent.stop="openNodeMenu(row.node, $event)"
+            @keydown.shift.f10.prevent="openNodeMenu(row.node, $event)"
           >
-            {{ row.isExpanded ? "▾" : "▸" }}
-          </button>
-          <span v-else class="tree-toggle" aria-hidden="true">·</span>
+            <button
+              v-if="row.hasChildren"
+              type="button"
+              class="tree-toggle"
+              :aria-label="row.isExpanded ? 'Collapse' : 'Expand'"
+              @click.stop="toggleExpand(row.node.id)"
+            >
+              {{ row.isExpanded ? "▾" : "▸" }}
+            </button>
+            <span v-else class="tree-toggle" aria-hidden="true">·</span>
 
-          <span
-            class="tree-label"
-            :class="{
-              'tree-host': row.node.kind === 'host',
-              'tree-dir': row.node.kind === 'directory',
-            }"
-            :title="row.node.id"
-          >
-            {{ row.node.label }}
-          </span>
+            <span
+              class="tree-label"
+              :class="{
+                'tree-host': row.node.kind === 'host',
+                'tree-dir': row.node.kind === 'directory',
+              }"
+              :title="row.node.id"
+            >
+              {{ row.node.label }}
+            </span>
 
-          <span v-if="row.node.has_params" class="tree-tag" title="Query parameters observed">?</span>
-          <span v-if="row.node.has_websockets" class="tree-tag" title="WebSocket upgrade">WS</span>
-          <span v-if="row.node.kind === 'host' && row.node.in_scope" class="tree-tag scope">SCOPE</span>
+            <span v-if="row.node.has_params" class="tree-tag" title="Query parameters observed">?</span>
+            <span v-if="row.node.has_websockets" class="tree-tag" title="WebSocket upgrade">WS</span>
+            <span v-if="row.node.kind === 'host' && row.node.in_scope" class="tree-tag scope">SCOPE</span>
 
-          <span class="spacer"></span>
+            <span class="spacer"></span>
 
-          <span
-            v-if="row.node.latest_status_code"
-            class="mono"
-            style="font-size: 11px"
-            :class="statusClass(row.node.latest_status_code)"
-          >
-            {{ row.node.latest_status_code }}
-          </span>
-          <span class="tree-tag" :title="`${row.node.subtree_exchange_count} exchange(s) in subtree`">
-            {{ row.node.subtree_exchange_count }}
-          </span>
-          <span
-            v-if="row.node.subtree_finding_count > 0"
-            class="tree-tag"
-            :class="sevClass(row.node.subtree_max_severity)"
-            :title="`${row.node.subtree_finding_count} active finding(s)`"
-          >
-            !{{ row.node.subtree_finding_count }}
-          </span>
-          <button
-            type="button"
-            class="btn"
-            style="padding: 1px 6px; font-size: 10.5px"
-            :disabled="quickBusy"
-            :title="`Crawl this Site Map branch, up to depth ${quickMaxDepth}`"
-            @click.stop="startSelectedCrawl(row.node, quickMode)"
-          >
-            Scan
-          </button>
-          <button
-            v-if="row.node.kind === 'host' && !row.node.in_scope"
-            type="button"
-            class="btn"
-            style="padding: 1px 6px; font-size: 10.5px"
-            title="Add host to project include scope"
-            @click.stop="addHostToScope(row.node)"
-          >
-            + Scope
-          </button>
-        </div>
+            <span
+              v-if="row.node.latest_status_code"
+              class="mono"
+              style="font-size: 11px"
+              :class="statusClass(row.node.latest_status_code)"
+            >
+              {{ row.node.latest_status_code }}
+            </span>
+            <span class="tree-tag" :title="`${row.node.subtree_exchange_count} exchange(s) in subtree`">
+              {{ row.node.subtree_exchange_count }}
+            </span>
+            <span
+              v-if="row.node.subtree_finding_count > 0"
+              class="tree-tag"
+              :class="sevClass(row.node.subtree_max_severity)"
+              :title="`${row.node.subtree_finding_count} active finding(s)`"
+            >
+              !{{ row.node.subtree_finding_count }}
+            </span>
+            <button
+              type="button"
+              class="btn"
+              style="padding: 1px 6px; font-size: 10.5px"
+              :disabled="quickBusy"
+              :title="`Crawl this Site Map branch, up to depth ${quickMaxDepth}`"
+              @click.stop="startSelectedCrawl(row.node, quickMode)"
+            >
+              Scan
+            </button>
+            <button
+              v-if="row.node.kind === 'host' && !row.node.in_scope"
+              type="button"
+              class="btn"
+              style="padding: 1px 6px; font-size: 10.5px"
+              title="Add host to project include scope"
+              @click.stop="addHostToScope(row.node)"
+            >
+              + Scope
+            </button>
+          </div>
 
-        <div v-if="!flatRows.length" class="empty-state">
-          {{
-            inScopeOnly
-              ? "No in-scope hosts discovered yet. Uncheck In-Scope Only or add a scope rule."
-              : "Site Map is empty. Proxy traffic through spidertrond or replay requests to populate hosts and endpoints."
-          }}
-        </div>
-      </div>
+        </template>
+        <template #empty>
+          <div class="empty-state">
+            {{
+              inScopeOnly
+                ? "No in-scope hosts discovered yet. Uncheck In-Scope Only or add a scope rule."
+                : "Site Map is empty. Proxy traffic through spidertrond or replay requests to populate hosts and endpoints."
+            }}
+          </div>
+        </template>
+      </SiteMapTreeRows>
       <div
         v-if="nodeMenu"
         class="sitemap-context-menu"

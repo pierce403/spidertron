@@ -119,6 +119,93 @@ async def check_menu_keyboard(tab, evaluate, until, endpoint):
         await press("Enter", 13)
 
 
+VIEWPORT_FIXTURE = Path(__file__).with_name("fixtures") / "sitemap-viewport.js"
+
+
+async def inspect_large_tree(tab):
+    async with websockets.connect(tab["webSocketDebuggerUrl"]) as socket:
+        sequence = 0
+
+        async def command(method, **params):
+            nonlocal sequence
+            sequence += 1
+            await socket.send(json.dumps({"id": sequence, "method": method, "params": params}))
+            while True:
+                reply = json.loads(await asyncio.wait_for(socket.recv(), timeout=90))
+                if reply.get("id") == sequence:
+                    assert "error" not in reply, reply.get("error")
+                    return reply["result"]
+
+        async def retained_heap():
+            await command("HeapProfiler.collectGarbage")
+            return (await command("Runtime.getHeapUsage"))["usedSize"]
+
+        for _ in range(200):
+            ready = await command("Runtime.evaluate", expression="""!!document.querySelector('button[title*="Site Map"]')""")
+            if ready.get("result", {}).get("value"):
+                break
+            await asyncio.sleep(.05)
+        else:
+            raise AssertionError("Site Map navigation unavailable")
+
+        before = await retained_heap()
+        result = await command("Runtime.evaluate", expression=VIEWPORT_FIXTURE.read_text(), awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in result:
+            raise AssertionError(result["result"].get("description", result["exceptionDetails"]["text"]))
+        metrics = result["result"]["value"]
+        metrics["heapBefore"] = before
+        metrics["heapAfterCollapse"] = await retained_heap()
+        await command("Runtime.evaluate", expression="""document.querySelector('button[title*="HTTP History"]').click()""")
+        for _ in range(100):
+            state = await command("Runtime.evaluate", expression="!document.querySelector('.tree-list')")
+            if state["result"]["value"]:
+                break
+            await asyncio.sleep(.05)
+        else:
+            raise AssertionError("Tree stayed mounted after leaving Site Map")
+        await asyncio.sleep(1)
+        metrics["heapAfterLeaving"] = await retained_heap()
+        print(json.dumps(metrics), flush=True)
+
+
+def inspect_large_tree_webkit(url):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("WebKit2", "4.1")
+    from gi.repository import GLib, Gtk, WebKit2
+    window = Gtk.Window()
+    window.set_default_size(1280, 840)
+    web = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
+    window.add(web)
+    outcome = []
+
+    def loaded(view, event):
+        if event == WebKit2.LoadEvent.FINISHED:
+            script = VIEWPORT_FIXTURE.read_text().strip().rstrip(";")
+            wrapped = "void (" + script + ").then(x => document.title='fixture:' + JSON.stringify(x), e => document.title='error:' + String(e))"
+            view.evaluate_javascript(wrapped, -1, None, None, None, None, None)
+
+    def titled(view, _property):
+        title = view.get_title() or ""
+        if title.startswith(("fixture:", "error:")):
+            outcome.append(title)
+            Gtk.main_quit()
+
+    web.connect("load-changed", loaded)
+    web.connect("notify::title", titled)
+    timer = GLib.timeout_add_seconds(90, Gtk.main_quit)
+    window.show_all()
+    try:
+        web.load_uri(url)
+        Gtk.main()
+    finally:
+        if outcome:
+            GLib.source_remove(timer)
+        window.destroy()
+    assert outcome and outcome[0].startswith("fixture:"), outcome or "WebKitGTK fixture timed out"
+    print(outcome[0][8:], flush=True)
+
+
 async def inspect(tab, target, hits, arrivals, empty_project_id):
     async with site_map(tab) as (evaluate, until):
         await until("!!document.querySelector('.tree-row:not([aria-expanded])')", "previously captured root without children")
@@ -179,7 +266,7 @@ async def inspect(tab, target, hits, arrivals, empty_project_id):
         crawl_id = await evaluate(f"{selector}.options[1].value")
         before_audit = list(hits)
         endpoint = """document.querySelector('.tree-label[title$="/mapped"]')"""
-        await until(f"Boolean({endpoint})", "saved endpoint")
+        await reveal_tree_label(evaluate, until, endpoint)
         passive_button = "[...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === 'Audit passive')"
         await check_menu_keyboard(tab, evaluate, until, endpoint)
         await until(f"{report}?.innerText.includes('selected passive audit')", "completed endpoint audit")
@@ -392,9 +479,26 @@ def node_reports(project, token, node_id):
     return request(project + "/sitemap/reports?" + urlencode({"node_id": node_id}), token)
 
 
+async def reveal_tree_label(evaluate, until, label):
+    viewport = "document.querySelector('.tree-list')"
+    await until(f"!!{viewport}?.querySelector('.tree-row')", "populated Site Map viewport")
+    if await evaluate(f"!!({label})"):
+        return
+    await evaluate(f"{viewport}.scrollTop = 0")
+    for _ in range(200):
+        await asyncio.sleep(.035)
+        if await evaluate(f"!!({label})"):
+            return
+        before = await evaluate(f"{viewport}.scrollTop")
+        after = await evaluate(f"({viewport}.scrollTop += Math.max(28, {viewport}.clientHeight - 28), {viewport}.scrollTop)")
+        if before == after:
+            break
+    await until(f"!!({label})", "recorded node after scrolling the Site Map")
+
+
 async def open_node_reports(evaluate, until, node_id):
     label = f"[...document.querySelectorAll('.tree-label')].find(el => el.title === {json.dumps(node_id)})"
-    await until(f"!!({label})", "recorded node in the Site Map")
+    await reveal_tree_label(evaluate, until, label)
     await evaluate(f"{label}.closest('.tree-row').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true}}))")
     action = "[...document.querySelectorAll('[role=menuitem]')].find(el => el.textContent.trim() === 'View saved reports')"
     await until(f"!!({action})", "node report history menu action")
@@ -609,7 +713,7 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
     first = capture()
     async with site_map(tab) as (evaluate, until):
         node = """document.querySelector('.tree-label[title$="/repeat-response"]')"""
-        await until(f"Boolean({node})", "repeated URL in the Site Map")
+        await reveal_tree_label(evaluate, until, node)
         await evaluate(f"{node}.closest('.tree-row').click()")
         response_tab = """[...document.querySelectorAll('.split-h .panel:last-child .tab-chip')].find(b => b.textContent.startsWith('Findings'))"""
         await until(f"Boolean({response_tab})", "Findings tab on the selected response")
@@ -693,7 +797,7 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
                 await until("!document.querySelector('.tree-row') && !document.querySelector('.response-findings')",
                             "empty project clears the prior response and its findings")
             else:
-                await until(f"Boolean({node})", "original project restored")
+                await reveal_tree_label(evaluate, until, node)
         assert hits == before
 
         async def open_report(report_id):
@@ -903,7 +1007,7 @@ async def check_inline_policies(tab, project, token, target, hits):
                 await evaluate("document.querySelector('.passive-evidence').open = true")
                 await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Expand All').click()")
                 node = f"""document.querySelector('.tree-label[title$="{prefix}{case}"]')"""
-                await until(f"!!{node}", "recorded CSP endpoint")
+                await reveal_tree_label(evaluate, until, node)
                 await evaluate(f"{node}.closest('.tree-row').click()")
                 response_tab = "[...document.querySelectorAll('.split-h .panel:last-child .tab-chip')].find(b => b.textContent.startsWith('Findings'))"
                 await until(f"!!{response_tab}", "response Findings tab")
@@ -1422,7 +1526,7 @@ def check_depth_samples(project, token, job):
     assert by_depth == [["/", "/mapped"], ["/child"], ["/grandchild"]], by_depth
 
 
-def exercise(binary, chrome, cli=None):
+def exercise(binary, chrome, cli=None, tree_viewport=None):
     hits = []
     arrivals = []
     reports = []
@@ -1595,7 +1699,7 @@ def exercise(binary, chrome, cli=None):
             daemon = stack.enter_context(subprocess.Popen(
                 [str(binary), "--db", str(work / "test.db"), "--no-auto-update",
                  "--api-addr", "127.0.0.1:0", "--proxy-addr", "127.0.0.1:0"],
-                cwd=work, env={"SPIDERTRON_TOKEN": token, "SPIDERTRON_CHROME": chrome, "HOME": str(work), "TMPDIR": str(work)}, stdout=log, stderr=log))
+                cwd=work, env={"SPIDERTRON_TOKEN": token, "SPIDERTRON_CHROME": chrome or "", "HOME": str(work), "TMPDIR": str(work)}, stdout=log, stderr=log))
             stack.callback(daemon.kill)
             api = wait_for(lambda: re.search(rb"api=(http://127\.0\.0\.1:\d+), proxy=", logfile.read_bytes()),
                            "daemon API").group(1).decode()
@@ -1603,11 +1707,25 @@ def exercise(binary, chrome, cli=None):
 
         daemon, api = start_node("daemon.log")
         project = api + "/api/projects/" + request(api + "/api/projects", token)["active_project_id"]
-        seed = request(project + "/quickscan", token, {"target": target, "mode": "crawl", "max_pages": 1})
-        wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] in {"incomplete", "completed"},
-                 "capture root before child links")
-        assert hits == ["/"], hits
-        empty_project = request(api + "/api/projects", token, {"name": "Empty report control", "activate": False})
+        if tree_viewport:
+            pid = project.rsplit("/", 1)[1]
+            with sqlite3.connect(work / "test.db") as db:
+                db.executemany("""INSERT INTO exchanges
+                    (id, project_id, sequence_num, scheme, host, port, method, path, status_code,
+                     req_len, resp_len, req_raw, resp_raw, created_at_ms)
+                    VALUES (?, ?, ?, 'http', 'tree.fixture.invalid', 80, 'GET', ?, 200, 0, 0, x'', x'', ?)""",
+                    ((f"fixture-{n}", pid, n, f"/area-{n % 100:02}/endpoint-{n:06}", n)
+                     for n in range(1, 100001)))
+        else:
+            seed = request(project + "/quickscan", token, {"target": target, "mode": "crawl", "max_pages": 1})
+            wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] in {"incomplete", "completed"},
+                     "capture root before child links")
+            assert hits == ["/"], hits
+            empty_project = request(api + "/api/projects", token, {"name": "Empty report control", "activate": False})
+        if tree_viewport == "webkit":
+            inspect_large_tree_webkit(f"{ui}/?api={api}&token={token}")
+            assert not hits
+            return
         profile = work / "profile"
         browser = stack.enter_context(subprocess.Popen(
             [chrome, "--headless=new", "--no-sandbox", "--disable-background-networking", "--disable-dev-shm-usage",
@@ -1619,6 +1737,10 @@ def exercise(binary, chrome, cli=None):
         port = int(port_file.read_text().splitlines()[0])
         tabs = request(f"http://127.0.0.1:{port}/json/list")
         tab = next(t for t in tabs if t["type"] == "page" and t["url"].startswith(ui))
+        if tree_viewport:
+            asyncio.run(inspect_large_tree(tab))
+            assert not hits
+            return
 
         try:
             asyncio.run(inspect(tab, target, hits, arrivals, empty_project["id"]))
@@ -1915,8 +2037,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("daemon", type=Path)
     parser.add_argument("--cli", type=Path, help="Also verify human-readable CLI crawl reports")
+    parser.add_argument("--tree-viewport", nargs="?", choices=["chromium", "webkit"], const="chromium",
+                        help="Exercise a 100,000-endpoint tree in the selected engine")
     args = parser.parse_args()
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
-    if not chrome or not (DIST / "index.html").is_file():
+    if (not chrome and args.tree_viewport != "webkit") or not (DIST / "index.html").is_file():
         parser.error("Build ui/dist and install Chrome or Chromium before running.")
-    exercise(args.daemon.resolve(), chrome, args.cli.resolve() if args.cli else None)
+    exercise(args.daemon.resolve(), chrome, args.cli.resolve() if args.cli else None, args.tree_viewport)
