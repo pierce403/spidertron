@@ -261,6 +261,11 @@ fn has_restrictive_frame_ancestors(csp: &str) -> bool {
     false
 }
 
+fn csp_has_only_empty_enforced_values(policies: &[&str]) -> bool {
+    !policies.is_empty() && policies.iter().all(|policy| policy.bytes()
+        .all(|byte| byte.is_ascii_whitespace() || matches!(byte, b';' | b',')))
+}
+
 fn csp_allows_arbitrary_inline_scripts(policies: &[&str]) -> bool {
     !policies.is_empty() && policies.iter().all(|policy| {
         // A comma-separated policy list needs separate parsing; decline a
@@ -405,6 +410,18 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             let policies: Vec<_> = ex.resp_headers.iter()
                 .filter(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
                 .map(|header| header.value.as_str()).collect();
+            if csp_has_only_empty_enforced_values(&policies) {
+                out.push(CandidateFinding {
+                    rule_id: "passive.empty_csp",
+                    title: "Enforced Content-Security-Policy header has no directives",
+                    severity: "low",
+                    category: "headers",
+                    confidence: "high",
+                    description: "Every enforced CSP header on this HTML response is empty or contains only policy separators.".into(),
+                    evidence: format!("{} {} returned enforced CSP headers without directives", ex.summary.method, ex.summary.path),
+                    remediation: "Configure an enforced CSP header with the directives required by this page.",
+                });
+            }
             if csp_allows_arbitrary_inline_scripts(&policies) {
                 out.push(CandidateFinding {
                     rule_id: "passive.csp_allows_unsafe_inline_script",
@@ -1299,6 +1316,7 @@ fn is_site_wide_passive_rule(rule_id: &str) -> bool {
     matches!(
         rule_id,
         "passive.missing_csp"
+            | "passive.empty_csp"
             | "passive.missing_hsts"
             | "passive.disabled_hsts"
             | "passive.invalid_hsts"
@@ -2488,6 +2506,17 @@ mod tests {
             assert!(!exposed_source_map(body), "{}", String::from_utf8_lossy(body));
         }
         assert!(!exposed_source_map(&vec![b' '; 512 * 1024 + 1]));
+    }
+
+    #[test]
+    fn empty_enforced_policy_requires_every_field_to_lack_directives() {
+        use super::csp_has_only_empty_enforced_values as empty;
+        assert!(empty(&[""]));
+        assert!(empty(&[" ; ; ", "\t, "]));
+        assert!(!empty(&[]));
+        assert!(!empty(&["", "img-src 'none'"]));
+        assert!(!empty(&["; script-src 'self', "]));
+        assert!(!empty(&["unknown-directive"]));
     }
 
     #[test]

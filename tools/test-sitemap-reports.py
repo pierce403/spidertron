@@ -346,6 +346,46 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
 
+async def check_empty_policy(tab, project, token, target, hits):
+    prefix = "/policy-fixture/"
+    outcomes = ["empty", "protected", "mixed", "report-only", "error", "json"]
+    def findings():
+        return [f for f in request(project + "/findings", token) if f["rule_id"] == "passive.empty_csp"]
+    for case in outcomes:
+        job = request(project + "/quickscan", token, {"target": target + prefix + case,
+                      "mode": "crawl", "max_depth": 0, "max_pages": 1})
+        url = project + "/quickscan/" + job["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", "capture CSP fixture")
+    assert not findings()
+    before = list(hits)
+    audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix.rstrip("/"), "audit_level": "passive"})
+    url = project + "/quickscan/" + audit["id"]
+    wait_for(lambda: request(url, token)["status"] != "running", "passive CSP branch audit")
+    result = request(url, token)
+    assert result["status"] == "completed" and result["passive_responses_submitted"] == len(outcomes)
+    assert result["audit_requests_sent"] == 0 and hits == before
+    for case in outcomes[1:]:
+        audit = request(project + "/sitemap/audit", token, {"node_id": target + prefix + case, "audit_level": "passive"})
+        url = project + "/quickscan/" + audit["id"]
+        wait_for(lambda: request(url, token)["status"] == "completed", "individual CSP negative control")
+    assert hits == before
+    finding, = findings()
+    source = request(project + "/exchanges/" + finding["exchange_id"], token)["summary"]
+    assert source["path"] == prefix + "empty"
+    async with site_map(tab) as (evaluate, until):
+        for case in ["empty", "protected", "mixed", "report-only"]:
+            await evaluate(f"""(() => {{
+              const frame = document.createElement('iframe');
+              frame.id = 'csp-control';
+              frame.onload = () => frame.dataset.loaded = 'yes';
+              frame.src = {json.dumps(target + prefix + case)};
+              document.body.appendChild(frame);
+            }})()""")
+            await until("document.getElementById('csp-control')?.dataset.loaded === 'yes'", "CSP frame load")
+            assert ("/policy-image/" + case + ".svg" in hits) == (case in {"empty", "report-only"}), case
+            await evaluate("document.getElementById('csp-control').remove()")
+    print("Passive branch audit linked the empty enforced CSP to its saved HTML response. Chromium loaded the image with the empty policy and blocked it with either restrictive header control.")
+
 async def check_partitioned_cookie(tab, project, token, target, hits):
     origin = urlsplit(target)
     path = "/partitioned-cookie"
@@ -405,6 +445,29 @@ def exercise(binary, chrome):
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
+            if self.path.startswith("/policy-image/"):
+                body = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/policy-fixture/"):
+                case = self.path.rsplit("/", 1)[1]
+                body = b"{}" if case == "json" else f'<img src="/policy-image/{case}.svg">'.encode()
+                self.send_response(404 if case == "error" else 200)
+                if case in {"empty", "mixed", "error", "json"}:
+                    self.send_header("Content-Security-Policy", " ; , ; ")
+                if case in {"protected", "mixed"}:
+                    self.send_header("Content-Security-Policy", "img-src 'none'")
+                if case == "report-only":
+                    self.send_header("Content-Security-Policy-Report-Only", "img-src 'none'")
+                self.send_header("Content-Type", "application/json" if case == "json" else "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/partitioned-cookie":
                 self.send_response(200)
                 self.send_header("Set-Cookie", "chip_accepted=synthetic-cookie-value; Secure; Partitioned; Path=/")
@@ -517,6 +580,7 @@ def exercise(binary, chrome):
         assert result["status"] == "completed", result["error_text"]
         check_depth_samples(project, token, result)
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
+        asyncio.run(check_empty_policy(tab, project, token, target, hits))
         asyncio.run(check_partitioned_cookie(tab, project, token, target, hits))
         print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
