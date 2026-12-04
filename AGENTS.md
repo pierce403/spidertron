@@ -141,6 +141,7 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Keep all Site Map job report panels bound to the same project-filtered job. A selected audit has no depth data. After a selected audit, the operator can choose the preceding crawl to inspect its saved counts.
 - The Site Map gets per-depth navigation counts from the job record. An empty or absent count list can occur on an older job. Show its configured depth limit without reporting depth zero as observed. Run the UI regression with `cd ui && node tests/crawl-depth.mjs`.
 
 

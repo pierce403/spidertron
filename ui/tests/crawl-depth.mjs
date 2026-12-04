@@ -10,14 +10,17 @@ const server = await createServer({
 });
 try {
   const { default: SiteMapView } = await server.ssrLoadModule("/src/components/SiteMapView.vue");
-  const render = (job) => renderToString(createSSRApp(SiteMapView, {
+  const render = (job, extraJobs = []) => renderToString(createSSRApp(SiteMapView, {
     client: {}, projectId: "test", refreshTick: 0,
-    quickscanJobs: [{ id: "first", operation: "crawl", mode: "crawl", engine: "static",
+    quickscanJobs: [...extraJobs, { id: "first", project_id: "test", created_at_ms: 0, operation: "crawl", mode: "crawl", engine: "static",
       audit_level: "passive", status: "completed", max_depth: 3, depth_reached: 2,
       passive_check_coverage: [], ...job }],
   }));
 
-  const observed = await render({ pages_by_depth: [2, 0, 1] });
+  const foreignJob = { id: "foreign", project_id: "elsewhere", seed_url: "https://other.invalid/" };
+  const observed = await render({ pages_by_depth: [2, 0, 1] }, [foreignJob]);
+  assert.match(observed, /Follow latest update/);
+  assert.doesNotMatch(observed, /other\.invalid/);
   assert.match(observed, /Pages by crawl depth/);
   const report = observed.match(/<details[^>]*crawl-depth-report[\s\S]*?<\/details>/)[0];
   const cells = Array.from(report.matchAll(/<td\b[^>]*>(\d+)<\/td>/g), match => Number(match[1]));

@@ -52,9 +52,25 @@ const auditBusy = ref(false);
 const nodeMenu = ref<{ node: SiteMapNode; x: number; y: number } | null>(null);
 const firstMenuAction = ref<HTMLButtonElement | null>(null);
 
-const latestQuickscan = computed<QuickScanJobRecord | null>(() => {
-  return props.quickscanJobs.length > 0 ? props.quickscanJobs[0] : null;
+const reportJobId = ref("");
+const projectJobs = computed(() =>
+  props.quickscanJobs.filter(job => job.project_id === props.projectId)
+);
+const displayedJob = computed(() =>
+  projectJobs.value.find(job => job.id === reportJobId.value) ?? projectJobs.value[0]
+);
+watch(projectJobs, jobs => {
+  if (reportJobId.value && !jobs.some(job => job.id === reportJobId.value)) {
+    reportJobId.value = "";
+  }
 });
+
+function reportLabel(job: QuickScanJobRecord): string {
+  const operation = job.operation === "selected_audit" ? "Selected audit"
+    : job.mode === "crawl_and_audit" ? "Crawl + audit" : "Crawl";
+  return [new Date(job.created_at_ms).toLocaleString(), operation, job.seed_url,
+    job.status, job.id.slice(0, 8)].join(" · ");
+}
 
 async function startQuickscan(targetOverride?: string) {
   const target = (targetOverride ?? quickTarget.value).trim();
@@ -473,6 +489,7 @@ async function exportGraphArtifact() {
 watch(
   () => props.projectId,
   () => {
+    reportJobId.value = "";
     treeRefresh.cancel();
     findingsLoadVersion += 1;
     exchangesLoadVersion += 1;
@@ -583,91 +600,98 @@ onMounted(() => {
     <button type="submit" class="btn btn-primary" :disabled="quickBusy || !quickTarget.trim()">
       {{ quickBusy ? "Starting..." : "Quickscan" }}
     </button>
-    <button
-      v-if="latestQuickscan && latestQuickscan.status === 'running'"
-      type="button"
-      class="btn btn-danger"
-      @click="cancelQuickscan(latestQuickscan.id)"
-    >
-      Cancel
-    </button>
   </form>
 
   <div
-    v-if="latestQuickscan"
+    v-if="displayedJob"
     class="toolbar mono"
     style="padding: 6px 10px; font-size: 11.5px; gap: 8px"
   >
+    <label>
+      Job report
+      <select v-model="reportJobId" class="input" style="max-width: min(38rem, 65vw)">
+        <option value="">Follow latest update</option>
+        <option v-for="job in projectJobs" :key="job.id" :value="job.id">{{ reportLabel(job) }}</option>
+      </select>
+    </label>
+    <button
+      v-if="displayedJob && displayedJob.status === 'running'"
+      type="button"
+      class="btn btn-danger"
+      @click="cancelQuickscan(displayedJob.id)"
+    >
+      Cancel job
+    </button>
     <span
       class="pill"
       :class="
-        latestQuickscan.status === 'running'
+        displayedJob.status === 'running'
           ? 'warn'
-          : latestQuickscan.status === 'completed'
+          : displayedJob.status === 'completed'
             ? 'ok'
             : 'err'
       "
     >
-      {{ latestQuickscan.status.toUpperCase() }}
+      {{ displayedJob.status.toUpperCase() }}
     </span>
-    <span style="font-weight: 700">{{ latestQuickscan.seed_url }}</span>
-    <span v-if="latestQuickscan.operation === 'selected_audit'" class="muted">
-      selected {{ latestQuickscan.audit_level.replace('_', ' ') }} audit ·
-      items {{ latestQuickscan.audit_items_done }}/{{ latestQuickscan.audit_items_total }} (cap {{ latestQuickscan.max_audit_items }}) ·
-      skipped {{ latestQuickscan.audit_items_skipped }} ·
-      findings {{ latestQuickscan.findings_count }} ·
-      passive submissions {{ latestQuickscan.passive_responses_submitted }} ·
-      passive checks {{ latestQuickscan.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
-      audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}
-      <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
+    <span style="font-weight: 700">{{ displayedJob.seed_url }}</span>
+    <span v-if="displayedJob.operation === 'selected_audit'" class="muted">
+      selected {{ displayedJob.audit_level.replace('_', ' ') }} audit ·
+      items {{ displayedJob.audit_items_done }}/{{ displayedJob.audit_items_total }} (cap {{ displayedJob.max_audit_items }}) ·
+      skipped {{ displayedJob.audit_items_skipped }} ·
+      findings {{ displayedJob.findings_count }} ·
+      passive submissions {{ displayedJob.passive_responses_submitted }} ·
+      passive checks {{ displayedJob.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
+      audit requests {{ displayedJob.audit_requests_sent }}/{{ displayedJob.max_audit_requests }}
+      <span v-if="displayedJob.audit_checks_skipped" :title="displayedJob.audit_skip_reasons.join('; ')"> · checks skipped {{ displayedJob.audit_checks_skipped }}</span>
     </span>
     <span v-else class="muted">
-      {{ latestQuickscan.engine === 'browser' ? 'browser JS' : 'static' }} ·
-      {{ latestQuickscan.mode === 'crawl' ? 'crawl' : `crawl + ${latestQuickscan.audit_level} audit` }} ·
-      pages {{ latestQuickscan.pages_crawled }}/{{ latestQuickscan.max_pages }} ·
-      <span v-if="latestQuickscan.pages_by_depth?.length">depth {{ latestQuickscan.depth_reached }}/{{ latestQuickscan.max_depth }} ·</span>
-      <span v-else>depth limit {{ latestQuickscan.max_depth }} ·</span>
-      urls {{ latestQuickscan.urls_discovered }} ·
-      <template v-if="latestQuickscan.engine === 'browser'">browser requests {{ latestQuickscan.browser_requests_sent }} sent / {{ latestQuickscan.browser_requests_blocked }} blocked · {{ latestQuickscan.browser_tabs_activated }} tabs · {{ latestQuickscan.browser_get_forms_submitted }} GET forms submitted · {{ latestQuickscan.browser_forms_attempted }} POST forms attempted · {{ latestQuickscan.browser_coverage.states.length }} states ·</template>
-      findings {{ latestQuickscan.findings_count }} ·
-      passive submissions {{ latestQuickscan.passive_responses_submitted }} ·
-      passive checks {{ latestQuickscan.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
-      audit requests {{ latestQuickscan.audit_requests_sent }}/{{ latestQuickscan.max_audit_requests }}
-      <span v-if="latestQuickscan.audit_checks_skipped" :title="latestQuickscan.audit_skip_reasons.join('; ')"> · checks skipped {{ latestQuickscan.audit_checks_skipped }}</span>
+      {{ displayedJob.engine === 'browser' ? 'browser JS' : 'static' }} ·
+      {{ displayedJob.mode === 'crawl' ? 'crawl' : `crawl + ${displayedJob.audit_level} audit` }} ·
+      pages {{ displayedJob.pages_crawled }}/{{ displayedJob.max_pages }} ·
+      <span v-if="displayedJob.pages_by_depth?.length">depth {{ displayedJob.depth_reached }}/{{ displayedJob.max_depth }} ·</span>
+      <span v-else>depth limit {{ displayedJob.max_depth }} ·</span>
+      urls {{ displayedJob.urls_discovered }} ·
+      <template v-if="displayedJob.engine === 'browser'">browser requests {{ displayedJob.browser_requests_sent }} sent / {{ displayedJob.browser_requests_blocked }} blocked · {{ displayedJob.browser_tabs_activated }} tabs · {{ displayedJob.browser_get_forms_submitted }} GET forms submitted · {{ displayedJob.browser_forms_attempted }} POST forms attempted · {{ displayedJob.browser_coverage.states.length }} states ·</template>
+      findings {{ displayedJob.findings_count }} ·
+      passive submissions {{ displayedJob.passive_responses_submitted }} ·
+      passive checks {{ displayedJob.passive_check_coverage.map((row) => `${row.check_id.replace('passive.', '')}: ${row.responses_inspected} responses, ${row.findings_created} findings`).join('; ') || 'none' }} ·
+      audit requests {{ displayedJob.audit_requests_sent }}/{{ displayedJob.max_audit_requests }}
+      <span v-if="displayedJob.audit_checks_skipped" :title="displayedJob.audit_skip_reasons.join('; ')"> · checks skipped {{ displayedJob.audit_checks_skipped }}</span>
     </span>
-    <span v-if="latestQuickscan.scope_added" class="pill ok">+ Scope</span>
+    <span v-if="displayedJob.scope_added" class="pill ok">+ Scope</span>
     <span
-      v-if="latestQuickscan.status === 'running' && latestQuickscan.current_url"
+      v-if="displayedJob.status === 'running' && displayedJob.current_url"
       class="muted"
       style="overflow: hidden; text-overflow: ellipsis; max-width: 340px"
     >
-      → {{ latestQuickscan.current_url }}
+      → {{ displayedJob.current_url }}
     </span>
-    <span v-if="latestQuickscan.error_text" style="color: var(--rose)">
-      {{ latestQuickscan.error_text }}
+    <span v-if="displayedJob.error_text" style="color: var(--rose)">
+      {{ displayedJob.error_text }}
     </span>
     <span class="spacer"></span>
     <button
-      v-if="latestQuickscan.findings_count > 0"
+      v-if="displayedJob.findings_count > 0"
       type="button"
       class="btn"
       @click="emit('open-findings')"
     >
-      View Findings ({{ latestQuickscan.findings_count }})
+      View Findings ({{ displayedJob.findings_count }})
     </button>
   </div>
 
   <details
-    v-if="latestQuickscan && latestQuickscan.operation !== 'selected_audit'"
-    :key="latestQuickscan.id"
+    v-if="displayedJob && displayedJob.operation !== 'selected_audit'"
+    :key="displayedJob.id"
     class="mono crawl-depth-report"
     style="padding: 4px 10px; font-size: 11.5px"
   >
     <summary>Pages by crawl depth</summary>
-    <table v-if="latestQuickscan.pages_by_depth?.length" class="grid">
+    <table v-if="displayedJob.pages_by_depth?.length" class="grid">
       <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th></tr></thead>
       <tbody>
-        <tr v-for="(count, depth) in latestQuickscan.pages_by_depth" :key="depth">
+        <tr v-for="(count, depth) in displayedJob.pages_by_depth" :key="depth">
           <td>{{ depth }}</td><td>{{ count }}</td>
         </tr>
       </tbody>
@@ -676,31 +700,31 @@ onMounted(() => {
   </details>
 
   <details
-    v-if="latestQuickscan?.audit_check_coverage?.length"
+    v-if="displayedJob?.audit_check_coverage?.length"
     class="mono"
     style="padding: 4px 10px; font-size: 11.5px"
   >
-    <summary>Active check coverage: {{ latestQuickscan.audit_check_coverage.length }} check runs</summary>
-    <div v-for="(check, index) in latestQuickscan.audit_check_coverage" :key="`${check.baseline_exchange_id}:${check.insertion_point}:${check.check_id}:${index}`">
+    <summary>Active check coverage: {{ displayedJob.audit_check_coverage.length }} check runs</summary>
+    <div v-for="(check, index) in displayedJob.audit_check_coverage" :key="`${check.baseline_exchange_id}:${check.insertion_point}:${check.check_id}:${index}`">
       {{ check.status }} · {{ check.check_id }} · {{ check.insertion_point }} · baseline {{ check.baseline_exchange_id.slice(0, 10) }} · {{ check.probe_exchange_ids.length }} probes · {{ check.finding_ids.length }} findings
       <span v-if="check.reason"> · {{ check.reason }}</span>
     </div>
   </details>
 
   <details
-    v-if="latestQuickscan?.engine === 'browser' && latestQuickscan.browser_coverage.states.length"
+    v-if="displayedJob?.engine === 'browser' && displayedJob.browser_coverage.states.length"
     class="mono"
     style="padding: 4px 10px; font-size: 11.5px"
   >
-    <summary>Browser coverage: {{ latestQuickscan.browser_coverage.states.length }} states, {{ latestQuickscan.browser_coverage.transitions.length }} transitions</summary>
-    <div v-for="state in latestQuickscan.browser_coverage.states" :key="state.id">
+    <summary>Browser coverage: {{ displayedJob.browser_coverage.states.length }} states, {{ displayedJob.browser_coverage.transitions.length }} transitions</summary>
+    <div v-for="state in displayedJob.browser_coverage.states" :key="state.id">
       {{ state.id.slice(0, 10) }} · depth {{ state.depth }} · {{ state.observations }} views · {{ state.url_samples.join(', ') }}
       <span v-if="state.selected_tabs.length"> · tabs {{ state.selected_tabs.join(', ') }}</span>
     </div>
-    <div v-for="edge in latestQuickscan.browser_coverage.transitions" :key="`${edge.from_state_id}:${edge.to_state_id}:${edge.action}`">
+    <div v-for="edge in displayedJob.browser_coverage.transitions" :key="`${edge.from_state_id}:${edge.to_state_id}:${edge.action}`">
       {{ edge.from_state_id.slice(0, 10) }} → {{ edge.to_state_id.slice(0, 10) }} · {{ edge.action }} · {{ edge.observations }} times
     </div>
-    <div v-if="latestQuickscan.browser_coverage.truncated">Coverage graph limit reached</div>
+    <div v-if="displayedJob.browser_coverage.truncated">Coverage graph limit reached</div>
   </details>
 
   <form class="toolbar" @submit.prevent="loadTree">
