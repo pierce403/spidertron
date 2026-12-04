@@ -1097,6 +1097,55 @@ fn scan_report_label(job: &Value) -> &'static str {
     }
 }
 
+fn sampled_header_outcomes(samples: &[Value], rule: &str) -> Option<(usize, usize, usize)> {
+    let (mut signals, mut clear, mut inapplicable) = (0, 0, 0);
+    for sample in samples {
+        match sample["page_header_checks"].get(rule) {
+            Some(Value::Bool(true)) => signals += 1,
+            Some(Value::Bool(false)) => clear += 1,
+            Some(Value::Null) => inapplicable += 1,
+            _ => {}
+        }
+    }
+    (signals + clear + inapplicable > 0).then_some((signals, clear, inapplicable))
+}
+
+fn print_passive_evidence(job: &Value) {
+    if job["operation"] == "selected_audit" {
+        for (key, label) in [
+            ("selected_records_without_status", "without an HTTP status"),
+            ("selected_records_without_response_bytes", "with a status but no response bytes"),
+        ] {
+            if let Some(count) = job[key].as_u64().filter(|n| *n > 0) {
+                println!("Excluded capture records {label} ({count})");
+            }
+        }
+    }
+    if let Some(rows) = job["passive_check_coverage"].as_array() {
+        for row in rows {
+            print!("{} responses={} findings_created={}", row["check_id"].as_str().unwrap_or(""),
+                row["responses_inspected"], row["findings_created"]);
+            for key in ["signals_detected", "findings_suppressed", "storage_errors"] {
+                if let Some(value) = row[key].as_u64() {
+                    print!(" {key}={value}");
+                }
+            }
+            println!();
+            if row["check_id"] == "passive.security_headers" {
+                let samples = row["recent_responses"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for rule in ["missing_csp", "missing_clickjacking_protection", "missing_x_content_type_options"] {
+                    if let Some((signals, clear, inapplicable)) = sampled_header_outcomes(samples, rule) {
+                        println!("  {rule} in retained samples (signal={signals}, no_signal={clear}, not_applicable={inapplicable})");
+                    }
+                }
+                if let Some(count) = row["responses_omitted"].as_u64().filter(|n| *n > 0) {
+                    println!("  Older response samples omitted ({count})");
+                }
+            }
+        }
+    }
+}
+
 fn print_saved_scan_report(job: &Value) {
     println!("{} {} [{}] {}", scan_report_label(job), job["id"].as_str().unwrap_or(""),
         job["status"].as_str().unwrap_or(""), job["seed_url"].as_str().unwrap_or(""));
@@ -1123,18 +1172,7 @@ fn print_saved_scan_report(job: &Value) {
         print_crawl_response_counts(job);
     }
     println!("New findings {}", job["findings_count"]);
-    if let Some(rows) = job["passive_check_coverage"].as_array() {
-        for row in rows {
-            print!("{} responses={} findings_created={}", row["check_id"].as_str().unwrap_or(""),
-                row["responses_inspected"], row["findings_created"]);
-            for key in ["signals_detected", "findings_suppressed", "storage_errors"] {
-                if let Some(value) = row[key].as_u64() {
-                    print!(" {key}={value}");
-                }
-            }
-            println!();
-        }
-    }
+    print_passive_evidence(job);
     if let Some(reason) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
         println!("Stop reason: {reason}");
     }
@@ -1765,6 +1803,9 @@ async fn async_main() -> Result<()> {
                     job["findings_count"].as_u64().unwrap_or(0),
                     job["passive_responses_submitted"].as_u64().unwrap_or(0),
                 );
+                if job["audit_level"] == "passive" {
+                    print_passive_evidence(&job);
+                }
                 if let Some(err) = job["error_text"].as_str().filter(|s| !s.is_empty()) {
                     eprintln!("Error: {err}");
                 }
@@ -3170,6 +3211,19 @@ async fn async_main() -> Result<()> {
 #[cfg(test)]
 mod crawl_report_tests {
     use super::*;
+
+    #[test]
+    fn header_outcomes_count_only_recorded_observations() {
+        let samples = [
+            json!({"page_header_checks": {"missing_csp": true}}),
+            json!({"page_header_checks": {"missing_csp": false}}),
+            json!({"page_header_checks": {"missing_csp": null}}),
+            json!({"page_header_checks": {}}),
+            json!({}),
+        ];
+        assert_eq!(sampled_header_outcomes(&samples, "missing_csp"), Some((1, 1, 1)));
+        assert_eq!(sampled_header_outcomes(&samples, "missing_x_content_type_options"), None);
+    }
 
     #[test]
     fn reports_recorded_statuses_and_skips_empty_depths() {

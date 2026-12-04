@@ -246,7 +246,7 @@ def check_finding_write_failure(project, token, node_id, database, tab):
     print(f"Reported {failed['storage_errors']} failed writes and stored all {recovered['findings_created']} findings on retry.")
 
 
-def check_response_selection(project, token, target, hits, tab, database):
+def check_response_selection(project, token, target, hits, tab, database, cli):
     origin = urlsplit(target)
     def capture(path):
         result = request(project + "/replay/oneshot", token, {
@@ -314,6 +314,25 @@ def check_response_selection(project, token, target, hits, tab, database):
     assert all(value is None for value in observations[no_content["id"]].values())
     asyncio.run(inspect_storage_outcome(tab, "completed", "records without HTTP status 3"))
     asyncio.run(inspect_storage_outcome(tab, "completed", "status recorded without response bytes 2"))
+    if cli:
+        cli_base = [str(cli), "--api-url", project.split("/api/projects/")[0], "--token", token]
+        def report(*args):
+            command = subprocess.run([*cli_base, *args], capture_output=True, text=True, timeout=15,
+                cwd=database.parent, env={"HOME": str(database.parent), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+            assert command.returncode == 0, command.stderr
+            return command.stdout
+        direct = report("sitemap-audit", target + section, "--audit-level", "passive")
+        saved_id = re.search(r"Site Map audit (\S+) \[completed\]", direct).group(1)
+        reopened = report("scan-report", saved_id)
+        for output in (direct, reopened):
+            for label in ("Excluded capture records without an HTTP status (3)",
+                          "Excluded capture records with a status but no response bytes (2)",
+                          "passive.security_headers responses=3",
+                          "missing_csp in retained samples (signal=0, no_signal=1, not_applicable=2)",
+                          "missing_clickjacking_protection in retained samples (signal=0, no_signal=1, not_applicable=2)",
+                          "missing_x_content_type_options in retained samples (signal=1, no_signal=1, not_applicable=1)"):
+                assert label in output, (label, output)
+        print("The CLI branch audit and its saved report agreed on three inspected responses, five unusable captures, and the applicable MIME-sniffing signal. Both used only stored traffic.")
     assert hits == before
     print("Protected HTML cleared all three page-header checks, JSON ran only MIME sniffing protection, and the header-only 204 had no applicable page checks.")
     print("Passive branch inspected three saved responses including HTTP 204, excluded two status-only captures and three records without status, and sent zero requests.")
@@ -941,7 +960,7 @@ def exercise(binary, chrome, cli=None):
         before_retry = list(hits)
         check_finding_write_failure(project, token, target + "/child", work / "test.db", tab)
         assert hits == before_retry
-        check_response_selection(project, token, target, hits, tab, work / "test.db")
+        check_response_selection(project, token, target, hits, tab, work / "test.db", cli)
         check_depth_samples(project, token, crawl)
         assert "/render-only-metadata.xml" not in hits
         before_browser = len(hits)
