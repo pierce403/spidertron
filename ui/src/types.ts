@@ -486,6 +486,7 @@ export interface InspectedMessage {
   content_encoding: string;
   transfer_encoding: string;
   charset: string | null;
+  html_text_encoding?: string;
   is_graphql: boolean;
   renderable_html: boolean;
   headers: InspectedField[];

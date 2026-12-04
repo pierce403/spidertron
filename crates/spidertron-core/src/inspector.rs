@@ -69,6 +69,8 @@ pub struct InspectedMessage {
     pub content_encoding: String,
     pub transfer_encoding: String,
     pub charset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_text_encoding: Option<String>,
     pub is_graphql: bool,
     pub renderable_html: bool,
     pub headers: Vec<InspectedField>,
@@ -152,19 +154,18 @@ fn detect_line_ending(header_bytes: &[u8]) -> &'static str {
     }
 }
 
-fn extract_charset(content_type: &str) -> Option<String> {
-    for part in content_type.split(';').skip(1) {
-        let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("charset") {
-                let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-                if !cleaned.is_empty() {
-                    return Some(cleaned.to_string());
-                }
-            }
-        }
-    }
-    None
+pub fn declared_charset(content_type: &str) -> Option<String> {
+    let media = content_type.parse::<mime::Mime>().ok()?;
+    media.get_param(mime::CHARSET).map(|value| value.as_str().to_owned())
+}
+
+/// Interpret text in a saved HTML body. The BOM takes precedence over the HTTP
+/// charset. Unlabelled content keeps the inspector's UTF-8 fallback.
+pub fn decode_html_text<'a>(body: &'a [u8], charset: Option<&str>) -> (std::borrow::Cow<'a, str>, &'static str) {
+    let encoding = charset.and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let (text, actual_encoding, _) = encoding.decode(body);
+    (text, actual_encoding.name())
 }
 
 fn extract_multipart_boundary(content_type: &str) -> Option<String> {
@@ -224,6 +225,7 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
             content_encoding: String::new(),
             transfer_encoding: String::new(),
             charset: None,
+            html_text_encoding: None,
             is_graphql: false,
             renderable_html: false,
             headers: Vec::new(),
@@ -264,7 +266,7 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
     let transfer_encoding = header_value(&parsed_headers, "transfer-encoding")
         .unwrap_or("")
         .to_string();
-    let charset = extract_charset(&content_type);
+    let charset = declared_charset(&content_type);
     if let Some(ref cs) = charset {
         if !cs.eq_ignore_ascii_case("utf-8")
             && !cs.eq_ignore_ascii_case("utf8")
@@ -436,6 +438,13 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
         && (media_type.eq_ignore_ascii_case("text/html")
             || media_type.eq_ignore_ascii_case("application/xhtml+xml"));
 
+    let (decoded_body_text, html_text_encoding) = if renderable_html {
+        let (text, encoding) = decode_html_text(&decoded_view.bytes, charset.as_deref());
+        (text.into_owned(), Some(encoding.to_owned()))
+    } else {
+        (String::from_utf8_lossy(&decoded_view.bytes).into_owned(), None)
+    };
+
     InspectedMessage {
         kind: kind.to_string(),
         byte_len: raw.len(),
@@ -447,6 +456,7 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
         content_encoding,
         transfer_encoding,
         charset,
+        html_text_encoding,
         is_graphql,
         renderable_html,
         headers,
@@ -456,7 +466,7 @@ pub fn inspect_http_message(raw: &[u8], max_decoded_bytes: usize) -> InspectedMe
         json_fields,
         xml_fields,
         multipart_parts,
-        decoded_body_text: String::from_utf8_lossy(&decoded_view.bytes).to_string(),
+        decoded_body_text,
         decoded_body_base64: STANDARD.encode(&decoded_view.bytes),
         decoded_body_byte_len: decoded_view.bytes.len(),
         decoded_body_truncated: decoded_view.truncated,
@@ -1170,6 +1180,28 @@ pub fn apply_span_edit(raw: &[u8], req: &SpanEditRequest) -> Result<SpanEditResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_text_uses_declared_encoding_and_bom_without_changing_byte_coordinates() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; note=\"charset=utf-8\"; charset=\"UTF-16LE\"\r\n\r\n".to_vec();
+        let mut bytes = vec![0xfe, 0xff];
+        for unit in "<p>é水</p>".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        raw.extend_from_slice(&bytes);
+        let shown = inspect_http_message(&raw, 1024);
+        assert!(shown.charset.unwrap().eq_ignore_ascii_case("UTF-16LE"));
+        assert_eq!(shown.html_text_encoding.as_deref(), Some("UTF-16BE"));
+        assert_eq!(shown.decoded_body_text, "<p>é水</p>");
+        assert_eq!(shown.decoded_body_base64, STANDARD.encode(&bytes));
+        assert_eq!(shown.decoded_body_byte_len, bytes.len());
+        let truncated = inspect_http_message(&raw, 5);
+        assert!(truncated.decoded_body_truncated);
+        assert_eq!(truncated.decoded_body_byte_len, 5);
+        assert_eq!(truncated.decoded_body_text, "<\u{fffd}");
+        let unlabelled = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; note=\"x;charset=UTF-16BE\"\r\n\r\n<html>";
+        assert_eq!(inspect_http_message(unlabelled, 1024).decoded_body_text, "<html>");
+    }
 
     #[test]
     fn inspector_keeps_fallback_bytes_separate_from_decoded_structures() {

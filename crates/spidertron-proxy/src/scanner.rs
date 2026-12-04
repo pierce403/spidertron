@@ -550,11 +550,16 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
         self.inspect_with_coverage(ex, decoded_body, decoded_bytes, None)
     }
 
-    fn inspect_with_coverage(&self, ex: &ExchangeDetail, decoded_body: &str, _decoded_bytes: &[u8],
+    fn inspect_with_coverage(&self, ex: &ExchangeDetail, decoded_body: &str, decoded_bytes: &[u8],
         coverage: Option<&mut PassiveResponseCoverage>) -> Vec<CandidateFinding> {
         let mut out = Vec::new();
         let media = passive_response_media(&ex.summary.content_type);
         let is_html = media == PassiveResponseMedia::Html;
+        let html = is_html.then(|| {
+            let charset = spidertron_core::inspector::declared_charset(&ex.summary.content_type);
+            spidertron_core::inspector::decode_html_text(decoded_bytes, charset.as_deref()).0
+        });
+        let decoded_body = html.as_deref().unwrap_or(decoded_body);
         let status = ex.summary.status_code.unwrap_or(0);
 
         let missing_csp = is_html.then(|| header_value(&ex.resp_headers, "content-security-policy").is_none());

@@ -1286,6 +1286,7 @@ async def check_passive_body_decoding(tab, project, token, serve, cli, work):
             if case == "wrapped":
                 await until(f"{panel}?.querySelector('pre')?.textContent === {json.dumps(html.decode())}", "original decoded markup")
                 assert await evaluate(f"!!{tab_button('Sandboxed Render')}")
+                assert await evaluate(f"{panel}.innerText.includes('HTML decoded as UTF-8')")
             else:
                 await until(f"{panel}?.innerText.includes('Showing fallback bytes')", "failed deflate message")
                 assert not await evaluate(f"!!{tab_button('Sandboxed Render')}")
@@ -1488,6 +1489,71 @@ def check_wide_crawl_pages(tab, project, token, serve, other_project, database, 
         with sqlite3.connect(database) as db:
             db.execute("DROP TRIGGER fixture_reject_crawl_index")
     return restore
+
+
+def check_saved_html_charsets(project, token, serve, chrome, work):
+    markup = '<!doctype html><title>Café</title><input type="password">'
+    le = markup.encode("utf-16-le")
+    be = markup.encode("utf-16-be")
+    controls = {
+        "utf8": (markup.encode(), "utf-8", "UTF-8", True),
+        "little": (le, '"Utf-16LE"', "UTF-16LE", True),
+        "big": (be, "UTF-16BE", "UTF-16BE", True),
+        "bom-wins": (b"\xfe\xff" + be, "utf-8", "UTF-16BE", True),
+        "utf8-bom-wins": (b"\xef\xbb\xbf" + markup.encode(), "UTF-16LE", "UTF-8", True),
+        "latin": (markup.encode("cp1252"), "ISO-8859-1", "windows-1252", True),
+        "wrong-label": (be, "utf-8", "UTF-8", False),
+        "text-control": (markup.replace("password", "text").encode("utf-16-le"), "UTF-16LE", "UTF-16LE", False),
+    }
+    hits = []
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            case = self.path.rsplit("/", 1)[-1]
+            if case not in controls:
+                self.send_error(404)
+                return
+            hits.append(self.path)
+            body, label, _, _ = controls[case]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=" + label)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+    origin = serve(Site)
+    parent = origin + "/charset"
+    captured = {}
+    for case, (body, _, encoding, expected) in controls.items():
+        url = parent + "/" + case
+        dom = subprocess.check_output([chrome, "--headless=new", "--no-sandbox", "--disable-background-networking",
+            "--disable-dev-shm-usage", "--user-data-dir=" + str(work / "charset-oracle"), "--dump-dom", url],
+            text=True, stderr=subprocess.DEVNULL, timeout=20)
+        assert ('<input type="password">' in dom) == expected, case
+        job = request(project + "/quickscan", token, {"target": url, "mode": "crawl", "max_depth": 0, "max_pages": 1})
+        route = project + "/quickscan/" + job["id"]
+        wait_for(lambda: request(route, token)["status"] == "completed", "charset capture")
+        exchange = request(route, token)["page_samples_by_depth"][0][0]["exchange_id"]
+        captured[case] = exchange
+        raw = request(project + "/exchanges/" + exchange, token)["resp_raw_base64"]
+        before = list(hits)
+        parsed = request(project.split("/api/projects/")[0] + "/api/inspector/parse", token, {"raw_base64": raw})
+        assert parsed["html_text_encoding"] == encoding, (case, parsed["html_text_encoding"])
+        assert base64.b64decode(raw).partition(b"\r\n\r\n")[2] == base64.b64decode(parsed["decoded_body_base64"]) == body
+        if expected:
+            assert parsed["decoded_body_text"] == markup and "<title>Café</title>" in dom, case
+        assert hits == before
+    before = list(hits)
+    audit = request(project + "/sitemap/audit", token, {"node_id": parent, "audit_level": "passive"})
+    route = project + "/quickscan/" + audit["id"]
+    wait_for(lambda: request(route, token)["status"] == "completed", "charset branch audit")
+    report = request(route, token)
+    assert report["passive_responses_submitted"] == len(controls) and report["audit_requests_sent"] == 0
+    findings = {row["exchange_id"] for row in request(project + "/findings", token)
+                if row["rule_id"] == "passive.cleartext_password_form" and row["exchange_id"] in captured.values()}
+    assert findings == {captured[case] for case, control in controls.items() if control[-1]}
+    assert hits == before
+    print("Chromium and the passive audit agreed on all eight HTML charset controls. History inspection preserved the exact bytes, decoded the declared charset or BOM, and made zero target requests.")
 
 
 async def check_plaintext_password_fields(tab, project, token, serve):
@@ -2257,6 +2323,7 @@ def exercise(binary, chrome, cli=None, tree_viewport=None):
         check_report_write_failure(project, token, target, work / "test.db", hits)
         check_throttled_browser_cancel(api + "/api/projects", token, serve)
         asyncio.run(check_passive_body_decoding(tab, project, token, serve, cli, work))
+        check_saved_html_charsets(project, token, serve, chrome, work)
         asyncio.run(check_plaintext_password_fields(tab, project, token, serve))
         wide_id, last_page = check_wide_crawl_pages(tab, project, token, serve, api + "/api/projects/" + empty_project["id"], work / "test.db", cli)
         # The cookie fixture leaves the workbench tab on the target origin.

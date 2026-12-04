@@ -185,7 +185,8 @@ async function applySmartDecodedBackToSpan() {
           Smart Decode ({{ smartResult.layers.length }})
         </button>
         <span class="pill mono">{{ inspected.byte_len }} B · {{ inspected.line_ending }}</span>
-        <span v-if="inspected.charset" class="pill mono">charset={{ inspected.charset }}</span>
+        <span v-if="inspected.html_text_encoding" class="pill mono">HTML decoded as {{ inspected.html_text_encoding }}</span>
+        <span v-else-if="inspected.charset" class="pill mono">charset={{ inspected.charset }}</span>
         <span v-if="inspected.is_graphql" class="pill ok">GraphQL</span>
         <span v-if="inspected.has_binary_bytes" class="pill warn">BINARY BYTES</span>
       </div>

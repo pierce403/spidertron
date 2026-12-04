@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- A complete HTTP decompression can still yield UTF-16 HTML. Apply character decoding before checking HTML elements and before displaying the saved HTML text. A Unicode BOM overrides the HTTP charset. Keep decoded entity bytes, raw edit spans, binary signatures and disclosure offsets independent of text transcoding. The loopback browser fixture includes conflicting labels and a wrong-label negative.
+
 - Use the same bounded inspection decoder for saved-message inspection and passive findings. In History, check both the actual decoded text and the render control. A failed or unsupported representation can retain bytes for diagnosis but must not offer HTML rendering or parsed body fields.
 
 - Export passive body counts per analyzer. Both built-in analyzers see the same body, so summing them would double the apparent number of affected responses. Persist reason counts before the 128-sample window rolls over. For older reports, use surviving sample reasons and label the remainder unavailable. The saved-coding branch fixture checks six submissions across JSON, SARIF, HTML and the CSV export envelope.
