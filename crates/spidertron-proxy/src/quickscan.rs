@@ -189,6 +189,19 @@ fn default_concurrency() -> u32 {
     4
 }
 
+#[derive(Debug, Serialize)]
+pub struct NodeReportSummary {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub operation: QuickScanOperation,
+    pub mode: QuickScanMode,
+    pub engine: CrawlEngine,
+    pub branch_crawl: bool,
+    pub audit_level: AuditLevel,
+    pub status: String,
+    pub findings_count: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuickScanJobRecord {
     pub id: String,
@@ -1540,6 +1553,31 @@ impl QuickScanRunner {
             .collect();
         out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
         out
+    }
+
+    pub fn list_node_reports(&self, project_id: &str, node_id: &str) -> Vec<NodeReportSummary> {
+        let jobs = self.jobs.read().unwrap();
+        let mut reports: Vec<_> = jobs.values().filter(|job| job.project_id == project_id)
+            .filter(|job| match job.operation {
+                QuickScanOperation::SelectedAudit => job.selected_node_id.as_deref() == Some(node_id),
+                QuickScanOperation::Crawl => {
+                    // Older branch jobs store the original origin and selected path separately.
+                    // A domain Quickscan belongs to the origin's host row even with a non-root seed.
+                    parse_quickscan_target(&job.seed_url).is_ok_and(|seed| {
+                        let path = job.branch_path_prefix.as_deref().unwrap_or("/");
+                        format!("{}{path}", seed.url.origin_key()) == node_id
+                    })
+                }
+            })
+            .map(|job| NodeReportSummary {
+                id: job.id.clone(), created_at_ms: job.created_at_ms, operation: job.operation,
+                mode: job.mode, engine: job.engine, branch_crawl: job.branch_path_prefix.is_some() && job.operation == QuickScanOperation::Crawl,
+                audit_level: job.audit_level, status: job.status.clone(),
+                findings_count: job.findings_count,
+            }).collect();
+        drop(jobs);
+        reports.sort_unstable_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| b.id.cmp(&a.id)));
+        reports
     }
 
     pub fn get_job(&self, project_id: &str, job_id: &str) -> Option<QuickScanJobRecord> {

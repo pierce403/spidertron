@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Saved Site Map audits store their selected node ID, while saved branch crawls store their seed origin and branch path separately. Match both representations when listing reports for a node. Domain Quickscans belong on their seed origin’s host row, including when the seed has a non-root path.
+
 - The Site Map OWASP view reads a completed job on demand. Reuse the default report’s project-scoped finding selection, false-positive filter, and category mapping. A historical job with broken finding links should show its error instead of an empty coverage table.
 
 - Saved HTML report fragment links use export-local card numbers. Match the rule’s finding IDs against the included cards and escape link titles. The downloaded file must support ordinary fragment navigation offline.

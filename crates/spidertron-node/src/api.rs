@@ -168,6 +168,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         // Exchanges / History
         .route("/api/projects/{pid}/exchanges", get(list_exchanges))
         .route("/api/projects/{pid}/sitemap", get(get_site_map))
+        .route("/api/projects/{pid}/sitemap/reports", get(list_site_map_reports))
         .route("/api/projects/{pid}/sitemap/audit", post(start_site_map_audit))
         .route("/api/projects/{pid}/sitemap/crawl", post(start_site_map_crawl))
         .route(
@@ -1751,6 +1752,19 @@ fn find_site_map_node<'a>(nodes: &'a [SiteMapNode], id: &str) -> Option<&'a Site
         }
     }
     None
+}
+
+#[derive(Deserialize)]
+struct SiteMapReportsQuery {
+    node_id: String,
+}
+
+async fn list_site_map_reports(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(query): Query<SiteMapReportsQuery>,
+) -> Json<Vec<spidertron_proxy::quickscan::NodeReportSummary>> {
+    Json(rt.quickscan.list_node_reports(&pid, &query.node_id))
 }
 
 #[derive(Deserialize)]

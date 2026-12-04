@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
+import NodeReportHistory from "./NodeReportHistory.vue";
 import ScanOwaspEvidence from "./ScanOwaspEvidence.vue";
 import EnforcedCspEvidence from "./EnforcedCspEvidence.vue";
 import { createCoalescedRefresh } from "../coalescedRefresh";
@@ -30,6 +31,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "open-exchange", exchangeId: string): void;
+  (e: "select-report", job: QuickScanJobRecord): void;
   (e: "open-findings", job: QuickScanJobRecord): void;
   (e: "send-to-replay", detail: ExchangeDetail): void;
   (e: "send-to-automate", detail: ExchangeDetail): void;
@@ -55,6 +57,7 @@ const auditBusy = ref(false);
 const nodeMenu = ref<{ node: SiteMapNode; x: number; y: number } | null>(null);
 const firstMenuAction = ref<HTMLButtonElement | null>(null);
 
+const reportSelector = ref<HTMLSelectElement | null>(null);
 const reportJobId = defineModel<string>("reportJobId", { default: "" });
 const projectJobs = computed(() =>
   props.quickscanJobs.filter(job => job.project_id === props.projectId)
@@ -79,6 +82,12 @@ const headerOutcomeLabels: Record<string, string> = {
   empty_csp: "Empty enforced CSP",
   csp_allows_unsafe_inline_script: "CSP permits arbitrary inline scripts",
 };
+
+async function showSavedReport(job: QuickScanJobRecord) {
+  emit("select-report", job);
+  await nextTick();
+  reportSelector.value?.focus();
+}
 
 function reportLabel(job: QuickScanJobRecord): string {
   const operation = job.operation === "selected_audit" ? "Selected audit"
@@ -161,7 +170,7 @@ function openNodeMenu(node: SiteMapNode, x: number, y: number) {
   nodeMenu.value = {
     node,
     x: Math.max(8, Math.min(x, window.innerWidth - 250)),
-    y: Math.max(8, Math.min(y, window.innerHeight - 240)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 275)),
   };
   void selectNode(node);
   void nextTick(() => firstMenuAction.value?.focus());
@@ -222,7 +231,7 @@ const hasInitializedExpansion = ref(false);
 const selectedNodeId = ref<string | null>(null);
 const selectedNode = ref<SiteMapNode | null>(null);
 
-const rightTab = ref<"exchanges" | "findings">("exchanges");
+const rightTab = ref<"exchanges" | "findings" | "reports">("exchanges");
 const nodeExchanges = ref<ExchangeSummary[]>([]);
 const nodeFindings = ref<FindingRecord[]>([]);
 const hasMoreFindings = ref(false);
@@ -645,7 +654,7 @@ onMounted(() => {
   >
     <label>
       Job report
-      <select v-model="reportJobId" class="input" style="max-width: min(38rem, 65vw)">
+      <select ref="reportSelector" v-model="reportJobId" class="input" style="max-width: min(38rem, 65vw)">
         <option value="">Follow latest update</option>
         <option v-for="job in projectJobs" :key="job.id" :value="job.id">{{ reportLabel(job) }}</option>
       </select>
@@ -984,6 +993,7 @@ onMounted(() => {
         <button type="button" role="menuitem" :disabled="auditBusy" @click="startSelectedAudit(nodeMenu.node, 'intrusive_active')">Audit intrusive active</button>
         <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl')">Crawl branch</button>
         <button type="button" role="menuitem" :disabled="quickBusy" @click="startSelectedCrawl(nodeMenu.node, 'crawl_and_audit')">Crawl + audit branch</button>
+        <button type="button" role="menuitem" @click="rightTab = 'reports'; nodeMenu = null">View saved reports</button>
       </div>
     </section>
 
@@ -1010,6 +1020,8 @@ onMounted(() => {
             >
               Findings ({{ nodeFindings.length }}{{ hasMoreFindings ? "+" : "" }})
             </button>
+            <button type="button" class="tab-chip" :class="{ active: rightTab === 'reports' }"
+                    :disabled="!selectedNode" @click="rightTab = 'reports'">Reports</button>
           </div>
         </div>
 
@@ -1052,7 +1064,13 @@ onMounted(() => {
           </table>
         </div>
 
-        <div v-else class="table-wrap">
+        <NodeReportHistory
+          v-else-if="rightTab === 'reports' && selectedNode"
+          :key="`${projectId}:${selectedNode.id}`" :project-id="projectId" :node-id="selectedNode.id"
+          :client="client" @open-report="showSavedReport"
+        />
+
+        <div v-else-if="rightTab === 'findings'" class="table-wrap">
           <table class="grid">
             <thead>
               <tr>

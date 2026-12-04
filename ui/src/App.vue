@@ -170,6 +170,18 @@ watch(activeProjectId, () => {
   findingsReport.value = null;
 });
 const quickscanJobs = ref<QuickScanJobRecord[]>([]);
+function selectSiteMapReport(job: QuickScanJobRecord) {
+  if (job.project_id !== activeProjectId.value) return;
+  // Older jobs may no longer be in the desktop's recent-event window.
+  const cached = quickscanJobs.value.find(stored => stored.id === job.id && stored.project_id === job.project_id);
+  if (!cached) {
+    quickscanJobs.value = [...quickscanJobs.value, job];
+  } else if (cached.status === "running" && job.status !== "running") {
+    quickscanJobs.value = quickscanJobs.value.map(stored => stored === cached ? job : stored);
+  }
+  siteMapReportId.value = job.id;
+}
+
 const selectedFindingsReport = computed(() => {
   const selected = findingsReport.value;
   if (!selected || selected.project_id !== activeProjectId.value) return null;
@@ -990,6 +1002,7 @@ onBeforeUnmount(() => {
           :quickscan-jobs="quickscanJobs"
           :refresh-tick="sitemapRefreshTick"
           @open-exchange="openExchangeFromChild"
+          @select-report="selectSiteMapReport"
           @open-findings="openReportFindings"
           @send-to-replay="sendExchangeToReplay"
           @send-to-automate="sendExchangeToAutomate"

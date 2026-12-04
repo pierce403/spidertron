@@ -19,7 +19,7 @@ import tempfile
 from threading import Thread
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import websockets
@@ -349,6 +349,21 @@ def check_response_selection(project, token, target, hits, tab, database, cli):
 
 
 
+def node_reports(project, token, node_id):
+    return request(project + "/sitemap/reports?" + urlencode({"node_id": node_id}), token)
+
+
+async def open_node_reports(evaluate, until, node_id):
+    label = f"[...document.querySelectorAll('.tree-label')].find(el => el.title === {json.dumps(node_id)})"
+    await until(f"!!({label})", "recorded node in the Site Map")
+    await evaluate(f"{label}.closest('.tree-row').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true}}))")
+    action = "[...document.querySelectorAll('[role=menuitem]')].find(el => el.textContent.trim() === 'View saved reports')"
+    await until(f"!!({action})", "node report history menu action")
+    await evaluate(f"{action}.click()")
+    await until("document.querySelector('.node-report-history tbody, .node-report-history .empty-state') !== null",
+                "node report history")
+
+
 async def check_busy_project_selection(tab, project, token, node_id, crawl_id, hits):
     async with site_map(tab) as (evaluate, until):
         selector = "document.querySelector('.toolbar .pill.ok')?.parentElement.querySelector('select')"
@@ -376,6 +391,29 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert await evaluate(f"{selector}.options.length") == 31
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
+        assert crawl_id not in await evaluate(f"[...{selector}.options].map(o=>o.value)")
+        job_ids = {j["id"] for j in request(project + "/quickscan", token)}
+        endpoint_rows = node_reports(project, token, node_id)
+        assert newest in {j["id"] for j in endpoint_rows} and all(j["operation"] == "selected_audit" for j in endpoint_rows)
+        assert all("audit_check_coverage" not in j and "seed_url" not in j for j in endpoint_rows)
+        origin = node_id.rsplit("/", 1)[0] + "/"
+        await open_node_reports(evaluate, until, node_id)
+        dom_ids = "[...document.querySelectorAll('.node-report-history tr[data-job-id]')].map(row=>row.dataset.jobId)"
+        assert await evaluate(dom_ids) == [j["id"] for j in endpoint_rows]
+        await open_node_reports(evaluate, until, origin)
+        await until(f"({dom_ids}).includes({json.dumps(crawl_id)})", "evicted domain crawl in the host history")
+        assert newest not in await evaluate(dom_ids)
+        button = f"document.querySelector('.node-report-history tr[data-job-id=\"{crawl_id}\"] button')"
+        await evaluate(f"{button}.click()")
+        await until(f"{selector}.value === {json.dumps(crawl_id)} && !!document.querySelector('.crawl-depth-report')",
+                    "reopened the displaced domain crawl")
+        counts = await evaluate("[...document.querySelectorAll('.crawl-depth-report tbody tr')].map(row=>Number(row.cells[1].textContent))")
+        assert counts == [2, 1, 1] and hits == before
+        assert {j["id"] for j in request(project + "/quickscan", token)} == job_ids
+        await select_report("")
+        await evaluate("[...document.querySelectorAll('.tabs-row .tab-chip')].find(b=>b.textContent.trim().startsWith('Exchanges (')).click()")
+        print("From the host context menu Chromium reopened an evicted crawl with depth counts [2, 1, 1]. The endpoint listed its own audits, with zero new jobs or target requests.")
+
 
 def owasp_categories(evidence):
     assert evidence["edition"] == "OWASP Top 10:2025" and evidence["mapping_version"] == 1
@@ -433,6 +471,14 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
     credential = request(api + "/api/tokens", token, {"name": "Export fixture", "principal": "synthetic-reader",
                          "role": "read_only", "project_ids": [pid]})
     reader = credential["token"]
+    selected_node = request(project + "/quickscan/" + job_id, reader)["selected_node_id"]
+    assert job_id in {j["id"] for j in node_reports(project, reader, selected_node)}
+    try:
+        node_reports(api + "/api/projects/" + other_pid, reader, selected_node)
+    except HTTPError as error:
+        assert error.code == 403
+    else:
+        raise AssertionError("Read-only credential listed another project’s node reports")
     evidence_url = project + "/quickscan/" + job_id + "/owasp-evidence"
     original = request(evidence_url, reader)
     try:
@@ -942,6 +988,11 @@ def check_cookie_domain(project, token, serve):
         job = request(url, token)
         assert job["status"] == "completed" and job["pages_by_depth"] == [1, 1, 2], job["error_text"]
         assert job["requests_per_second"] == 12.5 and job["audit_requests_sent"] == 0
+        host_rows = node_reports(project, token, origin + "/")
+        assert all(not r["branch_crawl"] and r["mode"] == "crawl_and_audit" for r in host_rows)
+        assert {r["engine"] for r in host_rows} == ({"static"} if engine == "static" else {"static", "browser"})
+        assert {r["id"] for r in host_rows} <= {j["id"] for j in request(project + "/quickscan", token) if j["seed_url"].startswith(origin + "/")}
+
         exchanges = [request(project + "/exchanges/" + sample["exchange_id"], token)["summary"]
                      for sample in job["page_samples_by_depth"][2]]
         by_path = {ex["path"]: ex["id"] for ex in exchanges}
@@ -1418,6 +1469,12 @@ def exercise(binary, chrome, cli=None):
             url = project + "/quickscan/" + job["id"]
             wait_for(lambda: request(url, token)["status"] != "running", f"{engine} partial response capture", timeout=45)
             gap = request(url, token)
+            listed = node_reports(project, token, target + prefix)
+            assert [row["id"] for row in listed] == [gap["id"]] and listed[0]["status"] == "incomplete"
+            assert listed[0]["branch_crawl"] and listed[0]["engine"] == engine
+            assert gap["id"] not in {row["id"] for row in node_reports(project, token, target + "/")}
+            assert not node_reports(project, token, target + prefix + "/denied")
+            assert not node_reports(api + "/api/projects/" + empty_project["id"], token, target + prefix)
             assert gap["status"] == "incomplete" and gap["navigation_responses_missing"] == 1, gap
             assert gap["pages_by_depth"] == [1, 1] and gap["http_status_counts_by_depth"] == [{"200": 1}, {"403": 1}], gap["http_status_counts_by_depth"]
             assert prefix + "/closed" in hits[before:] and prefix + "/denied" in hits[before:]
@@ -1549,6 +1606,12 @@ def exercise(binary, chrome, cli=None):
                 assert rows["A01"]["active.unix_path_traversal_read"]["recorded_checks"]["skipped"] == 1
                 base = restored_api + "/api/projects/"
                 jobs = request(base + latest["project_id"] + "/quickscan", token)
+                old_branches = [j for j in jobs if j.get("operation") == "crawl" and j.get("branch_path_prefix")]
+                assert old_branches
+                for branch in old_branches[:2]:
+                    seed = urlsplit(branch["seed_url"])
+                    node = seed.scheme + "://" + seed.netloc + branch["branch_path_prefix"]
+                    assert branch["id"] in {j["id"] for j in node_reports(base + latest["project_id"], token, node)}
                 assert {job["id"] for job in jobs} == expected_ids
                 assert {job["id"]: job for job in jobs if job["id"] in reviewed_policies} == reviewed_policies
                 interrupted = next(job for job in jobs if job["id"] == stale["id"])
