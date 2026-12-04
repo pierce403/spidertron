@@ -69,8 +69,8 @@ onBeforeUnmount(() => { ++generation; });
 </script>
 
 <template>
-  <details class="crawl-depth-pages" @toggle="toggle">
-    <summary>Browse {{ indexed }} saved requests</summary>
+  <details class="crawl-depth-pages" :aria-label="`Saved requests at depth ${depth}`" @toggle="toggle">
+    <summary>Browse {{ indexed }} saved {{ indexed === 1 ? "request" : "requests" }}</summary>
     <p v-if="error" role="alert">{{ error }} <button v-if="!page" type="button" class="btn" @click="load([0])">Retry</button></p>
     <span v-if="busy" role="status">Loading saved requests…</span>
     <template v-if="page">

@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- In Site Map depth reports the eight inline capture links contain sequence numbers. Even a one-page depth needs the on-demand indexed list to show its method, URL and status. The wide synthetic crawl has one starting page and 55 child pages, so its Chromium fixture checks both list sizes and tracks target requests while browsing them.
+
 - For saved HTTP deflate responses, verify both a zlib-wrapped stream and a legacy bare stream. A wrapper checksum failure, a missing end marker, or trailing bytes within the inspection budget must leave body coverage incomplete. The Site Map Chromium fixture compares the decoded page with the stored wire payload before and after passive auditing.
 
 - **History result cost:** Keep a one-row first request at one candidate. Require the exact-status index to seek rare and absent codes under the VM-work guard on 20,000 SQLite records. Only extract a required positive status equality from an HTTPQL conjunction. Combining status filters must intersect bounds and keep missing statuses, OR and NOT semantics intact.

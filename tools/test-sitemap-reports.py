@@ -1320,7 +1320,16 @@ def check_wide_crawl_pages(tab, project, token, serve, other_project, database, 
             await until(f"[...({selector}?.options ?? [])].some(o=>o.value === {json.dumps(job['id'])})", "wide crawl report")
             await evaluate(f"(() => {{const el={selector};el.value={json.dumps(job['id'])};el.dispatchEvent(new Event('change'));}})()")
             await evaluate("document.querySelector('.crawl-depth-report').open = true")
-            panel = "document.querySelector('.crawl-depth-pages')"
+            def depth_panel(depth):
+                return f"document.querySelector('details[aria-label=\"Saved requests at depth {depth}\"]')"
+            root_panel = depth_panel(0)
+            await until(f"!!{root_panel}", "single captured starting page")
+            await evaluate(f"{root_panel}.querySelector('summary').click()")
+            await until(f"{root_panel}.querySelectorAll('li').length === 1", "single saved request")
+            root_text = await evaluate(f"{root_panel}.querySelector('li').textContent")
+            assert "200 · GET " + target + "/wide-static" in root_text
+            assert await evaluate(f"{root_panel}.querySelector('summary').textContent.trim()") == "Browse 1 saved request"
+            panel = depth_panel(1)
             await until(f"!!{panel}", "depth request list")
             await evaluate(f"{panel}.querySelector('summary').click()")
             await until(f"{panel}.querySelectorAll('li').length === 50", "first fifty requests")

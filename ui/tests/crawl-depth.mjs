@@ -44,6 +44,14 @@ try {
   assert.match(await render({ ...wide, indexed_pages_by_depth: [3] }), /3 of 55 captures indexed/);
   assert.match(await render({ ...wide, indexed_pages_by_depth: [3] }), /Browse 3 saved requests/);
   assert.match(await render({ ...wide, status: "running", indexed_pages_by_depth: [55] }), /Showing the first 8 requests/);
+  const small = {
+    pages_by_depth: [1],
+    page_samples_by_depth: [[{ exchange_id: "single", sequence_num: 15 }]],
+    indexed_pages_by_depth: [1],
+  };
+  assert.match(await render(small), /Browse 1 saved request</);
+  assert.doesNotMatch(await render({ ...small, indexed_pages_by_depth: [0] }), /Browse \d+ saved request/);
+  assert.doesNotMatch(await render({ ...small, status: "running" }), /Browse \d+ saved request/);
   const breakdown = await render({ pages_by_depth: [], metadata_responses: { discovery: 1, other: 0 } });
   assert.match(breakdown, /Only metadata responses have been captured/);
   assert.doesNotMatch(breakdown, /depth 0\/3/);

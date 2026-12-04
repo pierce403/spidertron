@@ -806,7 +806,7 @@ onMounted(() => {
     <table v-if="displayedJob.pages_by_depth?.length" class="grid">
       <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th>
         <th v-if="displayedJob.http_status_counts_by_depth?.length" scope="col">HTTP responses by status</th>
-        <th v-if="displayedJob.page_samples_by_depth?.length" scope="col">Saved requests</th>
+        <th v-if="displayedJob.page_samples_by_depth?.length || displayedJob.indexed_pages_by_depth?.length" scope="col">Saved requests</th>
       </tr></thead>
       <tbody>
         <tr v-for="(count, depth) in displayedJob.pages_by_depth" :key="depth">
@@ -815,23 +815,23 @@ onMounted(() => {
             {{ Object.entries(displayedJob.http_status_counts_by_depth[depth] ?? {})
               .map(([status, total]) => `${status === 'unavailable' ? 'No parsed status' : status} × ${total}`).join(', ') || '—' }}
           </td>
-          <td v-if="displayedJob.page_samples_by_depth?.length">
-            <button v-for="sample in displayedJob.page_samples_by_depth[depth]" :key="sample.exchange_id"
+          <td v-if="displayedJob.page_samples_by_depth?.length || displayedJob.indexed_pages_by_depth?.length">
+            <button v-for="sample in displayedJob.page_samples_by_depth?.[depth]" :key="sample.exchange_id"
               class="btn" type="button" :aria-label="`Open request #${sample.sequence_num} at depth ${depth} in History`"
               @click="emit('open-exchange', sample.exchange_id)">#{{ sample.sequence_num }}</button>
             <CrawlDepthPages
-              v-if="displayedJob.status !== 'running' && (displayedJob.indexed_pages_by_depth?.[depth] ?? 0) > 0 && count > (displayedJob.page_samples_by_depth[depth]?.length ?? 0)"
+              v-if="displayedJob.status !== 'running' && (displayedJob.indexed_pages_by_depth?.[depth] ?? 0) > 0"
               :client="client" :project="projectId" :job="displayedJob.id" :depth="depth"
               :indexed="displayedJob.indexed_pages_by_depth![depth]" @open-exchange="emit('open-exchange', $event)"
             />
             <small v-if="displayedJob.indexed_pages_by_depth && displayedJob.indexed_pages_by_depth[depth] < count">
               {{ displayedJob.indexed_pages_by_depth[depth] }} of {{ count }} captures indexed
             </small>
-            <small v-else-if="displayedJob.status === 'running' && displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth[depth]?.length ?? 0)">
-              Showing the first {{ displayedJob.page_samples_by_depth[depth]?.length ?? 0 }} requests. The full list opens when the crawl stops.
+            <small v-else-if="displayedJob.status === 'running' && displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth?.[depth]?.length ?? 0)">
+              Showing the first {{ displayedJob.page_samples_by_depth?.[depth]?.length ?? 0 }} requests. The full list opens when the crawl stops.
             </small>
-            <small v-else-if="!displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth[depth]?.length ?? 0)">
-              This report retained {{ displayedJob.page_samples_by_depth[depth]?.length ?? 0 }} of {{ count }} requests.
+            <small v-else-if="!displayedJob.indexed_pages_by_depth && count > (displayedJob.page_samples_by_depth?.[depth]?.length ?? 0)">
+              This report retained {{ displayedJob.page_samples_by_depth?.[depth]?.length ?? 0 }} of {{ count }} requests.
             </small>
           </td>
         </tr>
