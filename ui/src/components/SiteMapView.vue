@@ -73,6 +73,12 @@ const pageHeaderLabels = {
   missing_x_content_type_options: "MIME sniffing protection",
 } as const;
 
+const headerOutcomeLabels: Record<string, string> = {
+  ...pageHeaderLabels,
+  empty_csp: "Empty enforced CSP",
+  csp_allows_unsafe_inline_script: "CSP permits arbitrary inline scripts",
+};
+
 function reportLabel(job: QuickScanJobRecord): string {
   const operation = job.operation === "selected_audit" ? "Selected audit"
     : job.mode === "crawl_and_audit" ? "Crawl + audit" : "Crawl";
@@ -771,6 +777,14 @@ onMounted(() => {
       <span v-if="row.signals_detected != null"> · {{ row.signals_detected }} signals</span>
       <span v-if="row.findings_suppressed != null"> · {{ row.findings_suppressed }} duplicates suppressed</span>
       <span v-if="row.storage_errors"> · {{ row.storage_errors }} storage errors</span>
+      <table v-if="row.header_check_totals" class="grid header-outcome-totals">
+        <caption>Header checks across all inspected responses</caption>
+        <thead><tr><th scope="col">Check</th><th scope="col">Signal</th><th scope="col">No signal</th><th scope="col">Not applicable</th></tr></thead>
+        <tbody><tr v-for="(totals, rule) in row.header_check_totals" :key="rule">
+          <th scope="row">{{ headerOutcomeLabels[rule] ?? rule }}</th>
+          <td>{{ totals.signal }}</td><td>{{ totals.no_signal }}</td><td>{{ totals.not_applicable }}</td>
+        </tr></tbody>
+      </table>
       <p v-if="row.responses_omitted">{{ row.responses_omitted }} older response samples omitted.</p>
       <ul v-if="row.recent_responses?.length">
         <li v-for="(sample, index) in row.recent_responses" :key="index">

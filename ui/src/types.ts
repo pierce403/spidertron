@@ -384,6 +384,7 @@ export interface QuickScanJobRecord {
     findings_suppressed?: number;
     storage_errors?: number;
     responses_omitted?: number;
+    header_check_totals?: Record<string, { signal: number; no_signal: number; not_applicable: number }>;
     recent_responses?: Array<{
       exchange_id: string;
       signals_detected: number;

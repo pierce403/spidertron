@@ -12,7 +12,7 @@ use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, 
 use spidertron_core::http::{decoded_body_view, decoded_body_view_bounded, find_header_end, header_value, parse_raw_request, parse_raw_response};
 use spidertron_core::scope::is_in_scope;
 use spidertron_store::{ExchangeDetail, FindingRecord, ProjectStore};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
@@ -59,6 +59,15 @@ pub struct PassiveCheckCoverage {
     pub recent_responses: Vec<PassiveResponseCoverage>,
     #[serde(default)]
     pub responses_omitted: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_check_totals: Option<BTreeMap<String, HeaderCheckTotals>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeaderCheckTotals {
+    pub signal: u32,
+    pub no_signal: u32,
+    pub not_applicable: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,7 +105,9 @@ impl PassiveCheckCoverage {
     fn new(check_id: &str) -> Self {
         Self {
             check_id: check_id.into(), signals_detected: Some(0),
-            findings_suppressed: Some(0), storage_errors: Some(0), ..Self::default()
+            findings_suppressed: Some(0), storage_errors: Some(0),
+            header_check_totals: (check_id == "passive.security_headers").then(BTreeMap::new),
+            ..Self::default()
         }
     }
 
@@ -106,6 +117,24 @@ impl PassiveCheckCoverage {
         self.findings_created = self.findings_created.saturating_add(sample.findings_created);
         self.findings_suppressed = self.findings_suppressed.map(|count| count.saturating_add(sample.findings_suppressed));
         self.storage_errors = self.storage_errors.map(|count| count.saturating_add(sample.storage_errors));
+        if let (Some(totals), Some(page), Some(csp)) =
+            (&mut self.header_check_totals, &sample.page_header_checks, &sample.enforced_csp_checks)
+        {
+            for (rule, outcome) in [
+                ("missing_csp", page.missing_csp),
+                ("missing_clickjacking_protection", page.missing_clickjacking_protection),
+                ("missing_x_content_type_options", page.missing_x_content_type_options),
+                ("empty_csp", csp.empty_csp),
+                ("csp_allows_unsafe_inline_script", csp.csp_allows_unsafe_inline_script),
+            ] {
+                let counts = totals.entry(rule.to_owned()).or_default();
+                match outcome {
+                    Some(true) => counts.signal += 1,
+                    Some(false) => counts.no_signal += 1,
+                    None => counts.not_applicable += 1,
+                }
+            }
+        }
         if self.recent_responses.len() == MAX_PASSIVE_RESPONSE_SAMPLES {
             self.recent_responses.remove(0);
             self.responses_omitted = self.responses_omitted.saturating_add(1);
@@ -2493,6 +2522,7 @@ mod tests {
             "responses_inspected":2,"findings_created":1});
         let old: super::PassiveCheckCoverage = serde_json::from_value(legacy).unwrap();
         assert!(old.recent_responses.is_empty());
+        assert!(serde_json::to_value(&old).unwrap().get("header_check_totals").is_none());
         assert_eq!(old.signals_detected, None);
         assert!(serde_json::to_value(&old).unwrap().get("signals_detected").is_none());
         assert_eq!(old.responses_omitted, 0);
@@ -2511,11 +2541,16 @@ mod tests {
                 findings_created: u32::from(index == 0),
                 findings_suppressed: u32::from(index == 129),
                 storage_errors: u32::from(index == 128),
-                page_header_checks: None,
+                page_header_checks: Some(super::PageHeaderChecks {
+                    missing_csp: match index { 0 => Some(true), 1 => None, _ => Some(false) },
+                    ..Default::default()
+                }),
                 report_only_csp_present: None,
-                enforced_csp_checks: None,
+                enforced_csp_checks: Some(Default::default()),
             });
         }
+        assert_eq!(row.header_check_totals.as_ref().unwrap()["missing_csp"],
+            super::HeaderCheckTotals { signal: 1, no_signal: 128, not_applicable: 1 });
         assert_eq!(row.responses_inspected, 130);
         assert_eq!(row.signals_detected, Some(3));
         assert_eq!(row.findings_created, 1);

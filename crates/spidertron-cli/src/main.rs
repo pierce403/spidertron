@@ -1146,7 +1146,12 @@ fn print_passive_evidence(job: &Value) {
                     ("enforced_csp_checks", "empty_csp"),
                     ("enforced_csp_checks", "csp_allows_unsafe_inline_script"),
                 ] {
-                    if let Some((signals, clear, inapplicable)) = sampled_header_outcomes(samples, group, rule) {
+                    let total = &row["header_check_totals"][rule];
+                    if let (Some(signals), Some(clear), Some(inapplicable)) =
+                        (total["signal"].as_u64(), total["no_signal"].as_u64(), total["not_applicable"].as_u64())
+                    {
+                        println!("  {rule} across all responses (signal={signals}, no_signal={clear}, not_applicable={inapplicable})");
+                    } else if let Some((signals, clear, inapplicable)) = sampled_header_outcomes(samples, group, rule) {
                         println!("  {rule} in retained samples (signal={signals}, no_signal={clear}, not_applicable={inapplicable})");
                     }
                 }

@@ -2051,6 +2051,17 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     let mut retained_exchanges = HashSet::new();
     for analyzer in full["passive_check_coverage"].as_array().unwrap() {
         assert!(analyzer["responses_omitted"].as_u64().unwrap() > 0);
+        if analyzer["check_id"] == "passive.security_headers" {
+            let inspected = analyzer["responses_inspected"].as_u64().unwrap();
+            let totals = &analyzer["header_check_totals"];
+            assert_eq!(totals.as_object().unwrap().len(), 5);
+            assert_eq!(totals["missing_csp"], serde_json::json!({
+                "signal": 261, "no_signal": 0, "not_applicable": inspected - 261
+            }));
+            assert_eq!(totals["empty_csp"]["not_applicable"], inspected);
+        } else {
+            assert!(analyzer.get("header_check_totals").is_none());
+        }
         for sample in analyzer["recent_responses"].as_array().unwrap() {
             retained_exchanges.insert(sample["exchange_id"].as_str().unwrap());
         }

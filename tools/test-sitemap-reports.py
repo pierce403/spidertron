@@ -316,6 +316,12 @@ def check_response_selection(project, token, target, hits, tab, database, cli):
     assert all(value is None for value in observations[no_content["id"]].values())
     asyncio.run(inspect_storage_outcome(tab, "completed", "records without HTTP status 3"))
     asyncio.run(inspect_storage_outcome(tab, "completed", "status recorded without response bytes 2"))
+    async def header_totals():
+        async with site_map(tab) as (evaluate, until):
+            await until("Boolean(document.querySelector('.header-outcome-totals'))", "whole-audit header counts")
+            rows = await evaluate("Array.from(document.querySelectorAll('.header-outcome-totals tbody tr'), row => Array.from(row.cells, cell => cell.textContent.trim()))")
+            assert ["MIME sniffing protection", "1", "1", "1"] in rows, rows
+    asyncio.run(header_totals())
     if cli:
         cli_base = [str(cli), "--api-url", project.split("/api/projects/")[0], "--token", token]
         def report(*args):
@@ -330,11 +336,11 @@ def check_response_selection(project, token, target, hits, tab, database, cli):
             for label in ("Excluded capture records without an HTTP status (3)",
                           "Excluded capture records with a status but no response bytes (2)",
                           "passive.security_headers responses=3",
-                          "empty_csp in retained samples (signal=0, no_signal=1, not_applicable=2)",
-                          "csp_allows_unsafe_inline_script in retained samples (signal=0, no_signal=1, not_applicable=2)",
-                          "missing_csp in retained samples (signal=0, no_signal=1, not_applicable=2)",
-                          "missing_clickjacking_protection in retained samples (signal=0, no_signal=1, not_applicable=2)",
-                          "missing_x_content_type_options in retained samples (signal=1, no_signal=1, not_applicable=1)"):
+                          "empty_csp across all responses (signal=0, no_signal=1, not_applicable=2)",
+                          "csp_allows_unsafe_inline_script across all responses (signal=0, no_signal=1, not_applicable=2)",
+                          "missing_csp across all responses (signal=0, no_signal=1, not_applicable=2)",
+                          "missing_clickjacking_protection across all responses (signal=0, no_signal=1, not_applicable=2)",
+                          "missing_x_content_type_options across all responses (signal=1, no_signal=1, not_applicable=1)"):
                 assert label in output, (label, output)
         print("The CLI branch audit and its saved report agreed on three inspected responses, five unusable captures, and the applicable MIME-sniffing signal. Both used only stored traffic.")
     assert hits == before
@@ -1278,13 +1284,17 @@ def exercise(binary, chrome, cli=None):
                          error_text="existing stop detail", fixture_extension=True)
             stale.pop("metadata_responses", None)
             stale.pop("navigation_responses_missing", None)
+            # Reopen a saved audit that predates whole-job rule counts.
+            previous = dict(next(iter(reviewed_policies.values())), id="sample-only-report")
+            previous["passive_check_coverage"] = [{k: v for k, v in family.items() if k != "header_check_totals"}
+                                                  for family in previous["passive_check_coverage"]]
             with sqlite3.connect(work / "test.db") as db:
                 reports = json.loads(db.execute("SELECT value FROM node_meta WHERE key=?", (key,)).fetchone()[0])
                 historical = dict(latest, id="unlinked-report", findings_count=1, passive_check_coverage=[], audit_check_coverage=[])
                 dangling = dict(historical, id="missing-finding", passive_check_coverage=[
                     {"check_id": "passive.security_headers", "responses_inspected": 1, "findings_created": 1,
                      "finding_ids": ["removed-finding"]}])
-                reports.extend([damaged, misplaced, historical, dangling, stale])
+                reports.extend([damaged, misplaced, historical, dangling, previous, stale])
                 db.execute("UPDATE node_meta SET value=? WHERE key=?", (json.dumps(reports), key))
             expected_ids = {row["id"] for row in reports} - {damaged["id"], misplaced["id"]}
             for attempt in range(2):
@@ -1294,6 +1304,10 @@ def exercise(binary, chrome, cli=None):
                     env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
                 assert restored.returncode == 0, "CLI could not reopen saved report after restart"
                 assert json.loads(restored.stdout) == latest
+                legacy_summary = subprocess.run([str(cli), "--api-url", restored_api, "--token", token,
+                    "scan-report", previous["id"]], cwd=work, text=True, capture_output=True, timeout=10, check=True)
+                assert "missing_csp in retained samples" in legacy_summary.stdout
+                assert "across all responses" not in legacy_summary.stdout
                 base = restored_api + "/api/projects/"
                 jobs = request(base + latest["project_id"] + "/quickscan", token)
                 assert {job["id"] for job in jobs} == expected_ids
