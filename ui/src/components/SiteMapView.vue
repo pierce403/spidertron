@@ -52,7 +52,7 @@ const auditBusy = ref(false);
 const nodeMenu = ref<{ node: SiteMapNode; x: number; y: number } | null>(null);
 const firstMenuAction = ref<HTMLButtonElement | null>(null);
 
-const reportJobId = ref("");
+const reportJobId = defineModel<string>("reportJobId", { default: "" });
 const projectJobs = computed(() =>
   props.quickscanJobs.filter(job => job.project_id === props.projectId)
 );
@@ -490,7 +490,6 @@ async function exportGraphArtifact() {
 watch(
   () => props.projectId,
   () => {
-    reportJobId.value = "";
     treeRefresh.cancel();
     findingsLoadVersion += 1;
     exchangesLoadVersion += 1;

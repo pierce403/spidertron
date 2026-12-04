@@ -77,7 +77,7 @@ async def site_map(tab):
 
 
 
-async def inspect(tab, target, hits):
+async def inspect(tab, target, hits, empty_project_id):
     async with site_map(tab) as (evaluate, until):
         await until("!!document.querySelector('.tree-row:not([aria-expanded])')", "previously captured root without children")
         await evaluate("""(() => {
@@ -132,9 +132,38 @@ async def inspect(tab, target, hits):
         await until("Boolean(document.querySelector('.crawl-depth-report summary'))", "saved crawl report")
         await evaluate("document.querySelector('.crawl-depth-report summary').click()")
         assert await evaluate(table) == rows
+        await evaluate(f"document.querySelector('{samples}').click()")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('GET /grandchild '))",
+                    "older selected report's exchange in History")
+        await evaluate("""document.querySelector('button[title*="Site Map"]').click()""")
+        await until(f"{selector}?.value === {json.dumps(crawl_id)}", "older report still selected on return")
+        await evaluate("document.querySelector('.crawl-depth-report summary').click()")
+        assert await evaluate(table) == rows
+        assert hits == before_audit
         await evaluate(f"(() => {{ const select = {selector}; select.value = ''; "
                        "select.dispatchEvent(new Event('change')); })()")
         await until(f"{report}?.innerText.includes('selected passive audit')", "follow latest report")
+        # A project change made while Site Map is unmounted must clear the old selection.
+        await evaluate(f"(() => {{ const select = {selector}; select.value = {json.dumps(crawl_id)}; "
+                       "select.dispatchEvent(new Event('change')); })()")
+        await until("Boolean(document.querySelector('.crawl-depth-report summary'))", "selected crawl before project switch")
+        await evaluate("document.querySelector('.crawl-depth-report summary').click()")
+        await evaluate(f"document.querySelector('{samples}').click()")
+        await until("[...document.querySelectorAll('.code-view')].some(el => el.textContent.includes('GET /grandchild '))",
+                    "saved exchange before project switch")
+        projects = """document.querySelector('select[aria-label="Active Project"]')"""
+        original_project = await evaluate(f"{projects}.value")
+        async def switch_project(project_id):
+            await evaluate(f"(() => {{ const select = {projects}; select.value = {json.dumps(project_id)}; "
+                           "select.dispatchEvent(new Event('change')); })()")
+        await switch_project(empty_project_id)
+        await until("!document.querySelector('.code-view')?.textContent.includes('GET /grandchild ')", "empty project history")
+        await evaluate("""document.querySelector('button[title*="Site Map"]').click()""")
+        await until("document.querySelector('.toolbar input[placeholder]') && !document.querySelector('.crawl-depth-report')",
+                    "empty project Site Map")
+        await switch_project(original_project)
+        await until(f"{report}?.innerText.includes('selected passive audit') && {selector}.value === ''",
+                    "returning project follows latest")
         # Repeat the same passive audit to distinguish duplicate signals from a clean response.
         first_job_id = await evaluate(f"{selector}.options[1].value")
         await evaluate(f"{endpoint}.closest('.tree-row').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true}}))")
@@ -327,6 +356,7 @@ def exercise(binary, chrome):
         wait_for(lambda: request(project + "/quickscan/" + seed["id"], token)["status"] in {"incomplete", "completed"},
                  "capture root before child links")
         assert hits == ["/"], hits
+        empty_project = request(api + "/api/projects", token, {"name": "Empty report control", "activate": False})
         profile = work / "profile"
         browser = stack.enter_context(subprocess.Popen(
             [chrome, "--headless=new", "--no-sandbox", "--disable-background-networking", "--disable-dev-shm-usage",
@@ -340,7 +370,7 @@ def exercise(binary, chrome):
         tab = next(t for t in tabs if t["type"] == "page" and t["url"].startswith(ui))
 
         try:
-            asyncio.run(inspect(tab, target, hits))
+            asyncio.run(inspect(tab, target, hits, empty_project["id"]))
         except AssertionError:
             print("Saved jobs:", [(j["id"], j["status"], j["operation"]) for j in request(project + "/quickscan", token)], flush=True)
             raise

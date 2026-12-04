@@ -142,6 +142,8 @@ const wsConnected = ref(false);
 const status = ref<NodeStatus | null>(null);
 const projects = ref<Project[]>([]);
 const activeProjectId = ref("");
+const siteMapReportId = ref("");
+watch(activeProjectId, () => { siteMapReportId.value = ""; });
 const tasks = ref<TaskRecord[]>([]);
 const exchanges = ref<ExchangeSummary[]>([]);
 const selectedExchangeId = ref<string | null>(null);
@@ -950,6 +952,7 @@ onBeforeUnmount(() => {
           v-if="activeView === 'sitemap'"
           :client="client"
           :project-id="activeProjectId"
+          v-model:report-job-id="siteMapReportId"
           :quickscan-jobs="quickscanJobs"
           :refresh-tick="sitemapRefreshTick"
           @open-exchange="openExchangeFromChild"
