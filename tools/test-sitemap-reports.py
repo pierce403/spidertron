@@ -1155,6 +1155,7 @@ def check_throttled_browser_cancel(projects, token, serve):
 
 def check_wide_crawl_pages(tab, project, token, serve, other_project, database, cli=None):
     hits = []
+    reveal_chain = False
     class WideSite(BaseHTTPRequestHandler):
         def do_GET(self):
             hits.append(self.path)
@@ -1163,7 +1164,11 @@ def check_wide_crawl_pages(tab, project, token, serve, other_project, database, 
             if path in ("/wide-static", "/wide-browser"):
                 count = 55 if path.endswith("static") else 10
                 body = "".join(f'<a href="{path}/page-{i}?item={i}">Page {i}</a>' for i in range(count)).encode()
-            elif path.startswith(("/wide-static/page-", "/wide-browser/page-")) or path == "/index-write-failure":
+            elif reveal_chain and path == "/wide-static/page-0":
+                body = b'<a href="/wide-static/new">New page</a>'
+            elif path == "/wide-static/new":
+                body = b'<a href="/wide-static/deeper">Second link</a>'
+            elif path.startswith(("/wide-static/page-", "/wide-browser/page-")) or path in ("/index-write-failure", "/wide-static/deeper"):
                 body = b"Captured navigation page"
             else:
                 status, body = 404, b"Missing"
@@ -1258,6 +1263,16 @@ def check_wide_crawl_pages(tab, project, token, serve, other_project, database, 
                     raise AssertionError("Invalid depth lookup was accepted")
         assert hits == before
         print(f"{engine} crawl indexed all {count} depth-one pages. Paging their saved requests sent zero target requests.")
+
+    for reveal_chain, expected in ((False, [56]), (True, [56, 1, 1])):
+        start = request(project + "/sitemap/crawl", token, {"node_id": target + "/wide-static", "mode": "crawl",
+                        "engine": "static", "requests_per_second": 50, "max_depth": 2, "max_pages": 100})
+        url = project + "/quickscan/" + start["id"]
+        wait_for(lambda: request(url, token)["status"] != "running", "crawl previously recorded branch")
+        saved = request(url, token)
+        assert saved["branch_start_url_count"] == 56 and saved["pages_by_depth"] == expected, saved
+        assert saved["status"] == "completed"
+    print("The branch supplied 56 starting URLs in both runs. Recrawling its recorded pages reported depth zero. Two new links then reached depths one and two.")
 
     with sqlite3.connect(database) as db:
         db.execute("""CREATE TRIGGER fixture_reject_crawl_index BEFORE INSERT ON crawl_page_captures
@@ -1512,6 +1527,7 @@ async def check_missing_metadata(tab, project, token, target, hits, cli, api, wo
         saved = request(url, token)
         assert saved["status"] == "incomplete" and saved["metadata_responses_missing"] == 1, saved
         assert saved["navigation_responses_missing"] == 0 and saved["metadata_responses"]["discovery"] == 1, saved
+        assert saved["branch_start_url_count"] == 2, saved
         prefix = urlsplit(branch).path
         assert prefix + "/closed-map.xml" in hits and prefix + "/absent.xml" in hits
         before = list(hits)
@@ -1521,12 +1537,13 @@ async def check_missing_metadata(tab, project, token, target, hits, cli, api, wo
         if cli:
             output = subprocess.check_output([str(cli), "--api-url", api, "--token", token, "scan-report", job["id"]], cwd=work, text=True, timeout=10,
                                              env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
-            assert message in output
+            assert message in output and "Branch starting URLs supplied: 2." in output
         async with site_map(tab) as (evaluate, until):
             selector = "document.querySelector('.toolbar.mono label select')"
             await until(f"[...({selector}?.options ?? [])].some(o => o.value === {json.dumps(job['id'])})", "metadata report in selector")
             await evaluate(f"(() => {{ const el = {selector}; el.value = {json.dumps(job['id'])}; el.dispatchEvent(new Event('change')); }})()")
             await until(f"document.querySelector('.crawl-depth-report')?.textContent.includes({json.dumps(message)})", "missing metadata in Site Map")
+            assert await evaluate("document.querySelector('.crawl-depth-report').textContent.includes('Branch starting URLs supplied: 2.')")
         assert hits == before
     print("Static and browser Site Map branches reported the dropped sitemap response, captured the 404 control, and showed incomplete coverage in the CLI, UI and exported report.")
 

@@ -6475,6 +6475,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
         target_input: "http://127.0.0.1".into(),
         seed_url: "http://127.0.0.1/".into(),
         branch_path_prefix: None,
+        branch_start_url_count: None,
         host: "127.0.0.1".into(),
         scope_rule_ids: Vec::new(),
         scope_added: false,
@@ -6552,6 +6553,7 @@ async fn par10_lazy_jobs_shared_pools_live_scope_revocation_cancellation_and_res
     assert!(recovered_legacy.security_metadata_samples.is_none());
     assert!(recovered_legacy.navigation_responses_missing.is_none());
     assert!(recovered_legacy.metadata_responses_missing.is_none());
+    assert!(recovered_legacy.branch_start_url_count.is_none());
     assert_eq!(recovered_legacy.passive_responses_submitted, 0);
     assert!(recovered_legacy.passive_check_coverage.is_empty());
     assert_eq!(recovered_legacy.selected_records_without_status, 0);

@@ -777,6 +777,9 @@ onMounted(() => {
     style="padding: 4px 10px; font-size: 11.5px"
   >
     <summary>Pages by crawl depth</summary>
+    <p v-if="displayedJob.branch_start_url_count !== undefined">
+      Branch starting URLs supplied: {{ displayedJob.branch_start_url_count }}. Starting URLs are at depth 0, including previously recorded pages.
+    </p>
     <p v-if="displayedJob.metadata_responses" class="crawl-capture-counts">
       Captured responses · navigation pages {{ displayedJob.pages_by_depth.reduce((total, count) => total + count, 0) }}
       · <span title="Captured responses for robots files, sitemaps, API descriptions, and source maps">discovery metadata {{ displayedJob.metadata_responses.discovery }}</span>

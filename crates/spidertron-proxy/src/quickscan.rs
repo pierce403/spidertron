@@ -217,6 +217,9 @@ pub struct QuickScanJobRecord {
     pub seed_url: String,
     #[serde(default)]
     pub branch_path_prefix: Option<String>,
+    /// Distinct URLs supplied at branch job creation, before queue and scope filters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_start_url_count: Option<u32>,
     pub host: String,
     pub scope_rule_ids: Vec<String>,
     pub scope_added: bool,
@@ -1812,6 +1815,7 @@ impl QuickScanRunner {
             target_input: req.target.node_id.clone(),
             seed_url: req.target.node_id.clone(),
             branch_path_prefix: None,
+            branch_start_url_count: None,
             host: req.target.host.clone(),
             scope_rule_ids: Vec::new(),
             scope_added: false,
@@ -2239,6 +2243,9 @@ impl QuickScanRunner {
             target_input: req.target.trim().to_string(),
             seed_url: target.url.display_url(),
             branch_path_prefix: branch_path_prefix.clone(),
+            branch_start_url_count: branch_path_prefix.as_ref().map(|_| {
+                std::iter::once(&target.url).chain(&additional_seeds).collect::<HashSet<_>>().len() as u32
+            }),
             host: target.url.host.clone(),
             scope_added: !scope_rule_ids.is_empty(),
             scope_rule_ids,

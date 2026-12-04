@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- For a previously crawled Site Map branch, compare the supplied starting URL count with captured pages by depth. In the synthetic four-URL branch, every known URL started at depth zero. Adding a new two-link chain produced four pages at depth zero and one each at depths one and two. Preserve that distinction in UI and CLI reports.
+
 - A missing sitemap can explain an empty crawl depth. Test a linked XML path that closes before headers alongside one that returns an HTTP 404. Both engines should record exactly one missing metadata response and one captured metadata response. Preserve the original browser timeout or seed transport error when one is available.
 
 - To test browser cancellation during throttling, wait for the fixture pool's second reservation while the target has received only the seed. Pool statistics count a reservation before pacing completes. Check the terminal job status, target log, and released lease independently. The Site Map report fixture exercises both job and pool rate limits this way.

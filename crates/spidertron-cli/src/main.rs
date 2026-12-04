@@ -1077,6 +1077,9 @@ fn crawl_http_status_row(depth: usize, counts: &Value) -> Option<String> {
 }
 
 fn print_crawl_response_counts(job: &Value) {
+    if let Some(count) = job["branch_start_url_count"].as_u64() {
+        println!("Branch starting URLs supplied: {count}. Starting URLs are at depth 0, including previously recorded pages.");
+    }
     if let Some(counts) = job["pages_by_depth"].as_array().filter(|counts| !counts.is_empty()) {
         let rows: Vec<_> = counts.iter().enumerate()
             .filter_map(|(depth, value)| value.as_u64().map(|count| format!("{depth}={count}")))

@@ -22,6 +22,9 @@ try {
   assert.match(observed, /Follow latest update/);
   assert.doesNotMatch(observed, /other\.invalid/);
   assert.match(observed, /Pages by crawl depth/);
+  assert.doesNotMatch(observed, /Branch starting URLs supplied/);
+  const knownBranch = await render({ branch_path_prefix: "/section", branch_start_url_count: 4, pages_by_depth: [4] });
+  assert.match(knownBranch, /Branch starting URLs supplied: 4\. Starting URLs are at depth 0/);
   const report = observed.match(/<details[^>]*crawl-depth-report[\s\S]*?<\/details>/)[0];
   const cells = Array.from(report.matchAll(/<td\b[^>]*>(\d+)<\/td>/g), match => Number(match[1]));
   assert.deepEqual(cells, [0, 2, 1, 0, 2, 1]);
