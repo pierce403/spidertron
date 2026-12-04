@@ -338,6 +338,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         )
         .route("/api/projects/{pid}/findings/{fid}", patch(update_finding_status))
         .route("/api/projects/{pid}/reports/export", post(export_report_handler))
+        .route("/api/projects/{pid}/quickscan/{jid}/reports/export", post(export_scan_report_handler))
         // Project Portability, Versioned Archives, HAR 1.2 & Burp XML Interchange (PAR-26)
         .route("/api/projects/{pid}/archive/export", post(export_project_archive))
         .route("/api/archive/import", post(import_project_archive))
@@ -4316,6 +4317,30 @@ async fn export_report_handler(
     headers: HeaderMap,
     Json(body): Json<ExportReportReq>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
+    export_findings_report(rt, pid, headers, body, None)
+}
+
+async fn export_scan_report_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, jid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ExportReportReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if body.collection_id.is_some() || !body.finding_ids.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "a scan export cannot also select a collection or finding IDs"));
+    }
+    let job = rt.quickscan.get_job(&pid, &jid)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "quickscan job not found"))?;
+    export_findings_report(rt, pid, headers, body, Some(job))
+}
+
+fn export_findings_report(
+    rt: Arc<NodeRuntime>,
+    pid: String,
+    headers: HeaderMap,
+    body: ExportReportReq,
+    scan: Option<QuickScanJobRecord>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
     let fmt = ReportFormat::parse(&body.format)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     let project_name = rt
@@ -4326,7 +4351,18 @@ async fn export_report_handler(
         .unwrap_or_else(|| pid.clone());
 
     let mut allowed_ids: Option<std::collections::HashSet<String>> = None;
-    if let Some(ref cid) = body.collection_id {
+    if let Some(job) = &scan {
+        let ids: std::collections::HashSet<_> = job.passive_check_coverage.iter()
+            .flat_map(|row| &row.finding_ids)
+            .chain(job.audit_check_coverage.iter().flat_map(|row| &row.finding_ids))
+            .cloned()
+            .collect();
+        if ids.len() != job.findings_count as usize {
+            return Err(err_resp(StatusCode::CONFLICT,
+                format!("scan report links {} of {} new findings", ids.len(), job.findings_count)));
+        }
+        allowed_ids = Some(ids);
+    } else if let Some(ref cid) = body.collection_id {
         let cols = load_finding_collections(rt.store.as_ref(), &pid);
         let col = cols
             .into_iter()
@@ -4343,10 +4379,20 @@ async fn export_report_handler(
         None
     };
 
-    let all_findings = rt
-        .store
-        .list_findings(&pid)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let all_findings = if allowed_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+        Vec::new()
+    } else {
+        rt.store.list_findings(&pid)
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    if let (Some(_), Some(ids)) = (&scan, &allowed_ids) {
+        let found = all_findings.iter().filter(|finding| ids.contains(&finding.id)).count();
+        if found != ids.len() {
+            return Err(err_resp(StatusCode::CONFLICT,
+                format!("project contains {found} of {} findings linked by this scan", ids.len())));
+        }
+    }
 
     let mut items = Vec::new();
     let mut total_redactions = 0usize;
@@ -4413,6 +4459,7 @@ async fn export_report_handler(
         generator_version: spidertron_core::build_info::VERSION.into(),
         project_id: pid.clone(),
         project_name: project_name.clone(),
+        scan_job_id: scan.map(|job| job.id),
         generated_at_ms: now_ms(),
         redacted: policy.is_some(),
         total_redactions_applied: total_redactions,
@@ -4421,14 +4468,20 @@ async fn export_report_handler(
 
     let fp = bundle_fingerprint(&bundle);
     let content = render_report(&bundle, fmt);
-    let filename = format!("spidertron-report-{}.{}", project_name.replace(' ', "-"), fmt.extension());
+    let filename = match &bundle.scan_job_id {
+        Some(job) => {
+            let safe_id = job.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+            format!("spidertron-scan-{safe_id}.{}", fmt.extension())
+        }
+        None => format!("spidertron-report-{}.{}", project_name.replace(' ', "-"), fmt.extension()),
+    };
     let attr = attribution_from_headers(&headers, &rt, None, None, None);
     rt.record_action(
         &pid,
         &attr,
         "report.export",
-        "project",
-        &pid,
+        if bundle.scan_job_id.is_some() { "quickscan" } else { "project" },
+        bundle.scan_job_id.as_deref().unwrap_or(&pid),
         format!(
             "Exported {:?} report ({} findings, redacted={})",
             fmt,

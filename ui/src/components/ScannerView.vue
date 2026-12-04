@@ -179,6 +179,9 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
   const ids = reportIds.value;
   // An empty ID list requests the whole project from the export API.
   if (ids && !ids.size) return;
+  const job = props.report && ids?.size === props.report.findings_count ? props.report : null;
+  const project = `/api/projects/${encodeURIComponent(props.projectId)}`;
+  const endpoint = job ? `${project}/quickscan/${encodeURIComponent(job.id)}/reports/export` : `${project}/reports/export`;
   try {
     const res = await props.client.post<{
       filename: string;
@@ -186,10 +189,10 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
       content: string;
       findings_count: number;
       redactions_applied: number;
-    }>(`/api/projects/${props.projectId}/reports/export`, {
+    }>(endpoint, {
       format,
       redact: redactExport.value,
-      ...(ids && { finding_ids: [...ids] }),
+      ...(ids && !job && { finding_ids: [...ids] }),
     });
     const blob = new Blob([res.content], { type: res.content_type });
     const url = URL.createObjectURL(blob);

@@ -244,6 +244,9 @@ enum Commands {
         redact: bool,
         #[arg(long)]
         collection_id: Option<String>,
+        /// Export only findings created by this saved Quickscan or Site Map job
+        #[arg(long, conflicts_with = "collection_id")]
+        job_id: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -2229,13 +2232,19 @@ async fn async_main() -> Result<()> {
             format,
             redact,
             collection_id,
+            job_id,
             out,
         } => {
             let pid = client.resolve_project_id(&cli.project).await?;
+            let route = match job_id.as_deref() {
+                Some("" | "." | "..") => return Err(anyhow!("expected a scan job ID")),
+                Some(id) => format!("/api/projects/{pid}/quickscan/{}/reports/export", urlencode(id)),
+                None => format!("/api/projects/{pid}/reports/export"),
+            };
             let val = client
                 .request_json(
                     "POST",
-                    &format!("/api/projects/{pid}/reports/export"),
+                    &route,
                     Some(json!({
                         "format": format,
                         "redact": redact,

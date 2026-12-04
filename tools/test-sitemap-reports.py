@@ -3,6 +3,8 @@
 
 import argparse
 import asyncio
+import csv
+import io
 from contextlib import ExitStack, asynccontextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -369,7 +371,60 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
 
-async def check_exchange_findings(tab, project, token, target, hits, empty_project_id):
+def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id, finding):
+    api = project.split("/api/projects/")[0]
+    def run(*args):
+        return subprocess.run([str(cli), "--api-url", api, "--token", token, *args], text=True,
+            capture_output=True, cwd=work, timeout=15, env={"HOME": str(work), "SPIDERTRON_NO_AUTO_UPDATE": "1"})
+    for selected, expected in [(job_id, [finding["id"]]), (empty_job_id, [])]:
+        for fmt in ("json", "sarif", "csv", "html"):
+            path = work / f"report-{selected}.{fmt}"
+            result = run("--json", "report", "--job-id", selected, "--format", fmt, "--redact", "--out", str(path))
+            assert result.returncode == 0, result.stderr
+            exported = json.loads(result.stdout)
+            content = path.read_bytes().decode()
+            assert content == exported["content"] and exported["findings_count"] == len(expected)
+            assert exported["redacted"] and selected in exported["filename"]
+            if fmt == "json":
+                bundle = json.loads(content)
+                assert bundle["scan_job_id"] == selected and [f["id"] for f in bundle["findings"]] == expected
+            elif fmt == "sarif":
+                sarif = json.loads(content)["runs"][0]
+                assert sarif["properties"]["scan_job_id"] == selected
+                assert [r["fingerprints"]["spidertronFindingId"] for r in sarif["results"]] == expected
+            elif fmt == "csv":
+                assert [r["id"] for r in csv.DictReader(io.StringIO(content))] == expected
+            else:
+                assert selected in content and (finding["title"] in content) == bool(expected)
+    pid = project.rsplit("/", 1)[1]
+    credential = request(api + "/api/tokens", token, {"name": "Export fixture", "principal": "synthetic-reader",
+                         "role": "read_only", "project_ids": [pid]})
+    reader = credential["token"]
+    empty = request(project + "/quickscan/" + empty_job_id + "/reports/export", reader, {"format": "json"})
+    assert json.loads(empty["content"])["findings"] == []
+    try:
+        request(api + "/api/projects/" + other_pid + "/quickscan/" + job_id + "/reports/export", reader, {"format": "json"})
+    except HTTPError as error:
+        assert error.code == 403
+    else:
+        raise AssertionError("Scoped read-only credential accessed another project")
+    for extra in [{"collection_id": "unrelated"}, {"finding_ids": [finding["id"]]}]:
+        try:
+            request(project + "/quickscan/" + job_id + "/reports/export", token, {"format": "json", **extra})
+        except HTTPError as error:
+            assert error.code == 400
+        else:
+            raise AssertionError("A job export accepted conflicting selection criteria")
+    path = work / "failed-job-export.json"
+    for args in [("--project", other_pid, "report", "--job-id", job_id), ("report", "--job-id", "unknown-job")]:
+        result = run(*args, "--out", str(path))
+        assert result.returncode != 0 and "404" in result.stderr and not path.exists()
+    result = run("report", "--job-id", job_id, "--collection-id", "other", "--out", str(path))
+    assert result.returncode != 0 and not path.exists()
+    print("CLI job exports matched the single new finding and the empty repeat audit across JSON, SARIF, CSV, and HTML. Unknown and wrong-project jobs wrote no files.")
+
+
+async def check_exchange_findings(tab, project, token, target, hits, empty_project_id, cli, work):
     path = "/repeat-response"
     def capture():
         job = request(project + "/quickscan", token, {"target": target + path, "mode": "crawl",
@@ -462,6 +517,8 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
             await evaluate(f"{action}.click()")
             await until(f"document.body.innerText.includes('Findings from report {report_id[:8]}')", "report-specific findings view")
 
+        if cli:
+            check_job_exports(cli, project, token, work, empty_project_id, job["id"], duplicate["id"], finding)
         await open_report(job["id"])
         assert len(request(project + "/findings", token)) > 1
         report_rows = "document.querySelectorAll('tr:has(td select)')"
@@ -479,6 +536,7 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
         })()""")
         await until("Array.isArray(window.fixtureExport?.findings)", "report-scoped JSON export")
         assert await evaluate("window.fixtureExport.findings.map(f => f.id)") == [finding["id"]]
+        assert await evaluate("window.fixtureExport.scan_job_id") == job["id"]
         await evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'All project findings').click()")
         await until(f"{report_rows}.length > 1", "restored project finding list")
         await evaluate("document.querySelector('button[title*=\"Site Map\"]').click()")
@@ -1126,7 +1184,7 @@ def exercise(binary, chrome, cli=None):
         assert result["browser_requests_sent"] > sum(result["pages_by_depth"]) + sum(result["metadata_responses"].values())
         print("Static and browser jobs each captured four navigation pages, six discovery metadata responses and eleven other metadata responses. The browser also fetched a metadata-like subresource outside those counts.")
         asyncio.run(check_busy_project_selection(tab, project, token, target + "/mapped", crawl["id"], hits))
-        asyncio.run(check_exchange_findings(tab, project, token, target, hits, empty_project["id"]))
+        asyncio.run(check_exchange_findings(tab, project, token, target, hits, empty_project["id"], cli, work))
         check_passive_media(project, token, target, hits)
         asyncio.run(check_csp_headers(tab, project, token, target, hits, reports))
         asyncio.run(check_frame_policies(tab, project, token, target, hits))
@@ -1190,7 +1248,11 @@ def exercise(binary, chrome, cli=None):
             stale.pop("metadata_responses", None)
             with sqlite3.connect(work / "test.db") as db:
                 reports = json.loads(db.execute("SELECT value FROM node_meta WHERE key=?", (key,)).fetchone()[0])
-                reports.extend([damaged, misplaced, stale])
+                historical = dict(latest, id="unlinked-report", findings_count=1, passive_check_coverage=[], audit_check_coverage=[])
+                dangling = dict(historical, id="missing-finding", passive_check_coverage=[
+                    {"check_id": "passive.security_headers", "responses_inspected": 1, "findings_created": 1,
+                     "finding_ids": ["removed-finding"]}])
+                reports.extend([damaged, misplaced, historical, dangling, stale])
                 db.execute("UPDATE node_meta SET value=? WHERE key=?", (json.dumps(reports), key))
             expected_ids = {row["id"] for row in reports} - {damaged["id"], misplaced["id"]}
             for attempt in range(2):
@@ -1208,6 +1270,17 @@ def exercise(binary, chrome, cli=None):
                 assert interrupted["phase"] == interrupted["status"] == "interrupted"
                 assert interrupted["error_text"] == stale["error_text"]
                 assert request(base + empty_project["id"] + "/quickscan", token) == []
+                for record in (historical, dangling):
+                    try:
+                        request(base + latest["project_id"] + "/quickscan/" + record["id"] + "/reports/export", token, {"format": "json"})
+                    except HTTPError as error:
+                        assert error.code == 409
+                    else:
+                        raise AssertionError("A scan with incomplete finding links produced an export")
+                for job in reviewed_policies.values():
+                    scoped = request(base + job["project_id"] + "/quickscan/" + job["id"] + "/reports/export", token, {"format": "json"})
+                    assert scoped["findings_count"] == job["findings_count"]
+                    assert json.loads(scoped["content"])["scan_job_id"] == job["id"]
                 assert hits == before_restart, hits[len(before_restart):]
                 restored_daemon.terminate()
                 restored_daemon.wait(timeout=10)

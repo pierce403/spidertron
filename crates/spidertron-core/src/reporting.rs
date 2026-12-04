@@ -90,6 +90,8 @@ pub struct ReportBundle {
     pub generator_version: String,
     pub project_id: String,
     pub project_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_job_id: Option<String>,
     pub generated_at_ms: i64,
     pub redacted: bool,
     pub total_redactions_applied: usize,
@@ -442,7 +444,7 @@ pub fn export_report_sarif(bundle: &ReportBundle) -> String {
         }));
     }
 
-    let sarif = serde_json::json!({
+    let mut sarif = serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
@@ -464,6 +466,9 @@ pub fn export_report_sarif(bundle: &ReportBundle) -> String {
             "results": results
         }]
     });
+    if let Some(job) = &bundle.scan_job_id {
+        sarif["runs"][0]["properties"]["scan_job_id"] = serde_json::json!(job);
+    }
     serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".into())
 }
 
@@ -500,6 +505,9 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
         html_escape(&bundle.report_schema_version),
     );
 
+    if let Some(job) = &bundle.scan_job_id {
+        out.push_str(&format!("<p>Scan job <code>{}</code></p>", html_escape(job)));
+    }
     for f in &bundle.findings {
         let sev_cls = match f.severity.to_ascii_lowercase().as_str() {
             "critical" => "sev-critical",
@@ -600,6 +608,7 @@ mod tests {
         assert_eq!(snap.req_sha256, sha256_hex(orig_req));
 
         let bundle = ReportBundle {
+            scan_job_id: None,
             report_schema_version: REPORT_SCHEMA_VERSION.into(),
             generator: "Spidertron".into(),
             generator_version: "0.1.3".into(),
