@@ -830,12 +830,16 @@ async def check_frame_policies(tab, project, token, target, hits):
 
 
 async def check_partitioned_cookie(tab, project, token, target, hits):
-    origin = urlsplit(target)
     path = "/partitioned-cookie"
-    capture = request(project + "/replay/oneshot", token, {
-        "target_host": origin.hostname, "target_port": origin.port,
-        "raw_request_text": f"GET {path} HTTP/1.1\r\nHost: {origin.netloc}\r\nConnection: close\r\n\r\n",
-    })["exchange"]
+    seed = request(project + "/quickscan", token, {"target": target + path, "mode": "crawl",
+                   "max_depth": 0, "max_pages": 1})
+    def captured():
+        job = request(project + "/quickscan/" + seed["id"], token)
+        return job if job["status"] == "completed" else None
+    job = wait_for(captured, "crawl-only cookie capture")
+    capture_id = job["page_samples_by_depth"][0][0]["exchange_id"]
+    assert job["passive_responses_submitted"] == 0
+    assert not any(f["exchange_id"] == capture_id for f in request(project + "/findings", token))
     before = list(hits)
     audit = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
     def finished():
@@ -844,15 +848,31 @@ async def check_partitioned_cookie(tab, project, token, target, hits):
     result = wait_for(finished, "selected passive cookie audit")
     assert result["passive_responses_submitted"] == 1 and result["audit_requests_sent"] == 0 and hits == before
     matching = [f for f in request(project + "/findings", token)
-                if f["exchange_id"] == capture["id"] and f["rule_id"] == "passive.rejected_cookie_attributes"]
+                if f["exchange_id"] == capture_id and f["rule_id"] == "passive.rejected_cookie_attributes"]
     assert len(matching) == 1, len(matching)
-    assert matching[0]["evidence"] == "Set-Cookie header #2: Partitioned without Secure"
+    assert matching[0]["evidence"].splitlines() == [
+        "Set-Cookie header #2: Partitioned without Secure",
+        "Set-Cookie header #4: SameSite=None without Secure",
+    ]
+    missing, = [f for f in request(project + "/findings", token)
+                if f["exchange_id"] == capture_id and f["rule_id"] == "passive.insecure_cookie"]
+    assert missing["evidence"].splitlines() == [f"Set-Cookie header #{i} omits HttpOnly" for i in (1, 2, 4)]
+    family = next(row for row in result["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+    assert {matching[0]["id"], missing["id"]}.issubset(family["finding_ids"])
+    assert hits == before
     async with site_map(tab) as (evaluate, until):
         await evaluate(f"setTimeout(() => location.assign({json.dumps(target + path)}), 0)")
         await until(f"location.pathname === {json.dumps(path)} && document.readyState === 'complete'", "browser cookie control")
         names = await evaluate("document.cookie.split(';').map(pair => pair.trim().split('=')[0])")
         assert "chip_accepted" in names and "chip_rejected" not in names, names
-    print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit identified header #2 without contacting the target.")
+        assert "same_rejected" not in names, names
+    async with websockets.connect(tab["webSocketDebuggerUrl"]) as socket:
+        await socket.send(json.dumps({"id": 1, "method": "Network.getCookies", "params": {"urls": [target + path]}}))
+        data = json.loads(await asyncio.wait_for(socket.recv(), timeout=5))
+        stored = {cookie["name"]: cookie for cookie in data["result"]["cookies"]}
+        assert stored["same_accepted"]["httpOnly"] and stored["same_accepted"]["secure"]
+        assert "same_rejected" not in stored and "chip_rejected" not in stored
+    print("Chrome stored the Secure partitioned cookie and rejected the paired cookie without Secure. The saved-response audit identified both rejected fields at headers #2 and #4, and all three fields missing HttpOnly, without contacting the target.")
 
 async def check_empty_depth_report(tab, job_id, message, missing):
     async with site_map(tab) as (evaluate, until):
@@ -1078,6 +1098,8 @@ def exercise(binary, chrome, cli=None):
                 self.send_response(200)
                 self.send_header("Set-Cookie", "chip_accepted=synthetic-cookie-value; Secure; Partitioned; Path=/")
                 self.send_header("Set-Cookie", "chip_rejected=synthetic-cookie-value; Partitioned; Path=/")
+                self.send_header("Set-Cookie", "same_accepted=synthetic-cookie-value; Secure; HttpOnly; SameSite=None; Path=/")
+                self.send_header("Set-Cookie", "same_rejected=synthetic-cookie-value; SameSite=None; Path=/")
                 body = b"cookie control"
             else:
                 self.send_response(403 if self.path == "/grandchild" else (200 if self.path in pages else 404))

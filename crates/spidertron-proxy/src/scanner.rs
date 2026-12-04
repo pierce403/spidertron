@@ -799,50 +799,50 @@ impl PassiveCheck for BuiltinSecurityHeadersCheck {
             }
         }
 
-        // Report attribute combinations that conformant browsers reject.
-        for (index, hdr) in ex.resp_headers.iter()
-            .filter(|header| header.name.eq_ignore_ascii_case("set-cookie")).enumerate() {
-            let reasons = rejected_cookie_attributes(&hdr.value);
-            if reasons.is_empty() { continue; }
+        let mut rejected_cookies = Vec::new();
+        let mut unprotected_cookies = Vec::new();
+        for (index, header) in ex.resp_headers.iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("set-cookie")).enumerate()
+        {
+            let ordinal = index + 1;
+            let rejected = rejected_cookie_attributes(&header.value);
+            if !rejected.is_empty() {
+                rejected_cookies.push(format!("Set-Cookie header #{ordinal}: {}", rejected.join(", ")));
+            }
+            let mut missing = Vec::new();
+            if !cookie_has_flag(&header.value, "HttpOnly") {
+                missing.push("HttpOnly");
+            }
+            if ex.summary.scheme == "https" && !cookie_has_flag(&header.value, "Secure") {
+                missing.push("Secure");
+            }
+            if !missing.is_empty() {
+                unprotected_cookies.push(format!("Set-Cookie header #{ordinal} omits {}", missing.join(", ")));
+            }
+        }
+        if !rejected_cookies.is_empty() {
             out.push(CandidateFinding {
                 rule_id: "passive.rejected_cookie_attributes",
                 title: "Cookie attributes conflict with browser acceptance rules",
                 severity: "medium",
                 category: "session",
                 confidence: "high",
-                description: "A Set-Cookie field conflicts with the browser storage requirements for its attributes or name prefix.".into(),
-                evidence: format!("Set-Cookie header #{}: {}", index + 1, reasons.join(", ")),
+                description: "The listed Set-Cookie fields conflict with browser storage requirements.".into(),
+                evidence: rejected_cookies.join("\n"),
                 remediation: "Set Secure for Partitioned, SameSite=None, and prefixed cookies. For __Host- cookies, also set Path=/ and omit Domain.",
             });
-            break;
         }
-
-        // Check Set-Cookie flags
-        let mut cookie_index = 0;
-        for hdr in &ex.resp_headers {
-            if hdr.name.eq_ignore_ascii_case("set-cookie") {
-                cookie_index += 1;
-                let mut missing = Vec::new();
-                if !cookie_has_flag(&hdr.value, "HttpOnly") {
-                    missing.push("HttpOnly");
-                }
-                if ex.summary.scheme == "https" && !cookie_has_flag(&hdr.value, "Secure") {
-                    missing.push("Secure");
-                }
-                if !missing.is_empty() {
-                    out.push(CandidateFinding {
-                        rule_id: "passive.insecure_cookie",
-                        title: "Cookie missing protective flags",
-                        severity: "medium",
-                        category: "session",
-                        confidence: "high",
-                        description: format!("Set-Cookie header omits recommended flag(s): {}", missing.join(", ")),
-                        evidence: format!("Set-Cookie header #{cookie_index} omits {}", missing.join(", ")),
-                        remediation: "Set HttpOnly, Secure, and SameSite attributes on sensitive cookies.",
-                    });
-                    break;
-                }
-            }
+        if !unprotected_cookies.is_empty() {
+            out.push(CandidateFinding {
+                rule_id: "passive.insecure_cookie",
+                title: "Cookie missing protective flags",
+                severity: "medium",
+                category: "session",
+                confidence: "high",
+                description: "The listed Set-Cookie fields omit protective flags.".into(),
+                evidence: unprotected_cookies.join("\n"),
+                remediation: "Set HttpOnly, Secure, and SameSite attributes on sensitive cookies.",
+            });
         }
 
         // Check directory listing exposure

@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Passive findings are deduplicated by rule and exchange. For repeated Set-Cookie fields, collect every affected header ordinal before emitting one finding per rule. Include only ordinals and attribute reasons in evidence.
+
 - Check empty finding exports against a failed seed and a partially captured branch. Keep the saved status with the exported measurements. Browser timeout messages may contain target URLs, so use counts and status in the shareable coverage summary.
 
 - A successful seed can hide a child that closed without returning HTTP bytes. Exercise a branch with both a closed child and an HTTP 403 when checking crawl completion. Count the selected seed after scheme fallback, and keep browser subresources out of navigation counts.

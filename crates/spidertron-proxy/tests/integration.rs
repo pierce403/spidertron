@@ -381,6 +381,28 @@ async fn authenticated_shared_cache_policy_marks_only_explicit_unblocked_respons
 }
 
 #[tokio::test]
+async fn repeated_https_cookie_headers_keep_distinct_missing_flags_in_one_finding() {
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let (port, server) = spawn_https_server(&ctx.ca).await;
+    let raw = format!("GET /cookie-partitioned-bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let captured = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+        project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+        use_tls: true, raw_request: raw.into_bytes(), auto_content_length: false, source: TrafficSource::Replay,
+        attribution: ActorAttribution::new("tester", ActorKind::Human, Some(task_id)),
+        parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+        protocol: Default::default(), raw_h2_headers: None, session_id: None, protected_fields: Vec::new(),
+    }).await;
+    assert_eq!(captured.exchange.status_code, Some(200));
+    server.abort();
+    let audit = || run_passive_checks(store.clone(), ctx.events.clone(), &project_id, &captured.exchange.id, None);
+    let findings = audit();
+    let cookies: Vec<_> = findings.iter().filter(|f| f.rule_id == "passive.insecure_cookie").collect();
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].evidence, "Set-Cookie header #1 omits HttpOnly\nSet-Cookie header #2 omits HttpOnly, Secure");
+    assert!(audit().is_empty());
+}
+
+#[tokio::test]
 async fn cleartext_cookie_finding_covers_api_and_redirect_responses_without_cookie_values() {
     let (store, ctx, project_id, task_id) = setup_ctx();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
