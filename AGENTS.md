@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- Keep crawl depth validation at job admission and before the Site Map handler reads the tree. The HTML depth field is limited to 0–8, and the CLI and API must agree. The existing branch fixture can check invalid launches without allocating scope or sending target traffic, then exercise both valid boundary depths.
+
 - Quickscan reports live under a project-specific metadata key. A destination project can have a different ID and existing exchanges can shift every sequence. The migration CLI fixture starts with a report in each database and reopens both through the authenticated API after import. Use separate Cargo target directories for simultaneous workspace suites from different worktrees. Sharing the directory can break rustdoc's dependencies during an otherwise passing run.
 
 - **Large capture migrations:** History queries return a bounded view. For migration, walk exchange IDs oldest first by project sequence up to the last capture present when copying starts. Load each exchange separately so the batch size bounds memory and parent captures precede their children. Run `migration_pages_all_exchanges_past_old_five_thousand_limit` against SQLite and via `bash tools/test-postgres-runtime.sh` against PostgreSQL.

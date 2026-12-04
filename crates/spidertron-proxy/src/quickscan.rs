@@ -33,6 +33,14 @@ use tokio::task::JoinSet;
 pub const DEFAULT_AUDIT_REQUEST_LIMIT: u32 = 5_000;
 pub const MAX_AUDIT_REQUEST_LIMIT: u32 = 5_000;
 pub const MAX_CRAWL_PAGES: u32 = 5_000;
+pub const MAX_CRAWL_DEPTH: u32 = 8;
+
+pub fn validate_crawl_depth(depth: u32) -> Result<u32, String> {
+    if depth > MAX_CRAWL_DEPTH {
+        return Err(format!("max_depth must be between 0 and {MAX_CRAWL_DEPTH}"));
+    }
+    Ok(depth)
+}
 
 fn default_audit_request_limit() -> u32 { DEFAULT_AUDIT_REQUEST_LIMIT }
 
@@ -2060,7 +2068,7 @@ impl QuickScanRunner {
             return Err(format!("max_pages must be between 1 and {MAX_CRAWL_PAGES}"));
         }
         let max_pages = req.max_pages;
-        let max_depth = req.max_depth.clamp(0, 8);
+        let max_depth = validate_crawl_depth(req.max_depth)?;
         let concurrency = req.concurrency.clamp(1, 16);
         let delay_ms = req.delay_ms.min(5000);
         if let Some(rate) = req.requests_per_second {

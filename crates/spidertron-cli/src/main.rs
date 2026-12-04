@@ -141,7 +141,7 @@ enum Commands {
         audit_level: String,
         #[arg(long, default_value_t = 40)]
         max_pages: u32,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(0..=i64::from(spidertron_proxy::quickscan::MAX_CRAWL_DEPTH)))]
         max_depth: u32,
         #[arg(long, default_value = "static", value_parser = ["static", "browser"])]
         engine: String,
@@ -345,7 +345,7 @@ enum Commands {
         #[arg(long, default_value_t = 5000)]
         max_audit_requests: u32,
         /// Maximum link crawl depth (0..=8)
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(0..=i64::from(spidertron_proxy::quickscan::MAX_CRAWL_DEPTH)))]
         max_depth: u32,
         /// Concurrent crawl workers (1..=16)
         #[arg(long, default_value_t = 4)]
@@ -3290,6 +3290,17 @@ async fn async_main() -> Result<()> {
 #[cfg(test)]
 mod crawl_report_tests {
     use super::*;
+
+    #[test]
+    fn crawl_depth_arguments_accept_only_supported_levels() {
+        for command in ["quickscan", "sitemap-crawl"] {
+            for depth in ["0", "8"] {
+                assert!(Cli::try_parse_from(["spidertron", command, "http://example.invalid", "--max-depth", depth]).is_ok());
+            }
+            let err = Cli::try_parse_from(["spidertron", command, "http://example.invalid", "--max-depth", "9"]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+    }
 
     #[test]
     fn header_outcomes_count_only_recorded_observations() {

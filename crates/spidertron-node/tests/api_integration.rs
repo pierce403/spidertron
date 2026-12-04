@@ -4750,6 +4750,16 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
         assert_eq!(job["status"], "completed", "branch crawl exceeded 90-second deadline or failed: {job}");
         job
     }
+    let (code, response) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{target_port}/area/one"),
+            "mode": "crawl", "max_depth": 9,
+        }).to_string())).await;
+    assert_eq!(code, 400, "{response}");
+    assert!(response.contains("max_depth must be between 0 and 8"));
+    assert!(node.runtime.store.list_scope_rules(&pid).unwrap().is_empty());
+    assert!(node.runtime.quickscan.list_jobs(&pid).is_empty());
+    assert!(hits.lock().unwrap().is_empty());
     for path in ["/area/one", "/area/two"] {
         run_job(&node, &pid, token, "quickscan", serde_json::json!({
             "target": format!("http://127.0.0.1:{target_port}{path}"),
@@ -4762,11 +4772,24 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
     let directory = tree["roots"][0]["children"].as_array().unwrap().iter()
         .find(|n| n["path"] == "/area").unwrap();
     let directory_id = directory["id"].as_str().unwrap();
+    let before = hits.lock().unwrap().clone();
+    let jobs = node.runtime.quickscan.list_jobs(&pid).len();
+    for engine in ["static", "browser"] {
+        let (code, response) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/sitemap/crawl"),
+            Some(token), None, None, Some(&serde_json::json!({
+                "node_id": directory_id, "max_depth": 9, "engine": engine,
+            }).to_string())).await;
+        assert_eq!(code, 400, "{response}");
+        assert!(response.contains("max_depth must be between 0 and 8"));
+    }
+    assert_eq!(node.runtime.quickscan.list_jobs(&pid).len(), jobs);
+    assert_eq!(*hits.lock().unwrap(), before);
     hits.lock().unwrap().clear();
     let job = run_job(&node, &pid, token, "sitemap/crawl", serde_json::json!({
         "node_id": directory_id, "mode": "crawl", "max_pages": 10,
-        "max_depth": 2, "requests_per_second": 100.0,
+        "max_depth": 8, "requests_per_second": 100.0,
     })).await;
+    assert_eq!(job["max_depth"], 8);
     assert_eq!(job["branch_path_prefix"], "/area");
     assert_eq!(job["audit_requests_sent"], 0);
     let observed = hits.lock().unwrap().clone();

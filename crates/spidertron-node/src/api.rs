@@ -1790,6 +1790,8 @@ async fn start_site_map_crawl(
     if !(1..=5000).contains(&body.max_pages) {
         return Err(err_resp(StatusCode::BAD_REQUEST, "max_pages must be between 1 and 5000"));
     }
+    spidertron_proxy::quickscan::validate_crawl_depth(body.max_depth)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     if body.allow_state_changing {
         return Err(err_resp(StatusCode::BAD_REQUEST, "Site Map branch crawl supports GET seeds only; audit recorded POST inputs separately"));
     }
