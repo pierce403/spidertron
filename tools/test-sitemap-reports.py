@@ -367,17 +367,31 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
         await evaluate(f"{response_tab}.click()")
         pane = "document.querySelector('.response-findings')"
         await until(f"{pane}?.innerText.includes('No stored findings')", "empty before audit")
+        inspections = f"""{pane}?.querySelector('[aria-label="Passive checks for this response"]')"""
+        await until(f"{inspections}?.innerText.includes('No passive check sample')", "crawl-only report has no passive samples")
         before = list(hits)
         job = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
         url = project + "/quickscan/" + job["id"]
         wait_for(lambda: request(url, token)["status"] == "completed", "passive response findings")
         await until(f"{pane}?.querySelector('code')?.textContent === 'passive.missing_x_content_type_options'", "live linked finding")
+        async def check_samples(job_id, count):
+            await until(f"{inspections}?.querySelector('h4')?.innerText.includes({json.dumps(job_id[:8])})",
+                        "response inspections display the chosen report")
+            rows = f"[...({inspections}?.querySelectorAll('li') ?? [])]"
+            await until(f"{rows}.some(el => el.innerText.includes('passive.security_headers · Signals {count} · Findings created {count}'))",
+                        "exact header check outcome")
+            await until(f"{rows}.some(el => el.innerText.includes('passive.secrets_and_disclosures · Signals 0 · Findings created 0'))",
+                        "second passive check ran without a signal")
+        await check_samples(job["id"], 1)
         expected = [f for f in request(project + "/findings", token) if f["exchange_id"] == first["exchange_id"]]
         finding, = expected
         await evaluate(f"{pane}.querySelector('summary').click()")
         text = await evaluate(f"{pane}.innerText")
         for key in ("title", "severity", "status", "confidence", "description", "evidence", "remediation"):
             assert finding[key] in text, (key, text)
+        duplicate = request(project + "/sitemap/audit", token, {"node_id": target + path, "audit_level": "passive"})
+        await until(f"{inspections}?.querySelector('h4')?.innerText.includes({json.dumps(duplicate['id'][:8])})"
+                    f" && {inspections}.innerText.includes('Duplicates suppressed 1')", "repeat audit retained duplicate evidence")
         assert hits == before
         second = capture()
         before = list(hits)
@@ -397,8 +411,15 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
             await until(f"document.querySelector('.split-h')?.innerText.includes('Request #{seq}')", "selected saved response")
         await select_sample(second)
         await until(f"{pane}?.innerText.includes('No stored findings')", "second capture of the same URL is clean")
+        await check_samples(repeat["id"], 0)
         await select_sample(first)
         await until(f"{pane}?.querySelectorAll('details').length === 1", "older response retains its finding")
+        await until(f"{inspections}?.innerText.includes('No passive check sample')", "new audit did not inspect the older capture")
+        selector = "document.querySelector('.toolbar.mono label select')"
+        await evaluate(f"(() => {{ const el = {selector}; el.value = {json.dumps(job['id'])}; el.dispatchEvent(new Event('change')); }})()")
+        await check_samples(job["id"], 1)
+        await select_sample(second)
+        await until(f"{inspections}?.innerText.includes('No passive check sample')", "older audit did not inspect the newer capture")
         projects = """document.querySelector('select[aria-label="Active Project"]')"""
         original = await evaluate(f"{projects}.value")
         for pid in (empty_project_id, original):
@@ -410,6 +431,7 @@ async def check_exchange_findings(tab, project, token, target, hits, empty_proje
             else:
                 await until(f"Boolean({node})", "original project restored")
         assert hits == before
+    print("The response inspector distinguished a zero-signal inspection from a missing sample, retained a suppressed duplicate and followed report selection across two captures.")
     print("Site Map displayed the exact finding, evidence and remediation for the older of two captures at one URL. The newer capture showed no findings, and switching between them sent no target requests.")
 
 def check_passive_media(project, token, target, hits):

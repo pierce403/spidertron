@@ -229,6 +229,16 @@ const responseFindings = computed(() => {
   if (!exchange || exchange.project_id !== props.projectId || !props.projectFindings) return null;
   return props.projectFindings.filter(f => f.project_id === exchange.project_id && f.exchange_id === exchange.id);
 });
+const responseInspections = computed(() => {
+  const exchange = exchangeDetail.value?.summary;
+  const job = displayedJob.value;
+  if (!exchange || !job || exchange.project_id !== job.project_id) return [];
+  return (job.passive_check_coverage ?? []).flatMap(row =>
+    (row.recent_responses ?? [])
+      .filter(sample => sample.exchange_id === exchange.id)
+      .map(sample => ({ check: row.check_id, sample }))
+  );
+});
 const artifactJson = ref("");
 
 let treeLoadVersion = 0;
@@ -1097,6 +1107,17 @@ onMounted(() => {
               <p v-if="f.evidence"><strong>Evidence</strong><br>{{ f.evidence }}</p>
               <p v-if="f.remediation"><strong>Remediation</strong><br>{{ f.remediation }}</p>
             </details>
+            <section v-if="displayedJob" aria-label="Passive checks for this response">
+              <h4>Passive checks in report {{ displayedJob.id.slice(0, 8) }}</h4>
+              <ul v-if="responseInspections.length">
+                <li v-for="({ check, sample }, index) in responseInspections" :key="index">
+                  {{ check }} · Signals {{ sample.signals_detected }} · Findings created {{ sample.findings_created }}
+                  <span v-if="sample.findings_suppressed"> · Duplicates suppressed {{ sample.findings_suppressed }}</span>
+                  <span v-if="sample.storage_errors"> · {{ sample.storage_errors }} storage errors</span>
+                </li>
+              </ul>
+              <p v-else>No passive check sample for this response in this report.</p>
+            </section>
           </div>
         </div>
       </section>
