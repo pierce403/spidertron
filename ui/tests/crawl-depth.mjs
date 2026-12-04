@@ -26,6 +26,12 @@ try {
   const cells = Array.from(report.matchAll(/<td\b[^>]*>(\d+)<\/td>/g), match => Number(match[1]));
   assert.deepEqual(cells, [0, 2, 1, 0, 2, 1]);
   assert.doesNotMatch(report, /in History/);
+  assert.doesNotMatch(report, /HTTP responses by status/);
+  const statuses = await render({ pages_by_depth: [4, 0, 1],
+    http_status_counts_by_depth: [{ 200: 2, 403: 1, unavailable: 1 }, {}, { 404: 1 }] });
+  assert.match(statuses, /HTTP responses by status/);
+  assert.match(statuses, /200 × 2, 403 × 1, No parsed status × 1/);
+  assert.match(statuses, /404 × 1/);
   const withSample = await render({ pages_by_depth: [1], page_samples_by_depth: [[{ exchange_id: "saved", sequence_num: 41 }]] });
   assert.match(withSample, /Open request #41 at depth 0 in History/);
   for (const job of [{}, { pages_by_depth: [] }]) {

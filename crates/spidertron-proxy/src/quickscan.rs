@@ -22,7 +22,7 @@ use spidertron_core::http::{decoded_body_view_bounded, find_header_end, header_v
 use spidertron_core::scope::{is_in_scope, ScopeRule, ScopeRuleType};
 use spidertron_core::sitemap::{path_matches_prefix, SiteMapNodeKind};
 use spidertron_store::{ExchangeSummary, ProjectStore};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -259,6 +259,8 @@ pub struct QuickScanJobRecord {
     pub pages_by_depth: Vec<u32>,
     #[serde(default)]
     pub page_samples_by_depth: Vec<Vec<CrawlPageSample>>,
+    #[serde(default)]
+    pub http_status_counts_by_depth: Vec<BTreeMap<String, u32>>,
     pub urls_discovered: u32,
     pub findings_count: u32,
     #[serde(default)]
@@ -283,6 +285,7 @@ pub struct CrawlPageSample {
 #[derive(Default)]
 struct CrawlDepthReport {
     counts: Vec<u32>,
+    statuses: Vec<BTreeMap<String, u32>>,
     samples: Vec<Vec<CrawlPageSample>>,
 }
 
@@ -293,8 +296,12 @@ impl CrawlDepthReport {
         if self.counts.len() <= index {
             self.counts.resize(index + 1, 0);
             self.samples.resize_with(index + 1, Vec::new);
+            self.statuses.resize_with(index + 1, BTreeMap::new);
         }
         self.counts[index] = self.counts[index].saturating_add(1);
+        let status = exchange.status_code.map(|code| code.to_string())
+            .unwrap_or_else(|| "unavailable".to_owned());
+        *self.statuses[index].entry(status).or_default() += 1;
         if exchange.sequence_num > 0 && self.samples[index].len() < SAMPLES_PER_DEPTH {
             self.samples[index].push(CrawlPageSample {
                 exchange_id: exchange.id.clone(),
@@ -307,6 +314,7 @@ impl CrawlDepthReport {
         job.depth_reached = self.counts.len().saturating_sub(1) as u32;
         job.pages_by_depth.clone_from(&self.counts);
         job.page_samples_by_depth.clone_from(&self.samples);
+        job.http_status_counts_by_depth.clone_from(&self.statuses);
     }
 }
 
@@ -1703,6 +1711,7 @@ impl QuickScanRunner {
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
+            http_status_counts_by_depth: Vec::new(),
             urls_discovered: 0,
             findings_count: 0,
             passive_responses_submitted: 0,
@@ -2124,6 +2133,7 @@ impl QuickScanRunner {
             depth_reached: 0,
             pages_by_depth: Vec::new(),
             page_samples_by_depth: Vec::new(),
+            http_status_counts_by_depth: Vec::new(),
             urls_discovered: 1,
             findings_count: 0,
             passive_responses_submitted: 0,

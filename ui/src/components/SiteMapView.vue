@@ -697,11 +697,16 @@ onMounted(() => {
     <summary>Pages by crawl depth</summary>
     <table v-if="displayedJob.pages_by_depth?.length" class="grid">
       <thead><tr><th scope="col">Navigation depth</th><th scope="col">Pages captured</th>
+        <th v-if="displayedJob.http_status_counts_by_depth?.length" scope="col">HTTP responses by status</th>
         <th v-if="displayedJob.page_samples_by_depth?.length" scope="col">Saved requests (up to 8 per depth)</th>
       </tr></thead>
       <tbody>
         <tr v-for="(count, depth) in displayedJob.pages_by_depth" :key="depth">
           <td>{{ depth }}</td><td>{{ count }}</td>
+          <td v-if="displayedJob.http_status_counts_by_depth?.length">
+            {{ Object.entries(displayedJob.http_status_counts_by_depth[depth] ?? {})
+              .map(([status, total]) => `${status === 'unavailable' ? 'No parsed status' : status} × ${total}`).join(', ') || '—' }}
+          </td>
           <td v-if="displayedJob.page_samples_by_depth?.length">
             <button v-for="sample in displayedJob.page_samples_by_depth[depth]" :key="sample.exchange_id"
               class="btn" type="button" :aria-label="`Open request #${sample.sequence_num} at depth ${depth} in History`"

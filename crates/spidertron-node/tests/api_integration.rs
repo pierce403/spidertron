@@ -1934,7 +1934,11 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
                 } else {
                     ("text/plain", "missing")
                 };
-                let status = if body == "missing" { "404 Not Found" } else { "200 OK" };
+                let status = match (path, body) {
+                    ("/entry/259", _) => "403 Forbidden",
+                    (_, "missing") => "404 Not Found",
+                    _ => "200 OK",
+                };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = socket.write_all(response.as_bytes()).await;
             });
@@ -1978,6 +1982,7 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     assert_eq!(job["max_pages"], 300);
     assert!(job["pages_crawled"].as_u64().unwrap() > 250, "{job}");
     assert_eq!(hits.lock().unwrap().len(), 260);
+    assert_eq!(job["http_status_counts_by_depth"], serde_json::json!([{"200": 260, "403": 1}]));
     assert!(hits.lock().unwrap().contains("/entry/259"));
     assert!(job["pages_by_depth"][0].as_u64().unwrap() > 250);
     let samples = job["page_samples_by_depth"][0].as_array().unwrap();

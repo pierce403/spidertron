@@ -104,6 +104,8 @@ async def inspect(tab, target, hits, empty_project_id):
         table = "Array.from(document.querySelectorAll('.crawl-depth-report tbody tr'), row => [Number(row.cells[0].innerText), Number(row.cells[1].innerText)])"
         rows = await evaluate(table)
         assert rows == [[0, 2], [1, 1], [2, 1]], rows
+        statuses = await evaluate("Array.from(document.querySelectorAll('.crawl-depth-report tbody tr'), row => row.cells[2].innerText.trim())")
+        assert statuses == ["200 × 2", "200 × 1", "403 × 1"], statuses
         before_inspection = list(hits)
         samples = ".crawl-depth-report tbody tr:last-child button"
         assert await evaluate(f"document.querySelectorAll('{samples}').length") == 1
@@ -289,6 +291,7 @@ def check_response_selection(project, token, target, hits, tab, database):
 
 
 def check_depth_samples(project, token, job):
+    assert job["http_status_counts_by_depth"] == [{"200": 2}, {"200": 1}, {"403": 1}], job
     by_depth = []
     for count, samples in zip(job["pages_by_depth"], job["page_samples_by_depth"], strict=True):
         assert len(samples) == min(count, 8)
@@ -319,7 +322,7 @@ def exercise(binary, chrome):
                      "/grandchild": b'<a href="/too-deep">beyond</a>'}
             pages.update({"/response-check/metadata": b"sample", "/response-check/ok": b"ok", "/response-check/mixed": b"first response"})
             body = pages.get(self.path, b"missing")
-            self.send_response(200 if self.path in pages else 404)
+            self.send_response(403 if self.path == "/grandchild" else (200 if self.path in pages else 404))
             self.send_header("Content-Type", "application/xml" if self.path == "/sitemap.xml" else "text/html")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -412,7 +415,7 @@ def exercise(binary, chrome):
         result = request(url, token)
         assert result["status"] == "completed", result["error_text"]
         check_depth_samples(project, token, result)
-        print("Static and browser crawls retained the original exchanges at depths 0, 1, and 2; opening the depth-two sample rendered its saved HTTP request and response.")
+        print("Static and browser crawls recorded two HTTP 200 pages at depth zero, one HTTP 200 at depth one, and one HTTP 403 at depth two. History opened the saved depth-two request and response.")
         print(f"Inspected the saved /mapped exchange twice. Header check created {first['findings_created']} findings then suppressed {second['findings_suppressed']} duplicates. Disclosure check recorded zero signals.")
         print("Reopened depth counts [2, 1, 1] after a passive endpoint audit and returned to its report with zero target requests.")
 
