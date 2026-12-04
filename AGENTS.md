@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **History result cost:** Keep a one-row first request at one candidate. Require the exact-status index to seek rare and absent codes under the VM-work guard on 20,000 SQLite records. Only extract a required positive status equality from an HTTPQL conjunction. Combining status filters must intersect bounds and keep missing statuses, OR and NOT semantics intact.
+
 - **Passive body decoding:** The decoded inspector view can contain original wire bytes after a transfer or content decode error. Check `decoding_failed` before treating those bytes as HTML or decoded-body evidence. Keep independent header observations, report incomplete body coverage, and preserve the original capture. `tools/test-sitemap-reports.py` compares browser decoding, selected audits, the desktop report and the CLI on valid gzip, malformed gzip and unsupported content coding.
 
 - **Saved History query coverage:** A 5,000-row return cap before HTTPQL or sorting silently hides older matches. Use the ordered summary cursor in `spidertron-store/src/history.rs`, apply predicates and offset, then stop at the requested result count. Keep bytewise text order, nullable statuses and descending sequence tie breaks consistent on SQLite and PostgreSQL. The node integration tests use 5,001 captures with one distinctive oldest response. The SQLite authorizer test denies wire-column reads during ordinary metadata search.

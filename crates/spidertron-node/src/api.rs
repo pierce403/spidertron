@@ -1558,6 +1558,7 @@ async fn list_exchanges(
     let req_limit = q.limit.unwrap_or(250);
     let req_offset = q.offset.unwrap_or(0);
     let has_custom_post = compiled_httpql.is_some() || q.sort_by.is_some();
+    let required_status = compiled_httpql.as_ref().and_then(|q| q.required_http_status());
 
     let filter = ExchangeFilter {
         scheme: q.scheme,
@@ -1567,8 +1568,8 @@ async fn list_exchanges(
         method: q.method,
         path_contains: q.path,
         path_prefix: q.path_prefix,
-        status_min: q.status_min,
-        status_max: q.status_max,
+        status_min: q.status_min.into_iter().chain(required_status).max(),
+        status_max: q.status_max.into_iter().chain(required_status).min(),
         content_type: q.content_type,
         source: q.source,
         actor_name: q.actor_name,

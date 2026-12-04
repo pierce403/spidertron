@@ -89,6 +89,35 @@ impl SqliteStore {
             .lock()
             .map_err(|_| StoreError::Db("sqlite mutex poisoned".into()))
     }
+
+    fn project_summary_page(
+        &self,
+        project: &str,
+        before: Option<i64>,
+        status: Option<u16>,
+        limit: usize,
+    ) -> StoreResult<Vec<ExchangeSummary>> {
+        let limit = limit.clamp(1, 1000) as i64;
+        let status = status.map(i32::from);
+        let sql = crate::history::project_summary_sql(
+            SqlDialect::Sqlite,
+            before.is_some(),
+            status.is_some(),
+        );
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&project, &limit];
+        if let Some(ref n) = before {
+            args.push(n);
+        }
+        if let Some(ref code) = status {
+            args.push(code);
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&sql).map_err(map_db)?;
+        let rows = stmt
+            .query_map(args.as_slice(), row_to_exchange_summary)
+            .map_err(map_db)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db)
+    }
 }
 
 fn map_db(e: rusqlite::Error) -> StoreError {
@@ -608,28 +637,12 @@ impl ProjectStore for SqliteStore {
         Ok(rows)
     }
 
-    fn list_project_exchange_summaries_page(&self, project_id: &str, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
-        let conn = self.lock()?;
-        let cap = limit.clamp(1, 1000) as i64;
-        // Keep the cursor as a direct range predicate. An optional-cursor OR
-        // makes SQLite rescan the project's newer rows on every deep page.
-        let cursor_clause = if before_sequence.is_some() { "AND sequence_num < ?3" } else { "" };
-        let sql = format!(
-            "SELECT {columns}
-             FROM exchanges
-             WHERE project_id = ?1 {cursor_clause}
-             ORDER BY sequence_num DESC LIMIT ?2",
-            columns = crate::history::SUMMARY_COLUMNS
-        );
-        let mut stmt = conn.prepare(&sql).map_err(map_db)?;
-        let rows = match before_sequence {
-            Some(before) => stmt.query_map(params![project_id, cap, before], row_to_exchange_summary),
-            None => stmt.query_map(params![project_id, cap], row_to_exchange_summary),
-        }
-            .map_err(map_db)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_db)?;
-        Ok(rows)
+    fn list_status_summaries_page(&self, project: &str, status: u16, before: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        self.project_summary_page(project, before, Some(status), limit)
+    }
+
+    fn list_project_exchange_summaries_page(&self, project: &str, before: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        self.project_summary_page(project, before, None, limit)
     }
 
     fn migration_exchange_ids(

@@ -101,6 +101,25 @@ fn origin_cursor_page_work_is_bounded_at_depth() {
 }
 
 #[test]
+fn ordinary_history_uses_requested_first_page_and_seeks_exact_status() {
+    let (store, pid) = fixture(20_000);
+    store.lock().unwrap().execute("UPDATE exchanges SET status_code=418 WHERE project_id=?1 AND sequence_num IN (1,51)", [&pid]).unwrap();
+    let filter = ExchangeFilter { limit: 1, ..Default::default() };
+    let (_, direct_work) = measured_vm_work(&store, || store.list_project_exchange_summaries_page(&pid, None, 1).unwrap());
+    let (first, lookup_work) = measured_vm_work(&store, || store.list_exchanges(&pid, &filter).unwrap());
+    assert_eq!(first[0].sequence_num, 20_000);
+    assert!(lookup_work <= direct_work * 2, "first result overfetched: {lookup_work} vs {direct_work}");
+    for (code, offset, expected) in [(418, 0, Some(51)), (418, 1, Some(1)), (404, 0, None)] {
+        let exact = ExchangeFilter { status_min: Some(code), status_max: Some(code), offset, ..filter.clone() };
+        let (matches, work) = measured_vm_work(&store, || store.list_exchanges(&pid, &exact).unwrap());
+        assert_eq!(matches.first().map(|row| row.sequence_num), expected);
+        assert!(work <= 512, "exact status query scanned unrelated captures: {work} VM steps");
+    }
+    let older = store.list_status_summaries_page(&pid, 418, Some(51), 5).unwrap();
+    assert_eq!(older.iter().map(|r| r.sequence_num).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
 fn summary_pages_never_read_wire_bodies() {
     let (store, pid) = fixture(8);
     store.lock().unwrap().authorizer(Some(|context: AuthContext<'_>| {

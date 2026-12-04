@@ -79,7 +79,9 @@ pub trait ProjectStore: Send + Sync {
     }
 
     fn list_exchange_summaries(&self, project_id: &str, limit: usize) -> StoreResult<Vec<ExchangeSummary>>;
-    /// Newest-first project page; `before_sequence` is an exclusive cursor.
+    /// Newest-first page for one HTTP status. The sequence cursor is exclusive.
+    fn list_status_summaries_page(&self, project: &str, status: u16, before: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>>;
+    /// Newest-first project page with an exclusive sequence cursor.
     fn list_project_exchange_summaries_page(&self, project_id: &str, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>>;
     /// Next 1,000 exchange IDs in chronological order inside a migration snapshot.
     fn migration_exchange_ids(

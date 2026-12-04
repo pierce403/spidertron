@@ -95,6 +95,25 @@ pub(crate) const SUMMARY_COLUMNS: &str = "id,project_id,sequence_num,scheme,host
     status_code,content_type,req_len,resp_len,duration_ms,source,actor_name,actor_kind,task_id,parent_exchange_id,
     in_scope,intercepted,modified,is_websocket,tags_json,notes,error_text,created_at_ms,attempt_state,failure_stage,transforms_json,truncated";
 
+/// Keep cursor and status as direct index predicates. Nullable-parameter OR
+/// clauses force SQLite to revisit newer entries on deep pages.
+pub(crate) fn project_summary_sql(dialect: SqlDialect, cursor: bool, status: bool) -> String {
+    let mark = match dialect {
+        SqlDialect::Sqlite => "?",
+        SqlDialect::Postgres => "$",
+    };
+    let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM exchanges WHERE project_id={mark}1");
+    if cursor {
+        sql.push_str(&format!(" AND sequence_num<{mark}3"));
+    }
+    if status {
+        let n = if cursor { 4 } else { 3 };
+        sql.push_str(&format!(" AND status_code={mark}{n}"));
+    }
+    sql.push_str(&format!(" ORDER BY sequence_num DESC LIMIT {mark}2"));
+    sql
+}
+
 /// Effective messages used for local search. Original and interim wire copies and
 /// base64 export representations are only needed when opening the full detail.
 pub struct HistoryText {
@@ -173,20 +192,22 @@ impl HistorySearch {
         needs_detail: bool,
         accepts: impl Fn(&ExchangeSummary, Option<&HistoryText>) -> bool,
     ) -> StoreResult<bool> {
-        if self.rows.len() >= self.limit {
+        let status_bounds = self.filter.status_min.zip(self.filter.status_max);
+        if self.rows.len() >= self.limit || status_bounds.is_some_and(|(lo, hi)| lo > hi) {
             return Ok(true);
         }
         let count = self
             .limit
             .saturating_sub(self.rows.len())
             .saturating_add(self.skip)
-            .clamp(32, 256);
+            .clamp(if self.cursor.is_some() { 32 } else { 1 }, 256);
         let page = if self.order.newest_first() {
-            store.list_project_exchange_summaries_page(
-                project,
-                self.cursor.as_ref().map(|s| s.sequence_num),
-                count,
-            )?
+            let before = self.cursor.as_ref().map(|s| s.sequence_num);
+            if let Some((status, _)) = status_bounds.filter(|(lo, hi)| lo == hi) {
+                store.list_status_summaries_page(project, status, before, count)?
+            } else {
+                store.list_project_exchange_summaries_page(project, before, count)?
+            }
         } else {
             if self.high_sequence.is_none() {
                 let newest = store.list_project_exchange_summaries_page(project, None, 1)?;

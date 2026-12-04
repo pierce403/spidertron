@@ -73,6 +73,36 @@ impl PostgresStore {
             operation(guard.as_mut().expect("client is present until store drop"))
         })
     }
+
+    fn project_summary_page(
+        &self,
+        project: &str,
+        before: Option<i64>,
+        status: Option<u16>,
+        limit: usize,
+    ) -> StoreResult<Vec<ExchangeSummary>> {
+        let limit = limit.clamp(1, 1000) as i64;
+        let status = status.map(i32::from);
+        let sql = crate::history::project_summary_sql(
+            SqlDialect::Postgres,
+            before.is_some(),
+            status.is_some(),
+        );
+        self.with_client(|c| {
+            let mut args: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&project, &limit];
+            if let Some(ref n) = before {
+                args.push(n);
+            }
+            if let Some(ref code) = status {
+                args.push(code);
+            }
+            Ok(c.query(&sql, &args)
+                .map_err(map_pg)?
+                .iter()
+                .map(pg_row_exchange_summary)
+                .collect())
+        })
+    }
 }
 
 impl Drop for PostgresStore {
@@ -613,23 +643,12 @@ impl ProjectStore for PostgresStore {
         })
     }
 
-    fn list_project_exchange_summaries_page(&self, project_id: &str, before_sequence: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
-        self.with_client(|c| {
-            let cap = limit.clamp(1, 1000) as i64;
-            let cursor_clause = if before_sequence.is_some() { "AND sequence_num < $3" } else { "" };
-            let sql = format!(
-                "SELECT {columns}
-                 FROM exchanges
-                 WHERE project_id = $1 {cursor_clause}
-                 ORDER BY sequence_num DESC LIMIT $2",
-                columns = crate::history::SUMMARY_COLUMNS
-            );
-            let rows = match before_sequence {
-                Some(before) => c.query(&sql, &[&project_id, &cap, &before]),
-                None => c.query(&sql, &[&project_id, &cap]),
-            }.map_err(map_pg)?;
-            Ok(rows.iter().map(pg_row_exchange_summary).collect())
-        })
+    fn list_status_summaries_page(&self, project: &str, status: u16, before: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        self.project_summary_page(project, before, Some(status), limit)
+    }
+
+    fn list_project_exchange_summaries_page(&self, project: &str, before: Option<i64>, limit: usize) -> StoreResult<Vec<ExchangeSummary>> {
+        self.project_summary_page(project, before, None, limit)
     }
 
     fn migration_exchange_ids(

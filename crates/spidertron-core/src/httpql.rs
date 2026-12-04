@@ -188,6 +188,19 @@ impl HttpqlQuery {
         walk(&self.expr)
     }
 
+    /// An equality that every matching HTTP exchange must satisfy. Keep OR
+    /// and NOT subtrees opaque; the normal evaluator still decides every match.
+    pub fn required_http_status(&self) -> Option<u16> {
+        fn required(expr: &HttpqlExpr) -> Option<u16> {
+            match expr {
+                HttpqlExpr::Pred(Predicate::IntMatch { field: "resp.code", op: IntOp::Eq(code) }) => u16::try_from(*code).ok(),
+                HttpqlExpr::And(left, right) => required(left).or_else(|| required(right)),
+                _ => None,
+            }
+        }
+        required(&self.expr)
+    }
+
     pub fn matches_http(&self, view: &HttpExchangeView<'_>) -> bool {
         eval_http(&self.expr, view)
     }
@@ -1105,6 +1118,21 @@ mod tests {
             resp_text: "HTTP/2 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\":\"forbidden\"}",
             req_headers_text: "X-Role: admin",
             resp_headers_text: "Content-Type: application/json",
+        }
+    }
+
+    #[test]
+    fn only_required_status_equalities_can_narrow_history_candidates() {
+        for (expr, code) in [
+            ("resp.status.eq:418", Some(418)),
+            ("in_scope AND (resp.code.eq:418 AND req.method.eq:\"GET\")", Some(418)),
+            ("(resp.code.eq:403 OR resp.code.eq:418) AND resp.code.eq:200", Some(200)),
+            ("resp.code.eq:418 OR resp.code.eq:200", None),
+            ("NOT resp.code.eq:418", None),
+            ("resp.code.gte:400", None),
+            ("resp.code.eq:65536", None),
+        ] {
+            assert_eq!(parse_httpql(expr).unwrap().required_http_status(), code, "{expr}");
         }
     }
 

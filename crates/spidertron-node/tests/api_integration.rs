@@ -290,6 +290,10 @@ async fn check_deep_history(database_url: Option<String>) {
         assert_eq!(sequences(&node, &project.id, &page).await, expected, "{field}");
     }
     assert!(sequences(&node, &project.id, "httpql=resp.code.eq:404").await.is_empty());
+    assert!(sequences(&node, &project.id, "status_min=500&httpql=resp.code.eq:418").await.is_empty());
+    assert_eq!(sequences(&node, &project.id, "httpql=resp.code.eq:418%20OR%20resp.code.eq:200&limit=1").await, [5000]);
+    assert_eq!(sequences(&node, &project.id, "httpql=resp.code.eq:200%20AND%20req.path.eq:%22/second%22&offset=300&limit=2").await, [4700,4699]);
+    assert_eq!(sequences(&node, &project.id, "httpql=NOT%20resp.code.eq:418&limit=1").await, [5001]);
     assert!(sequences(&node, &other.id, "httpql=resp.code.eq:200").await.is_empty());
     assert!(sequences(&node, &project.id, "sort_by=code&limit=0").await.is_empty());
     assert_eq!(sequences(&node, &project.id, "sort_by=seq&offset=5000&limit=1").await, [1]);
