@@ -1,3 +1,5 @@
+pub mod owasp;
+
 use crate::curl::to_curl_command;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -107,6 +109,8 @@ pub struct ReportBundle {
     pub scan_job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_coverage: Option<ScanCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owasp_evidence: Option<owasp::OwaspEvidence>,
     pub generated_at_ms: i64,
     pub redacted: bool,
     pub total_redactions_applied: usize,
@@ -487,6 +491,9 @@ pub fn export_report_sarif(bundle: &ReportBundle) -> String {
     if let Some(coverage) = &bundle.scan_coverage {
         sarif["runs"][0]["properties"]["scan_coverage"] = serde_json::json!(coverage);
     }
+    if let Some(evidence) = &bundle.owasp_evidence {
+        sarif["runs"][0]["properties"]["owasp_evidence"] = serde_json::json!(evidence);
+    }
     serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".into())
 }
 
@@ -510,6 +517,7 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
          .badge{{display:inline-block;padding:.15rem .5rem;border-radius:4px;font-size:.78rem;font-weight:700;text-transform:uppercase;margin-right:.4rem}}\
          .sev-critical,.sev-high{{background:#7f1d1d;color:#fecaca}} .sev-medium{{background:#78350f;color:#fde68a}} .sev-low,.sev-info{{background:#1e3a5f;color:#bfdbfe}}\
          pre{{background:#0d0f12;border:1px solid #2b303b;padding:.75rem;border-radius:6px;overflow-x:auto;font-size:.82rem;white-space:pre-wrap;word-break:break-word}}\
+         .owasp-evidence{{border-collapse:collapse;width:100%;font-size:.92rem}} .owasp-evidence th,.owasp-evidence td{{text-align:left;vertical-align:top;padding:.4rem;border-bottom:1px solid #888}} .owasp-evidence ul{{margin:0;padding-left:1rem}}\
          @media print{{body{{background:#fff;color:#111}} .card{{background:#fff;border-color:#ccc}} pre{{background:#f5f5f5;color:#111}}}}\
          </style></head><body>\
          <h1>Spidertron Report: {}</h1>\
@@ -546,6 +554,32 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
         if let Some(count) = scan.navigation_responses_missing {
             out.push_str(&format!("<p>Navigation attempts without a captured response: {count}</p>"));
         }
+    }
+    if let Some(evidence) = &bundle.owasp_evidence {
+        use std::fmt::Write;
+        out.push_str("<h2>OWASP Top 10 evidence</h2><p>Spidertron groups recorded observations by the <a href=\"https://top10.owasp.org/2025/\">OWASP Top 10:2025</a>. Each row describes specific checks. Whole-category coverage requires separate review.</p>");
+        out.push_str("<table class=\"owasp-evidence\"><thead><tr><th scope=\"col\">Category</th><th scope=\"col\">Recorded evidence</th></tr></thead><tbody>");
+        for category in &evidence.categories {
+            let _ = write!(out, "<tr><th scope=\"row\">{} {}</th><td>", html_escape(&category.id), html_escape(&category.name));
+            if category.rules.is_empty() {
+                out.push_str("No mapped evidence");
+            } else {
+                out.push_str("<ul>");
+                for (rule, observed) in &category.rules {
+                    let _ = write!(out, "<li><code>{}</code> · {} exported findings", html_escape(rule), observed.exported_finding_ids.len());
+                    if let Some(h) = &observed.header_observations {
+                        let _ = write!(out, " · header observations ({} signal, {} no signal, {} inapplicable)", h.signal, h.no_signal, h.not_applicable);
+                    }
+                    if let Some(c) = &observed.recorded_checks {
+                        let _ = write!(out, " · recorded checks ({} completed, {} skipped, {} incomplete, {} errors)", c.completed, c.skipped, c.incomplete, c.error);
+                    }
+                    out.push_str("</li>");
+                }
+                out.push_str("</ul>");
+            }
+            out.push_str("</td></tr>");
+        }
+        let _ = write!(out, "</tbody></table><p>{} exported findings and {} check entries fall outside this mapping.</p>", evidence.unmapped_findings, evidence.unmapped_check_entries);
     }
     for f in &bundle.findings {
         let sev_cls = match f.severity.to_ascii_lowercase().as_str() {
@@ -649,6 +683,7 @@ mod tests {
         let bundle = ReportBundle {
             scan_job_id: None,
             scan_coverage: None,
+            owasp_evidence: None,
             report_schema_version: REPORT_SCHEMA_VERSION.into(),
             generator: "Spidertron".into(),
             generator_version: "0.1.3".into(),
@@ -687,6 +722,9 @@ mod tests {
             assert!(!txt.contains("SECRET-TOKEN-999"));
             assert!(!txt.contains("PRIVATE-COOKIE"));
         }
+        assert!(!json_out.contains("owasp_evidence"));
+        assert!(!sarif_out.contains("owasp_evidence"));
+        assert!(!html_out.contains("OWASP Top 10 evidence"));
         assert!(!json_out.contains("scan_coverage"));
         assert!(!html_out.contains("Scan coverage"));
         assert!(!sarif_out.contains("scan_coverage"));

@@ -377,6 +377,13 @@ async def check_busy_project_selection(tab, project, token, node_id, crawl_id, h
         assert hits == before
         print("The selected crawl survived 31 newer passive audits. Following latest restored the usual 30-job window. The audits generated no target traffic.")
 
+def owasp_categories(evidence):
+    assert evidence["edition"] == "OWASP Top 10:2025" and evidence["mapping_version"] == 1
+    rows = evidence["categories"]
+    assert [row["id"] for row in rows] == [f"A{i:02}" for i in range(1, 11)]
+    return {row["id"]: row["rules"] for row in rows}
+
+
 def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id, finding):
     api = project.split("/api/projects/")[0]
     def run(*args):
@@ -399,10 +406,19 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
             if fmt == "json":
                 bundle = json.loads(content)
                 assert bundle["scan_coverage"] == coverage
+                model = bundle["owasp_evidence"]
+                rows = owasp_categories(model)
+                header = next(row for row in job["passive_check_coverage"] if row["check_id"] == "passive.security_headers")
+                for rule, counts in header["header_check_totals"].items():
+                    assert rows["A02"]["passive." + rule]["header_observations"] == counts
+                linked = [fid for rules in rows.values() for entry in rules.values() for fid in entry.get("exported_finding_ids", [])]
+                assert len(linked) + model["unmapped_findings"] == len(expected) and set(linked) <= set(expected)
+                assert not rows["A03"] and not rows["A09"]
                 assert bundle["scan_job_id"] == selected and [f["id"] for f in bundle["findings"]] == expected
             elif fmt == "sarif":
                 sarif = json.loads(content)["runs"][0]
                 assert sarif["properties"]["scan_coverage"] == coverage
+                assert sarif["properties"]["owasp_evidence"] == model
                 assert sarif["properties"]["scan_job_id"] == selected
                 assert [r["fingerprints"]["spidertronFindingId"] for r in sarif["results"]] == expected
             elif fmt == "csv":
@@ -411,6 +427,7 @@ def check_job_exports(cli, project, token, work, other_pid, job_id, empty_job_id
                 assert selected in content and (finding["title"] in content) == bool(expected)
                 assert "Scan status <strong>completed</strong>" in content and "Activity selected audit" in content
                 assert "Captured navigation pages" not in content and "No navigation page response" not in content
+                assert "A02 Security Misconfiguration" in content and "No mapped evidence" in content
     pid = project.rsplit("/", 1)[1]
     credential = request(api + "/api/tokens", token, {"name": "Export fixture", "principal": "synthetic-reader",
                          "role": "read_only", "project_ids": [pid]})
@@ -873,6 +890,11 @@ def check_cookie_domain(project, token, serve):
                     and f["rule_id"] == "passive.rejected_cookie_attributes"]
         assert [f["exchange_id"] for f in findings] == [by_path["/account/settings"]]
         assert findings[0]["evidence"] == "Set-Cookie header #1: __Http- prefix without HttpOnly"
+        bundle = json.loads(request(url + "/reports/export", token, {"format": "json", "redact": True})["content"])
+        rows = owasp_categories(bundle["owasp_evidence"])
+        assert rows["A02"]["passive.rejected_cookie_attributes"]["exported_finding_ids"] == [findings[0]["id"]]
+        assert rows["A04"] and not rows["A05"]
+
         print(f"{engine} domain Quickscan reached depths [1, 1, 2] with {job['pages_crawled']} crawl attempts at 12.5 req/s. Only the misconfigured depth-two cookie produced a prefix finding.")
 
 
@@ -1353,6 +1375,7 @@ def exercise(binary, chrome, cli=None):
                 assert target not in content and prefix not in content
                 if fmt == "json":
                     assert json.loads(content)["scan_coverage"] == coverage
+                    assert not any(owasp_categories(json.loads(content)["owasp_evidence"]).values())
                 elif fmt == "sarif":
                     assert json.loads(content)["runs"][0]["properties"]["scan_coverage"] == coverage
                 else:
@@ -1427,7 +1450,13 @@ def exercise(binary, chrome, cli=None):
                 dangling = dict(historical, id="missing-finding", passive_check_coverage=[
                     {"check_id": "passive.security_headers", "responses_inspected": 1, "findings_created": 1,
                      "finding_ids": ["removed-finding"]}])
-                reports.extend([damaged, misplaced, historical, dangling, previous, stale])
+                ledger = dict(historical, id="fixture-check-ledger", findings_count=0)
+                ledger["audit_check_coverage"] = [
+                    {"check_id": rule, "status": status, "baseline_exchange_id": "not-for-export",
+                     "insertion_point": "not-for-export", "reason": None, "probe_exchange_ids": [], "finding_ids": []}
+                    for rule, status in [("active.boolean_sqli_string", s) for s in ("completed", "skipped", "incomplete", "error")]
+                    + [("active.unix_path_traversal_read", "skipped"), ("future.unknown", "completed")]]
+                reports.extend([damaged, misplaced, historical, dangling, previous, ledger, stale])
                 db.execute("UPDATE node_meta SET value=? WHERE key=?", (json.dumps(reports), key))
             expected_ids = {row["id"] for row in reports} - {damaged["id"], misplaced["id"]}
             for attempt in range(2):
@@ -1441,6 +1470,19 @@ def exercise(binary, chrome, cli=None):
                     "scan-report", previous["id"]], cwd=work, text=True, capture_output=True, timeout=10, check=True)
                 assert "missing_csp in retained samples" in legacy_summary.stdout
                 assert "across all responses" not in legacy_summary.stdout
+                def saved_evidence(report_id):
+                    result = request(restored_api + "/api/projects/" + latest["project_id"] + "/quickscan/" + report_id
+                                     + "/reports/export", token, {"format": "json", "redact": True})
+                    return json.loads(result["content"])["owasp_evidence"]
+                old = owasp_categories(saved_evidence(previous["id"]))
+                assert all("header_observations" not in rule for rules in old.values() for rule in rules.values())
+                summary = saved_evidence(ledger["id"])
+                assert summary["unmapped_check_entries"] == 1 and "not-for-export" not in json.dumps(summary)
+                rows = owasp_categories(summary)
+                assert rows["A05"]["active.boolean_sqli_string"]["recorded_checks"] == {
+                    "completed": 1, "skipped": 1, "incomplete": 1, "error": 1}
+                assert rows["A01"]["active.unix_path_traversal_read"]["recorded_checks"]["completed"] == 0
+                assert rows["A01"]["active.unix_path_traversal_read"]["recorded_checks"]["skipped"] == 1
                 base = restored_api + "/api/projects/"
                 jobs = request(base + latest["project_id"] + "/quickscan", token)
                 assert {job["id"] for job in jobs} == expected_ids

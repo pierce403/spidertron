@@ -4334,6 +4334,46 @@ async fn export_scan_report_handler(
     export_findings_report(rt, pid, headers, body, Some(job))
 }
 
+fn owasp_scan_evidence(job: &QuickScanJobRecord, items: &[ReportFindingItem]) -> spidertron_core::reporting::owasp::OwaspEvidence {
+    use spidertron_core::reporting::owasp::{HeaderObservations, OwaspEvidence};
+    use spidertron_proxy::CheckCoverageStatus;
+
+    let mut evidence = OwaspEvidence::default();
+    for item in items {
+        if let Some(row) = evidence.rule_mut(&item.rule_id) {
+            row.exported_finding_ids.push(item.id.clone());
+        } else {
+            evidence.unmapped_findings += 1;
+        }
+    }
+    for check in &job.audit_check_coverage {
+        if let Some(row) = evidence.rule_mut(&check.check_id) {
+            let counts = row.recorded_checks.get_or_insert_with(Default::default);
+            match check.status {
+                CheckCoverageStatus::Completed => counts.completed += 1,
+                CheckCoverageStatus::Skipped => counts.skipped += 1,
+                CheckCoverageStatus::Incomplete => counts.incomplete += 1,
+                CheckCoverageStatus::Error => counts.error += 1,
+            }
+        } else {
+            evidence.unmapped_check_entries += 1;
+        }
+    }
+    for analyzer in &job.passive_check_coverage {
+        if analyzer.check_id != "passive.security_headers" { continue; }
+        if let Some(totals) = &analyzer.header_check_totals {
+            for (rule, counts) in totals {
+                if let Some(row) = evidence.rule_mut(&format!("passive.{rule}")) {
+                    row.header_observations = Some(HeaderObservations {
+                        signal: counts.signal, no_signal: counts.no_signal, not_applicable: counts.not_applicable,
+                    });
+                }
+            }
+        }
+    }
+    evidence
+}
+
 fn export_findings_report(
     rt: Arc<NodeRuntime>,
     pid: String,
@@ -4476,6 +4516,7 @@ fn export_findings_report(
                 navigation_responses_missing: job.navigation_responses_missing,
             }
         }),
+        owasp_evidence: scan.as_ref().map(|job| owasp_scan_evidence(job, &items)),
         scan_job_id: scan.map(|job| job.id),
         generated_at_ms: now_ms(),
         redacted: policy.is_some(),

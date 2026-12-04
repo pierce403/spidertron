@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- For OWASP report mapping, use exact rule IDs and the edition named by the report. Preserve skipped, incomplete, error and inapplicable outcomes. A repeat audit can record signals while exporting zero new findings, and older per-response samples cannot establish whole-job check counts.
+
 - Verify HttpOnly cookie controls with browser cookie storage. JavaScript cannot see a correctly accepted HttpOnly cookie. Include the cookie’s declared path when looking up a wrong-path control so a path mismatch cannot masquerade as browser rejection.
 
 - A saved job with zero new findings can export through its job-specific route. The project export API treats an empty finding ID list as all findings. Test the desktop download with unrelated findings present and check the job ID in the downloaded blob.
