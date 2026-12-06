@@ -38,6 +38,65 @@ const visibleFindings = computed(() => props.findings.filter(finding =>
   finding.project_id === props.projectId && (!reportIds.value || reportIds.value.has(finding.id))
 ));
 
+// Sorting and filtering apply to the table only; exports keep covering the whole set.
+type SortKey = "severity" | "title" | "category" | "rule_id" | "actor_name" | "status" | "created_at_ms";
+const SEVERITY_RANK: Record<string, number> = { critical: 5, high: 4, medium: 3, low: 2, info: 1, informational: 1 };
+const filterText = ref("");
+const filterSeverity = ref("");
+const filterStatus = ref("");
+const filterCategory = ref("");
+const sortKey = ref<SortKey>("created_at_ms");
+const sortDescending = ref(true);
+const distinct = (pick: (f: FindingRecord) => string) =>
+  computed(() => [...new Set(visibleFindings.value.map(pick))].filter(Boolean).sort());
+const severityChoices = computed(() =>
+  [...new Set(visibleFindings.value.map(f => f.severity.toLowerCase()))]
+    .sort((a, b) => (SEVERITY_RANK[b] ?? 0) - (SEVERITY_RANK[a] ?? 0)));
+const statusChoices = distinct(f => f.status);
+const categoryChoices = distinct(f => f.category);
+const filtersActive = computed(() => Boolean(filterText.value.trim() || filterSeverity.value || filterStatus.value || filterCategory.value));
+function clearFilters() {
+  filterText.value = "";
+  filterSeverity.value = "";
+  filterStatus.value = "";
+  filterCategory.value = "";
+}
+function sortBy(key: SortKey) {
+  if (sortKey.value === key) {
+    sortDescending.value = !sortDescending.value;
+  } else {
+    sortKey.value = key;
+    sortDescending.value = key === "severity" || key === "created_at_ms";
+  }
+}
+const sortMark = (key: SortKey) => (sortKey.value === key ? (sortDescending.value ? " ▼" : " ▲") : "");
+const ariaSort = (key: SortKey) => (sortKey.value === key ? (sortDescending.value ? "descending" : "ascending") : "none");
+const shownFindings = computed(() => {
+  const words = filterText.value.toLowerCase().split(/\s+/).filter(Boolean);
+  const rows = visibleFindings.value.filter(f => {
+    if (filterSeverity.value && f.severity.toLowerCase() !== filterSeverity.value) return false;
+    if (filterStatus.value && f.status !== filterStatus.value) return false;
+    if (filterCategory.value && f.category !== filterCategory.value) return false;
+    if (!words.length) return true;
+    const text = `${f.title} ${f.description} ${f.rule_id} ${f.category} ${f.evidence} ${f.actor_name}`.toLowerCase();
+    return words.every(word => text.includes(word));
+  });
+  const key = sortKey.value;
+  const direction = sortDescending.value ? -1 : 1;
+  return rows.sort((a, b) => {
+    let order: number;
+    if (key === "severity") {
+      order = (SEVERITY_RANK[a.severity.toLowerCase()] ?? 0) - (SEVERITY_RANK[b.severity.toLowerCase()] ?? 0);
+    } else if (key === "created_at_ms") {
+      order = a.created_at_ms - b.created_at_ms;
+    } else {
+      order = a[key].localeCompare(b[key]);
+    }
+    // Newest first among equals, whichever way the column is sorted.
+    return order * direction || b.created_at_ms - a.created_at_ms;
+  });
+});
+
 const redactExport = ref(true);
 type OastStatus = {
   running: boolean;
@@ -290,23 +349,40 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
         </tbody>
       </table>
     </div>
-    <div v-else class="table-wrap">
+    <form v-if="!showOast" class="toolbar" style="border-radius: 0; border-inline: 0; flex-wrap: wrap" role="search" aria-label="Filter findings" @submit.prevent>
+      <input v-model="filterText" class="input" type="search" placeholder="Filter by title, rule, evidence, actor…" aria-label="Filter text" style="flex: 1; min-width: 200px" />
+      <select v-model="filterSeverity" class="select" aria-label="Severity">
+        <option value="">Any severity</option>
+        <option v-for="value in severityChoices" :key="value" :value="value">{{ value }}</option>
+      </select>
+      <select v-model="filterStatus" class="select" aria-label="Status">
+        <option value="">Any status</option>
+        <option v-for="value in statusChoices" :key="value" :value="value">{{ value }}</option>
+      </select>
+      <select v-model="filterCategory" class="select" aria-label="Category" style="max-width: 200px">
+        <option value="">Any category</option>
+        <option v-for="value in categoryChoices" :key="value" :value="value">{{ value }}</option>
+      </select>
+      <button type="button" class="btn" :disabled="!filtersActive" @click="clearFilters">Clear</button>
+      <span class="muted" role="status">{{ filtersActive ? `${shownFindings.length} of ${visibleFindings.length} shown` : `${visibleFindings.length} findings` }}</span>
+    </form>
+    <div v-if="!showOast" class="table-wrap">
       <table class="grid">
         <thead>
           <tr>
-            <th>Sev</th>
-            <th>Title</th>
-            <th>Category</th>
-            <th>Rule</th>
+            <th :aria-sort="ariaSort('severity')"><button type="button" class="sort-head" @click="sortBy('severity')">Sev{{ sortMark('severity') }}</button></th>
+            <th :aria-sort="ariaSort('title')"><button type="button" class="sort-head" @click="sortBy('title')">Title{{ sortMark('title') }}</button></th>
+            <th :aria-sort="ariaSort('category')"><button type="button" class="sort-head" @click="sortBy('category')">Category{{ sortMark('category') }}</button></th>
+            <th :aria-sort="ariaSort('rule_id')"><button type="button" class="sort-head" @click="sortBy('rule_id')">Rule{{ sortMark('rule_id') }}</button></th>
             <th>Evidence</th>
-            <th>Actor</th>
-            <th>Status</th>
-            <th>Time</th>
+            <th :aria-sort="ariaSort('actor_name')"><button type="button" class="sort-head" @click="sortBy('actor_name')">Actor{{ sortMark('actor_name') }}</button></th>
+            <th :aria-sort="ariaSort('status')"><button type="button" class="sort-head" @click="sortBy('status')">Status{{ sortMark('status') }}</button></th>
+            <th :aria-sort="ariaSort('created_at_ms')"><button type="button" class="sort-head" @click="sortBy('created_at_ms')">Time{{ sortMark('created_at_ms') }}</button></th>
             <th>Source</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="f in visibleFindings" :key="f.id">
+          <tr v-for="f in shownFindings" :key="f.id">
             <td class="mono" :class="sevClass(f.severity)">{{ f.severity.toUpperCase() }}</td>
             <td><strong>{{ f.title }}</strong><div class="muted">{{ f.description }}</div></td>
             <td class="mono">{{ f.category }}</td>
@@ -337,6 +413,9 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
               </button>
             </td>
           </tr>
+          <tr v-if="visibleFindings.length && !shownFindings.length">
+            <td colspan="9" class="empty-state">No finding matches these filters.</td>
+          </tr>
           <tr v-if="!visibleFindings.length">
             <td colspan="9" class="empty-state">
               <template v-if="report">{{ report.findings_count === 0 ? "This report created no findings." : "No linked findings are available in this project." }}</template>
@@ -351,4 +430,7 @@ async function exportReport(format: "html" | "sarif" | "json" | "csv") {
 
 <style scoped>
 .saved-report-depth { max-height: 45vh; overflow: auto; }
+.sort-head { all: unset; cursor: pointer; font: inherit; color: inherit; white-space: nowrap; }
+.sort-head:hover { text-decoration: underline; }
+.sort-head:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 </style>
