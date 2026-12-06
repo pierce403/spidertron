@@ -110,6 +110,7 @@ def run_agent(model, adapter, limits, event, after_step=None, clock=time.monoton
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": FIRST_MESSAGE}]
     tools = adapter.tools()
+    stalled = 0
     deadline = clock() + limits["max_runtime_minutes"] * 60
     while True:
         if adapter.finished is not None:
@@ -149,11 +150,17 @@ def run_agent(model, adapter, limits, event, after_step=None, clock=time.monoton
                                      for i, c in enumerate(calls)]
         messages.append(message)
         if not calls:
+            # Small models often answer in prose. Only a run of such turns counts as a stall,
+            # and the prose turn is replaced by a short reminder so it does not fill the context.
             totals["empty_turns"] += 1
-            if totals["empty_turns"] >= 5:
+            stalled += 1
+            if stalled >= 6:
                 return "agent_stalled", totals
-            messages.append({"role": "user", "content": "Continue by calling a tool, or call finish if you are done."})
+            messages[-1] = {"role": "assistant", "content": (reply.get("content") or "")[:300]}
+            messages.append({"role": "user", "content": "That reply contained no tool call, so nothing happened. "
+                             "Reply with exactly one tool call now (for example http_request), or call finish."})
             continue
+        stalled = 0
         for call in message["tool_calls"]:
             totals["steps"] += 1
             try:

@@ -1281,32 +1281,55 @@ pub fn extract_text_sitemap_urls(body: &str) -> Vec<CrawlUrl> {
 
 /// Conservatively extract root-relative endpoint paths from JavaScript files (e.g. `"/api/v1/health"`).
 pub fn extract_js_paths(base: &CrawlUrl, js: &str) -> Vec<CrawlUrl> {
+    extract_js_paths_limited(base, js, 60)
+}
+
+/// Extract up to `limit` root-relative endpoint paths from JavaScript.
+///
+/// Accepts single-quoted, double-quoted and template-literal strings. A template literal may
+/// start with one interpolation (`${host}/api/items`), and a path may end at an interpolation
+/// (`/api/items/${id}`), in which case the static prefix is used. A query that ends in `=`
+/// (`/search?q=` followed by a concatenated or interpolated value) gets the placeholder value
+/// `1` so the parameter is visible to later checks. Paths with two or more segments are
+/// returned first, because single-segment strings in a bundle are mostly client-side routes.
+pub fn extract_js_paths_limited(base: &CrawlUrl, js: &str, limit: usize) -> Vec<CrawlUrl> {
     static JS_PATH_RE: OnceLock<Regex> = OnceLock::new();
     let re = JS_PATH_RE.get_or_init(|| {
-        Regex::new(r#"["'](/[A-Za-z0-9._~/-]{1,100}(?:\?[A-Za-z0-9._~=&%-]{1,80})?)["']"#)
-            .expect("valid js path regex")
+        Regex::new(concat!(
+            r#"["'`](?:\$\{[^{}`]{1,80}\})?"#,
+            r#"(/[A-Za-z0-9._~/-]{1,100})(\?[A-Za-z0-9._~=&%-]{1,80})?"#,
+            r#"(?:["'`]|\$\{)"#,
+        )).expect("valid js path regex")
     });
-    let mut out = Vec::new();
+    // Enough candidates to rank without holding every string of a large bundle.
+    let scan_limit = limit.saturating_mul(8).max(limit);
+    let mut deep = Vec::new();
+    let mut shallow = Vec::new();
     let mut seen = HashSet::new();
     for caps in re.captures_iter(js) {
-        if out.len() >= 60 {
+        if seen.len() >= scan_limit {
             break;
         }
-        let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-        if raw.starts_with("//") || raw.contains("..") {
+        let path = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let query = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if path.starts_with("//") || path.contains("..") {
             continue;
         }
+        let path = if path.len() > 1 { path.trim_end_matches('/') } else { path };
         // Skip obvious MIME types / regex-like fragments such as "/json" or "/g"
-        if raw.len() < 3 || matches!(raw, "/g" | "/i" | "/m" | "/gi" | "/ig") {
+        if path.len() < 3 || matches!(path, "/g" | "/i" | "/m" | "/gi" | "/ig") {
             continue;
         }
-        if let Some(url) = resolve_url(base, raw) {
+        let raw = if query.ends_with('=') { format!("{path}{query}1") } else { format!("{path}{query}") };
+        if let Some(url) = resolve_url(base, &raw) {
             if is_crawlable_asset(&url.path) && seen.insert(url.clone()) {
-                out.push(url);
+                if url.path.matches('/').count() >= 2 { deep.push(url); } else { shallow.push(url); }
             }
         }
     }
-    out
+    deep.extend(shallow);
+    deep.truncate(limit);
+    deep
 }
 
 /// Return one source-map annotation; ambiguous multiple annotations are skipped.
@@ -1408,6 +1431,35 @@ pub fn extract_source_map_js_paths(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn js_paths_cover_template_literals_interpolation_and_ranked_limits() {
+        let base = parse_quickscan_target("http://shop.test/").unwrap().url;
+        let js = concat!(
+            "const a=`/login`,b='/about';",
+            "get(){return this.http.get(`${this.hostServer}/rest/products/search?q=${e}`)}",
+            "save(t){return this.http.post(this.hostServer+`/api/Users`,t)}",
+            "one(id){return fetch(`/api/Products/${id}`)}",
+            "pw(c){return `/rest/user/change-password?current=`+c}",
+            "x=`${a}//evil.test/x`;y=`/a/../b`;z=`/g`;w=\"/api/Users\";",
+            "// template text `not a path ${x}` and `/static/logo.png`",
+        );
+        let found: Vec<String> = extract_js_paths(&base, js).iter().map(|u| u.display_url()).collect();
+        assert_eq!(found, [
+            "http://shop.test/rest/products/search?q=1",
+            "http://shop.test/api/Users",
+            "http://shop.test/api/Products",
+            "http://shop.test/rest/user/change-password?current=1",
+            "http://shop.test/login",
+            "http://shop.test/about",
+        ]);
+        // Deep paths survive a small limit even when shallow routes come first in the file.
+        let limited: Vec<String> = extract_js_paths_limited(&base, js, 2).iter().map(|u| u.path.clone()).collect();
+        assert_eq!(limited, ["/rest/products/search", "/api/Users"]);
+        // The candidate scan is bounded for very large inputs.
+        let many: String = (0..5_000).map(|i| format!("`/p{i}/x`,")).collect();
+        assert_eq!(extract_js_paths_limited(&base, &many, 200).len(), 200);
+    }
 
     #[test]
     fn parses_bare_domains_ports_and_explicit_urls() {

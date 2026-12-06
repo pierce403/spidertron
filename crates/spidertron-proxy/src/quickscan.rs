@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
 use spidertron_core::build_info::VERSION;
 use spidertron_core::crawl::{
-    extract_html_links, extract_html_links_with_inline_scripts, extract_inline_source_map_js_paths, extract_js_paths, extract_js_source_map_reference, extract_json_next_urls, extract_manifest_shortcut_urls, extract_manifest_start_url, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
+    extract_html_links, extract_html_links_with_inline_scripts, extract_inline_source_map_js_paths, extract_js_paths_limited, extract_js_source_map_reference, extract_json_next_urls, extract_manifest_shortcut_urls, extract_manifest_start_url, extract_next_link_header_urls, extract_openapi_get_urls, extract_refresh_header_url, extract_robots_urls, extract_service_desc_link_header_urls, extract_sitemap_link_header_urls, extract_sitemap_xml_urls, extract_source_map_js_paths,
     extract_text_sitemap_urls,
     is_crawlable_asset, parse_quickscan_target, resolve_url, CrawlUrl,
 };
@@ -3602,17 +3602,22 @@ fn extract_links_from_outcome(
         .unwrap_or(outcome.raw_response.len());
     // Keep both HTTP content decoding and sitemap file decompression bounded.
     const MAX_DISCOVERY_BODY: usize = 512 * 1024;
-    let decoded = decoded_body_view_bounded(
-        &outcome.raw_response,
-        &parsed.headers,
-        body_offset,
-        MAX_DISCOVERY_BODY,
-    );
-    let discovery_truncated = decoded.truncated;
+    // Application bundles are routinely larger than other discovery documents, and their
+    // endpoint strings sit anywhere in the file.
+    const MAX_SCRIPT_DISCOVERY_BODY: usize = 4 * 1024 * 1024;
+    const MAX_SCRIPT_PATHS: usize = 200;
     let ct = header_value(&parsed.headers, "content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
     let path_lower = url.path.to_ascii_lowercase();
+    let is_script = ct.contains("javascript") || path_lower.ends_with(".js") || path_lower.ends_with(".mjs");
+    let decoded = decoded_body_view_bounded(
+        &outcome.raw_response,
+        &parsed.headers,
+        body_offset,
+        if is_script { MAX_SCRIPT_DISCOVERY_BODY } else { MAX_DISCOVERY_BODY },
+    );
+    let discovery_truncated = decoded.truncated;
     let is_gzip_sitemap = path_lower.ends_with(".xml.gz");
     let is_text_sitemap = is_text_sitemap_path(&path_lower);
     if decoded.truncated && (is_gzip_sitemap || is_text_sitemap) {
@@ -3668,7 +3673,7 @@ fn extract_links_from_outcome(
             extract_html_links(url, &body_text)
         });
     } else if ct.contains("javascript") || path_lower.ends_with(".js") {
-        out.extend(extract_js_paths(url, &body_text));
+        out.extend(extract_js_paths_limited(url, &body_text, MAX_SCRIPT_PATHS));
         let map_headers: Vec<_> = parsed.headers.iter()
             .filter(|header| header.name.eq_ignore_ascii_case("sourcemap")).collect();
         let map_reference = if map_headers.is_empty() {

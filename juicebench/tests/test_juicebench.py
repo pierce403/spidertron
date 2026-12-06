@@ -249,6 +249,10 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((stop, totals["steps"]), ("provider_error", 2))
         self.assertEqual(events[-1]["type"], "provider_error")
         self.assertEqual(self.run_script([(None, None)])[0], "agent_stalled")
+        get = ("http_request", {"method": "GET", "path": "/"})
+        mixed = [(None, None)] * 5 + [get] + [(None, None)] * 5 + [get, ("finish", {"summary": "x"})]
+        stop, totals, _, _ = self.run_script(mixed, {"max_agent_steps": 50, "max_input_tokens": 10**6})
+        self.assertEqual((stop, totals["empty_turns"]), ("agent_finished", 10), "only consecutive prose turns are a stall")
 
     def test_runtime_limit_uses_the_clock(self):
         adapter, _, _ = make_adapter()
