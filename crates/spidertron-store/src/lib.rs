@@ -58,6 +58,12 @@ pub(crate) mod compliance_tests {
                 updated_at_ms: now_ms(),
             })
             .unwrap();
+        // An update reads the task and then writes it; on PostgreSQL this once took the
+        // client lock twice and never returned.
+        let updated = store.update_task(&p1.id, &task.id, Some("in_progress"), None, None, Some("Checking"), None).unwrap();
+        assert_eq!((updated.status.as_str(), updated.description.as_str(), updated.title.as_str()), ("in_progress", "Checking", "Verify auth"));
+        assert_eq!(store.get_task(&p1.id, &task.id).unwrap().unwrap().status, "in_progress");
+        assert!(store.update_task(&p2.id, &task.id, Some("done"), None, None, None, None).is_err());
 
         let req_raw = b"POST /v1/login HTTP/1.1\r\nHost: demo.local\r\nx-Raw: 1\r\nContent-Length: 4\r\n\r\n\x00\xffab".to_vec();
         let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();

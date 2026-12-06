@@ -322,10 +322,11 @@ impl ProjectStore for PostgresStore {
         description: Option<&str>,
         external_ref: Option<&str>,
     ) -> StoreResult<TaskRecord> {
+        // Read before taking the client: `get_task` locks it too, and the lock is not re-entrant.
+        let existing = self
+            .get_task(project_id, task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
         self.with_client(|c| {
-            let existing = self
-                .get_task(project_id, task_id)?
-                .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
             let updated = TaskRecord {
                 title: title.map(|s| s.to_string()).unwrap_or(existing.title),
                 description: description.map(|s| s.to_string()).unwrap_or(existing.description),
