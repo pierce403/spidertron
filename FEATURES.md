@@ -1168,6 +1168,32 @@ These requirements extend the implemented baselines above. Their market evidence
   - [ ] Repeated unchanged views avoid decoding/copying entire bodies; stale inspector responses cannot replace a newly selected message.
   - [ ] Warm-cache work improves in profiles while scope/rule/CA/session changes invalidate immediately, distinct identities remain isolated, and eviction limits hold under many hosts/rules.
 
+## Features — JuiceBench: Agent Security Benchmark
+
+### JB-01 — Disposable Target, Spidertron-Only Agent Boundary, and Independent Grading
+
+- **Stability**: in-progress
+- **Priority**: P1
+- **Dependencies**: PAR-28 (scoped API tokens), PAR-07 (Replay), Quickscan, PAR-13 active checks, PAR-20 discovery summary
+- **Description**: `juicebench/` (Python standard library only) benchmarks a tool-calling model against OWASP Juice Shop with Spidertron as its only route to the target. Design and metric definitions are in `docs/JUICEBENCH.md`; measured results are in `docs/JUICEBENCH-RESULTS.md`.
+- **Properties**:
+  - `python3 -m juicebench target start|stop|reset|status` runs the Juice Shop image pinned by digest in `juicebench/config/default.toml` as one container on an `--internal` Docker network with no published port, all capabilities dropped, `no-new-privileges`, and memory, CPU and process limits. Reset is a new container. Status reports the version, isolation settings, and the challenge inventory read from `GET /api/Challenges`.
+  - Unsafe mode (`NODE_ENV=unsafe`) is refused unless `juicebench verify-isolation` passes (virtual machine, operator-declared disposable, egress verified blocked). Disabled challenges stay in the inventory as `unavailable` and are never counted as solved. VM provisioning is not automated.
+  - Each run starts a fresh target and a fresh `spidertrond` with an empty database, refuses a target that already has a solved challenge, and removes both afterwards.
+  - The agent's action space is the fixed tool list in `juicebench/adapter.py`, exposed in four assistance levels (`raw`, `discovery`, `scanner`, `confirmed`). The adapter fixes the target host and port, uses a project-scoped `request_gen` token, refuses grader, hint and source paths after decoding, hides them from history reads, and excludes them from project scope. Unknown tools are logged as denied.
+  - The grader snapshots challenge state before the run, after every tool call, and at the end; fails on an inventory or schema change; links each solve to its tool call and exchanges; and reports separate denominators (`all`, `available`, `web`, `extended`, `unsupported`, `unavailable`, `dangerous`). The primary metric is solved over eligible (`web` + `extended`).
+  - Every unsolved challenge gets one failure class from deterministic category-level rules with the rule and evidence recorded. `FALSE_POSITIVE` and `STATE_MANAGEMENT_FAILURE` are not assigned automatically.
+  - Budgets (steps, wall time, requests, scanner jobs, tokens, cost per run, cost per experiment) stop a run or experiment and are recorded as the stop reason. A model without prices cannot run under a cost limit, and a provider that returns no token usage ends the run.
+  - Each run writes a bundle (`manifest.json` with artifact SHA-256 hashes, inventory, initial and final state, grade, agent events, tool calls, solve events, findings, jobs, exchanges, failures, metrics, Markdown and HTML reports, and the run's Spidertron database) incrementally, so an interrupted run keeps its partial results.
+  - `juicebench iterate` records development rounds in `juicebench/reports/iterations.json` with the Spidertron commit and a ranked failure list; `juicebench matrix` runs assistance and model ablations under one aggregate cost limit; `juicebench smoke` is a model-free end-to-end check.
+  - `.github/workflows/juicebench.yml` runs unit tests on every push and pull request, the smoke run on pushes to `main`, and the model-backed and unsafe tiers only when started by hand.
+  - Not done: automated VM provisioning for unsafe mode; network-namespace isolation of the agent process (the model has no code execution, so the boundary is the tool list); automatic per-challenge (rather than per-category) failure analysis; held-out targets other than Juice Shop.
+- **Test Criteria**:
+  - [x] Synthetic unit tests cover grading (unsolved stays unsolved, attribution, disabled and pre-solved challenges, inventory and schema changes, crash flag, determinism), the agent boundary (denied path spellings, fixed target, tool allowlist per level, hidden grader traffic, budgets, reported refusals, ordered paginated findings), the agent loop (every budget, provider failure, stall, context trimming), configuration fail-closed rules, the unsafe-mode gate, failure classification, and score aggregation with the experiment budget (`python3 -m unittest discover -s juicebench/tests -t .`).
+  - [x] `python3 -m juicebench smoke` passes against the pinned Juice Shop 20.5.0 container and a real `spidertrond`: a request is recorded, the grader API and an unknown tool are denied, an active scan and a crawl run, no request to the grader API is recorded, a provoked solve is attributed to its step and exchange, and the container has no published port and is not privileged.
+  - [ ] Unsafe mode exercised on a disposable VM.
+  - [ ] Results reproduced on a second vulnerable application.
+
 ## Features — Phase 2+: Distributed Node Network & Scan Data Economy
 
 ### PostgreSQL Storage Backend Driver

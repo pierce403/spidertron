@@ -26,3 +26,8 @@ __pycache__/
 # Editor / OS
 .DS_Store
 *.swp
+
+# JuiceBench run bundles and local model settings (the ledger and docs carry the results)
+juicebench/reports/run-*/
+juicebench/reports/exp-*/
+juicebench/config/models.local.toml

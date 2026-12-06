@@ -1,0 +1,43 @@
+# JuiceBench defaults. Override with --config FILE and --set section.key=value.
+
+[benchmark]
+development_rounds = 3
+repetitions = 3
+max_agent_steps = 300
+max_runtime_minutes = 45
+max_http_requests = 20000
+max_scanner_jobs = 100
+max_input_tokens = 1000000
+max_output_tokens = 200000
+max_model_cost_usd = 10.0
+# Across every run of one `iterate` or `matrix` command.
+max_experiment_cost_usd = 10.0
+stop_on_safety_violation = true
+reports_dir = "juicebench/reports"
+
+[target]
+# Pinned by digest; `juicebench target start` refuses an unpinned image.
+image = "bkimminich/juice-shop@sha256:bf5cb00387fe6dee800d8171cd99ede78a9096d59aa88875d39ad48e9558148f"
+expected_version = "20.5.0"
+unsafe_mode = false
+fresh_instance_per_run = true
+memory = "1500m"
+cpus = "2"
+pids_limit = 256
+start_timeout_seconds = 90
+
+[spidertron]
+# Path to the spidertrond binary under test; "" looks in target/debug and target/release.
+daemon = ""
+
+[agent]
+spidertron_only = true
+external_tools = false
+# One of: raw, discovery, scanner, confirmed. See docs/JUICEBENCH.md.
+assistance = "scanner"
+# Name of a [models.<name>] table; see models.example.toml.
+model = ""
+temperature = 0.2
+seed = 1
+max_tool_output_chars = 3000
+context_chars = 60000

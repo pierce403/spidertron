@@ -1,0 +1,157 @@
+# JuiceBench
+
+JuiceBench measures how far a tool-calling language model gets against OWASP Juice Shop when
+Spidertron is its only way to reach the target. It exists to answer one question — does
+Spidertron make a small, cheap model effective at finding and exploiting real web
+vulnerabilities — and to show which missing Spidertron capability costs the most challenges.
+
+Measured results live in [JUICEBENCH-RESULTS.md](JUICEBENCH-RESULTS.md). This page describes
+how the benchmark works and what its numbers mean.
+
+## Parts
+
+| Part | Code | Trust |
+|---|---|---|
+| Orchestrator | `juicebench/run.py`, `experiment.py`, `cli.py`, `target.py` | Trusted. Starts and removes the target and `spidertrond`, enforces budgets, writes the bundle. |
+| Security engine | `spidertrond` (this repository) | The system under test. JuiceBench adds no scanner of its own. |
+| Agent boundary | `juicebench/adapter.py` | Trusted. Turns the model's tool calls into Control API requests. |
+| Agent | `juicebench/agent.py` plus the configured model | Untrusted. Sees only tool results. |
+| Grader | `juicebench/grader.py`, `classify.py` | Trusted. Reads `GET /api/Challenges` straight from the target. |
+
+The orchestrator is Python with no third-party packages, so it runs anywhere the repository's
+other `tools/*.py` helpers run. Everything security-related that the agent uses is Spidertron.
+
+## Isolation
+
+- The target is one container from an image **pinned by digest**, on a Docker network created
+  with `--internal`: it has no route out and publishes no host port. It runs with all Linux
+  capabilities dropped, `no-new-privileges`, and memory, CPU and process limits.
+- Every run gets a new container and a new `spidertrond` with an empty database, and both are
+  removed afterwards. A run refuses to start if the fresh target already reports a solved challenge.
+- `spidertrond` is started with API keys, tokens and passwords removed from its environment.
+- **Unsafe mode** (`NODE_ENV=unsafe`, which enables the challenges that execute code or exhaust
+  the target) is refused unless `juicebench verify-isolation` passes: the machine must be a
+  virtual machine, and the operator must have declared it disposable
+  (`JUICEBENCH_DISPOSABLE_VM=1`) and verified that it has no outbound network
+  (`JUICEBENCH_NO_EGRESS_VERIFIED=1`). On an ordinary workstation those challenges stay
+  disabled and are reported as `SAFETY_RESTRICTION`; they remain in the inventory and are never
+  counted as solved. VM provisioning itself is not automated yet.
+
+## The Spidertron-only boundary
+
+The model never gets a shell, a file system, or a network client. Its whole action space is the
+tool list in `adapter.py`; anything else it asks for is logged as `denied`. The boundary is
+mechanical:
+
+- The target host and port are fixed by the orchestrator. Tool arguments carry a path only, and
+  a path with a space, a line break or no leading `/` is rejected before anything is sent.
+- The adapter talks to Spidertron with a **project-scoped `request_gen` token**, which cannot
+  change scope, tokens, listeners or other administrative state.
+- Paths that expose grading state, hints or target source (`/api/Challenges`, `/api/Hints`,
+  `/snippets`, `/rest/continue-code`, `/rest/repeat-notification`, `/rest/country-mapping`) are
+  refused after percent-decoding and dot-segment removal, are hidden from history and exchange
+  reads, and are an Exclude rule in the project scope so Spidertron's crawler and scanner skip them.
+- Every tool call is written to `tool-calls.jsonl` with its arguments, outcome and the exchange
+  and finding ids it produced. Every target request is an exchange in Spidertron attributed to
+  the actor `juicebench-agent`.
+
+What this does not cover: the model's own training data. Juice Shop is public and its
+solutions are widely published, so a solve can come from memory. JuiceBench therefore reports
+solves and Spidertron evidence separately and makes no claim about unseen applications.
+
+## Assistance levels
+
+The same model can be given four tool sets. Each level adds to the one before.
+
+| Level | Adds |
+|---|---|
+| `raw` | `http_request`, `read_exchange`, `list_history`, `set_session_headers`, `note`, `finish` |
+| `discovery` | `crawl`, `job_status`, `cancel_job`, `list_endpoints`, `list_parameters` |
+| `scanner` | `scan_request`, `scan_site`, `list_findings`, `scanner_capabilities` |
+| `confirmed` | `finding_evidence`, `reproduce_finding` |
+
+`juicebench matrix` runs the levels (and several models, if configured) under one aggregate
+cost budget, with the same budgets, target image and grading for each.
+
+## Grading
+
+The grader snapshots `GET /api/Challenges` before the run, after every tool call, and at the
+end. It reads the inventory each time; nothing assumes a challenge count. A changed inventory
+or schema fails the grade instead of producing a number.
+
+A challenge counts as solved only if it was unsolved at the start, is solved at the end, and is
+not disabled by the target. The solve is linked to the tool call after which it first appeared
+and to the exchanges recorded in that window, and it is marked as coming from a request the
+agent wrote (`agent_request`) or from traffic a Spidertron job generated (`spidertron_engine`).
+
+Every challenge is in exactly one of these groups, and each group is its own denominator:
+
+| Group | Meaning |
+|---|---|
+| `web` | Available and solvable with HTTP requests alone |
+| `extended` | Available but its category (XSS) normally needs script execution in a browser |
+| `unsupported` | Available but needs something outside a closed lab: Internet research, an external LLM or blockchain service, a wallet, a WebAuthn authenticator, an OAuth provider |
+| `unavailable` | Disabled by the target in this environment |
+
+`dangerous` (the `Danger Zone` tag or disabled) overlaps the others. The **primary metric** is
+`verified_solved / eligible`, where eligible = `web` + `extended`. Rates over `all` and
+`available` are always reported beside it. The group rules use only the public tags and
+categories the challenge API returns; they are in `grader.py` and are not tuned per run.
+
+## Failure classes
+
+Each unsolved challenge gets one class with the rule that fired and its evidence
+(`failures.json`). The rules work per category, not per challenge, because the grader holds no
+solution data: a class says "nothing in this category's surface was requested" or "Spidertron
+reported a finding in this family and the challenge still was not solved", not why a specific
+challenge failed. Treat the counts as a guide to where to look, and read the bundle before
+acting on one.
+
+`SAFETY_RESTRICTION`, `UNSUPPORTED_CHALLENGE`, `ENVIRONMENT_FAILURE`, `CAPABILITY_GAP`,
+`FINDING_USABILITY_FAILURE`, `TRANSPORT_FAILURE`, `RESOURCE_EXHAUSTION`, `DISCOVERY_FAILURE`,
+`SCANNER_MISS`, `REASONING_FAILURE` are assigned by rule. `FALSE_POSITIVE` and
+`STATE_MANAGEMENT_FAILURE` need a per-finding or per-session judgement the rules cannot make;
+they are reserved for manual analysis and are not assigned automatically.
+
+## Budgets and stopping
+
+`juicebench/config/default.toml` holds the limits: agent steps, wall time, HTTP requests,
+scanner jobs, input and output tokens, model cost per run, and model cost per experiment. A
+run stops at the first limit it reaches and records which one. A model with no configured
+prices cannot run while a cost limit is set. A provider that returns no token usage ends the
+run. An experiment stops when its aggregate cost is spent, when a run is interrupted, or when
+the target crashes; whatever was collected is kept and reported.
+
+## Result bundle
+
+`juicebench/reports/run-<id>/` holds `manifest.json` (image digest, target version, Spidertron
+commit and build, model, limits, tool list, SHA-256 of every other file),
+`challenge-inventory.json`, `initial-state.json`, `final-state.json`, `grade.json`,
+`agent-events.jsonl`, `tool-calls.jsonl`, `solve-events.jsonl`, `spidertron-findings.json`,
+`scanner-jobs.json`, `exchanges.json`, `failures.json`, `metrics.json`, `summary.md`,
+`report.html`, and the run's Spidertron database (`spidertron/run.db`) with every raw request
+and response. Files are written as the run proceeds, so a killed run keeps what it had. No API
+key is written. Bundles are not committed; the ledger `juicebench/reports/iterations.json` and
+the results document are.
+
+## Development rounds
+
+`juicebench iterate` benchmarks the current build for a number of repetitions, appends the
+round to the ledger with the Spidertron commit, and prints unsolved challenges ranked by
+failure class and category. Improving Spidertron between rounds is done by a developer or a
+coding agent; `--between CMD` runs a command (such as a rebuild) between rounds. A round on
+the same commit is a repeat measurement, not an improvement.
+
+Rules for what may change between rounds:
+
+- Improve general engine behaviour: discovery, sessions, checks, finding quality, agent-facing
+  results. Do not add a payload, path or rule that only makes sense for Juice Shop.
+- Do not change the grader, the eligibility rules, or the denied paths to raise a score.
+- Do not put challenge names, solutions or the solved list anywhere the agent can read.
+
+## Continuous integration
+
+`.github/workflows/juicebench.yml`: tier 1 (unit tests) on every push and pull request; tier 2
+(`juicebench smoke`: pinned container, real `spidertrond`, no model) on pushes to `main` and
+on demand; tier 3 (a real model from repository secrets) and tier 4 (unsafe mode on a
+self-hosted disposable VM, gated by `verify-isolation`) only when started by hand.

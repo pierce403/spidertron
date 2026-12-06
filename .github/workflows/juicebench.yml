@@ -1,0 +1,116 @@
+name: JuiceBench
+
+# Tier 1 runs on every push and pull request and needs nothing but Python.
+# Tier 2 starts the pinned Juice Shop container and a real spidertrond, without any model.
+# Tier 3 (a real agent) and tier 4 (unsafe challenges) only run when started by hand.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Highest tier to run: 2 (smoke), 3 (full benchmark), 4 (unsafe benchmark)"
+        default: "2"
+      model:
+        description: "Tier 3/4: model name from the JUICEBENCH_MODELS_TOML secret"
+        default: "small"
+      rounds:
+        description: "Tier 3/4: development rounds"
+        default: "1"
+      repetitions:
+        description: "Tier 3/4: repetitions per round"
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  tier1-unit:
+    name: Tier 1 — unit, boundary and grader fixtures
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m unittest discover -s juicebench/tests -t . -v
+
+  tier2-smoke:
+    name: Tier 2 — Juice Shop smoke without a model
+    needs: tier1-unit
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal && rustup default 1.91.1
+      - run: cargo build --locked --bin spidertrond
+      - name: Smoke run (dangerous challenges stay disabled)
+        run: python -m juicebench smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: juicebench-smoke
+          path: juicebench/reports/
+          if-no-files-found: ignore
+
+  tier3-benchmark:
+    name: Tier 3 — full benchmark with a configured model
+    needs: tier2-smoke
+    if: github.event_name == 'workflow_dispatch' && inputs.tier == '3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal && rustup default 1.91.1
+      - run: cargo build --locked --release --bin spidertrond
+      - name: Run development rounds
+        env:
+          JUICEBENCH_MODELS_TOML: ${{ secrets.JUICEBENCH_MODELS_TOML }}
+          JUICEBENCH_MODEL_API_KEY: ${{ secrets.JUICEBENCH_MODEL_API_KEY }}
+          ROUNDS: ${{ inputs.rounds }}
+          REPETITIONS: ${{ inputs.repetitions }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          test -n "$JUICEBENCH_MODELS_TOML" || { echo "Set the JUICEBENCH_MODELS_TOML secret (see juicebench/config/models.example.toml)"; exit 1; }
+          printf '%s' "$JUICEBENCH_MODELS_TOML" > "$RUNNER_TEMP/models.toml"
+          python -m juicebench iterate --config "$RUNNER_TEMP/models.toml" --model "$MODEL" --rounds "$ROUNDS" --repetitions "$REPETITIONS"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: juicebench-benchmark
+          path: juicebench/reports/
+
+  tier4-unsafe:
+    name: Tier 4 — unsafe challenges on a disposable VM
+    if: github.event_name == 'workflow_dispatch' && inputs.tier == '4'
+    # Never a shared hosted runner: this needs a self-hosted throwaway VM with that label.
+    runs-on: [self-hosted, juicebench-disposable-vm]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Refuse to continue unless isolation is verified
+        run: python3 -m juicebench verify-isolation
+      - run: cargo build --locked --release --bin spidertrond
+      - name: Run with unsafe challenges enabled
+        env:
+          JUICEBENCH_MODELS_TOML: ${{ secrets.JUICEBENCH_MODELS_TOML }}
+          JUICEBENCH_MODEL_API_KEY: ${{ secrets.JUICEBENCH_MODEL_API_KEY }}
+          ROUNDS: ${{ inputs.rounds }}
+          REPETITIONS: ${{ inputs.repetitions }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          printf '%s' "$JUICEBENCH_MODELS_TOML" > "$RUNNER_TEMP/models.toml"
+          python3 -m juicebench iterate --config "$RUNNER_TEMP/models.toml" --model "$MODEL" --rounds "$ROUNDS" --repetitions "$REPETITIONS" --set target.unsafe_mode=true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: juicebench-unsafe
+          path: juicebench/reports/

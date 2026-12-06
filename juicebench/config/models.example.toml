@@ -1,0 +1,20 @@
+# Copy to a file outside the repository (or to models.local.toml, which is ignored) and pass
+# it with --config. The key is read from the named environment variable and never written to
+# a report. Prices are USD per million tokens; leave them out when unknown and set
+# benchmark.max_model_cost_usd = 0 to run without a cost limit.
+
+[models.small]
+base_url = "https://api.example.com/v1"      # any OpenAI-compatible /chat/completions
+model = "provider-model-id"
+api_key_env = "EXAMPLE_API_KEY"
+input_usd_per_mtok = 0.10
+output_usd_per_mtok = 0.40
+tier = "small"
+
+[models.local]
+base_url = "http://127.0.0.1:11434/v1"       # a local server needs no key
+model = "local-model-id"
+api_key_env = ""
+input_usd_per_mtok = 0.0
+output_usd_per_mtok = 0.0
+tier = "small"
