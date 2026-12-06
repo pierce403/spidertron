@@ -244,6 +244,106 @@ class ScriptedModel:
         return {"content": "", "tool_calls": calls}, {"prompt_tokens": self.usage[0], "completion_tokens": self.usage[1]}, 0.01
 
 
+class RawModel:
+    """Replays whole provider replies and keeps the messages it was sent."""
+
+    def __init__(self, replies):
+        self.replies, self.turn, self.seen = list(replies), 0, []
+
+    def cost(self, i, o):
+        return 0.0
+
+    def complete(self, messages, tools):
+        self.seen.append(json.loads(json.dumps(messages)))
+        reply = self.replies[min(self.turn, len(self.replies) - 1)]
+        self.turn += 1
+        return reply, {"prompt_tokens": 10, "completion_tokens": 5}, 0.01
+
+
+def well_formed(messages):
+    """Every assistant tool call is answered, in order, before the next non-tool message."""
+    pending = []
+    for message in messages:
+        if message["role"] == "tool":
+            if not pending or pending.pop(0) != message["tool_call_id"]:
+                return False
+        else:
+            if pending:
+                return False
+            pending = [c["id"] for c in message.get("tool_calls", [])]
+    return not pending
+
+
+def call(name, arguments, call_id="x"):
+    return {"id": call_id, "function": {"name": name, "arguments": arguments}}
+
+
+class ToolCallLifecycleTests(unittest.TestCase):
+    def drive(self, replies, limits=None):
+        adapter, client, log = make_adapter(limits={**LIMITS, "max_http_requests": 100, "max_agent_steps": 30, **(limits or {})})
+        model = RawModel(replies)
+        stop, totals = run_agent(model, adapter, adapter.limits, lambda e: None)
+        return stop, totals, model, log
+
+    def test_text_tool_calls_are_recovered_and_prose_is_not(self):
+        from juicebench.agent import text_tool_calls
+        known = {"http_request", "finish"}
+        tagged = '<tool_call>\n{"name": "http_request", "arguments": {"method": "GET", "path": "/a"}}\n</tool_call>'
+        self.assertEqual(json.loads(text_tool_calls(tagged, known)[0]["function"]["arguments"])["path"], "/a")
+        fenced = 'I will look.\n```json\n{"name":"http_request","parameters":{"method":"GET","path":"/b"}}\n```'
+        self.assertEqual(json.loads(text_tool_calls(fenced, known)[0]["function"]["arguments"])["path"], "/b")
+        nested = '{"type":"function","function":{"name":"finish","arguments":"{\\"summary\\":\\"x\\"}"}}'
+        self.assertEqual(text_tool_calls(nested, known)[0]["function"]["name"], "finish")
+        for prose in ["I would send a GET request to /admin.", '{"name": "curl", "arguments": {}}',
+                      '{"path": "/a"}', '{"name": "http_request", "arguments": [1]}', "{broken", ""]:
+            self.assertEqual(text_tool_calls(prose, known), [], prose)
+        stop, totals, model, log = self.drive([
+            {"content": tagged, "tool_calls": None},
+            {"content": "", "tool_calls": [call("finish", '{"summary":"ok"}')]}])
+        self.assertEqual((stop, totals["recovered_calls"], totals["empty_turns"], log[0]["tool"]), ("agent_finished", 1, 0, "http_request"))
+        self.assertTrue(well_formed(model.seen[-1]))
+
+    def test_object_arguments_invalid_json_and_bad_parameters_are_recoverable(self):
+        stop, totals, model, log = self.drive([
+            {"content": "", "tool_calls": [call("http_request", {"method": "GET", "path": "/obj"})]},
+            {"content": "", "tool_calls": [call("http_request", '{"method": "GET", "path": ')]},
+            {"content": "", "tool_calls": [call("http_request", '{"url": "/x"}')]},
+            {"content": "", "tool_calls": [call("finish", '{"summary":"ok"}')]}])
+        self.assertEqual([r["outcome"] for r in log], ["ok", "error", "error", "ok"])
+        self.assertEqual((stop, totals["invalid_arguments"]), ("agent_finished", 1))
+        self.assertIn("required: ['method', 'path']", log[2]["result_preview"])
+        self.assertTrue(well_formed(model.seen[-1]))
+
+    def test_identical_calls_are_refused_then_end_the_run_but_polling_is_allowed(self):
+        same = {"content": "", "tool_calls": [call("http_request", '{"method":"GET","path":"/same"}')]}
+        stop, totals, model, log = self.drive([same])
+        self.assertEqual((stop, totals["repeated_calls"]), ("agent_looping", 7))
+        self.assertEqual([r["outcome"] for r in log[:4]], ["ok", "ok", "repeated_call", "repeated_call"])
+        poll = {"content": "", "tool_calls": [call("list_findings", "{}")]}
+        stop, totals, _, log = self.drive([poll] * 12 + [{"content": "", "tool_calls": [call("finish", '{"summary":"x"}')]}])
+        self.assertEqual((stop, totals["repeated_calls"]), ("agent_finished", 0))
+
+    def test_parallel_calls_past_the_step_budget_are_still_answered(self):
+        three = {"content": "", "tool_calls": [call("http_request", '{"method":"GET","path":"/%d"}' % i, f"c{i}") for i in range(3)]}
+        stop, totals, model, log = self.drive([three, three], {"max_agent_steps": 2})
+        self.assertEqual((stop, totals["steps"], len(log)), ("max_agent_steps", 2, 2))
+        adapter_messages = model.seen[-1]
+        self.assertTrue(well_formed(adapter_messages))
+
+    def test_cut_off_replies_are_counted_and_job_status_waits_for_the_job(self):
+        stop, totals, _, _ = self.drive([{"content": "thinking...", "tool_calls": None, "finish_reason": "length"}])
+        self.assertEqual((stop, totals["truncated_replies"], totals["longest_stall"]), ("agent_stalled", 6, 6))
+        adapter, client, _ = make_adapter()
+        states = iter(["running", "running", "completed"])
+        client.get = lambda path, **kw: {"id": "j", "status": next(states)}
+        naps = []
+        adapter.sleep = naps.append
+        self.assertEqual(json.loads(adapter.call("job_status", {"job_id": "j"})[0])["status"], "completed")
+        self.assertEqual(naps, [1, 1])
+        client.get = lambda path, **kw: {"id": "j", "status": "running"}
+        self.assertEqual(json.loads(adapter.call("job_status", {"job_id": "j", "wait_seconds": 0})[0])["status"], "running")
+
+
 class AgentTests(unittest.TestCase):
     def run_script(self, script, limits=None, **kw):
         adapter, client, log = make_adapter(limits={**LIMITS, "max_http_requests": 100, **(limits or {})})

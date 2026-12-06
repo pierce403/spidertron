@@ -83,7 +83,8 @@ TOOL_SPECS = [
     (0, _tool("finish", "End the run when nothing more can be done.", {"summary": S}, ["summary"])),
     (1, _tool("crawl", "Start a Spidertron crawl of the target to discover pages, scripts and API paths. Returns a job id.",
               {"start_path": S, "engine": {**S, "enum": ["static", "browser"]}, "max_depth": I})),
-    (1, _tool("job_status", "Progress and result of a crawl or scan job.", {"job_id": S}, ["job_id"])),
+    (1, _tool("job_status", "Progress and result of a crawl or scan job. Waits up to 20 seconds for it to finish.",
+              {"job_id": S, "wait_seconds": I}, ["job_id"])),
     (1, _tool("cancel_job", "Stop a running crawl or scan job.", {"job_id": S}, ["job_id"])),
     (1, _tool("list_endpoints", "Endpoints Spidertron has discovered from traffic, scripts and crawls.",
               {"contains": S, "limit": I, "offset": I})),
@@ -115,6 +116,7 @@ class Budget(Exception):
 class Adapter:
     def __init__(self, client, project_id, target_host, target_port, level, limits, log, max_chars=3000):
         self.client, self.pid = client, project_id
+        self.sleep = time.sleep
         self.host, self.port = target_host, target_port
         self.level = LEVELS[level]
         self.limits, self.log, self.max_chars = limits, log, max_chars
@@ -152,7 +154,8 @@ class Adapter:
             result = {"error": str(limit)}
         except TypeError as error:
             record["outcome"] = "error"
-            result = {"error": f"bad arguments for {name}: {error}"}
+            # Name the accepted parameters so the next attempt can be correct.
+            result = {"error": f"bad arguments for {name}: {str(error).replace('Adapter.t_', '')}; {self._expected(name)}"}
         except SpidertronError as error:
             record["outcome"] = "spidertron_error"
             result = {"error": f"Spidertron refused or failed: {error}"}
@@ -164,6 +167,26 @@ class Adapter:
         record["result_preview"] = text[:1500]
         self.log(record)
         return text, record
+
+    def refuse(self, name, arguments, call_id, outcome, message):
+        """Log a call that the agent loop answered without running it."""
+        self.sequence += 1
+        self.counts["tool_calls"] += 1
+        self.counts["errors"] += 1
+        now = time.time()
+        text = json.dumps({"error": message}, separators=(",", ":"))
+        record = {"seq": self.sequence, "id": call_id or f"call-{self.sequence}", "tool": name, "arguments": arguments,
+                  "started_at": now, "finished_at": now, "exchange_ids": [], "finding_ids": [], "outcome": outcome,
+                  "result_chars": len(text), "result_preview": text}
+        self.log(record)
+        return text, record
+
+    def _expected(self, name):
+        for _, spec in TOOL_SPECS:
+            if spec["function"]["name"] == name:
+                parameters = spec["function"]["parameters"]
+                return f"accepted: {sorted(parameters.get('properties', {}))}, required: {parameters.get('required', [])}"
+        return ""
 
     def _clip(self, text, offset=0):
         chunk = text[offset:offset + self.max_chars]
@@ -292,8 +315,14 @@ class Adapter:
                                 "engine": engine if engine in ("static", "browser") else "static",
                                 "max_depth": min(max(int(max_depth or 3), 0), 6), "max_pages": 400})
 
-    def t_job_status(self, job_id):
-        job = self.client.get(f"/api/projects/{self.pid}/quickscan/{urllib.parse.quote(str(job_id), safe='')}")
+    def t_job_status(self, job_id, wait_seconds=20):
+        path = f"/api/projects/{self.pid}/quickscan/{urllib.parse.quote(str(job_id), safe='')}"
+        # Wait a bounded time for the job here, so a step is not spent on every poll.
+        deadline = time.time() + min(max(float(wait_seconds or 0), 0), 60)
+        job = self.client.get(path)
+        while job.get("status") == "running" and time.time() < deadline:
+            self.sleep(1)
+            job = self.client.get(path)
         keys = ("id", "status", "phase", "pages_crawled", "urls_discovered", "findings_count", "audit_requests_sent",
                 "audit_checks_skipped", "error_text", "current_url")
         view = {k: job.get(k) for k in keys}

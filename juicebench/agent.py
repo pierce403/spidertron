@@ -46,7 +46,7 @@ class Model:
 
     def complete(self, messages, tools):
         body = {"model": self.entry["model"], "messages": messages, "tools": tools, "temperature": self.temperature,
-                "max_tokens": 1500}
+                "max_tokens": int(self.entry.get("max_tokens", 1500))}
         if self.seed is not None:
             body["seed"] = self.seed
         body.update(self.entry.get("extra_body") or {})
@@ -59,9 +59,11 @@ class Model:
         for attempt in range(4):
             started = time.time()
             try:
-                with self.opener(request, timeout=180) as response:
+                # Local CPU inference can take minutes for one long prompt.
+                with self.opener(request, timeout=float(self.entry.get("request_timeout_s", 180))) as response:
                     data = json.loads(response.read())
-                choice = data["choices"][0]["message"]
+                choice = dict(data["choices"][0]["message"])
+                choice["finish_reason"] = data["choices"][0].get("finish_reason")
                 usage = data.get("usage") or {}
                 if "prompt_tokens" not in usage or "completion_tokens" not in usage:
                     raise ProviderError("provider returned no token usage; accounting is required")
@@ -74,8 +76,58 @@ class Model:
                 raise
             except (OSError, ValueError, KeyError, IndexError) as error:
                 last = f"{type(error).__name__}: {error}"
+                if isinstance(error, TimeoutError) or "timed out" in str(error):
+                    break  # the same prompt would take just as long again
             time.sleep(2 * (attempt + 1))
         raise ProviderError(last or "provider failed")
+
+
+def _arguments_text(raw):
+    """Tool-call arguments as a JSON string; some backends return an object instead."""
+    if isinstance(raw, (dict, list)):
+        return json.dumps(raw)
+    return raw or "{}"
+
+
+def text_tool_calls(content, known):
+    """Tool calls a model wrote into its text instead of the structured field.
+
+    Chat templates differ in how they mark a call and a backend does not always parse them.
+    Accepted: a JSON object with a `name` that is a known tool and an `arguments` (or
+    `parameters`) object, inside <tool_call> tags, in a fenced block, or as the whole reply.
+    Anything else is prose and returns nothing, so text is never guessed into an action.
+    """
+    found = []
+    decoder = json.JSONDecoder()
+    index = 0
+    while len(found) < 4:
+        index = content.find("{", index)
+        if index < 0:
+            break
+        try:
+            value, end = decoder.raw_decode(content, index)
+        except ValueError:
+            index += 1
+            continue
+        index = end
+        if not isinstance(value, dict):
+            continue
+        if isinstance(value.get("function"), dict):
+            value = value["function"]
+        name = value.get("name")
+        arguments = value.get("arguments", value.get("parameters", {}))
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments or "{}")
+            except ValueError:
+                continue
+        if isinstance(name, str) and name in known and isinstance(arguments, dict):
+            found.append({"id": None, "function": {"name": name, "arguments": json.dumps(arguments)}})
+    return found
+
+
+# Tools whose result legitimately changes between identical calls.
+POLLING_TOOLS = ("job_status", "list_findings", "list_history", "list_endpoints", "list_parameters")
 
 
 def _trim(messages, limit, notes=()):
@@ -106,11 +158,15 @@ def _trim(messages, limit, notes=()):
 def run_agent(model, adapter, limits, event, after_step=None, clock=time.monotonic, context_chars=60000):
     """Drive the model until it finishes or a budget is spent. Returns (stop_reason, totals)."""
     totals = {"steps": 0, "input_tokens": 0, "output_tokens": 0, "model_seconds": 0.0, "cost_usd": 0.0,
-              "cost_known": True, "model_calls": 0, "empty_turns": 0, "trimmed_turns": 0}
+              "cost_known": True, "model_calls": 0, "empty_turns": 0, "trimmed_turns": 0,
+              "recovered_calls": 0, "repeated_calls": 0, "invalid_arguments": 0, "truncated_replies": 0,
+              "longest_stall": 0}
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": FIRST_MESSAGE}]
     tools = adapter.tools()
+    known = {t["function"]["name"] for t in tools}
     stalled = 0
+    last_call, repeats = None, 0
     deadline = clock() + limits["max_runtime_minutes"] * 60
     while True:
         if adapter.finished is not None:
@@ -141,12 +197,17 @@ def run_agent(model, adapter, limits, event, after_step=None, clock=time.monoton
         else:
             totals["cost_usd"] += cost
         calls = reply.get("tool_calls") or []
+        if reply.get("finish_reason") == "length":
+            totals["truncated_replies"] += 1
+        if not calls and reply.get("content"):
+            calls = text_tool_calls(reply["content"], known)
+            totals["recovered_calls"] += len(calls)
         event({"type": "model", "content": (reply.get("content") or "")[:2000],
                "tool_calls": [c["function"]["name"] for c in calls], "usage": usage, "seconds": round(seconds, 2)})
         message = {"role": "assistant", "content": reply.get("content") or ""}
         if calls:
             message["tool_calls"] = [{"id": c.get("id") or f"c{totals['steps']}-{i}", "type": "function",
-                                      "function": {"name": c["function"]["name"], "arguments": c["function"].get("arguments") or "{}"}}
+                                      "function": {"name": c["function"]["name"], "arguments": _arguments_text(c["function"].get("arguments"))}}
                                      for i, c in enumerate(calls)]
         messages.append(message)
         if not calls:
@@ -154,22 +215,44 @@ def run_agent(model, adapter, limits, event, after_step=None, clock=time.monoton
             # and the prose turn is replaced by a short reminder so it does not fill the context.
             totals["empty_turns"] += 1
             stalled += 1
+            totals["longest_stall"] = max(totals["longest_stall"], stalled)
             if stalled >= 6:
                 return "agent_stalled", totals
             messages[-1] = {"role": "assistant", "content": (reply.get("content") or "")[:300]}
-            messages.append({"role": "user", "content": "That reply contained no tool call, so nothing happened. "
-                             "Reply with exactly one tool call now (for example http_request), or call finish."})
+            messages.append({"role": "user", "content": (
+                "Your reply was cut off before a tool call; think more briefly. " if reply.get("finish_reason") == "length" else
+                "That reply contained no tool call, so nothing happened. ") +
+                "Reply with exactly one tool call now (for example http_request), or call finish."})
             continue
         stalled = 0
+        spent = False
         for call in message["tool_calls"]:
+            if spent:
+                # Every call needs an answer or the next request is malformed for the provider.
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": '{"error":"not run: step budget spent"}'})
+                continue
             totals["steps"] += 1
+            name = call["function"]["name"]
             try:
                 arguments = json.loads(call["function"]["arguments"] or "{}")
             except ValueError:
                 arguments = None
-            text, record = adapter.call(call["function"]["name"], arguments, call["id"])
+                totals["invalid_arguments"] += 1
+            signature = (name, json.dumps(arguments, sort_keys=True))
+            repeats = repeats + 1 if signature == last_call else 0
+            last_call = signature
+            if repeats >= 2 and name not in POLLING_TOOLS and name in known:
+                # The third identical call in a row is answered without running it.
+                totals["repeated_calls"] += 1
+                text, record = adapter.refuse(name, arguments, call["id"], "repeated_call",
+                    "This is the same call as your last two and its result will not change. Do something different: "
+                    "another path, parameter, payload or tool.")
+            else:
+                text, record = adapter.call(name, arguments, call["id"])
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": text})
             if after_step:
                 after_step(record)
+            if repeats >= (30 if name in POLLING_TOOLS else 8):
+                return "agent_looping", totals
             if totals["steps"] >= limits["max_agent_steps"]:
-                break
+                spent = True
