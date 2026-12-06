@@ -167,7 +167,7 @@ def run_once(config, model_name=None, assistance=None, label="", cycle=None, rep
                         state["first_solve_s"] = round(time.time() - started, 1)
                     state["solve_events"].append({
                         "challenge_key": row["challenge_key"], "timestamp": _now(), "elapsed_s": round(time.time() - started, 1),
-                        "step": record["seq"], "tool": record["tool"], "tool_call_ids": [record["id"]],
+                        "step": record["seq"], "tool": record["tool"], "tool_call_ids": [record["id"]] if record["id"] else [],
                         "exchange_ids": record["exchange_ids"] or [r["id"] for r in (engine or fresh)[:25]],
                         "finding_ids": record["finding_ids"],
                         # A request the agent wrote itself, or traffic a Spidertron job generated.
@@ -183,6 +183,9 @@ def run_once(config, model_name=None, assistance=None, label="", cycle=None, rep
 
         state["stop_reason"], totals = run_agent(model, adapter, limits, lambda e: bundle.append("agent-events.jsonl", dict(e, at=_now())),
                                                  after_step, context_chars=config["agent"]["context_chars"])
+        # A scan job the agent started can solve something after its last step; attribute it
+        # here instead of leaving a solve with no event.
+        after_step({"seq": None, "id": None, "tool": "after_last_step", "exchange_ids": [], "finding_ids": []})
     except Interrupted as error:
         state["stop_reason"], state["error"] = "interrupted", str(error)
     except TargetError as error:

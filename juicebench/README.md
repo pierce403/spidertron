@@ -8,6 +8,7 @@ grades the result from Juice Shop's own challenge state.
 cargo build --bin spidertrond                       # the build under test
 python3 -m unittest discover -s juicebench/tests -t .   # unit tests, no Docker or model needed
 python3 -m juicebench smoke                         # real target + real spidertrond, no model
+python3 -m juicebench engine-only                   # one site scan, no model: compares engine builds
 python3 -m juicebench run --config my-models.toml --model small --assistance scanner
 python3 -m juicebench iterate --config my-models.toml --model small --rounds 1 --repetitions 3
 python3 -m juicebench matrix --config my-models.toml --model small --repetitions 3

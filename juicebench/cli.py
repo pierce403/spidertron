@@ -52,6 +52,18 @@ def cmd_run(args):
     return 0 if metrics["stop_reason"] not in ("setup_failed", "spidertron_failed") else 1
 
 
+def cmd_engine_only(args):
+    """One site scan with no model, to compare engine builds without model variance."""
+    from . import engine_only
+    config = _config(args)
+    config["models"]["engine-only"] = {"base_url": "none", "model": "none", "input_usd_per_mtok": 0.0, "output_usd_per_mtok": 0.0}
+    model = type("EngineOnly", (engine_only.EngineOnlyModel,), {"audit_level": args.audit_level})
+    metrics = run_once(config, model_name="engine-only", assistance="scanner",
+                       label=args.label or f"engine-only-{args.audit_level}", model_factory=model)
+    print(report.terminal_summary(metrics))
+    return 0 if metrics["stop_reason"] == "agent_finished" else 1
+
+
 def cmd_smoke(args):
     """Model-free end-to-end check against a real target and a real spidertrond."""
     from . import smoke
@@ -204,6 +216,10 @@ def main(argv=None):
     p.add_argument("--assistance", action="append", choices=cfg.ASSISTANCE_LEVELS)
     p.add_argument("--repetitions", type=int)
     p.set_defaults(func=cmd_matrix)
+    p = sub.add_parser("engine-only", parents=[common], help="one site scan with no model, for comparing engine builds")
+    p.add_argument("--audit-level", default="basic_active", choices=["passive", "basic_active", "extended_active"])
+    p.add_argument("--label", default="")
+    p.set_defaults(func=cmd_engine_only)
     p = sub.add_parser("smoke", parents=[common], help="model-free end-to-end check (target, Spidertron, boundary, grader)")
     p.set_defaults(func=cmd_smoke)
     p = sub.add_parser("report", parents=[common], help="render a run bundle, or show the development ledger")

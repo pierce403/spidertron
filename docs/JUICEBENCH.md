@@ -155,3 +155,11 @@ Rules for what may change between rounds:
 (`juicebench smoke`: pinned container, real `spidertrond`, no model) on pushes to `main` and
 on demand; tier 3 (a real model from repository secrets) and tier 4 (unsafe mode on a
 self-hosted disposable VM, gated by `verify-isolation`) only when started by hand.
+
+## Engine-only configuration
+
+`python3 -m juicebench engine-only [--audit-level basic_active|extended_active]` runs one
+`scan_site` job with no model, waits for it, lists findings and stops. It goes through the
+same adapter, grader and bundle as an agent run. Use it to compare two Spidertron builds
+without model variance; report it as `engine-only`, never as an agent result. A solve that
+lands after the last step of any run is recorded with the tool name `after_last_step`.

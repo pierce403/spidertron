@@ -31,3 +31,4 @@ __pycache__/
 juicebench/reports/run-*/
 juicebench/reports/exp-*/
 juicebench/config/models.local.toml
+juicebench/reports/iterations.json
