@@ -207,9 +207,21 @@ class Adapter:
         return chunk, max(more, 0)
 
     # -- level 0: raw HTTP -----------------------------------------------------------------
+    def _local_path(self, path):
+        """A path on the fixed target, or None. A full URL is accepted only for that target."""
+        if not isinstance(path, str):
+            return None
+        if path.startswith("/") and not path.startswith("//"):
+            return path
+        parts = urllib.parse.urlsplit(path)
+        if parts.scheme in ("http", "https") and parts.hostname == self.host and (parts.port or 80) == self.port:
+            return (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        return None
+
     def t_http_request(self, method, path, headers=None, body=None, json_body=None):
-        if not isinstance(path, str) or not path.startswith("/"):
-            return {"error": "path must start with / (the target host is fixed)"}
+        path = self._local_path(path)
+        if path is None:
+            return {"error": "path must start with / (the target host is fixed; other hosts cannot be reached)"}
         if any(c in path for c in " \r\n") or any(c in str(method) for c in " \r\n"):
             return {"error": "method and path must not contain spaces or line breaks; percent-encode them"}
         if denied(path):
@@ -382,8 +394,13 @@ class Adapter:
     def t_scan_request(self, exchange_id, allow_state_changing=False):
         if self.counts["scanner_jobs"] >= self.limits["max_scanner_jobs"]:
             raise Budget("scanner job budget exhausted")
-        result = self.client.post(f"/api/projects/{self.pid}/scan/active",
-                                  {"exchange_id": str(exchange_id), "allow_state_changing": bool(allow_state_changing)}, timeout=300)
+        try:
+            result = self.client.post(f"/api/projects/{self.pid}/scan/active",
+                                      {"exchange_id": str(exchange_id), "allow_state_changing": bool(allow_state_changing)}, timeout=300)
+        except SpidertronError as error:
+            if "not found" in str(error):
+                return {"error": "no such exchange. Use an exchange_id returned by http_request, list_history or list_endpoints."}
+            raise
         self.counts["scanner_jobs"] += 1
         findings = result.get("findings") or []
         coverage = result.get("check_coverage") or result.get("coverage") or []

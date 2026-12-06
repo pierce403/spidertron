@@ -231,6 +231,21 @@ class AdapterTests(unittest.TestCase):
         client.agent_page = None
         self.assertEqual(json.loads(adapter.call("list_findings", {"contains": "active.a"})[0])["findings"][0]["finding_id"], "f1")
 
+    def test_a_full_url_is_accepted_only_for_the_fixed_target(self):
+        adapter, client, _ = make_adapter(limits={**LIMITS, "max_http_requests": 100})
+        ok = adapter.call("http_request", {"method": "GET", "path": "http://10.0.0.5:3000/rest/x?a=1"})[1]
+        self.assertEqual(ok["outcome"], "ok")
+        import base64
+        self.assertTrue(base64.b64decode(client.requests[-1][2]["raw_request_base64"]).startswith(b"GET /rest/x?a=1 HTTP/1.1\r\n"))
+        self.assertEqual(adapter.call("http_request", {"method": "GET", "path": "http://10.0.0.5:3000"})[1]["outcome"], "ok")
+        sent = len(client.requests)
+        for other in ["http://10.0.0.6:3000/", "http://10.0.0.5:3001/", "http://10.0.0.5/", "https://evil.test/", "//evil.test/x",
+                      "ftp://10.0.0.5:3000/", "rest/x", "", None, "http://10.0.0.5:3000@evil.test/"]:
+            self.assertEqual(adapter.call("http_request", {"method": "GET", "path": other})[1]["outcome"], "error", other)
+        self.assertEqual(len(client.requests), sent)
+        # The grader stays out of reach through a full URL as well.
+        self.assertEqual(adapter.call("http_request", {"method": "GET", "path": "http://10.0.0.5:3000/api/Challenges"})[1]["outcome"], "denied")
+
     def test_unknown_arguments_are_dropped_and_reported_and_notes_are_not_duplicated(self):
         adapter, _, log = make_adapter()
         first = json.loads(adapter.call("note", {"text": "admin token is abc", "saved": True, "notes": 3})[0])
