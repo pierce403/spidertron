@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
 import type { ComparerSeed, ExchangeDetail, ExchangeSummary, TaskRecord } from "../types";
 import MessageInspectorPanel from "./MessageInspectorPanel.vue";
@@ -21,6 +21,42 @@ const emit = defineEmits<{
   (e: "run-active-scan", exchangeId: string, allowStateChanging: boolean): void;
   (e: "notify", msg: string): void;
 }>();
+
+// Keyboard navigation of the entry list: arrows step, Page keys jump ten, Home and End go
+// to the first and last loaded entry.
+const historyList = ref<HTMLElement | null>(null);
+function selectRow(id: string) {
+  emit("select", id);
+  historyList.value?.focus?.({ preventScroll: true });
+}
+function onListKeydown(event: KeyboardEvent) {
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const rows = props.exchanges;
+  if (!rows.length) return;
+  const current = rows.findIndex(ex => ex.id === props.selectedId);
+  const last = rows.length - 1;
+  let next: number;
+  switch (event.key) {
+    case "ArrowDown": next = current < 0 ? 0 : current + 1; break;
+    case "ArrowUp": next = current < 0 ? 0 : current - 1; break;
+    case "PageDown": next = current + 10; break;
+    case "PageUp": next = current - 10; break;
+    case "Home": next = 0; break;
+    case "End": next = last; break;
+    default: return;
+  }
+  event.preventDefault();
+  next = Math.max(0, Math.min(last, next));
+  if (next === current) return;
+  const id = rows[next].id;
+  emit("select", id);
+  nextTick(() => {
+    const row = Array.from(historyList.value?.querySelectorAll?.("tr[data-exchange]") ?? [])
+      .find(el => (el as HTMLElement).dataset.exchange === id);
+    row?.scrollIntoView({ block: "nearest" });
+  });
+}
+
 
 const filterHost = ref("");
 const filterMethod = ref("");
@@ -240,7 +276,13 @@ async function exportArtifact() {
         <span>HTTP / HTTPS / WS History ({{ exchanges.length }})</span>
         <span class="muted">Every outbound &amp; inbound request logged</span>
       </div>
-      <div class="table-wrap">
+      <div
+        ref="historyList"
+        class="table-wrap history-list"
+        tabindex="0"
+        aria-label="History entries. Up and Down arrows move between entries."
+        @keydown="onListKeydown"
+      >
         <table class="grid">
           <thead>
             <tr>
@@ -262,7 +304,9 @@ async function exportArtifact() {
               v-for="ex in exchanges"
               :key="ex.id"
               :class="{ selected: ex.id === selectedId }"
-              @click="emit('select', ex.id)"
+              :data-exchange="ex.id"
+              :aria-selected="ex.id === selectedId"
+              @click="selectRow(ex.id)"
             >
               <td class="mono muted">#{{ ex.sequence_num }}</td>
               <td class="mono muted">{{ formatTime(ex.created_at_ms) }}</td>
@@ -493,3 +537,8 @@ async function exportArtifact() {
     </section>
   </div>
 </template>
+
+<style scoped>
+.history-list:focus-visible { outline: 2px solid var(--accent, #ff8a3d); outline-offset: -2px; }
+.history-list tr[data-exchange] { scroll-margin-top: 32px; }
+</style>
