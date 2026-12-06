@@ -222,8 +222,22 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(client.requests[-1][1].endswith("/findings/agent?limit=50&offset=0&actionability=exploit_lead"))
         adapter.call("list_findings", {"actionability": "anything else"})
         self.assertTrue(client.requests[-1][1].endswith("/findings/agent?limit=20&offset=0"))
-        # A text filter is applied by the adapter on the raw records.
+        # A text filter searches the same view, including the type and the endpoint.
+        client.agent_page["findings"][0]["target"] = {"path": "/rest/search", "parameter": "q"}
+        for needle in ["sql_injection", "/rest/search", "SQL"]:
+            self.assertEqual(json.loads(adapter.call("list_findings", {"contains": needle})[0])["total"], 1, needle)
+        self.assertEqual(json.loads(adapter.call("list_findings", {"contains": "xss"})[0])["total"], 0)
+        # On a build without the view, the filter falls back to the raw records.
+        client.agent_page = None
         self.assertEqual(json.loads(adapter.call("list_findings", {"contains": "active.a"})[0])["findings"][0]["finding_id"], "f1")
+
+    def test_unknown_arguments_are_dropped_and_reported_and_notes_are_not_duplicated(self):
+        adapter, _, log = make_adapter()
+        first = json.loads(adapter.call("note", {"text": "admin token is abc", "saved": True, "notes": 3})[0])
+        self.assertEqual((first["saved"], first["ignored_arguments"], log[-1]["outcome"]), (True, ["notes", "saved"], "ok"))
+        again = json.loads(adapter.call("note", {"text": "admin token is abc"})[0])
+        self.assertEqual((again.get("already_saved"), adapter.notes), (True, ["admin token is abc"]))
+        self.assertEqual(adapter.call("note", {"saved": True})[1]["outcome"], "error")
 
 
 class ScriptedModel:

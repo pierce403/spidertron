@@ -147,7 +147,14 @@ class Adapter:
                 record["outcome"] = "error"
                 result = {"error": "tool arguments must be a JSON object"}
             else:
-                result = getattr(self, "t_" + name)(**arguments)
+                # Models often echo fields of an earlier result back as arguments. Unknown
+                # names are dropped and reported instead of failing the whole call.
+                accepted = self._properties(name)
+                ignored = sorted(k for k in arguments if k not in accepted)
+                result = getattr(self, "t_" + name)(**{k: v for k, v in arguments.items() if k in accepted})
+                if ignored:
+                    record["ignored_arguments"] = ignored
+                    result = dict(result, ignored_arguments=ignored)
                 record.setdefault("outcome", "ok" if "error" not in result else "error")
         except Budget as limit:
             record["outcome"] = "budget"
@@ -180,6 +187,12 @@ class Adapter:
                   "result_chars": len(text), "result_preview": text}
         self.log(record)
         return text, record
+
+    def _properties(self, name):
+        for _, spec in TOOL_SPECS:
+            if spec["function"]["name"] == name:
+                return set(spec["function"]["parameters"].get("properties", {}))
+        return set()
 
     def _expected(self, name):
         for _, spec in TOOL_SPECS:
@@ -292,6 +305,8 @@ class Adapter:
         return {"session_headers": sorted(self.session_headers)}
 
     def t_note(self, text):
+        if str(text)[:400] in self.notes:
+            return {"saved": True, "notes": len(self.notes), "already_saved": True}
         self.notes.append(str(text)[:400])
         self.notes = self.notes[-25:]
         return {"saved": True, "notes": len(self.notes)}
@@ -397,18 +412,27 @@ class Adapter:
 
     def t_list_findings(self, contains=None, severity=None, limit=20, offset=0, actionability=None):
         limit, offset = min(max(int(limit or 20), 1), 50), max(int(offset or 0), 0)
-        if not contains and not severity:
-            # Spidertron's own agent view, when this build has one.
-            query = f"limit={limit}&offset={offset}"
-            if actionability in ("exploit_lead", "exposure", "hardening"):
-                query += f"&actionability={actionability}"
-            try:
-                page = self.client.get(f"/api/projects/{self.pid}/findings/agent?{query}")
-            except SpidertronError as error:
-                if error.status != 404:
-                    raise
-            else:
+        # Spidertron's own agent view, when this build has one.
+        filtered = bool(contains or severity)
+        query = "limit=100&offset=0" if filtered else f"limit={limit}&offset={offset}"
+        if actionability in ("exploit_lead", "exposure", "hardening"):
+            query += f"&actionability={actionability}"
+        try:
+            page = self.client.get(f"/api/projects/{self.pid}/findings/agent?{query}")
+        except SpidertronError as error:
+            if error.status != 404:
+                raise
+        else:
+            if not filtered:
                 return page
+            # A text or severity filter over the same view, so a type name such as
+            # sql_injection matches what the unfiltered list showed.
+            needle = str(contains or "").lower()
+            text = lambda f: " ".join(str(f.get(k) or "") for k in ("type", "rule_id", "title", "actionability")) + \
+                " " + str((f.get("target") or {}).get("path") or "") + " " + str((f.get("target") or {}).get("parameter") or "")
+            rows = [f for f in page.get("findings", []) if needle in text(f).lower()
+                    and (not severity or str(f.get("severity", "")).lower() == str(severity).lower())]
+            return {"total": len(rows), "offset": offset, "findings": rows[offset:offset + limit]}
         rows = self._findings()
         if contains:
             needle = str(contains).lower()
