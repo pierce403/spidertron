@@ -29,14 +29,17 @@ To separate engine changes from model noise, an `engine-only` configuration was 
 model, one `scan_site` call, wait for the job, list findings, stop. It is deterministic
 apart from target timing.
 
+Commit IDs below are the ones on `main`. The runs were made before a rebase onto a release
+commit, so the local run bundles record the pre-rebase IDs of the same changes.
+
 ## Engine-only comparison (no model)
 
 | Audit level | Spidertron build | Solved / 74 eligible | API routes requested | Exchanges | Active findings | Wall time |
 |---|---|---|---|---|---|---|
-| basic_active | baseline (`7053b73`) | 3 | 0 | 103 | 0 | 5.0 s |
-| basic_active | improved (`1d1ecaf`) | 3 | 40 | 477 | 1 | 13.5 s |
-| extended_active | baseline (`7053b73`) | 3 | 0 | 143 | 0 | 7.2 s |
-| extended_active | improved (`1d1ecaf`) | 3 | 40 | 703 | 1 | 18.2 s |
+| basic_active | baseline (`c66006b`) | 3 | 0 | 103 | 0 | 5.0 s |
+| basic_active | improved (`7faed23`) | 3 | 40 | 477 | 1 | 13.5 s |
+| extended_active | baseline (`c66006b`) | 3 | 0 | 143 | 0 | 7.2 s |
+| extended_active | improved (`7faed23`) | 3 | 40 | 703 | 1 | 18.2 s |
 
 "API routes requested" counts distinct paths under `/rest` or `/api` in the run's history.
 The active finding is `active.sql_error_anomaly` on `GET /rest/products/search`, parameter `q`.
@@ -60,11 +63,11 @@ nothing exploited it".
 
 | Round | Spidertron | Stop | Tool calls | Solved / 74 | API routes requested | Active findings |
 |---|---|---|---|---|---|---|
-| 1 baseline | `7053b73` | agent_stalled | 4 | 3 | 0 | 0 |
-| 1 control (stall rule changed, same engine) | `7053b73` | agent_stalled | 5 | 3 | 0 | 0 |
-| 2 larger script cap, template literals | `b2ea9c3` | agent_stalled | 11 | 3 | 0 | 0 |
-| 2b scripts never parsed as HTML | `1d1ecaf` | agent_stalled | 3 | 3 | 40 | 2 |
-| 3 agent findings view | `a3c1f16` | agent_stalled | 11 | 3 | 40 | 1 |
+| 1 baseline | `c66006b` | agent_stalled | 4 | 3 | 0 | 0 |
+| 1 control (stall rule changed, same engine) | `c66006b` | agent_stalled | 5 | 3 | 0 | 0 |
+| 2 larger script cap, template literals | `077ddc1` | agent_stalled | 11 | 3 | 0 | 0 |
+| 2b scripts never parsed as HTML | `7faed23` | agent_stalled | 3 | 3 | 40 | 2 |
+| 3 agent findings view | `cec95b5` | agent_stalled | 11 | 3 | 40 | 1 |
 
 Eligible solve rate: 3/74 (4.1%) in every round; 3/100 of available; 3/118 of all. Model cost
 $0 (local). Round 3's daemon is the same build as round 2b; only the agent's
@@ -74,14 +77,14 @@ $0 (local). Round 3's daemon is the same build as round 2b; only the agent's
 
 1. **Baseline.** The crawl of the single-page application requested no API route: the
    failure ranking was led by 33 `DISCOVERY_FAILURE`.
-2. **Bundle endpoint extraction** (`b2ea9c3`). Scripts read up to 4 MiB; template literals,
+2. **Bundle endpoint extraction** (`077ddc1`). Scripts read up to 4 MiB; template literals,
    interpolation and dangling queries handled; multi-segment paths ranked first. **Measured
    effect: none.** Round 2 was identical to the baseline on every engine metric.
-3. **Root cause** (`1d1ecaf`). A script whose text contains markup was parsed as an HTML page,
+3. **Root cause** (`7faed23`). A script whose text contains markup was parsed as an HTML page,
    so script extraction never ran and code fragments became links. With scripts always taking
    the script path, 40 API routes are requested and the SQL error on the search parameter is
    found. Solved count unchanged.
-4. **Agent findings view** (`1d1ecaf` engine, `a3c1f16` adapter). `GET
+4. **Agent findings view** (`7faed23` engine, `cec95b5` adapter). `GET
    /api/projects/{pid}/findings/agent` returns typed, deduplicated findings with exploit
    leads first, the endpoint and parameter, a verification status and next steps. Verified by
    unit and loopback tests and visible in the engine-only run's output. **Its effect on an
