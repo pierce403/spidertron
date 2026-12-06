@@ -25,6 +25,7 @@ mod scanner_time_sql;
 mod scanner_host;
 mod scanner_dispatch;
 mod scanner_redirect;
+pub mod scanner_sql_union;
 mod scanner_ssti;
 pub mod sessions;
 pub mod transport;
@@ -60,6 +61,7 @@ pub use scanner::{
     run_active_scan, run_passive_checks, run_passive_checks_with_dedup, ActiveScanRequest,
     ActiveScanSummary,
 };
+pub use scanner_sql_union::{run_sql_union_confirmation, SqlUnionReport, SqlUnionRequest, SqlUnionStatus, SQL_UNION_CHECK_ID};
 pub use scanner_registry::{
     active_check_catalog, ActiveCheckCatalog, ActiveCheckCoverage, ActiveCheckDescriptor,
     CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION,

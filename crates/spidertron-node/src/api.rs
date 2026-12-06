@@ -353,6 +353,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/projects/{pid}/export/burp-xml", get(export_project_burp_xml))
         .route("/api/projects/{pid}/import/burp-xml", post(import_project_burp_xml))
         .route("/api/projects/{pid}/scan/active", post(trigger_active_scan))
+        .route("/api/projects/{pid}/scan/sql-union", post(trigger_sql_union_confirmation))
         .route("/api/scanner/checks", get(get_scanner_checks))
         // Attack-Surface & Content/Parameter Discovery (PAR-20)
         .route("/api/projects/{pid}/discovery/summary", get(discovery_summary_handler))
@@ -3446,6 +3447,48 @@ async fn trigger_active_scan(
         serde_json::json!({ "probes_sent": summary.probes_sent, "findings": summary.findings.len(), "allow_state_changing": body.allow_state_changing }),
     );
     Ok(Json(summary))
+}
+
+#[derive(Deserialize)]
+struct SqlUnionReq {
+    exchange_id: String,
+    #[serde(default)]
+    parameter: Option<String>,
+    #[serde(default)]
+    max_probes: Option<usize>,
+}
+
+/// Explicit, bounded confirmation on one recorded GET; not part of any audit profile.
+async fn trigger_sql_union_confirmation(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SqlUnionReq>,
+) -> Result<Json<spidertron_proxy::SqlUnionReport>, ApiErr> {
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let report = spidertron_proxy::run_sql_union_confirmation(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        spidertron_proxy::SqlUnionRequest {
+            project_id: pid.clone(),
+            exchange_id: body.exchange_id.clone(),
+            parameter: body.parameter.clone(),
+            max_probes: body.max_probes,
+            attribution: attr.clone(),
+        },
+    )
+    .await
+    .map_err(|e| err_resp(if e.contains("not found") { StatusCode::NOT_FOUND } else { StatusCode::FORBIDDEN }, e))?;
+    rt.record_action(
+        &pid,
+        &attr,
+        "scanner.sql_union_confirmation",
+        "exchange",
+        &body.exchange_id,
+        format!("Ran SQL UNION confirmation on exchange {} ({} probes, {:?})", body.exchange_id, report.probes_sent, report.status),
+        serde_json::json!({ "probes_sent": report.probes_sent, "status": report.status, "column_count": report.column_count }),
+    );
+    Ok(Json(report))
 }
 
 // --- Quickscan (Domain -> Auto-Scope -> Crawl -> Basic Checks) ---

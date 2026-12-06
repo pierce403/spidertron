@@ -7607,3 +7607,96 @@ async fn update_restart_endpoint_enforces_admin_role_invokes_hook_and_audits() {
 
     node.shutdown();
 }
+
+#[tokio::test]
+async fn sql_union_confirmation_api_reports_a_template_and_an_agent_finding() {
+    use spidertron_proxy::wire::read_raw_http_request;
+    use tokio::net::TcpListener;
+
+    let token = "sql-union-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "sql-union".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+                let encoded = path.split_once("q=").map(|(_, rest)| rest).unwrap_or("");
+                let mut input = Vec::new();
+                let bytes = encoded.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    match (bytes[i], bytes.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())) {
+                        (b'%', Some(byte)) => { input.push(byte); i += 3; }
+                        (byte, _) => { input.push(byte); i += 1; }
+                    }
+                }
+                let input = String::from_utf8_lossy(&input).into_owned();
+                let result: Result<String, String> = (|| {
+                    let conn = rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?;
+                    conn.execute_batch("CREATE TABLE items(id INTEGER, name TEXT); INSERT INTO items VALUES (1, 'alpha');").map_err(|e| e.to_string())?;
+                    let mut statement = conn.prepare(&format!("SELECT id, name FROM items WHERE (name LIKE '%{input}%')")).map_err(|e| e.to_string())?;
+                    let mut rows = statement.query([]).map_err(|e| e.to_string())?;
+                    let mut names = Vec::new();
+                    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                        names.push(format!("{:?}", row.get::<_, rusqlite::types::Value>(1).map_err(|e| e.to_string())?));
+                    }
+                    Ok(serde_json::json!({ "data": names }).to_string())
+                })();
+                let (status, body) = match result {
+                    Ok(body) => ("200 OK", body),
+                    Err(error) => ("500 Internal Server Error", serde_json::json!({ "error": format!("SQLITE_ERROR: {error}") }).to_string()),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scope"), Some(token), None, None,
+        Some(r#"{"rule_type":"include","host_pattern":"127.0.0.1","enabled":true}"#)).await;
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "use_tls": false,
+            "raw_request_text": format!("GET /search?q=alpha HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let exchange_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["exchange"]["id"].as_str().unwrap().to_string();
+
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/sql-union"),
+        Some(token), None, None, Some(&serde_json::json!({ "exchange_id": exchange_id }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["status"], "confirmed", "{report}");
+    assert_eq!((report["parameter"].as_str(), report["context_prefix"].as_str(), report["column_count"].as_u64()),
+        (Some("q"), Some("')"), Some(2)), "{report}");
+    assert_eq!(report["reflected_columns"], serde_json::json!([2]), "{report}");
+    let template = report["value_template"].as_str().unwrap();
+    assert!(template.ends_with("') UNION SELECT {1},{2}-- -"), "{template}");
+
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent?actionability=exploit_lead"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let lead = page["findings"].as_array().unwrap().iter().find(|finding| finding["type"] == "sql_union_extraction").expect("agent finding");
+    assert_eq!(lead["target"], serde_json::json!({"method": "GET", "path": "/search", "parameter": "q"}), "{page}");
+    assert!(lead["evidence"].as_str().unwrap().contains(template), "{lead}");
+    assert_eq!(lead["status"], "tested", "{lead}");
+
+    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/sql-union"),
+        Some(token), None, None, Some(r#"{"exchange_id":"missing"}"#)).await;
+    assert_eq!(code, 404);
+    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/sql-union"),
+        None, None, None, Some(&serde_json::json!({ "exchange_id": exchange_id }).to_string())).await;
+    assert_eq!(code, 401);
+    target.abort();
+    node.shutdown();
+}

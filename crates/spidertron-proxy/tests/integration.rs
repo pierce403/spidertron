@@ -8124,3 +8124,166 @@ async fn par09_unreadable_wordlist_pauses_the_job_and_resume_sends_the_rest() {
     assert_eq!(pause_reason(&store), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rejects_controls() {
+    use spidertron_proxy::{run_sql_union_confirmation, SqlUnionRequest, SqlUnionStatus};
+
+    fn decode_query(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(decoded) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
+                    out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    // Prints the selected columns of every row, or the database error.
+    fn rows(conn: &rusqlite::Connection, sql: &str, bound: Option<&str>, shown: &[usize]) -> Result<String, String> {
+        let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
+        let mut out = String::new();
+        let mut result = match bound {
+            Some(value) => statement.query([value]),
+            None => statement.query([]),
+        }.map_err(|error| error.to_string())?;
+        while let Some(row) = result.next().map_err(|error| error.to_string())? {
+            for column in shown {
+                out.push_str(&format!("{:?};", row.get::<_, rusqlite::types::Value>(*column).map_err(|error| error.to_string())?));
+            }
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    let (store, ctx, project_id, task_id) = setup_ctx();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut buf).await else { return; };
+                let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
+                let url = line.split_whitespace().nth(1).unwrap_or("/");
+                let route = url.split('?').next().unwrap_or("/");
+                let input = url.split_once("q=").map(|(_, rest)| rest.split('&').next().unwrap_or(""))
+                    .map(decode_query).unwrap_or_default();
+                let result = {
+                    let conn = rusqlite::Connection::open_in_memory().unwrap();
+                    conn.execute_batch("CREATE TABLE items(id INTEGER, name TEXT, price TEXT); INSERT INTO items VALUES (1, 'alpha', '9'), (2, 'beta', '7');").unwrap();
+                    match route {
+                        // Two parentheses to close, three columns, the first one never shown.
+                        "/nested" => rows(&conn, &format!("SELECT id, name, price FROM items WHERE ((name LIKE '%{input}%')) ORDER BY name"), None, &[1, 2]),
+                        "/simple" => rows(&conn, &format!("SELECT name FROM items WHERE name = '{input}'"), None, &[0]),
+                        "/numeric" => rows(&conn, &format!("SELECT name, price FROM items WHERE id = {input}"), None, &[0, 1]),
+                        "/fixed" => rows(&conn, "SELECT name FROM items WHERE name = ?1", Some(&input), &[0]),
+                        // Injectable, but the page shows the input instead of rows.
+                        "/echo" => rows(&conn, &format!("SELECT name FROM items WHERE name = '{input}'"), None, &[0])
+                            .map(|_| format!("you searched for: {input}")),
+                        _ => Ok("none".into()),
+                    }
+                };
+                let (status, body) = match result {
+                    Ok(body) => ("200 OK", body),
+                    Err(error) => ("500 Internal Server Error", format!("SQLITE_ERROR: {error}")),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    store.upsert_scope_rule(&ScopeRule {
+        id: new_id(), project_id: project_id.clone(), rule_type: ScopeRuleType::Include,
+        scheme: Some("http".into()), host_pattern: "127.0.0.1".into(), port: Some(port),
+        path_pattern: None, is_regex: false, enabled: true, priority: 0,
+    }, "dean").unwrap();
+
+    let mut reports = std::collections::HashMap::new();
+    let mut baselines = std::collections::HashMap::new();
+    for (route, value) in [("/nested", "alpha"), ("/simple", "alpha"), ("/numeric", "1"), ("/fixed", "alpha"), ("/echo", "alpha")] {
+        let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+            project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
+            use_tls: false,
+            raw_request: format!("GET {route}?page=2&q={value} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Dup: a\r\nX-Dup: b\r\nConnection: close\r\n\r\n").into_bytes(),
+            auto_content_length: false, source: TrafficSource::Replay,
+            attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+            parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+            protocol: Default::default(), raw_h2_headers: None, session_id: None,
+            protected_fields: Vec::new(),
+        }).await;
+        assert_eq!(base.exchange.status_code, Some(200), "{route}");
+        let report = run_sql_union_confirmation(store.clone(), ctx.events.clone(), SqlUnionRequest {
+            project_id: project_id.clone(), exchange_id: base.exchange.id.clone(), parameter: Some("q".into()),
+            max_probes: None, attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+        }).await.unwrap();
+        assert_eq!(report.probes_sent, report.probe_exchange_ids.len(), "{route}");
+        for probe_id in &report.probe_exchange_ids {
+            let probe = store.get_exchange(&project_id, probe_id).unwrap().unwrap();
+            assert_eq!(probe.summary.parent_exchange_id.as_deref(), Some(base.exchange.id.as_str()));
+            assert_eq!(probe.summary.source, TrafficSource::Scanner);
+            let text = String::from_utf8_lossy(&probe.req_raw).into_owned();
+            assert!(text.contains("?page=2&q=") && text.contains("X-Dup: a\r\nX-Dup: b\r\n"), "{text}");
+        }
+        baselines.insert(route, base.exchange.id.clone());
+        reports.insert(route, report);
+    }
+
+    let nested = &reports["/nested"];
+    assert_eq!(nested.status, SqlUnionStatus::Confirmed, "{nested:?}");
+    assert_eq!((nested.context_prefix.as_deref(), nested.column_count), (Some("'))"), Some(3)));
+    assert_eq!(nested.reflected_columns, vec![2, 3]);
+    let template = nested.value_template.as_deref().unwrap();
+    assert!(template.ends_with("')) UNION SELECT {1},{2},{3}-- -"), "{template}");
+    let finding = nested.finding.as_ref().unwrap();
+    assert_eq!((finding.rule_id.as_str(), finding.confidence.as_str()), ("active.sql_union_marker_extraction", "high"));
+    assert!(finding.description.contains("parameter `q`") && finding.evidence.contains(template));
+    assert_eq!(finding.exchange_id, nested.example_exchange_id);
+    // The template really reads another table when filled in as the finding says.
+    let extraction = template.replace("{1}", "1").replace("{2}", "name").replace("{3}", "sql").replace("-- -", " FROM sqlite_master-- -");
+    let encoded: String = extraction.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    let read = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
+        project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port, use_tls: false,
+        raw_request: format!("GET /nested?page=2&q={encoded} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+        auto_content_length: false, source: TrafficSource::Replay,
+        attribution: ActorAttribution::new("dean", ActorKind::Human, Some(task_id.clone())),
+        parent_exchange_id: None, run_passive: false, connect_ip: None, sni_override: None,
+        protocol: Default::default(), raw_h2_headers: None, session_id: None, protected_fields: Vec::new(),
+    }).await;
+    assert!(String::from_utf8_lossy(&read.raw_response).contains("CREATE TABLE items"), "{}", String::from_utf8_lossy(&read.raw_response));
+
+    let simple = &reports["/simple"];
+    assert_eq!((simple.status.clone(), simple.context_prefix.as_deref(), simple.column_count), (SqlUnionStatus::Confirmed, Some("'"), Some(1)));
+    assert_eq!(simple.reflected_columns, vec![1]);
+    let numeric = &reports["/numeric"];
+    assert_eq!((numeric.status.clone(), numeric.context_prefix.as_deref(), numeric.column_count), (SqlUnionStatus::Confirmed, Some(""), Some(2)), "{numeric:?}");
+    assert!(numeric.value_template.as_deref().unwrap().starts_with("1 UNION SELECT {1},{2}"));
+
+    let fixed = &reports["/fixed"];
+    assert_eq!((fixed.status.clone(), fixed.probes_sent), (SqlUnionStatus::NotSyntaxSensitive, 7), "{fixed:?}");
+    let echo = &reports["/echo"];
+    assert_eq!(echo.status, SqlUnionStatus::NotConfirmed, "{echo:?}");
+    assert!(fixed.finding.is_none() && echo.finding.is_none() && echo.column_count.is_none());
+
+    // A small budget stops early and says so; an unknown parameter and a missing exchange send nothing.
+    let request = |exchange_id: &str, parameter: &str, max_probes| SqlUnionRequest {
+        project_id: project_id.clone(), exchange_id: exchange_id.into(), parameter: Some(parameter.into()),
+        max_probes: Some(max_probes), attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+    };
+    let partial = run_sql_union_confirmation(store.clone(), ctx.events.clone(), request(&baselines["/nested"], "q", 8)).await.unwrap();
+    assert_eq!((partial.status.clone(), partial.probes_sent), (SqlUnionStatus::Incomplete, 8));
+    assert!(partial.finding.is_none() && partial.reason.contains("budget"));
+    let unknown = run_sql_union_confirmation(store.clone(), ctx.events.clone(), request(&baselines["/nested"], "nope", 80)).await.unwrap();
+    assert_eq!((unknown.status, unknown.probes_sent), (SqlUnionStatus::Skipped, 0));
+    assert!(run_sql_union_confirmation(store.clone(), ctx.events.clone(), request("missing", "q", 80)).await.unwrap_err().contains("not found"));
+    let findings = store.list_findings(&project_id).unwrap();
+    assert_eq!(findings.iter().filter(|finding| finding.rule_id == "active.sql_union_marker_extraction").count(), 3);
+    target.abort();
+}

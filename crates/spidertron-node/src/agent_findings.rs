@@ -80,6 +80,12 @@ fn profile(rule_id: &str) -> Profile {
     let p = |kind, actionability, why, unknown, next| Profile { kind, actionability, why, unknown, next };
     use Actionability::*;
     match rule_id {
+        "active.sql_union_marker_extraction" => p("sql_union_extraction", ExploitLead,
+            "The scanner's own random values came back through a UNION SELECT on this parameter, so the query can return data from other tables.",
+            "Which tables and columns exist; the check proved the mechanism, not any particular data.",
+            &["Take the value template from the evidence. Replace a returned column's placeholder with an expression, the others with constants.",
+              "List tables first: in SQLite select name or sql FROM sqlite_master; elsewhere use information_schema.tables.",
+              "Then select the columns you need FROM that table, before the trailing comment. URL-encode the whole value."]),
         r if r.contains("sqli") || r.contains("sql_error") => p("sql_injection", ExploitLead,
             "User input reaches a database query. Injection can bypass logins and read or change stored data.",
             "Whether the input can change the query's meaning; a syntax error or response difference alone is not proof of data access.", SQLI_NEXT),
