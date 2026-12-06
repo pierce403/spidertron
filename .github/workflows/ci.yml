@@ -183,3 +183,10 @@ jobs:
                       except ProcessLookupError: pass
                       p.wait(timeout=5)
           PY
+
+      - name: Embedded browser E2E on loopback targets (Linux x86_64)
+        if: matrix.platform == 'linux' && matrix.rust_target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: xvfb-run -a python tools/test-embedded-browser.py "./src-tauri/target/$RUST_TARGET/debug/spidertron-desktop"

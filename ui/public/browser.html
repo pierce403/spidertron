@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spidertron Browser</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    display: flex; align-items: center; gap: 6px; padding: 0 8px;
+    background: #14161b; color: #e6e8ee; border-bottom: 1px solid #2a2e38;
+    font: 13px system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  button {
+    width: 30px; height: 30px; flex: none; padding: 0; border-radius: 6px;
+    border: 1px solid transparent; background: transparent; color: inherit;
+    font: inherit; font-size: 16px; line-height: 1; cursor: pointer;
+  }
+  button:hover { background: #232733; border-color: #2f3442; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #ff8a3d; outline-offset: 1px; }
+  form { flex: 1; min-width: 0; display: flex; }
+  input {
+    flex: 1; min-width: 0; height: 30px; padding: 0 10px; border-radius: 6px;
+    border: 1px solid #2f3442; background: #0d0f13; color: inherit;
+    font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  input.error { border-color: #e5484d; }
+  #note {
+    flex: none; max-width: 38%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 4px 8px; border-radius: 999px; background: #1d2029; color: #9aa3b5; font-size: 12px;
+  }
+  #note.error { color: #ff9a9e; }
+  body.loading #reload-icon { display: none; }
+  body:not(.loading) #stop-icon { display: none; }
+</style>
+</head>
+<body>
+  <button id="back" title="Back (Alt+Left)" aria-label="Back">&#8592;</button>
+  <button id="forward" title="Forward (Alt+Right)" aria-label="Forward">&#8594;</button>
+  <button id="reload" title="Reload (Ctrl+R)" aria-label="Reload or stop">
+    <span id="reload-icon">&#8635;</span><span id="stop-icon">&#10005;</span>
+  </button>
+  <form id="go" autocomplete="off">
+    <input id="address" type="text" spellcheck="false" autocapitalize="off"
+      placeholder="Enter an address, for example example.com" aria-label="Address">
+  </form>
+  <button id="devtools" title="Page inspector" aria-label="Page inspector">&#9881;</button>
+  <span id="note" role="status"></span>
+<script>
+(() => {
+  const invoke = (cmd, args) => {
+    const tauri = window.__TAURI_INTERNALS__;
+    return tauri ? tauri.invoke(cmd, args) : Promise.reject("Open this page from the Spidertron desktop app");
+  };
+  const params = new URLSearchParams(location.search);
+  const address = document.getElementById("address");
+  const note = document.getElementById("note");
+  const proxy = params.get("proxy") || "";
+  const idle = proxy ? `Logged through ${proxy}` : "";
+  let editing = false;
+
+  const say = (text, error) => {
+    note.textContent = text;
+    note.classList.toggle("error", Boolean(error));
+    address.classList.toggle("error", Boolean(error));
+  };
+  const run = (cmd, args) => invoke(cmd, args).catch((e) => say(String(e), true));
+
+  address.value = params.get("url") || "";
+  say(idle);
+  if (!address.value) address.focus();
+
+  // Called by the desktop shell when the page view navigates or changes title.
+  window.spidertronBrowserState = (state) => {
+    if (typeof state.url === "string" && !(editing && document.activeElement === address)) {
+      address.value = state.url;
+    }
+    if (typeof state.loading === "boolean") {
+      document.body.classList.toggle("loading", state.loading);
+      if (!state.loading) editing = false;
+      say(state.loading ? "Loading…" : idle);
+    }
+  };
+
+  address.addEventListener("input", () => { editing = true; say(idle); });
+  address.addEventListener("focus", () => address.select());
+  document.getElementById("go").addEventListener("submit", (event) => {
+    event.preventDefault();
+    editing = false;
+    invoke("browser_navigate", { url: address.value })
+      .then((shown) => { address.value = shown; address.blur(); })
+      .catch((e) => say(String(e), true));
+  });
+  document.getElementById("back").addEventListener("click", () => run("browser_back"));
+  document.getElementById("forward").addEventListener("click", () => run("browser_forward"));
+  document.getElementById("reload").addEventListener("click", () =>
+    run(document.body.classList.contains("loading") ? "browser_stop" : "browser_reload"));
+  document.getElementById("devtools").addEventListener("click", () => run("browser_devtools"));
+  window.addEventListener("keydown", (event) => {
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && event.key.toLowerCase() === "l") { event.preventDefault(); address.focus(); }
+    else if (mod && event.key.toLowerCase() === "r") { event.preventDefault(); run("browser_reload"); }
+    else if (event.altKey && event.key === "ArrowLeft") { event.preventDefault(); run("browser_back"); }
+    else if (event.altKey && event.key === "ArrowRight") { event.preventDefault(); run("browser_forward"); }
+  });
+})();
+</script>
+</body>
+</html>

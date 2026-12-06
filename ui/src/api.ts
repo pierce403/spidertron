@@ -83,6 +83,14 @@ export async function triggerDesktopRestart(): Promise<void> {
   await window.__TAURI_INTERNALS__.invoke("restart_app");
 }
 
+/** Opens the desktop app's browser window, whose traffic goes through the local proxy. */
+export async function openEmbeddedBrowser(url?: string): Promise<string> {
+  if (!window.__TAURI_INTERNALS__?.invoke) {
+    throw new Error("The embedded browser needs the Spidertron desktop app");
+  }
+  return (await window.__TAURI_INTERNALS__.invoke("open_browser", { url: url ?? null })) as string;
+}
+
 export class SpidertronClient {
   constructor(public settings: ConnectionSettings) {}
 

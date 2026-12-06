@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import {
   hydrateFromTauriIfAvailable,
   isTauriDesktop,
+  openEmbeddedBrowser,
   loadConnectionSettings,
   saveConnectionSettings,
   SpidertronClient,
@@ -302,6 +303,18 @@ async function runUpdateApply() {
       updatePollTimer = undefined;
     }
     updateBusy.value = false;
+  }
+}
+
+async function openBrowser() {
+  if (!isTauriDesktop()) {
+    notify(`The embedded browser needs the desktop app. Point another browser at the proxy${status.value?.proxy_addr ? ` ${status.value.proxy_addr}` : ""} instead.`);
+    return;
+  }
+  try {
+    await openEmbeddedBrowser();
+  } catch (e) {
+    notify(`Could not open the browser: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
@@ -729,6 +742,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => [
   { id: "act-export-burp", category: "Export", label: "Export Traffic as Burp XML", run: () => exportInterchange("burp-xml") },
   { id: "act-ca", category: "System", label: "Download Local Root CA (PEM)", run: () => exportCaCert() },
   { id: "act-sidebar", category: "Layout", label: compactSidebar.value ? "Expand Sidebar Labels" : "Compact Sidebar", run: () => (compactSidebar.value = !compactSidebar.value) },
+  { id: "act-browser", category: "Action", label: "Open Embedded Browser (traffic logged through the proxy)", shortcut: "Alt+B", run: () => void openBrowser() },
   { id: "act-back", category: "Navigation", label: "Navigate Back", shortcut: "Alt+←", run: () => navigateBack() },
   { id: "act-fwd", category: "Navigation", label: "Navigate Forward", shortcut: "Alt+→", run: () => navigateForward() },
   { id: "act-node", category: "System", label: "Configure Node Connection...", run: () => connDialog.value?.showModal() },
@@ -793,6 +807,11 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === "ArrowRight") {
     e.preventDefault();
     navigateForward();
+    return;
+  }
+  if (e.key === "b" || e.key === "B") {
+    e.preventDefault();
+    void openBrowser();
     return;
   }
   const map: Record<string, NavView> = {
@@ -954,6 +973,9 @@ onBeforeUnmount(() => {
         <button type="button" class="nav-btn" :class="{ active: activeView === 'tasks' }" :aria-current="activeView === 'tasks' ? 'page' : undefined" title="9. Tasks & Audit (Alt+9)" @click="activeView = 'tasks'">
           <span>9<span class="nav-label">. Tasks &amp; Audit</span></span>
           <span class="badge-count">{{ tasks.length }}</span>
+        </button>
+        <button type="button" class="nav-btn" title="Open a browser window whose traffic is logged through the proxy (Alt+B)" @click="openBrowser">
+          <span>B<span class="nav-label">. Open Browser</span></span>
         </button>
 
         <div class="spacer"></div>

@@ -493,6 +493,24 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
   - [x] Native Tauri v2 desktop binary compiles with `custom-protocol` embedded UI assets and passes live `xvfb-run` E2E verification (`spidertrond ready`, Tauri IPC `get_node_connection`, CORS-preflighted authenticated `GET /api/status`, and `/api/ws` live event stream)
   - [ ] Interactive desktop GUI session smoke-tested on local display by operator
 
+### Embedded Browser (Desktop)
+- **Stability**: in-progress
+- **Description**: A plain browser window inside the desktop app for exploring a site by hand. Every request the page makes goes through the local Spidertron proxy, so pages, API calls, cookies, logins and WebSocket conversations are recorded in History and Site Map for later Replay, audit and crawl seeding. Open it with **B. Open Browser** in the sidebar, `Alt+B`, the Command Palette, or `spidertron-desktop --browser [URL]`.
+- **Coverage boundary**: Verified on Linux (WebKitGTK) only. The Windows and macOS code paths compile but have not been run: Windows passes `--ignore-certificate-errors` to WebView2, and macOS (14 or later, for the per-webview proxy) has no certificate override, so HTTPS pages there need the Spidertron CA trusted in the system keychain. One window shows one page: there are no tabs, bookmarks, downloads manager or history list, and a link that asks for a new window opens in the same page view. Traffic is recorded with the ordinary `proxy` source and is not yet labelled as coming from the embedded browser. Intercept, scope, Match/Replace and routing rules apply as for any proxy client. The page view accepts the proxy's certificate for every host; whether the real server's certificate is checked is the proxy's routing setting (off by default).
+- **Dependencies**: Tauri + Vue.js Desktop Client, MITM HTTP/HTTPS Proxy Engine, WebSocket Interception & Live Injection
+- **Properties**:
+  - Each browser window has a local toolbar webview (back, forward, reload/stop, address field, page inspector) above a page webview. Only the page webview uses the proxy.
+  - The page webview keeps cookies and storage in its own profile directory (`browser-profile` under the app data directory), separate from the Spidertron interface, and the profile persists across restarts so a logged-in session survives.
+  - The address field adds `https://`, or `http://` for loopback and private addresses, and loads only `http` and `https` URLs.
+  - Pages in the browser are remote origins with no Tauri capability: they cannot call desktop commands or read the node's control token.
+  - Closing a browser window leaves the embedded node running; only the main window owns it.
+  - The proxy accepts a WebSocket handshake sent in absolute form (`GET ws://host/path`), which WebKit uses for plaintext WebSockets through an HTTP proxy, and forwards it in origin form.
+- **Test Criteria**:
+  - [x] `xvfb-run -a python3 tools/test-embedded-browser.py <spidertron-desktop>` opens the browser on a loopback HTTP target and follows it to a loopback HTTPS target with a self-signed certificate. The page load, a fetch carrying the cookie the page set, a WebSocket echo and the HTTPS page all reach the targets; History holds all of them with the WebSocket as a 101 exchange with both text frames; the page's attempt to call `get_node_connection` is denied and the control token never reaches the target; a second launch on the same profile sends the cookie on its first request.
+  - [x] `normalize_address` unit test covers scheme defaults and rejects `file:`, `javascript:`, `tauri:` and malformed input; `converts_absolute_websocket_handshake_targets_to_origin_form` covers the proxy rewrite.
+  - [ ] Windows and macOS: run the same flow on a real desktop.
+  - [ ] Operator session on a real site with a login and a long-lived WebSocket.
+
 ### Headless CLI Controller
 - **Stability**: stable
 - **Description**: Inspectable CLI (`spidertron`) covering full local-core Control API v1 parity: daemon status, CA cert export/info/rotate, scoped API tokens (`tokens`), sequenced event cursor polling (`events`), project & task management, attribution audits, history queries, hierarchical Site Map (`sitemap`), selected branch crawl (`sitemap-crawl`), and selected recorded-item audit (`sitemap-audit`), one-step Quickscan (`quickscan`), raw one-shot replay & persistent Replay sessions (`replay`, `replay-sessions`), Automate fuzz lifecycle (`fuzz`), findings triage (`findings`), WebSocket frames & live injection (`ws`), intercept control, scope & Match/Replace rules (`scope`, `rewrites`), routing/listeners (`route`, `listeners`), sessions & pools (`sessions`, `pools`), active scans, and offline/online Inspector, Comparer & Decoder (`inspect`, `compare`, `decode`).

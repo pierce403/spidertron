@@ -317,6 +317,12 @@ pub fn rewrite_proxy_request_for_origin_with_trace(raw: &[u8]) -> (Vec<u8>, Vec<
             Some(&target_bytes[7..])
         } else if ascii_starts_with_ignore_case(target_bytes, b"https://") {
             Some(&target_bytes[8..])
+        // WebKit sends a plaintext WebSocket handshake to an HTTP proxy as
+        // `GET ws://host/path`; the origin expects the path alone.
+        } else if ascii_starts_with_ignore_case(target_bytes, b"ws://") {
+            Some(&target_bytes[5..])
+        } else if ascii_starts_with_ignore_case(target_bytes, b"wss://") {
+            Some(&target_bytes[6..])
         } else {
             None
         };
@@ -819,5 +825,23 @@ mod tests {
                 "proxy.strip_proxy_authorization".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn converts_absolute_websocket_handshake_targets_to_origin_form() {
+        for (target, expected) in [
+            ("ws://target.local:8080/socket?room=1", "/socket?room=1"),
+            ("WSS://target.local/socket", "/socket"),
+            ("ws://target.local", "/"),
+        ] {
+            let raw = format!("GET {target} HTTP/1.1\r\nHost: target.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+            let (rewritten, transforms) = rewrite_proxy_request_for_origin_with_trace(raw.as_bytes());
+            assert!(rewritten.starts_with(format!("GET {expected} HTTP/1.1\r\n").as_bytes()), "{target}");
+            assert!(rewritten.ends_with(b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"), "{target}");
+            assert_eq!(transforms, vec!["proxy.absolute_uri_to_origin_form".to_string()]);
+        }
+        // An origin-form path that merely contains the scheme text is left alone.
+        let raw = b"GET /redirect?to=ws://other/ HTTP/1.1\r\nHost: target.local\r\n\r\n";
+        assert_eq!(rewrite_proxy_request_for_origin_with_trace(raw).0, raw.to_vec());
     }
 }

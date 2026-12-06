@@ -4028,6 +4028,7 @@ dependencies = [
 name = "spidertron-desktop"
 version = "0.1.156"
 dependencies = [
+ "gtk",
  "serde",
  "serde_json",
  "spidertron-core",
@@ -4037,6 +4038,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "webkit2gtk",
 ]
 
 [[package]]

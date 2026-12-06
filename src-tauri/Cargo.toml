@@ -24,7 +24,12 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 spidertron-core = { path = "../crates/spidertron-core" }
 spidertron-node = { path = "../crates/spidertron-node" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["unstable", "macos-proxy", "devtools"] }
 tokio = { version = "1.44", features = ["rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+webkit2gtk = { version = "2", features = ["v2_40"] }

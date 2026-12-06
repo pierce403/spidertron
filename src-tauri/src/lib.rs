@@ -1,3 +1,5 @@
+mod browser;
+
 use serde::Serialize;
 use spidertron_node::{NodeConfig, RunningNode};
 use std::path::PathBuf;
@@ -244,10 +246,34 @@ pub fn run(no_auto_update: bool, launch_exe: Option<PathBuf>, launch_args: Vec<S
                     });
                 }
             }
+            // `--browser [URL]` opens a browser window at startup.
+            if let Ok(url) = std::env::var("SPIDERTRON_OPEN_BROWSER") {
+                let handle = app.handle().clone();
+                let proxy_addr = state.connection.proxy_addr.clone();
+                std::thread::spawn(move || {
+                    if let Err(err) = browser::open(&handle, &proxy_addr, Some(&url)) {
+                        tracing::error!("could not open the embedded browser: {err}");
+                    }
+                });
+            }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_node_connection, restart_app])
+        .invoke_handler(tauri::generate_handler![
+            get_node_connection,
+            restart_app,
+            browser::open_browser,
+            browser::browser_navigate,
+            browser::browser_back,
+            browser::browser_forward,
+            browser::browser_reload,
+            browser::browser_stop,
+            browser::browser_devtools
+        ])
         .on_window_event(|window, event| {
+            // Browser windows come and go; only the main window owns the node.
+            if window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 let state = window.state::<EmbeddedNodeState>();
                 shutdown_embedded(&state.embedded);

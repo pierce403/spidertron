@@ -794,18 +794,15 @@ async fn process_single_plain_exchange(
 }
 
 fn extract_plain_target(parsed: &spidertron_core::http::ParsedHttpRequest) -> (String, u16) {
-    if let Some(rest) = parsed
-        .target
-        .strip_prefix("http://")
-        .or_else(|| parsed.target.strip_prefix("https://"))
-    {
-        let authority = rest.split('/').next().unwrap_or("");
-        let default_port = if parsed.target.starts_with("https://") {
-            443
-        } else {
-            80
-        };
-        return split_host_port(authority, default_port);
+    // `ws://` and `wss://` arrive here when a browser sends a WebSocket handshake
+    // to the proxy in absolute form.
+    for (prefix, default_port) in [("http://", 80), ("https://", 443), ("ws://", 80), ("wss://", 443)] {
+        let head = parsed.target.get(..prefix.len()).unwrap_or("");
+        if head.eq_ignore_ascii_case(prefix) {
+            let rest = &parsed.target[prefix.len()..];
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            return split_host_port(authority, default_port);
+        }
     }
     let host_hdr = header_value(&parsed.headers, "host").unwrap_or("127.0.0.1");
     split_host_port(host_hdr, 80)

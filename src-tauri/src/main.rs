@@ -28,6 +28,16 @@ fn main() {
             "--no-auto-update" => {
                 no_auto_update = true;
             }
+            "--browser" => {
+                let url = raw_args.get(i + 1).filter(|next| !next.starts_with("--"));
+                if url.is_some() {
+                    i += 1;
+                }
+                std::env::set_var("SPIDERTRON_OPEN_BROWSER", url.map_or("", String::as_str));
+            }
+            arg if arg.starts_with("--browser=") => {
+                std::env::set_var("SPIDERTRON_OPEN_BROWSER", &arg["--browser=".len()..]);
+            }
             "--wait-pid" => {
                 if let Some(val) = raw_args.get(i + 1) {
                     wait_pid = val.parse::<u32>().ok();
