@@ -3862,6 +3862,108 @@ async fn http_oast_url_fetch_runs_from_quickscan_and_selected_sitemap_audit() {
 }
 
 #[tokio::test]
+async fn large_bundle_endpoints_are_crawled_audited_and_reported_as_agent_findings() {
+    use spidertron_proxy::wire::read_raw_http_request;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let token = "agent-findings-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "agent-findings".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_by_target = Arc::clone(&seen);
+    // A single-page application: the only link to its API is a template literal placed
+    // after 600 KiB of other code in the bundle, past the former 512 KiB discovery cap.
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen_by_target);
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (status, ctype, body) = if path == "/" {
+                    ("200 OK", "text/html", "<html><script src='/main.js'></script></html>".to_string())
+                } else if path == "/main.js" {
+                    let mut js = "var filler=0;\n".repeat(600 * 1024 / 14);
+                    // Markup inside a bundle must not make the crawler read it as a page.
+                    js.push_str("t=`<a href=\"phantom-from-template\">x</a><form action=\"phantom-form\">`;");
+                    js.push_str("search(e){return this.http.get(`${this.host}/rest/items/search?q=${e}`)}");
+                    js.push_str("rm(id){return this.http.post(`${this.host}/rest/items/remove`,{id})}");
+                    ("200 OK", "application/javascript", js)
+                } else if path.starts_with("/rest/items/search") {
+                    if path.contains("%27") || path.contains('\'') {
+                        ("500 Internal Server Error", "application/json",
+                         r#"{"error":"SQLITE_ERROR: unrecognized token near line 1"}"#.to_string())
+                    } else { ("200 OK", "application/json", r#"{"data":[]}"#.to_string()) }
+                } else { ("404 Not Found", "text/plain", "missing".to_string()) };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl_and_audit",
+            "audit_level": "basic_active", "max_depth": 2, "requests_per_second": 100.0,
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let jid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let job = loop {
+        let (_, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{jid}"), Some(token), None, None, None).await;
+        let job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if job["status"] != "running" { break job; }
+        assert!(std::time::Instant::now() < deadline, "{job}");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    assert_eq!(job["status"], "completed", "{job}");
+    let requested = seen.lock().unwrap().clone();
+    assert!(requested.iter().any(|p| p == "/rest/items/search?q=1"), "bundle endpoint was not crawled: {requested:?}");
+    assert!(!requested.iter().any(|p| p.contains("phantom")), "markup in a script was read as a page: {requested:?}");
+    // The crawl sends GET only; the POST-only route is visited as a GET candidate but never mutated.
+    assert!(requested.iter().any(|p| p.contains("/rest/items/search?q=") && p != "/rest/items/search?q=1"),
+        "the discovered parameter was not probed: {requested:?}");
+
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let first = &page["findings"][0];
+    assert_eq!(first["type"], "sql_injection", "{page}");
+    assert_eq!(first["actionability"], "exploit_lead", "{page}");
+    assert_eq!(first["status"], "tested", "{page}");
+    assert_eq!(first["target"], serde_json::json!({"method": "GET", "path": "/rest/items/search", "parameter": "q"}), "{page}");
+    assert!(first["evidence_exchange_id"].is_string() && first["next_actions"].as_array().unwrap().len() >= 2, "{page}");
+    // Site-wide header findings are folded and placed after anything exploitable.
+    let kinds: Vec<&str> = page["findings"].as_array().unwrap().iter().map(|f| f["actionability"].as_str().unwrap()).collect();
+    let mut sorted = kinds.clone();
+    sorted.sort_by_key(|k| match *k { "exploit_lead" => 0, "exposure" => 1, _ => 2 });
+    assert_eq!(kinds, sorted, "{page}");
+    assert!(page["by_actionability"]["hardening"].as_u64().unwrap() >= 1, "{page}");
+
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent?actionability=exploit_lead&limit=1"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let leads: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(leads["findings"].as_array().unwrap().len(), 1, "{leads}");
+    for bad in ["actionability=urgent", "limit=0", "limit=101"] {
+        let (code, _) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent?{bad}"), Some(token), None, None, None).await;
+        assert_eq!(code, 400, "{bad}");
+    }
+    let (code, _) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent"), None, None, None, None).await;
+    assert_eq!(code, 401);
+    target.abort();
+}
+
+#[tokio::test]
 async fn quickscan_without_a_page_limit_crawls_everything_and_is_tracked_as_tasks() {
     use spidertron_proxy::wire::read_raw_http_request;
     use tokio::net::TcpListener;

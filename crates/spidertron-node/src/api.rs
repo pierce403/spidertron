@@ -330,6 +330,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             "/api/projects/{pid}/findings",
             get(list_findings).post(create_manual_finding),
         )
+        .route("/api/projects/{pid}/findings/agent", get(list_agent_findings))
         .route(
             "/api/projects/{pid}/findings/collections",
             get(list_finding_collections).post(upsert_finding_collection),
@@ -3236,6 +3237,59 @@ async fn list_findings(
         .list_findings(&pid)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+struct AgentFindingsQuery {
+    actionability: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+/// Findings in the shape an automated agent can act on: typed, deduplicated, exploit leads first.
+async fn list_agent_findings(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<AgentFindingsQuery>,
+) -> Result<Json<crate::agent_findings::AgentFindingsPage>, ApiErr> {
+    use crate::agent_findings::Actionability;
+    let filter = match q.actionability.as_deref() {
+        None | Some("") => None,
+        Some("exploit_lead") => Some(Actionability::ExploitLead),
+        Some("exposure") => Some(Actionability::Exposure),
+        Some("hardening") => Some(Actionability::Hardening),
+        Some(_) => return Err(err_resp(StatusCode::BAD_REQUEST, "actionability must be exploit_lead, exposure, or hardening")),
+    };
+    let limit = q.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "limit must be between 1 and 100"));
+    }
+    let offset = q.offset.unwrap_or(0);
+    let store = Arc::clone(&rt.store);
+    tokio::task::spawn_blocking(move || {
+        let findings = store.list_findings(&pid)?;
+        let mut wanted: std::collections::HashSet<&str> = findings.iter().filter_map(|f| f.exchange_id.as_deref()).collect();
+        let mut targets = std::collections::HashMap::new();
+        let mut before = None;
+        // Newest first, in bounded pages, until every linked exchange is resolved.
+        for _ in 0..50 {
+            if wanted.is_empty() { break; }
+            let page = store.list_project_exchange_summaries_page(&pid, before, 1000)?;
+            let Some(last) = page.last() else { break; };
+            before = Some(last.sequence_num);
+            for summary in &page {
+                if wanted.remove(summary.id.as_str()) {
+                    targets.insert(summary.id.clone(), (summary.method.clone(), summary.path.clone()));
+                }
+            }
+            if page.len() < 1000 { break; }
+        }
+        Ok::<_, spidertron_store::StoreError>(crate::agent_findings::agent_findings(&findings, &targets, filter, offset, limit))
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[derive(Deserialize)]

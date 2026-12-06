@@ -1,3 +1,4 @@
+pub mod agent_findings;
 pub mod api;
 pub mod identity;
 pub mod runtime;

@@ -3665,14 +3665,17 @@ fn extract_links_from_outcome(
             }
             out.extend(extract_manifest_shortcut_urls(url, &body));
         }
-    } else if ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form ")
+    } else if !is_script
+        && (ct.contains("text/html") || body_text.contains("<a ") || body_text.contains("<form "))
     {
+        // A script is never read as HTML: bundles carry markup templates, and reading those
+        // as a page both invents links from code fragments and skips endpoint extraction.
         out.extend(if include_inline_scripts {
             extract_html_links_with_inline_scripts(url, &body_text)
         } else {
             extract_html_links(url, &body_text)
         });
-    } else if ct.contains("javascript") || path_lower.ends_with(".js") {
+    } else if is_script {
         out.extend(extract_js_paths_limited(url, &body_text, MAX_SCRIPT_PATHS));
         let map_headers: Vec<_> = parsed.headers.iter()
             .filter(|header| header.name.eq_ignore_ascii_case("sourcemap")).collect();
