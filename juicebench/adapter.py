@@ -95,8 +95,11 @@ TOOL_SPECS = [
     (2, _tool("scan_site", "Crawl the target and audit every page found. Returns a job id.",
               {"audit_level": {**S, "enum": ["passive", "basic_active", "extended_active"]},
                "engine": {**S, "enum": ["static", "browser"]}, "allow_state_changing": B})),
-    (2, _tool("list_findings", "Findings reported by Spidertron's passive and active checks.",
-              {"contains": S, "severity": S, "limit": I, "offset": I})),
+    (2, _tool("list_findings", "Findings from Spidertron's checks, most exploitable first. Each has a type, the "
+              "endpoint and parameter, how far it was verified, and suggested next steps. Hardening findings cannot be "
+              "exploited by sending requests.",
+              {"actionability": {**S, "enum": ["exploit_lead", "exposure", "hardening"]},
+               "contains": S, "severity": S, "limit": I, "offset": I})),
     (2, _tool("scanner_capabilities", "The active checks this Spidertron build can run.")),
     (3, _tool("finding_evidence", "Full detail for one finding: the evidence, the linked request and response.",
               {"finding_id": S}, ["finding_id"])),
@@ -363,7 +366,20 @@ class Adapter:
     def _findings(self):
         return self.client.get(f"/api/projects/{self.pid}/findings")
 
-    def t_list_findings(self, contains=None, severity=None, limit=20, offset=0):
+    def t_list_findings(self, contains=None, severity=None, limit=20, offset=0, actionability=None):
+        limit, offset = min(max(int(limit or 20), 1), 50), max(int(offset or 0), 0)
+        if not contains and not severity:
+            # Spidertron's own agent view, when this build has one.
+            query = f"limit={limit}&offset={offset}"
+            if actionability in ("exploit_lead", "exposure", "hardening"):
+                query += f"&actionability={actionability}"
+            try:
+                page = self.client.get(f"/api/projects/{self.pid}/findings/agent?{query}")
+            except SpidertronError as error:
+                if error.status != 404:
+                    raise
+            else:
+                return page
         rows = self._findings()
         if contains:
             needle = str(contains).lower()

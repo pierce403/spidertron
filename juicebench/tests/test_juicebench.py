@@ -86,6 +86,7 @@ class FakeClient:
 
     def __init__(self):
         self.requests, self.calls = [], 0
+        self.agent_page = None
         self.findings = [{"id": "f2", "rule_id": "active.b", "title": "B", "severity": "low", "exchange_id": "ex-9"},
                          {"id": "f1", "rule_id": "active.a", "title": "A", "severity": "high", "exchange_id": None}]
 
@@ -106,6 +107,10 @@ class FakeClient:
         self.requests.append(("GET", path, None))
         if path.endswith("/findings"):
             return list(self.findings)
+        if "/findings/agent" in path:
+            if self.agent_page is None:
+                raise SpidertronError("not found", 404)
+            return self.agent_page
         if "/exchanges?" in path:
             return [{"id": "e1", "sequence_num": 2, "method": "GET", "path": "/api/Challenges", "query": "", "status_code": 200, "resp_len": 9, "source": "proxy"},
                     {"id": "e2", "sequence_num": 1, "method": "GET", "path": "/rest/x", "query": "a=1", "status_code": 200, "resp_len": 9, "source": "proxy"}]
@@ -207,6 +212,18 @@ class AdapterTests(unittest.TestCase):
         second = json.loads(adapter.call("list_findings", {"limit": 1, "offset": 1})[0])
         self.assertEqual((first["total"], first["findings"][0]["finding_id"], second["findings"][0]["finding_id"]), (2, "f1", "f2"))
         self.assertEqual(json.loads(adapter.call("list_findings", {"limit": 1})[0]), first)
+
+    def test_findings_use_the_engine_agent_view_when_the_build_has_one(self):
+        adapter, client, _ = make_adapter()
+        client.agent_page = {"total": 1, "offset": 0, "by_actionability": {"exploit_lead": 1},
+                             "findings": [{"finding_id": "f9", "type": "sql_injection", "actionability": "exploit_lead"}]}
+        page = json.loads(adapter.call("list_findings", {"actionability": "exploit_lead", "limit": 500})[0])
+        self.assertEqual(page["findings"][0]["type"], "sql_injection")
+        self.assertTrue(client.requests[-1][1].endswith("/findings/agent?limit=50&offset=0&actionability=exploit_lead"))
+        adapter.call("list_findings", {"actionability": "anything else"})
+        self.assertTrue(client.requests[-1][1].endswith("/findings/agent?limit=20&offset=0"))
+        # A text filter is applied by the adapter on the raw records.
+        self.assertEqual(json.loads(adapter.call("list_findings", {"contains": "active.a"})[0])["findings"][0]["finding_id"], "f1")
 
 
 class ScriptedModel:
