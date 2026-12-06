@@ -21,7 +21,7 @@ use spidertron_core::crawl::{
 use spidertron_core::http::{decoded_body_view_bounded, find_header_end, header_value, parse_raw_response};
 use spidertron_core::scope::{is_in_scope, ScopeRule, ScopeRuleType};
 use spidertron_core::sitemap::{path_matches_prefix, SiteMapNodeKind};
-use spidertron_store::{ExchangeSummary, ProjectStore};
+use spidertron_store::{ExchangeSummary, ProjectStore, TaskRecord};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
@@ -32,7 +32,8 @@ use tokio::task::JoinSet;
 
 pub const DEFAULT_AUDIT_REQUEST_LIMIT: u32 = 5_000;
 pub const MAX_AUDIT_REQUEST_LIMIT: u32 = 5_000;
-pub const MAX_CRAWL_PAGES: u32 = 5_000;
+/// What a page limit of zero means inside the crawl loops: no limit.
+pub const UNLIMITED_CRAWL_PAGES: u32 = u32::MAX;
 pub const MAX_CRAWL_DEPTH: u32 = 8;
 
 pub fn validate_crawl_depth(depth: u32) -> Result<u32, String> {
@@ -184,8 +185,9 @@ pub struct StartQuickScanRequest {
     pub pool_id: Option<String>,
 }
 
+/// Zero: a crawl has no page limit unless the request sets one.
 fn default_max_pages() -> u32 {
-    40
+    0
 }
 
 fn default_max_depth() -> u32 {
@@ -1699,6 +1701,7 @@ impl QuickScanRunner {
                         continue;
                     }
                     recovered += 1;
+                    Self::sync_job_tasks(store, &job);
                 }
                 if !bound {
                     self.jobs.write().unwrap().insert(id, job);
@@ -1718,6 +1721,7 @@ impl QuickScanRunner {
                         self.jobs.write().unwrap().insert(job.id.clone(), job.clone());
                     }
                     if changed {
+                        Self::sync_job_tasks(store, &job);
                         interrupted.push(job);
                     }
                 }
@@ -2020,8 +2024,33 @@ impl QuickScanRunner {
                 }
             }
         }
+        Self::sync_job_tasks(store, job);
         progress.events.fetch_add(1, Ordering::Relaxed);
         let _ = events.send(NodeEvent::QuickScanUpdated(job.clone()));
+    }
+
+    /// Keep the project's task list in step with a job: one task for its crawl and one
+    /// for its audit, so the work shows up in Tasks and moves through open, in_progress
+    /// and a final status. A failed task write is logged and never stops the job.
+    fn sync_job_tasks(store: &dyn ProjectStore, job: &QuickScanJobRecord) {
+        for task in job_tasks(job) {
+            let result = match store.get_task(&job.project_id, &task.id) {
+                Ok(Some(saved)) => {
+                    // The crawl task is done once the job has moved on to auditing; a later
+                    // job outcome belongs to the audit task.
+                    let status = if saved.status == "done" && task.id.ends_with("-crawl") { "done" } else { task.status.as_str() };
+                    if saved.status == status && saved.description == task.description {
+                        continue;
+                    }
+                    store.update_task(&job.project_id, &task.id, Some(status), None, None, Some(&task.description), None).map(|_| ())
+                }
+                Ok(None) => store.create_task(&task).map(|_| ()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::warn!(job_id = %job.id, task_id = %task.id, %error, "Could not update the task for a scan job");
+            }
+        }
     }
 
     /// Start the task that publishes coalesced progress once the interval has elapsed. It
@@ -2515,7 +2544,10 @@ impl QuickScanRunner {
         if !req.additional_seed_urls.is_empty() && branch_path_prefix.is_none() {
             return Err("additional crawl seeds require a Site Map branch".into());
         }
-        if req.additional_seed_urls.len() > req.max_pages as usize + 1 {
+        // A page limit of zero means none. Depth, scope, the branch gate and cancellation
+        // still bound the crawl.
+        let max_pages = if req.max_pages == 0 { UNLIMITED_CRAWL_PAGES } else { req.max_pages };
+        if req.max_pages != 0 && req.additional_seed_urls.len() > req.max_pages as usize + 1 {
             return Err("too many additional crawl seeds for the page budget".into());
         }
         let mut additional_seeds = Vec::new();
@@ -2529,10 +2561,6 @@ impl QuickScanRunner {
             }
         }
         let audit_request_limit = validate_audit_request_limit(req.max_audit_requests)?;
-        if !(1..=MAX_CRAWL_PAGES).contains(&req.max_pages) {
-            return Err(format!("max_pages must be between 1 and {MAX_CRAWL_PAGES}"));
-        }
-        let max_pages = req.max_pages;
         let max_depth = validate_crawl_depth(req.max_depth)?;
         let concurrency = req.concurrency.clamp(1, 16);
         let delay_ms = req.delay_ms.min(5000);
@@ -2681,7 +2709,7 @@ impl QuickScanRunner {
             scope_rule_ids,
             status: "running".into(),
             phase: "crawling".into(),
-            max_pages,
+            max_pages: req.max_pages,
             max_audit_requests: req.max_audit_requests,
             max_depth,
             engine: req.engine,
@@ -3805,6 +3833,62 @@ fn queued_page_limit_reason<'a>(
     let depth_note = shallowest.map(|depth| format!(", shallowest queued navigation depth {depth}"))
         .unwrap_or_default();
     Some(format!("{engine} page limit of {max_pages} reached (queued navigation URLs {navigation}, metadata URLs {metadata}{depth_note})"))
+}
+
+/// Task ID for one part of a job: `kind` is `crawl` or `audit`.
+pub fn job_task_id(job_id: &str, kind: &str) -> String {
+    format!("scan-{job_id}-{kind}")
+}
+
+fn job_task_status(job_status: &str) -> &str {
+    if job_status == "completed" { "done" } else { job_status }
+}
+
+/// The tasks that represent a job in the project's task list, with their current status
+/// and a one-line progress description.
+fn job_tasks(job: &QuickScanJobRecord) -> Vec<TaskRecord> {
+    let running = job.status == "running";
+    let has_crawl = job.operation == QuickScanOperation::Crawl;
+    let has_audit = job.operation == QuickScanOperation::SelectedAudit || job.mode == QuickScanMode::CrawlAndAudit;
+    let auditing = !has_crawl || job.phase == "auditing";
+    let level = match job.audit_level {
+        AuditLevel::Passive => "passive",
+        AuditLevel::BasicActive => "basic active",
+        AuditLevel::ExtendedActive => "extended active",
+        AuditLevel::IntrusiveActive => "intrusive active",
+    };
+    let outcome = if running || job.error_text.is_empty() { String::new() } else { format!(" {}", job.error_text) };
+    let task = |kind: &str, title: String, status: &str, description: String| TaskRecord {
+        id: job_task_id(&job.id, kind),
+        project_id: job.project_id.clone(),
+        title,
+        description,
+        status: status.to_string(),
+        assignee: "spidertron".into(),
+        external_ref: format!("scan:{}", job.id),
+        created_by: job.actor_name.clone(),
+        created_at_ms: job.created_at_ms,
+        updated_at_ms: job.finished_at_ms.unwrap_or(job.created_at_ms),
+    };
+    let mut tasks = Vec::new();
+    if has_crawl {
+        let status = if !running { job_task_status(&job.status) } else if auditing { "done" } else { "in_progress" };
+        let limit = if job.max_pages == 0 { String::new() } else { format!(" of {}", job.max_pages) };
+        let current = if status == "in_progress" && !job.current_url.is_empty() { format!(" Now: {}", job.current_url) } else { String::new() };
+        tasks.push(task("crawl", format!("Crawl {}", job.seed_url), status, format!(
+            "{} pages{limit}, {} URLs found, depth {} of {}.{current}{}",
+            job.pages_crawled, job.urls_discovered, job.depth_reached, job.max_depth,
+            if has_audit { "" } else { outcome.as_str() })));
+    }
+    if has_audit {
+        let status = if !running { job_task_status(&job.status) } else if auditing { "in_progress" } else { "open" };
+        let items = if job.audit_items_total > 0 { format!("{} of {} items, ", job.audit_items_done, job.audit_items_total) } else { String::new() };
+        let current = if status == "in_progress" && !job.current_url.is_empty() { format!(" Now: {}", job.current_url) } else { String::new() };
+        tasks.push(task("audit", format!("Audit {} ({level})", job.seed_url), status, format!(
+            "{items}{} responses inspected, {} active requests, {} findings.{current}{outcome}",
+            job.passive_responses_submitted, job.audit_requests_sent, job.findings_count)));
+    }
+    tasks
 }
 
 fn assign_browser_queue_origins(

@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { formatTime, SpidertronClient } from "../api";
-import type { ActionRecord, TaskRecord } from "../types";
+import type { ActionRecord, QuickScanJobRecord, TaskRecord } from "../types";
 
 const props = defineProps<{
   client: SpidertronClient;
   projectId: string;
   tasks: TaskRecord[];
+  jobs?: QuickScanJobRecord[];
   activeTaskId: string | null;
 }>();
 
@@ -62,6 +63,53 @@ async function setTaskStatus(tid: string, status: string) {
   await loadActions();
 }
 
+const STATUSES = ["open", "in_progress", "done"];
+const statusOptions = (current: string) => (STATUSES.includes(current) ? STATUSES : [...STATUSES, current]);
+
+// Unfinished work first, newest first within each group.
+const orderedTasks = computed(() => {
+  const rank = (t: TaskRecord) => (t.status === "in_progress" ? 0 : t.status === "open" ? 1 : 2);
+  return [...props.tasks].sort((a, b) => rank(a) - rank(b) || b.created_at_ms - a.created_at_ms);
+});
+const counts = computed(() => ({
+  open: props.tasks.filter((t) => t.status === "open").length,
+  running: props.tasks.filter((t) => t.status === "in_progress").length,
+}));
+
+const expandedTask = ref("");
+const isScanTask = (t: TaskRecord) => t.external_ref.startsWith("scan:");
+function jobFor(t: TaskRecord): QuickScanJobRecord | undefined {
+  return isScanTask(t) ? props.jobs?.find((job) => job.id === t.external_ref.slice(5)) : undefined;
+}
+
+interface AuditItem {
+  exchange: string;
+  checks: number;
+  skipped: number;
+  probes: number;
+  findings: number;
+  status: string;
+}
+// One row per audited request: the checks run against it, the probes sent and what was found.
+function auditItems(job: QuickScanJobRecord): AuditItem[] {
+  const items = new Map<string, AuditItem>();
+  for (const check of job.audit_check_coverage ?? []) {
+    let item = items.get(check.baseline_exchange_id);
+    if (!item) {
+      item = { exchange: check.baseline_exchange_id, checks: 0, skipped: 0, probes: 0, findings: 0, status: "done" };
+      items.set(check.baseline_exchange_id, item);
+    }
+    item.checks += 1;
+    item.probes += check.probe_exchange_ids.length;
+    item.findings += check.finding_ids.length;
+    if (check.status !== "completed") {
+      item.skipped += 1;
+      if (check.status !== "skipped") item.status = check.status;
+    }
+  }
+  return [...items.values()].reverse();
+}
+
 defineExpose({ reloadActions: loadActions });
 </script>
 
@@ -69,8 +117,8 @@ defineExpose({ reloadActions: loadActions });
   <div class="split-h">
     <section class="panel">
       <div class="panel-head">
-        <span>Project Tasks ({{ tasks.length }})</span>
-        <span class="muted">Link agent &amp; operator requests to work items</span>
+        <span>Project Tasks ({{ tasks.length }}) · {{ counts.running }} running · {{ counts.open }} queued</span>
+        <span class="muted">Crawls and audits appear here on their own</span>
       </div>
       <form class="toolbar" style="border-radius: 0; border-inline: 0" @submit.prevent="createTask">
         <input v-model="title" class="input" placeholder="Task title (e.g. Check /api/orders IDOR)" style="flex: 1" />
@@ -90,19 +138,36 @@ defineExpose({ reloadActions: loadActions });
             </tr>
           </thead>
           <tbody>
-            <tr v-for="t in tasks" :key="t.id" :class="{ selected: t.id === activeTaskId }">
-              <td><strong>{{ t.title }}</strong><div class="mono muted">{{ t.id.slice(0, 8) }}</div></td>
-              <td class="mono">{{ t.assignee }}</td>
-              <td class="mono muted">{{ t.external_ref || "-" }}</td>
+            <template v-for="t in orderedTasks" :key="t.id">
+            <tr :class="{ selected: t.id === activeTaskId }">
               <td>
+                <strong>{{ t.title }}</strong>
+                <div v-if="t.description" class="muted" style="white-space: normal; overflow-wrap: anywhere">{{ t.description }}</div>
+                <div class="mono muted">
+                  {{ isScanTask(t) ? "scan job" : t.id.slice(0, 8) }}
+                  <button
+                    v-if="t.id.endsWith('-audit') && jobFor(t)"
+                    type="button"
+                    class="btn"
+                    style="margin-left: 6px; padding: 0 6px"
+                    :aria-expanded="expandedTask === t.id"
+                    @click="expandedTask = expandedTask === t.id ? '' : t.id"
+                  >
+                    {{ expandedTask === t.id ? "Hide" : "Show" }} audit items
+                  </button>
+                </div>
+              </td>
+              <td class="mono">{{ t.assignee }}</td>
+              <td class="mono muted">{{ isScanTask(t) ? t.external_ref.slice(5, 13) : t.external_ref || "-" }}</td>
+              <td>
+                <span v-if="isScanTask(t)" class="pill mono" :class="t.status === 'done' ? 'ok' : t.status === 'in_progress' || t.status === 'open' ? '' : 'warn'">{{ t.status }}</span>
                 <select
+                  v-else
                   class="select"
                   :value="t.status"
                   @change="setTaskStatus(t.id, ($event.target as HTMLSelectElement).value)"
                 >
-                  <option value="open">open</option>
-                  <option value="in_progress">in_progress</option>
-                  <option value="done">done</option>
+                  <option v-for="s in statusOptions(t.status)" :key="s" :value="s">{{ s }}</option>
                 </select>
               </td>
               <td>
@@ -116,6 +181,38 @@ defineExpose({ reloadActions: loadActions });
                 </button>
               </td>
             </tr>
+            <tr v-if="expandedTask === t.id && jobFor(t)">
+              <td colspan="5" style="padding: 0">
+                <table class="grid" aria-label="Audit items">
+                  <thead>
+                    <tr><th>Audited request</th><th>Checks</th><th>Probes sent</th><th>Findings</th><th>Status</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="item in auditItems(jobFor(t)!).slice(0, 200)" :key="item.exchange">
+                      <td class="mono">{{ item.exchange.slice(0, 8) }}</td>
+                      <td class="mono">{{ item.checks }}<span v-if="item.skipped" class="muted"> ({{ item.skipped }} skipped)</span></td>
+                      <td class="mono">{{ item.probes }}</td>
+                      <td class="mono">{{ item.findings }}</td>
+                      <td class="mono">{{ item.status }}</td>
+                    </tr>
+                    <tr v-for="p in jobFor(t)!.passive_check_coverage ?? []" :key="p.check_id">
+                      <td class="mono">{{ p.check_id }} (passive)</td>
+                      <td class="mono">{{ p.responses_inspected }} responses</td>
+                      <td class="mono">0</td>
+                      <td class="mono">{{ p.findings_created }}</td>
+                      <td class="mono">{{ jobFor(t)!.status === "running" ? "in_progress" : "done" }}</td>
+                    </tr>
+                    <tr v-if="!auditItems(jobFor(t)!).length && !(jobFor(t)!.passive_check_coverage ?? []).length">
+                      <td colspan="5" class="empty-state">No audit item has started yet.</td>
+                    </tr>
+                    <tr v-if="auditItems(jobFor(t)!).length > 200">
+                      <td colspan="5" class="muted">Showing the latest 200 of {{ auditItems(jobFor(t)!).length }} audited requests.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+            </template>
             <tr v-if="!tasks.length">
               <td colspan="5" class="empty-state">No tasks in this project yet.</td>
             </tr>

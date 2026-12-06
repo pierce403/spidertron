@@ -1753,9 +1753,8 @@ async fn start_site_map_crawl(
     headers: HeaderMap,
     Json(body): Json<StartSiteMapCrawlReq>,
 ) -> Result<Json<QuickScanJobRecord>, ApiErr> {
-    if !(1..=5000).contains(&body.max_pages) {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "max_pages must be between 1 and 5000"));
-    }
+    // Zero means no page limit.
+    let seed_limit = if body.max_pages == 0 { usize::MAX } else { body.max_pages as usize };
     spidertron_proxy::quickscan::validate_crawl_depth(body.max_depth)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     if body.allow_state_changing {
@@ -1788,9 +1787,9 @@ async fn start_site_map_crawl(
             }
             let url = CrawlUrl { path: exchange.path, query: exchange.query, ..seed.clone() };
             if url != seed { additional_seed_urls.push(url.display_url()); }
-            if additional_seed_urls.len() > body.max_pages as usize { break; }
+            if additional_seed_urls.len() > seed_limit { break; }
         }
-        if additional_seed_urls.len() > body.max_pages as usize || page_len < PAGE_SIZE { break; }
+        if additional_seed_urls.len() > seed_limit || page_len < PAGE_SIZE { break; }
     }
     let attr = attribution_from_headers(&headers, &rt, None, None, None);
     let job = rt.quickscan.start_job(
@@ -3407,7 +3406,7 @@ struct StartQuickScanApiReq {
 }
 
 fn default_qs_max_pages() -> u32 {
-    40
+    0
 }
 
 fn default_qs_max_audit_requests() -> u32 {

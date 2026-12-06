@@ -2179,13 +2179,6 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let target = format!("http://127.0.0.1:{target_port}/");
-    for invalid in [0, 5001] {
-        let (code, body) = http_call(node.api_addr, "POST",
-            &format!("/api/projects/{pid}/quickscan"), Some(token), None, None,
-            Some(&serde_json::json!({"target": target, "max_pages": invalid}).to_string())).await;
-        assert_eq!(code, 400, "{body}");
-        assert!(body.contains("max_pages"), "{body}");
-    }
     let request = serde_json::json!({
         "target": target, "mode": "crawl", "max_depth": 1,
         "max_pages": 300, "concurrency": 16,
@@ -3864,6 +3857,107 @@ async fn http_oast_url_fetch_runs_from_quickscan_and_selected_sitemap_audit() {
         check["check_id"] == "active.http_oast_url_fetch" && check["status"] == "skipped"
             && check["reason"].as_str().unwrap().contains("not running")), "{skipped}");
 
+    node.shutdown();
+    target.abort();
+}
+
+#[tokio::test]
+async fn quickscan_without_a_page_limit_crawls_everything_and_is_tracked_as_tasks() {
+    use spidertron_proxy::wire::read_raw_http_request;
+    use tokio::net::TcpListener;
+
+    let token = "scan-task-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "scan-tasks".into(),
+        no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Sixty linked pages: more than the former default limit of forty.
+    let target = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut leftover = Vec::new();
+                let Ok(Some(raw)) = read_raw_http_request(&mut socket, &mut leftover).await else { return; };
+                let request = String::from_utf8_lossy(&raw);
+                let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body) = if path == "/" {
+                    ("200 OK", (0..60).map(|i| format!("<a href='/page/{i}'>p</a>")).collect::<String>())
+                } else if path.starts_with("/page/") {
+                    ("200 OK", "<html>leaf</html>".to_string())
+                } else { ("404 Not Found", "missing".to_string()) };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl_and_audit",
+            "audit_level": "passive", "max_depth": 1,
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let started: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let jid = started["id"].as_str().unwrap().to_string();
+    assert_eq!(started["max_pages"], 0, "{started}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let mut seen_running = false;
+    let job = loop {
+        let (_, tasks) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/tasks"), Some(token), None, None, None).await;
+        seen_running |= tasks.contains("in_progress");
+        let (_, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{jid}"), Some(token), None, None, None).await;
+        let job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if job["status"] != "running" { break job; }
+        assert!(std::time::Instant::now() < deadline, "{job}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(job["status"], "completed", "{job}");
+    assert!(job["pages_by_depth"][1].as_u64().unwrap() == 60, "{job}");
+    assert!(!job["error_text"].as_str().unwrap().contains("page limit"), "{job}");
+    assert!(seen_running, "no task was in progress while the job ran");
+
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/tasks"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let tasks: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    let find = |kind: &str| tasks.iter().find(|t| t["id"] == format!("scan-{jid}-{kind}")).unwrap_or_else(|| panic!("{kind}: {body}"));
+    let (crawl, audit) = (find("crawl"), find("audit"));
+    for task in [crawl, audit] {
+        assert_eq!(task["status"], "done", "{task}");
+        assert_eq!(task["external_ref"], format!("scan:{jid}"), "{task}");
+        assert_eq!(task["assignee"], "spidertron", "{task}");
+    }
+    assert!(crawl["title"].as_str().unwrap().starts_with("Crawl http://127.0.0.1:"), "{crawl}");
+    assert!(crawl["description"].as_str().unwrap().contains("pages,"), "{crawl}");
+    assert!(audit["title"].as_str().unwrap().ends_with("(passive)"), "{audit}");
+    assert!(audit["description"].as_str().unwrap().contains("responses inspected"), "{audit}");
+
+    // An explicit limit still stops the crawl and the tasks carry that outcome.
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+        Some(token), None, None, Some(&serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl", "max_depth": 1, "max_pages": 5,
+        }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let limited = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let job = loop {
+        let (_, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/quickscan/{limited}"), Some(token), None, None, None).await;
+        let job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if job["status"] != "running" { break job; }
+        assert!(std::time::Instant::now() < deadline, "{job}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(job["status"], "incomplete", "{job}");
+    assert!(job["error_text"].as_str().unwrap().contains("page limit of 5"), "{job}");
+    let (_, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/tasks"), Some(token), None, None, None).await;
+    let tasks: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    let crawl = tasks.iter().find(|t| t["id"] == format!("scan-{limited}-crawl")).unwrap();
+    assert_eq!(crawl["status"], "incomplete", "{crawl}");
+    assert!(crawl["description"].as_str().unwrap().contains("page limit of 5"), "{crawl}");
+    assert!(!tasks.iter().any(|t| t["id"] == format!("scan-{limited}-audit")), "{body}");
     node.shutdown();
     target.abort();
 }

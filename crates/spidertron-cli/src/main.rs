@@ -139,7 +139,8 @@ enum Commands {
         mode: String,
         #[arg(long, default_value = "passive", value_parser = ["passive", "basic-active", "extended-active"])]
         audit_level: String,
-        #[arg(long, default_value_t = 40)]
+        /// Maximum number of pages to fetch (0 = no limit)
+        #[arg(long, default_value_t = 0)]
         max_pages: u32,
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(0..=i64::from(spidertron_proxy::quickscan::MAX_CRAWL_DEPTH)))]
         max_depth: u32,
@@ -338,8 +339,8 @@ enum Commands {
         /// Also add *.domain to project include scope
         #[arg(long, default_value_t = false)]
         include_subdomains: bool,
-        /// Maximum number of pages to fetch (1..=5000)
-        #[arg(long, default_value_t = 40)]
+        /// Maximum number of pages to fetch (0 = no limit)
+        #[arg(long, default_value_t = 0)]
         max_pages: u32,
         /// Maximum active audit requests for this job (1..=5000)
         #[arg(long, default_value_t = 5000)]

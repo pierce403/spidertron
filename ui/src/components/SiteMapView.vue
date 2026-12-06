@@ -45,7 +45,7 @@ const emit = defineEmits<{
 }>();
 
 const quickTarget = ref("");
-const quickMaxPages = ref(40);
+const quickMaxPages = ref(0);
 const quickMaxAuditRequests = ref(5000);
 const quickMaxAuditItems = ref(5000);
 const quickMaxDepth = ref(3);
@@ -118,7 +118,7 @@ async function startQuickscan(targetOverride?: string) {
       {
         target,
         include_subdomains: quickSubdomains.value,
-        max_pages: quickMaxPages.value,
+        max_pages: Number(quickMaxPages.value) || 0,
         max_audit_requests: quickMaxAuditRequests.value,
         max_depth: quickMaxDepth.value,
         mode: quickMode.value,
@@ -152,14 +152,14 @@ async function startSelectedCrawl(node: SiteMapNode, mode: "crawl" | "crawl_and_
       {
         node_id: node.id, mode,
         engine: quickEngine.value,
-        max_pages: quickMaxPages.value,
+        max_pages: Number(quickMaxPages.value) || 0,
         max_depth: quickMaxDepth.value,
         max_audit_requests: quickMaxAuditRequests.value,
         audit_level: quickAuditLevel.value,
         requests_per_second: quickRequestsPerSecond.value,
       }
     );
-    emit("notify", `Started ${mode === "crawl" ? "crawl" : "crawl + audit"} on ${node.id} (${job.max_pages} page limit)`);
+    emit("notify", `Started ${mode === "crawl" ? "crawl" : "crawl + audit"} on ${node.id} (${job.max_pages ? `${job.max_pages} page limit` : "no page limit"})`);
     emit("refresh-all");
   } catch (err) {
     emit("notify", `Branch crawl failed: ${String(err)}`);
@@ -618,14 +618,13 @@ onMounted(() => {
       style="flex: 1; min-width: 240px"
       required
     />
-    <label class="check-label" title="Maximum pages to crawl">
+    <label class="check-label" title="Maximum pages to crawl. 0 means no limit: the crawl stops at the depth limit, at the edge of scope, or when cancelled.">
       Pages
       <input
         v-model.number="quickMaxPages"
         class="input mono"
         type="number"
-        min="1"
-        max="5000"
+        min="0"
         style="width: 72px"
       />
     </label>
@@ -743,7 +742,7 @@ onMounted(() => {
     <span v-else class="muted">
       {{ displayedJob.engine === 'browser' ? 'browser JS' : 'static' }} ·
       {{ displayedJob.mode === 'crawl' ? 'crawl' : `crawl + ${displayedJob.audit_level} audit` }} ·
-      pages {{ displayedJob.pages_crawled }}/{{ displayedJob.max_pages }} ·
+      pages {{ displayedJob.pages_crawled }}{{ displayedJob.max_pages ? `/${displayedJob.max_pages}` : "" }} ·
       <span v-if="displayedJob.pages_by_depth?.length">depth {{ displayedJob.depth_reached }}/{{ displayedJob.max_depth }} ·</span>
       <span v-else>depth limit {{ displayedJob.max_depth }} ·</span>
       urls {{ displayedJob.urls_discovered }} ·

@@ -306,6 +306,24 @@ async function runUpdateApply() {
   }
 }
 
+// A scan job keeps its tasks current on the node; reread them at most twice a second.
+let taskRefreshTimer: number | undefined;
+function pidOf(job: QuickScanJobRecord): string {
+  return job.project_id;
+}
+function scheduleTaskRefresh(pid: string) {
+  if (taskRefreshTimer !== undefined) return;
+  taskRefreshTimer = window.setTimeout(async () => {
+    taskRefreshTimer = undefined;
+    try {
+      const list = await client.get<TaskRecord[]>(`/api/projects/${pid}/tasks`);
+      if (activeProjectId.value === pid) tasks.value = list;
+    } catch {
+      // The next job update tries again.
+    }
+  }, 500);
+}
+
 async function openBrowser() {
   if (!isTauriDesktop()) {
     notify(`The embedded browser needs the desktop app. Point another browser at the proxy${status.value?.proxy_addr ? ` ${status.value.proxy_addr}` : ""} instead.`);
@@ -506,6 +524,7 @@ function onNodeEvent(ev: NodeEvent) {
       const ordered = [job, ...quickscanJobs.value.filter(existing => existing.id !== job.id)];
       quickscanJobs.value = ordered.filter((entry, index) => showAllReports.value || index < 30 || entry.status === "running" || entry.id === siteMapReportId.value);
       sitemapRefreshTick.value += 1;
+      scheduleTaskRefresh(pidOf(job));
     }
   } else if (ev.type === "update_status_changed") {
     updateInfo.value = ev.data as UpdateStatusSnapshot;
@@ -1152,6 +1171,7 @@ onBeforeUnmount(() => {
           :client="client"
           :project-id="activeProjectId"
           :tasks="tasks"
+          :jobs="quickscanJobs"
           :active-task-id="status?.active_task_id ?? null"
           @refresh-tasks="refreshProjectData"
           @activate-task="setActiveTask"
