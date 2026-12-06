@@ -331,6 +331,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             get(list_findings).post(create_manual_finding),
         )
         .route("/api/projects/{pid}/findings/agent", get(list_agent_findings))
+        .route("/api/projects/{pid}/surface/agent", get(agent_surface_handler))
         .route(
             "/api/projects/{pid}/findings/collections",
             get(list_finding_collections).post(upsert_finding_collection),
@@ -3237,6 +3238,86 @@ async fn list_findings(
         .list_findings(&pid)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+struct AgentSurfaceQuery {
+    kind: Option<String>,
+    contains: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+/// The application as an automated agent needs it: one row per method and path shape.
+async fn agent_surface_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    Query(q): Query<AgentSurfaceQuery>,
+) -> Result<Json<crate::agent_surface::SurfacePage>, ApiErr> {
+    use crate::agent_surface::{agent_surface, request_body_parameters, SurfaceKind};
+    use spidertron_core::attribution::TrafficSource;
+    const MAX_EXCHANGES: usize = 20_000;
+    const MAX_BODY_READS: usize = 200;
+    const MAX_SCRIPTS: usize = 20;
+    const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+    let kind = match q.kind.as_deref() {
+        None | Some("") => None,
+        Some("api") => Some(SurfaceKind::Api),
+        Some("page") => Some(SurfaceKind::Page),
+        Some("fallback") => Some(SurfaceKind::Fallback),
+        Some("asset") => Some(SurfaceKind::Asset),
+        Some(_) => return Err(err_resp(StatusCode::BAD_REQUEST, "kind must be api, page, fallback, or asset")),
+    };
+    let limit = q.limit.unwrap_or(40);
+    if !(1..=200).contains(&limit) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "limit must be between 1 and 200"));
+    }
+    let offset = q.offset.unwrap_or(0);
+    let contains = q.contains;
+    let store = Arc::clone(&rt.store);
+    tokio::task::spawn_blocking(move || {
+        let mut exchanges = Vec::new();
+        let mut before = None;
+        let mut more = false;
+        loop {
+            let page = store.list_project_exchange_summaries_page(&pid, before, 1000)?;
+            let Some(last) = page.last() else { break; };
+            before = Some(last.sequence_num);
+            let full = page.len() == 1000;
+            exchanges.extend(page);
+            if !full { break; }
+            if exchanges.len() >= MAX_EXCHANGES { more = true; break; }
+        }
+        let mut bodies = std::collections::HashMap::new();
+        let mut scripts = std::collections::HashSet::new();
+        let mut declared = Vec::new();
+        for summary in &exchanges {
+            let probe = matches!(summary.source, TrafficSource::Scanner | TrafficSource::Automate);
+            let has_body = !matches!(summary.method.as_str(), "GET" | "HEAD" | "OPTIONS") && summary.req_len > 0;
+            if has_body && !probe && bodies.len() < MAX_BODY_READS {
+                if let Some(detail) = store.get_exchange(&pid, &summary.id)? {
+                    bodies.insert(summary.id.clone(), request_body_parameters(&detail.req_raw));
+                }
+            }
+            let script = summary.status_code == Some(200) && summary.method == "GET"
+                && (summary.content_type.contains("javascript") || summary.path.ends_with(".js") || summary.path.ends_with(".mjs"));
+            if script && scripts.len() < MAX_SCRIPTS && scripts.insert(summary.path.clone()) {
+                if let Some(detail) = store.get_exchange(&pid, &summary.id)? {
+                    if let Ok(parsed) = spidertron_core::http::parse_raw_response(&detail.resp_raw) {
+                        let offset = spidertron_core::http::find_header_end(&detail.resp_raw).map(|(_, o, _)| o).unwrap_or(detail.resp_raw.len());
+                        let body = spidertron_core::http::decoded_body_view_bounded(&detail.resp_raw, &parsed.headers, offset, MAX_SCRIPT_BYTES);
+                        declared.extend(spidertron_core::crawl::extract_js_endpoint_calls(&String::from_utf8_lossy(&body.bytes), 400));
+                    }
+                }
+            }
+        }
+        let total = if more { exchanges.len() + 1 } else { exchanges.len() };
+        Ok::<_, spidertron_store::StoreError>(agent_surface(&exchanges, total, &bodies, &declared, kind, contains.as_deref(), offset, limit))
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[derive(Deserialize)]

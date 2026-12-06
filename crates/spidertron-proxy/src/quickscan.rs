@@ -2858,6 +2858,10 @@ impl QuickScanRunner {
         let mut queue: VecDeque<(CrawlUrl, u32)> = VecDeque::new();
         let mut origin_rule_seen: HashSet<(String, String)> = HashSet::new();
         let mut audit_candidates: Vec<String> = Vec::new();
+        // HTML documents already read in this job. A catch-all route serves the same
+        // document at every unknown path; reading it again only resolves its relative
+        // links against paths that do not exist.
+        let mut seen_documents: HashSet<u64> = HashSet::new();
 
         let mut pages_crawled: u32 = 0;
         let mut depth_report = CrawlDepthReport::default();
@@ -3038,6 +3042,7 @@ impl QuickScanRunner {
             }
 
             let live_rules = store.list_scope_rules(&project_id).unwrap_or_default();
+            if let Some(key) = html_document_key(&first_outcome.raw_response) { seen_documents.insert(key); }
             let discovered = restrict_branch_candidates(
                 extract_links_from_outcome(&active_seed, &first_outcome, true),
                 branch_prefix.as_deref(), &target.url,
@@ -3236,10 +3241,12 @@ impl QuickScanRunner {
                                 // Re-read LIVE project scope before enqueueing any newly discovered URLs!
                                 let live_rules =
                                     store.list_scope_rules(&project_id).unwrap_or_default();
-                                let discovered = restrict_branch_candidates(
+                                let repeated_document = html_document_key(&outcome.raw_response)
+                                    .is_some_and(|key| !seen_documents.insert(key));
+                                let discovered = if repeated_document { Vec::new() } else { restrict_branch_candidates(
                                     extract_links_from_outcome(&url, &outcome, true),
                                     branch_prefix.as_deref(), &target.url,
-                                );
+                                ) };
                                 enqueue_candidates(
                                     discovered,
                                     if is_crawl_metadata(&url) { depth } else { depth + 1 },
@@ -3542,6 +3549,22 @@ async fn fetch_crawl_url_pooled(
         outcome,
         pause_reason,
     }
+}
+
+/// A key for a successful HTML document's body, used to recognise the same document
+/// served again at another path.
+fn html_document_key(raw_response: &[u8]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let parsed = parse_raw_response(raw_response).ok()?;
+    if parsed.status_code != 200 || !header_value(&parsed.headers, "content-type")?.to_ascii_lowercase().contains("html") {
+        return None;
+    }
+    let (_, offset, _) = find_header_end(raw_response)?;
+    let body = raw_response.get(offset..)?;
+    if body.len() < 64 { return None; } // too small to tell documents apart
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 fn extract_links_from_outcome(

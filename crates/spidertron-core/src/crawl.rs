@@ -1332,6 +1332,55 @@ pub fn extract_js_paths_limited(base: &CrawlUrl, js: &str, limit: usize) -> Vec<
     deep
 }
 
+/// One HTTP call written in a script: the method, the static path, and its query parameter names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct JsEndpointCall {
+    pub method: String,
+    /// Root-relative path. A path that ended at an interpolation ends in `/{id}`.
+    pub path: String,
+    pub query_parameters: Vec<String>,
+}
+
+/// Extract HTTP client calls (`x.get("/path")`, `x.post(host + `/path/${id}`, body)`) from
+/// JavaScript without sending anything. Only a literal root-relative path directly inside the
+/// call is accepted, optionally after one `name +` or one leading interpolation. The result is
+/// an inventory of what the script says it can request, not proof that a route exists.
+pub fn extract_js_endpoint_calls(js: &str, limit: usize) -> Vec<JsEndpointCall> {
+    static CALL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CALL_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r#"\.(get|post|put|patch|delete)\s*(?:<[^<>()]{0,80}>)?\(\s*"#,
+            r#"(?:[A-Za-z_$][A-Za-z0-9_$.]{0,60}\s*\+\s*)?"#,
+            r#"["'`](?:\$\{[^{}`]{1,80}\})?"#,
+            r#"(/[A-Za-z0-9._~/-]{1,100})(\?[A-Za-z0-9._~=&%-]{1,80})?(\$\{|["'`]\s*\+)?"#,
+        )).expect("valid js endpoint call regex")
+    });
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in re.captures_iter(js) {
+        if out.len() >= limit { break; }
+        let raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if raw.starts_with("//") || raw.contains("..") || raw.len() < 2 { continue; }
+        let continues = caps.get(4).is_some();
+        let has_query = caps.get(3).is_some();
+        let mut path = raw.to_string();
+        if continues && !has_query && path.ends_with('/') {
+            path.push_str("{id}");
+        } else if path.len() > 1 {
+            path = path.trim_end_matches('/').to_string();
+        }
+        let query_parameters: Vec<String> = caps.get(3)
+            .map(|m| m.as_str()[1..].split('&')
+                .filter_map(|pair| pair.split('=').next())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string).collect())
+            .unwrap_or_default();
+        let call = JsEndpointCall { method: caps[1].to_ascii_uppercase(), path, query_parameters };
+        if seen.insert(call.clone()) { out.push(call); }
+    }
+    out
+}
+
 /// Return one source-map annotation; ambiguous multiple annotations are skipped.
 pub fn extract_js_source_map_reference(js: &str) -> Option<&str> {
     static SOURCE_MAP_RE: OnceLock<Regex> = OnceLock::new();
@@ -1431,6 +1480,32 @@ pub fn extract_source_map_js_paths(base: &CrawlUrl, body: &[u8]) -> Vec<CrawlUrl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn js_endpoint_calls_keep_method_path_and_query_names() {
+        let js = concat!(
+            "find(e){return this.http.get(`${this.hostServer}/rest/products/search?q=${e}`)}",
+            "save(t){return this.http.post(this.hostServer+\"/api/Users/\",t)}",
+            "one(id){return this.http.get<Item>(`${this.host}/api/Products/${id}`)}",
+            "del(id){return this.http.delete(this.host+'/api/BasketItems/'+id)}",
+            "put(id,b){return axios.put(`/api/Feedbacks/${id}`,b)}",
+            "again(){return this.http.post(this.hostServer+\"/api/Users/\",{})}",
+            "m.get(key);cache.get('name');x.post(url);y.get(`//evil.test/a`);z.get('/a/../b');",
+            "// q.patch('/in/comment') is still text to a lexer-free scan\n",
+        );
+        let calls: Vec<(String, String, Vec<String>)> = extract_js_endpoint_calls(js, 50).into_iter()
+            .map(|c| (c.method, c.path, c.query_parameters)).collect();
+        let s = |v: &str| v.to_string();
+        assert_eq!(calls, vec![
+            (s("GET"), s("/rest/products/search"), vec![s("q")]),
+            (s("POST"), s("/api/Users"), vec![]),
+            (s("GET"), s("/api/Products/{id}"), vec![]),
+            (s("DELETE"), s("/api/BasketItems/{id}"), vec![]),
+            (s("PUT"), s("/api/Feedbacks/{id}"), vec![]),
+            (s("PATCH"), s("/in/comment"), vec![]),
+        ]);
+        assert_eq!(extract_js_endpoint_calls(js, 2).len(), 2);
+    }
 
     #[test]
     fn js_paths_cover_template_literals_interpolation_and_ranked_limits() {

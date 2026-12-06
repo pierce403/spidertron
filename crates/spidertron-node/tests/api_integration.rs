@@ -3890,8 +3890,13 @@ async fn large_bundle_endpoints_are_crawled_audited_and_reported_as_agent_findin
                 let request = String::from_utf8_lossy(&raw);
                 let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
                 seen.lock().unwrap().push(path.clone());
-                let (status, ctype, body) = if path == "/" {
-                    ("200 OK", "text/html", "<html><script src='/main.js'></script></html>".to_string())
+                // The shell page is also the catch-all for client-side routes, and its second
+                // script tag is relative, as a bundler writes it.
+                let shell = "<html><head><title>shop</title></head><body><app-root></app-root><script src='/main.js'></script><script src='vendor.js'></script></body></html>";
+                let (status, ctype, body) = if path == "/" || path == "/account" || path == "/account/orders" {
+                    ("200 OK", "text/html", shell.to_string())
+                } else if path == "/vendor.js" {
+                    ("200 OK", "application/javascript", "var routes=['/account','/account/orders'];".to_string())
                 } else if path == "/main.js" {
                     let mut js = "var filler=0;\n".repeat(600 * 1024 / 14);
                     // Markup inside a bundle must not make the crawler read it as a page.
@@ -3914,7 +3919,7 @@ async fn large_bundle_endpoints_are_crawled_audited_and_reported_as_agent_findin
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
         Some(token), None, None, Some(&serde_json::json!({
             "target": format!("http://127.0.0.1:{port}/"), "mode": "crawl_and_audit",
-            "audit_level": "basic_active", "max_depth": 2, "requests_per_second": 100.0,
+            "audit_level": "basic_active", "max_depth": 4, "requests_per_second": 100.0,
         }).to_string())).await;
     assert_eq!(code, 200, "{body}");
     let jid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
@@ -3930,6 +3935,10 @@ async fn large_bundle_endpoints_are_crawled_audited_and_reported_as_agent_findin
     let requested = seen.lock().unwrap().clone();
     assert!(requested.iter().any(|p| p == "/rest/items/search?q=1"), "bundle endpoint was not crawled: {requested:?}");
     assert!(!requested.iter().any(|p| p.contains("phantom")), "markup in a script was read as a page: {requested:?}");
+    // The catch-all document served at a client-side route is fetched but not read again, so its
+    // relative script is not requested under that route.
+    assert!(requested.iter().any(|p| p == "/account/orders"), "{requested:?}");
+    assert!(!requested.iter().any(|p| p == "/account/vendor.js"), "a repeated document was read for links: {requested:?}");
     // The crawl sends GET only; the POST-only route is visited as a GET candidate but never mutated.
     assert!(requested.iter().any(|p| p.contains("/rest/items/search?q=") && p != "/rest/items/search?q=1"),
         "the discovered parameter was not probed: {requested:?}");
@@ -3959,6 +3968,35 @@ async fn large_bundle_endpoints_are_crawled_audited_and_reported_as_agent_findin
         assert_eq!(code, 400, "{bad}");
     }
     let (code, _) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent"), None, None, None, None).await;
+    assert_eq!(code, 401);
+
+    // The application map built from the same crawl: the searched route with its parameter,
+    // and the POST the bundle declares but nothing has sent.
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/surface/agent"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let map: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rows = map["endpoints"].as_array().unwrap();
+    let find = |method: &str, path: &str| rows.iter().find(|r| r["method"] == method && r["path"] == path)
+        .unwrap_or_else(|| panic!("{method} {path} missing from {map}"));
+    let search = find("GET", "/rest/items/search");
+    assert_eq!((search["kind"].as_str(), search["observed"].as_bool(), &search["query_parameters"]),
+               (Some("api"), Some(true), &serde_json::json!(["q"])), "{map}");
+    assert_eq!(search["statuses"], serde_json::json!([200]), "probe responses must not describe the endpoint: {map}");
+    assert!(search["sample_exchange_id"].is_string(), "{map}");
+    let remove = find("POST", "/rest/items/remove");
+    assert_eq!((remove["observed"].as_bool(), remove["requests"].as_u64()), (Some(false), Some(0)), "{map}");
+    assert!(!rows.iter().any(|r| r["path"] == "/main.js"), "assets are not listed by default: {map}");
+    assert_eq!(map["by_kind"]["asset"], 2, "{map}");
+    let before = seen.lock().unwrap().len();
+    let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/surface/agent?kind=asset&contains=main"), Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["total"], 1, "{body}");
+    assert_eq!(seen.lock().unwrap().len(), before, "building the map sent traffic");
+    for bad in ["kind=everything", "limit=0", "limit=201"] {
+        let (code, _) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/surface/agent?{bad}"), Some(token), None, None, None).await;
+        assert_eq!(code, 400, "{bad}");
+    }
+    let (code, _) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/surface/agent"), None, None, None, None).await;
     assert_eq!(code, 401);
     target.abort();
 }
