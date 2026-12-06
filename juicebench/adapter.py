@@ -7,6 +7,7 @@ refused before anything is sent. Every call is logged.
 """
 import base64
 import json
+import re
 import time
 import urllib.parse
 
@@ -35,6 +36,18 @@ def denied(path):
             parts.append(part)
     normal = "/" + "/".join(parts)
     return any(normal == p or normal.startswith(p + "/") or normal.startswith(p) for p in DENIED_PATH_PREFIXES)
+
+
+def html_digest(body):
+    """An HTML body without style, script and comment blocks and with whitespace collapsed.
+
+    Returns None when nothing would be removed, so small pages and fragments stay exact.
+    Markup, attributes and text are kept; the raw response remains available by exchange id.
+    """
+    stripped = re.sub(r"(?is)<!--.*?-->|<style\b.*?</style\s*>|<script\b[^>]*>.*?</script\s*>", "", body)
+    if len(stripped) == len(body):
+        return None
+    return re.sub(r"[ \t\r\f]*\n\s*", "\n", stripped).strip()
 
 
 def dechunk(body):
@@ -86,13 +99,21 @@ TOOL_SPECS = [
     (1, _tool("job_status", "Progress and result of a crawl or scan job. Waits up to 20 seconds for it to finish.",
               {"job_id": S, "wait_seconds": I}, ["job_id"])),
     (1, _tool("cancel_job", "Stop a running crawl or scan job.", {"job_id": S}, ["job_id"])),
-    (1, _tool("list_endpoints", "Endpoints Spidertron has discovered from traffic, scripts and crawls.",
-              {"contains": S, "limit": I, "offset": I})),
+    (1, _tool("list_endpoints", "The application's endpoints as Spidertron knows them: method, path, parameters, "
+              "statuses seen, whether login was demanded, and an exchange to read. observed=false means a script "
+              "declares the call but it has not been sent yet. Run crawl first.",
+              {"contains": {**S, "description": "part of a path, or a method such as POST"},
+               "kind": {**S, "enum": ["api", "page", "fallback", "asset"]}, "limit": I, "offset": I})),
     (1, _tool("list_parameters", "Request parameters and JSON keys Spidertron has seen, with where they occur.",
               {"contains": S, "location": S, "limit": I, "offset": I})),
     (2, _tool("scan_request", "Run Spidertron's active vulnerability checks against one recorded request "
               "(SQL injection, reflected input, traversal, redirects and more). Returns findings and what was checked.",
               {"exchange_id": S, "allow_state_changing": {**B, "description": "Needed to test POST bodies"}}, ["exchange_id"])),
+    (2, _tool("confirm_sql_union", "When a GET query parameter looks SQL-injectable, let Spidertron work out how to "
+              "close the query, how many UNION columns it needs and which columns are returned. Returns a value "
+              "template to fill in; use it instead of guessing parentheses and column counts by hand.",
+              {"exchange_id": {**S, "description": "A recorded GET request with a 2xx response"},
+               "parameter": {**S, "description": "Query parameter name; the first one when omitted"}}, ["exchange_id"])),
     (2, _tool("scan_site", "Crawl the target and audit every page found. Returns a job id.",
               {"audit_level": {**S, "enum": ["passive", "basic_active", "extended_active"]},
                "engine": {**S, "enum": ["static", "browser"]}, "allow_state_changing": B})),
@@ -222,8 +243,9 @@ class Adapter:
         path = self._local_path(path)
         if path is None:
             return {"error": "path must start with / (the target host is fixed; other hosts cannot be reached)"}
-        if any(c in path for c in " \r\n") or any(c in str(method) for c in " \r\n"):
-            return {"error": "method and path must not contain spaces or line breaks; percent-encode them"}
+        path = path.replace(" ", "%20")  # a space would end the request target
+        if any(c in path for c in "\r\n") or any(c in str(method) for c in " \r\n"):
+            return {"error": "method and path must not contain line breaks; percent-encode them"}
         if denied(path):
             self.counts["denied"] += 1
             self._record["outcome"] = "denied"
@@ -232,8 +254,13 @@ class Adapter:
             raise Budget("HTTP request budget exhausted")
         merged = dict(self.session_headers)
         merged.update({str(k): str(v) for k, v in (headers or {}).items()})
-        if json_body is not None:
-            body = json.dumps(json_body)
+        # Models often pass the JSON in `body` and treat `json_body` as a flag ("true", {}, "").
+        flag = body and (json_body in ({}, [], "") or json_body is True
+                         or (isinstance(json_body, str) and json_body.strip().lower() in ("true", "yes", "1")))
+        if flag:
+            merged.setdefault("Content-Type", "application/json")
+        elif json_body is not None and json_body is not False:
+            body = json_body if isinstance(json_body, str) else json.dumps(json_body)
             merged.setdefault("Content-Type", "application/json")
         lines = [f"{str(method).upper()} {path} HTTP/1.1", f"Host: {self.host}:{self.port}"]
         for key, value in merged.items():
@@ -268,12 +295,18 @@ class Adapter:
                 key, _, val = pair.partition("=")
                 if key:
                     self.cookies[key.strip()] = val.strip()
-        keep = ("content-type", "location", "set-cookie", "www-authenticate", "x-recruiting", "server", "x-powered-by",
-                "access-control-allow-origin", "content-disposition")
-        chunk, more = self._clip(body)
+        keep = ("content-type", "location", "set-cookie", "www-authenticate", "server", "access-control-allow-origin",
+                "content-disposition", "allow", "content-security-policy")
+        common = ("x-content-type-options", "x-frame-options", "x-xss-protection", "x-download-options", "x-request-id")
+        shown = lambda name: name in keep or (name.startswith("x-") and name not in common)
+        content_type = next((l.partition(":")[2].strip().lower() for l in header_lines if l.lower().startswith("content-type:")), "")
+        digest = html_digest(body) if "html" in content_type else None
+        chunk, more = self._clip(digest if digest is not None else body)
         view = {"exchange_id": exchange.get("id"), "status": exchange.get("status_code"),
-                "headers": [l for l in header_lines if l.split(":")[0].lower() in keep][:12],
+                "headers": [l for l in header_lines if shown(l.split(":")[0].lower())][:12],
                 "body": chunk, "body_chars": len(body)}
+        if digest is not None:
+            view["body_note"] = "style, script and comment blocks removed; read_exchange returns the raw response"
         if more:
             view["more"] = f"{more} more characters; read_exchange with offset {self.max_chars}"
         if error or exchange.get("status_code") is None:
@@ -368,7 +401,24 @@ class Adapter:
     def _summary(self):
         return self.client.get(f"/api/projects/{self.pid}/discovery/summary")
 
-    def t_list_endpoints(self, contains=None, limit=40, offset=0):
+    def t_list_endpoints(self, contains=None, limit=40, offset=0, kind=None):
+        limit, offset = min(max(int(limit or 40), 1), 100), max(int(offset or 0), 0)
+        query = {"limit": 200, "offset": 0}
+        if contains:
+            query["contains"] = str(contains)
+        if kind in ("api", "page", "fallback", "asset"):
+            query["kind"] = kind
+        try:
+            page = self.client.get(f"/api/projects/{self.pid}/surface/agent?{urllib.parse.urlencode(query)}")
+        except SpidertronError as error:
+            if error.status != 404:
+                raise
+        else:
+            # Grader and hint routes are not part of what the agent may see.
+            rows = [e for e in page.get("endpoints", []) if not denied(e.get("path") or "/")]
+            compact = lambda e: {k: v for k, v in e.items() if v not in ([], "", None, False) or k == "observed"}
+            return {"total": len(rows), "offset": offset, "by_kind": page.get("by_kind"),
+                    "incomplete": page.get("incomplete"), "endpoints": [compact(e) for e in rows[offset:offset + limit]]}
         rows = [e for e in self._summary().get("endpoints", []) if not denied(e.get("path") or "/")]
         if contains:
             rows = [e for e in rows if str(contains).lower() in e["path"].lower()]
@@ -391,6 +441,31 @@ class Adapter:
                                 "exchange_id": (p.get("sample_exchange_ids") or [None])[0]} for p in rows[offset:offset + limit]]}
 
     # -- level 2: scanner ------------------------------------------------------------------
+    def t_confirm_sql_union(self, exchange_id, parameter=None):
+        if self.counts["scanner_jobs"] >= self.limits["max_scanner_jobs"]:
+            raise Budget("scanner job budget exhausted")
+        body = {"exchange_id": str(exchange_id)}
+        if parameter:
+            body["parameter"] = str(parameter)
+        try:
+            report = self.client.post(f"/api/projects/{self.pid}/scan/sql-union", body, timeout=300)
+        except SpidertronError as error:
+            if "not found" in str(error):
+                return {"error": "no such exchange. Use an exchange_id returned by http_request, list_history or list_endpoints."}
+            raise
+        self.counts["scanner_jobs"] += 1
+        self.counts["http_requests"] += report.get("probes_sent") or 0
+        finding = report.get("finding") or {}
+        if finding.get("id"):
+            self._record["finding_ids"].append(finding["id"])
+        view = {k: report.get(k) for k in ("status", "reason", "parameter", "probes_sent", "context_prefix", "column_count",
+                                           "reflected_columns", "value_template", "example_exchange_id")}
+        if report.get("status") == "confirmed":
+            view["how_to_use"] = ("Replace the {n} of a reflected column with an expression and the others with constants, "
+                                  "add FROM <table> before the trailing comment, and send it as the parameter value "
+                                  "(http_request encodes spaces; encode other special characters yourself).")
+        return view
+
     def t_scan_request(self, exchange_id, allow_state_changing=False):
         if self.counts["scanner_jobs"] >= self.limits["max_scanner_jobs"]:
             raise Budget("scanner job budget exhausted")

@@ -4,21 +4,20 @@ A development agent resuming this work should read this file, then
 [JUICEBENCH-RESULTS.md](JUICEBENCH-RESULTS.md) for measured numbers and
 [JUICEBENCH.md](JUICEBENCH.md) for design. Everything here is observed state, not intent.
 
-## State on 2026-12-06
+## State on 2026-12-06 (after the Qwen4 baselines)
 
-- **Best verified score:** 3 of 74 eligible challenges (safe mode, Juice Shop 20.5.0), in
-  every configuration run so far. All three solves were caused by Spidertron's own crawl and
-  audit traffic. **No agent-authored solve has been recorded yet.**
-- **Primary model:** Qwen4-35B-A3B (`qwen4:35b-a3b`, the default q4_K_M build, 36 GB) through a
-  user-level Ollama 0.40.21 on `127.0.0.1:11435`. Being downloaded when this file was
-  written; **no Qwen4 run exists yet.**
+- **Best verified score:** 4 of 74 eligible (5.4%), Qwen4 at assistance `scanner`, run
+  `20261206-101621-023a09`; 3 of the 4 were requests the model wrote. `confirmed` baseline:
+  3 of 74. One repetition each. Full table in JUICEBENCH-RESULTS.md.
+- **Primary model:** Qwen4-35B-A3B (`qwen4:35b-a3b`, Q4_K_M, 36 GB) through a user-level
+  Ollama 0.40.21 on `127.0.0.1:11435`, CPU only, 32K context, about 5 tokens/s generated and
+  2 to 3 minutes per model call. Tool calling is reliable (157 calls, no stalled run).
+- **Bottlenecks measured:** (1) throughput, about 35 to 50 model calls per 2-hour run; the
+  runner uses 6 of 22 threads and that is untested; (2) the model hand-guesses SQL UNION
+  context and column count for 25 to 40 steps without success; (3) adapter defects that
+  discarded request bodies and returned CSS (fixed).
 - **Hardware:** Framework laptop, Intel Core Ultra 7 165H (16 cores, 22 threads), 91 GiB RAM,
-  Intel Arc integrated graphics only. Inference is CPU-only.
-- **Tool calling:** the earlier stalls were mostly the old Ollama 0.6.2. On 0.40.21 the 3B
-  model (`qwen2.5:3b`) made 19 tool calls in one 25-step run in a sensible order and
-  reproduced the SQL error by hand, then stalled on prose. The agent loop now recovers text
-  tool calls, drops unknown arguments, refuses a third identical call, and counts each
-  failure mode in `metrics.json` under `agent`.
+  Intel Arc integrated graphics only.
 - **Unsafe mode:** not run and not to be run on this laptop (`juicebench verify-isolation`
   fails by design here). The 18 dangerous challenges count as unsolved.
 
@@ -49,13 +48,17 @@ measured revision; run nothing CPU-heavy beside a model run.
 
 ## Next actions, in order
 
-1. Finish the Qwen4 pull; record quantization, load time, memory, prompt and generation
-   speed; prove multi-step tool calling with a short run (25 steps).
-2. Baseline: Qwen4, assistance `scanner`, then `confirmed`, on the daemon built from
-   `59574f6` (saved as `spidertrond-59574f6`), before any newer engine change is used.
-3. Apply the prepared adapter change that serves `list_endpoints` from
-   `GET .../surface/agent`, and measure it against the baseline.
-4. Read the baseline's failures and pick the next engine change from them.
+1. Build the daemon from the commit that adds `POST .../scan/sql-union`, save it under
+   `tmp/juicebench-bin/`, set `context_chars = 60000` in the models file.
+2. Measure runner thread counts (6, 12, 16) on one fixed prompt while no run is active and
+   keep the fastest.
+3. Rerun Qwen4 `scanner`, then `confirmed`, and compare with the baselines above. Watch
+   whether `confirm_sql_union` is called and whether its template is used.
+4. If the score moves, repeat the better configuration to three runs before claiming it.
+5. Then the `raw` and `discovery` levels for the four-level comparison.
+6. Next engine candidates from the failure list: an authenticated-session helper for the
+   agent (register, login, bearer token reuse), access-control differencing between two
+   identities, and a CLI command for the SQL UNION confirmation.
 
 ## Engine changes made for the benchmark so far
 
@@ -64,7 +67,8 @@ measured revision; run nothing CPU-heavy beside a model run.
 | Script endpoint extraction (4 MiB, template literals) | `077ddc1` | none on its own |
 | Scripts never parsed as HTML | `7faed23` | API routes requested 0 → 40; first SQL lead |
 | Agent findings view | `7faed23`, `cec95b5` | used by the 3B model on the new Ollama; score effect unmeasured |
-| Application map (`surface/agent`), catch-all documents read once | pending push | unmeasured |
+| Application map (`surface/agent`), catch-all documents read once | `97fff7f` | engine-only: 477 → 365 requests, same routes and findings; agent effect unmeasured |
+| SQL UNION confirmation (`scan/sql-union`, tool `confirm_sql_union`) | this commit series | loopback SQLite fixtures pass; benchmark effect unmeasured |
 
 ## Known blockers and failed experiments
 

@@ -87,6 +87,7 @@ class FakeClient:
     def __init__(self):
         self.requests, self.calls = [], 0
         self.agent_page = None
+        self.surface = None
         self.findings = [{"id": "f2", "rule_id": "active.b", "title": "B", "severity": "low", "exchange_id": "ex-9"},
                          {"id": "f1", "rule_id": "active.a", "title": "A", "severity": "high", "exchange_id": None}]
 
@@ -98,6 +99,8 @@ class FakeClient:
                     "raw_response_text": "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Type: text/plain\r\n\r\n" + "x" * 5000, "error_text": ""}
         if path.endswith("/quickscan"):
             return {"id": "job-1", "status": "running"}
+        if path.endswith("/scan/sql-union"):
+            return self.sql_union
         if path.endswith("/scan/active"):
             raise SpidertronError("active scan refused: not in scope", 403)
         return {}
@@ -107,6 +110,10 @@ class FakeClient:
         self.requests.append(("GET", path, None))
         if path.endswith("/findings"):
             return list(self.findings)
+        if "/surface/agent" in path:
+            if self.surface is None:
+                raise SpidertronError("not found", 404)
+            return self.surface
         if "/findings/agent" in path:
             if self.agent_page is None:
                 raise SpidertronError("not found", 404)
@@ -144,7 +151,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_target_is_fixed_and_requests_are_logged_with_their_exchange(self):
         adapter, client, log = make_adapter()
-        for bad in ["http://evil.example/", "rest/x", "/a b", "/a\r\nHost: evil"]:
+        for bad in ["http://evil.example/", "rest/x", "/a\r\nHost: evil"]:
             self.assertIn("error", json.loads(adapter.call("http_request", {"method": "GET", "path": bad})[0]))
         self.assertEqual(client.requests, [])
         text, record = adapter.call("http_request", {"method": "post", "path": "/rest/user/login", "json_body": {"email": "a"},
@@ -245,6 +252,61 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(len(client.requests), sent)
         # The grader stays out of reach through a full URL as well.
         self.assertEqual(adapter.call("http_request", {"method": "GET", "path": "http://10.0.0.5:3000/api/Challenges"})[1]["outcome"], "denied")
+
+    def test_endpoints_come_from_the_engine_map_without_grader_routes(self):
+        adapter, client, _ = make_adapter()
+        client.surface = {"total": 3, "by_kind": {"api": 3}, "incomplete": False, "endpoints": [
+            {"method": "GET", "path": "/api/Challenges", "kind": "api", "observed": True, "statuses": [200]},
+            {"method": "POST", "path": "/rest/login", "kind": "api", "observed": True, "statuses": [401], "auth_required": True,
+             "query_parameters": [], "body_parameters": ["email", "password"], "content_type": "", "sample_exchange_id": "e9"},
+            {"method": "DELETE", "path": "/api/items/{id}", "kind": "api", "observed": False, "statuses": [], "auth_required": False}]}
+        page = json.loads(adapter.call("list_endpoints", {"contains": "POST", "kind": "api", "limit": 500})[0])
+        self.assertEqual([e["path"] for e in page["endpoints"]], ["/rest/login", "/api/items/{id}"])
+        self.assertEqual(page["endpoints"][0], {"method": "POST", "path": "/rest/login", "kind": "api", "observed": True,
+                                                "statuses": [401], "auth_required": True, "body_parameters": ["email", "password"],
+                                                "sample_exchange_id": "e9"})
+        self.assertEqual(page["endpoints"][1], {"method": "DELETE", "path": "/api/items/{id}", "kind": "api", "observed": False})
+        self.assertIn("contains=POST", client.requests[-1][1])
+        self.assertIn("kind=api", client.requests[-1][1])
+        # A build without the map falls back to the passive summary.
+        client.surface = None
+        self.assertEqual(json.loads(adapter.call("list_endpoints", {})[0])["endpoints"], [])
+
+    def test_request_conveniences_and_the_html_digest(self):
+        import base64
+        adapter, client, _ = make_adapter(limits={**LIMITS, "max_http_requests": 100})
+        raw = lambda: base64.b64decode(client.requests[-1][2]["raw_request_base64"])
+        adapter.call("http_request", {"method": "GET", "path": "/s?q=a' OR 1=1--"})
+        self.assertTrue(raw().startswith(b"GET /s?q=a'%20OR%201=1-- HTTP/1.1\r\n"))
+        self.assertEqual(adapter.call("http_request", {"method": "GET", "path": "/a\r\nX: 1"})[1]["outcome"], "error")
+        adapter.call("http_request", {"method": "POST", "path": "/l", "body": '{"a":1}', "json_body": {}})
+        self.assertTrue(raw().endswith(b'\r\n\r\n{"a":1}'))
+        adapter.call("http_request", {"method": "POST", "path": "/l", "body": '{"a":2}', "json_body": "true"})
+        self.assertTrue(raw().endswith(b'\r\n\r\n{"a":2}'))
+        self.assertIn(b"Content-Type: application/json\r\n", raw())
+        adapter.call("http_request", {"method": "POST", "path": "/l", "json_body": {"b": 2}})
+        self.assertTrue(raw().endswith(b'\r\n\r\n{"b": 2}'))
+        page = "<html><head><style>body{margin:0}</style><title>Error: bad</title></head>\n\n  <body><!-- x --><h1>Stack</h1><script>var a=1</script><p id='m'>at line 3</p></body></html>"
+        self.assertEqual(adapter_mod.html_digest(page), "<html><head><title>Error: bad</title></head>\n<body><h1>Stack</h1><p id='m'>at line 3</p></body></html>")
+        self.assertIsNone(adapter_mod.html_digest("<p>plain   fragment</p>"))
+        view = adapter._response_view({"id": "e", "status_code": 500},
+            "HTTP/1.1 500 X\r\nContent-Type: text/html\r\nX-Frame-Options: DENY\r\nX-Custom-Hint: here\r\nDate: now\r\n\r\n" + page, "")
+        self.assertEqual((view["body_chars"], "body_note" in view, "<style" in view["body"]), (len(page), True, False))
+        self.assertEqual(view["headers"], ["Content-Type: text/html", "X-Custom-Hint: here"])
+        view = adapter._response_view({"id": "e", "status_code": 200}, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"s\":\"<style>x</style>\"}", "")
+        self.assertEqual((view["body"], "body_note" in view), ('{"s":"<style>x</style>"}', False))
+
+    def test_sql_union_confirmation_is_a_scanner_level_tool_that_counts_its_probes(self):
+        self.assertNotIn("confirm_sql_union", [t["function"]["name"] for t in make_adapter(level="discovery")[0].tools()])
+        adapter, client, _ = make_adapter(limits={**LIMITS, "max_http_requests": 100})
+        client.sql_union = {"status": "confirmed", "reason": "r", "parameter": "q", "probes_sent": 12, "context_prefix": "'))",
+                            "column_count": 3, "reflected_columns": [2], "value_template": "x')) UNION SELECT {1},{2},{3}-- -",
+                            "example_exchange_id": "e9", "probe_exchange_ids": ["p"] * 12, "finding": {"id": "f1"}}
+        result, record = adapter.call("confirm_sql_union", {"exchange_id": "e1", "parameter": "q"})
+        view = json.loads(result)
+        self.assertEqual((view["column_count"], view["context_prefix"], "how_to_use" in view, "probe_exchange_ids" in view), (3, "'))", True, False))
+        self.assertEqual((record["finding_ids"], adapter.counts["http_requests"], adapter.counts["scanner_jobs"]), (["f1"], 12, 1))
+        self.assertEqual(client.requests[-1][1:], ("/api/projects/p1/scan/sql-union", {"exchange_id": "e1", "parameter": "q"}))
 
     def test_unknown_arguments_are_dropped_and_reported_and_notes_are_not_duplicated(self):
         adapter, _, log = make_adapter()

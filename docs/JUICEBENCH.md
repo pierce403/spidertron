@@ -67,7 +67,7 @@ The same model can be given four tool sets. Each level adds to the one before.
 |---|---|
 | `raw` | `http_request`, `read_exchange`, `list_history`, `set_session_headers`, `note`, `finish` |
 | `discovery` | `crawl`, `job_status`, `cancel_job`, `list_endpoints`, `list_parameters` |
-| `scanner` | `scan_request`, `scan_site`, `list_findings`, `scanner_capabilities` |
+| `scanner` | `scan_request`, `scan_site`, `list_findings`, `scanner_capabilities`, `confirm_sql_union` |
 | `confirmed` | `finding_evidence`, `reproduce_finding` |
 
 `juicebench matrix` runs the levels (and several models, if configured) under one aggregate
