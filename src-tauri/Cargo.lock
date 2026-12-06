@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-core"
-version = "0.1.156"
+version = "0.1.157"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-desktop"
-version = "0.1.156"
+version = "0.1.157"
 dependencies = [
  "gtk",
  "serde",
@@ -4044,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-node"
-version = "0.1.156"
+version = "0.1.157"
 dependencies = [
  "anyhow",
  "axum",
@@ -4067,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-proxy"
-version = "0.1.156"
+version = "0.1.157"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-store"
-version = "0.1.156"
+version = "0.1.157"
 dependencies = [
  "base64 0.22.1",
  "postgres",
