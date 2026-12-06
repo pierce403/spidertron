@@ -84,12 +84,17 @@ fn encode(value: &str) -> String {
     out
 }
 
+/// Three random characters. Markers stay short because applications often cap the length
+/// of a search value, and a twenty-column probe has to fit under that cap; two independent
+/// tags must both come back before anything is reported.
 fn tag() -> String {
-    format!("spdr{}", &new_id().replace('-', "")[..10])
+    let id = new_id().replace('-', "");
+    let letter = (b'g' + id.as_bytes()[0] % 20) as char;
+    format!("{letter}{}", &id[1..3])
 }
 
 fn marker(tag: &str, column: usize) -> String {
-    format!("{tag}c{column:02}e")
+    format!("{tag}{column:02}")
 }
 
 /// The decoded value for a UNION probe; `columns` gives each column expression.
@@ -111,7 +116,18 @@ pub(crate) fn returned_columns(body: &str, tag: &str, count: usize) -> Vec<usize
     if echoed {
         return Vec::new();
     }
-    (1..=count).filter(|column| body.contains(&marker(tag, *column))).collect()
+    // Every column of a returned row has to be accounted for by its own marker, and a
+    // marker inside a longer word or number is not one.
+    (1..=count)
+        .filter(|column| {
+            let needle = marker(tag, *column);
+            body.match_indices(&needle).any(|(at, _)| {
+                let before = body[..at].bytes().next_back();
+                let after = body[at + needle.len()..].bytes().next();
+                !before.is_some_and(|byte| byte.is_ascii_alphanumeric()) && !after.is_some_and(|byte| byte.is_ascii_alphanumeric())
+            })
+        })
+        .collect()
 }
 
 fn first_valued_parameter(query: &str) -> Option<(String, String)> {
@@ -240,6 +256,10 @@ pub async fn run_sql_union_confirmation(
         return Ok(report);
     }
 
+    // A digit-only value may sit inside a quoted string, where every unquoted variant is
+    // harmless text and "succeeds". A quote variant that closes cleanly while its siblings
+    // fail is the stronger evidence, so those are tried first.
+    candidates.sort_by_key(|context| !context.contains(['\'', '"']));
     for context in candidates.into_iter().take(MAX_CANDIDATE_CONTEXTS) {
         for count in 1..=MAX_COLUMNS {
             let first_tag = tag();
@@ -306,15 +326,20 @@ mod tests {
     #[test]
     fn probe_values_and_marker_detection() {
         assert_eq!(encode("a')) UNION-- -"), "a%27%29%29%20UNION--%20-");
-        let value = union_value("x", "'))", &marker_columns("spdrt", 2));
-        assert_eq!(value, "x')) UNION SELECT 'spdrtc01e','spdrtc02e'-- -");
-        assert_eq!(returned_columns("[{\"id\":\"spdrtc01e\",\"n\":\"spdrtc03e\"}]", "spdrt", 3), vec![1, 3]);
-        assert!(returned_columns("nothing", "spdrt", 3).is_empty());
+        let value = union_value("x", "'))", &marker_columns("kq7a", 2));
+        assert_eq!(value, "x')) UNION SELECT 'kq7a01','kq7a02'-- -");
+        assert_eq!(returned_columns("[{\"id\":\"kq7a01\",\"n\":\"kq7a03\"}]", "kq7a", 3), vec![1, 3]);
+        assert!(returned_columns("nothing", "kq7a", 3).is_empty());
+        // Part of a longer token is not a marker.
+        assert!(returned_columns("skq7a01 kq7a020 xkq7a03x", "kq7a", 3).is_empty());
         // A page that prints the query back is not a result row.
-        for echo in ["bad: x')) UNION SELECT 'spdrtc01e','spdrtc02e'-- -", "q=UNION%20SELECT%20%27spdrtc01e%27",
-                     "<b>union select &#39;spdrtc01e&#39;</b>"] {
-            assert!(returned_columns(echo, "spdrt", 2).is_empty(), "{echo}");
+        for echo in ["bad: x')) UNION SELECT 'kq7a01','kq7a02'-- -", "q=UNION%20SELECT%20%27kq7a01%27",
+                     "<b>union select &#39;kq7a01&#39;</b>"] {
+            assert!(returned_columns(echo, "kq7a", 2).is_empty(), "{echo}");
         }
+        // Twenty columns fit in a 200-character value with the deepest context.
+        let longest = union_value(&tag(), "')))", &marker_columns(&tag(), 20));
+        assert!(longest.len() <= 200 && tag().len() == 3 && tag().as_bytes()[0].is_ascii_lowercase(), "{}", longest.len());
         assert_eq!(first_valued_parameter("a=&q=x&z=1"), Some(("q".into(), "x".into())));
         assert_ne!(tag(), tag());
     }

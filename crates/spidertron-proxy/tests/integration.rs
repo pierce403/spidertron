@@ -8184,6 +8184,12 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
                         "/nested" => rows(&conn, &format!("SELECT id, name, price FROM items WHERE ((name LIKE '%{input}%')) ORDER BY name"), None, &[1, 2]),
                         "/simple" => rows(&conn, &format!("SELECT name FROM items WHERE name = '{input}'"), None, &[0]),
                         "/numeric" => rows(&conn, &format!("SELECT name, price FROM items WHERE id = {input}"), None, &[0, 1]),
+                        // Nine columns behind a 120-character cap on the value, which appears twice.
+                        // Its recorded value is a digit, so unquoted variants also "work" as text.
+                        "/limited" => {
+                            let input: String = input.chars().take(120).collect();
+                            rows(&conn, &format!("SELECT id, name, price, id, name, price, id, name, price FROM items WHERE ((name LIKE '%{input}%' OR price LIKE '%{input}%')) ORDER BY name"), None, &[1, 2])
+                        }
                         "/fixed" => rows(&conn, "SELECT name FROM items WHERE name = ?1", Some(&input), &[0]),
                         // Injectable, but the page shows the input instead of rows.
                         "/echo" => rows(&conn, &format!("SELECT name FROM items WHERE name = '{input}'"), None, &[0])
@@ -8208,7 +8214,7 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
 
     let mut reports = std::collections::HashMap::new();
     let mut baselines = std::collections::HashMap::new();
-    for (route, value) in [("/nested", "alpha"), ("/simple", "alpha"), ("/numeric", "1"), ("/fixed", "alpha"), ("/echo", "alpha")] {
+    for (route, value) in [("/nested", "alpha"), ("/simple", "alpha"), ("/numeric", "1"), ("/limited", "1"), ("/fixed", "alpha"), ("/echo", "alpha")] {
         let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
             project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
             use_tls: false,
@@ -8266,6 +8272,11 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
     assert_eq!((numeric.status.clone(), numeric.context_prefix.as_deref(), numeric.column_count), (SqlUnionStatus::Confirmed, Some(""), Some(2)), "{numeric:?}");
     assert!(numeric.value_template.as_deref().unwrap().starts_with("1 UNION SELECT {1},{2}"));
 
+    let limited = &reports["/limited"];
+    assert_eq!((limited.status.clone(), limited.context_prefix.as_deref(), limited.column_count), (SqlUnionStatus::Confirmed, Some("'))"), Some(9)), "{limited:?}");
+    assert_eq!(limited.reflected_columns, vec![2, 3]);
+    assert!(limited.value_template.as_deref().unwrap().len() < 80);
+
     let fixed = &reports["/fixed"];
     assert_eq!((fixed.status.clone(), fixed.probes_sent), (SqlUnionStatus::NotSyntaxSensitive, 7), "{fixed:?}");
     let echo = &reports["/echo"];
@@ -8284,6 +8295,6 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
     assert_eq!((unknown.status, unknown.probes_sent), (SqlUnionStatus::Skipped, 0));
     assert!(run_sql_union_confirmation(store.clone(), ctx.events.clone(), request("missing", "q", 80)).await.unwrap_err().contains("not found"));
     let findings = store.list_findings(&project_id).unwrap();
-    assert_eq!(findings.iter().filter(|finding| finding.rule_id == "active.sql_union_marker_extraction").count(), 3);
+    assert_eq!(findings.iter().filter(|finding| finding.rule_id == "active.sql_union_marker_extraction").count(), 4);
     target.abort();
 }
