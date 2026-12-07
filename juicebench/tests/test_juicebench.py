@@ -621,6 +621,46 @@ class AggregateTests(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(experiment.dir, "summary.md")))
 
 
+
+class EarlyFinishTests(unittest.TestCase):
+    def test_finish_with_most_of_the_budget_left_is_declined_a_bounded_number_of_times(self):
+        adapter, _client, _log = make_adapter(limits={**LIMITS, "max_agent_steps": 40})
+        script = [("finish", {"summary": "a"}), ("finish", {"summary": "b"}), ("note", {"text": "x"}), ("finish", {"summary": "c"})]
+        stop, totals = run_agent(ScriptedModel(script), adapter, adapter.limits, lambda e: None, finish_refusals=2)
+        self.assertEqual((stop, totals["declined_finishes"], adapter.finished), ("agent_finished", 2, "c"))
+
+    def test_finish_is_accepted_late_in_the_run_or_when_refusals_are_off(self):
+        adapter, _client, _log = make_adapter(limits={**LIMITS, "max_agent_steps": 2})
+        stop, totals = run_agent(ScriptedModel([("note", {"text": "x"}), ("finish", {"summary": "late"})]), adapter, adapter.limits, lambda e: None, finish_refusals=2)
+        self.assertEqual((stop, totals["declined_finishes"]), ("agent_finished", 0))
+        adapter, _client, _log = make_adapter(limits={**LIMITS, "max_agent_steps": 40})
+        stop, totals = run_agent(ScriptedModel([("finish", {"summary": "now"})]), adapter, adapter.limits, lambda e: None, finish_refusals=0)
+        self.assertEqual((stop, totals["declined_finishes"]), ("agent_finished", 0))
+
+
+class SolveAttribution(unittest.TestCase):
+    def test_background_job_solves_are_not_credited_to_the_next_request(self):
+        from juicebench.grader import solve_source
+        # Appeared while the model was thinking: only job traffic can have caused it.
+        self.assertEqual(solve_source("between_calls", [], True, False, between_calls=True), "spidertron_engine")
+        self.assertEqual(solve_source("between_calls", [], False, False, between_calls=True), "unattributed")
+        # Appeared after the agent's own request.
+        self.assertEqual(solve_source("http_request", ["e1"], True, False), "agent_request")
+        self.assertEqual(solve_source("http_request", [], False, False), "unattributed")
+        # A job tool, or job traffic after a tool that sends nothing itself.
+        self.assertEqual(solve_source("scan_site", [], False, True), "spidertron_engine")
+        self.assertEqual(solve_source("note", [], True, False), "spidertron_engine")
+        self.assertEqual(solve_source("note", [], False, False), "unattributed")
+
+    def test_before_step_runs_ahead_of_every_executed_call(self):
+        order = []
+        adapter, _client, _log = make_adapter()
+        script = [("note", {"text": "a"}), ("note", {"text": "b"}), ("finish", {"summary": "done"})]
+        run_agent(ScriptedModel(script), adapter, adapter.limits, lambda e: None,
+                  after_step=lambda record: order.append(("after", record["tool"])),
+                  before_step=lambda: order.append(("before", None)))
+        self.assertEqual(order[:4], [("before", None), ("after", "note"), ("before", None), ("after", "note")])
+
 if __name__ == "__main__":
     unittest.main()
 

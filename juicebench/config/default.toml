@@ -41,3 +41,7 @@ temperature = 0.2
 seed = 1
 max_tool_output_chars = 3000
 context_chars = 60000
+# Share of context_chars kept when old turns are dropped (0.2 to 0.9).
+context_trim_fraction = 0.6
+# How often a finish call in the first half of the step and time budget is declined.
+early_finish_refusals = 2

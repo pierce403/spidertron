@@ -48,20 +48,24 @@ measured revision; run nothing CPU-heavy beside a model run.
 
 ## Next actions, in order
 
-1. Build the daemon from the commit that adds `POST .../scan/sql-union`, save it under
-   `tmp/juicebench-bin/`, set `context_chars = 60000` in the models file.
-2. Measure runner thread counts (6, 12, 16) on one fixed prompt while no run is active and
-   keep the fastest.
-3. Rerun Qwen4 `scanner`, then `confirmed`, and compare with the baselines above. Watch
-   whether `confirm_sql_union` is called and whether its template is used.
-4. If the score moves, repeat the better configuration to three runs before claiming it.
-5. Then the `raw` and `discovery` levels for the four-level comparison.
-   Observed 2026-12-06: the crawler still requests bundle names under client-side routes
-   (`/20/socket.io/main.js`, about 4,800 of 4,900 crawl requests in run `204726-11ad74`).
-   Wasteful but not blocking; fix when the crawl budget matters.
-6. Next engine candidates from the failure list: an authenticated-session helper for the
-   agent (register, login, bearer token reuse), access-control differencing between two
-   identities, and a CLI command for the SQL UNION confirmation.
+State on 2026-12-07 01:45: daemon `tmp/juicebench-bin/spidertrond-f8a185a` is the current
+build; the `confirmed` run on `0163cf4` (label `qwen4-surface-confirmed`) is in progress.
+
+1. Run Qwen4 `scanner` on `f8a185a` with the new harness (early finish declined, attribution
+   v2), three times, so the configuration has a spread instead of single runs.
+2. Then one run with `context_trim_fraction = 0.35` in the models file: three history trims
+   cost about 29% of run `204726-11ad74` because the whole prompt is re-read after each.
+3. Measure runner thread counts (6, 12, 16) on one fixed prompt while no run is active.
+4. Then the `raw` and `discovery` levels for the four-level comparison.
+5. Usability gap seen in every recent run: Qwen4 starts `crawl` (crawl only, passive) and
+   almost never `scan_site`, so active checks run only on requests it passes to
+   `scan_request`. Decide how Spidertron should surface "these pages have not been audited".
+6. The browser crawl still requests bundle names under client-side routes (about 4,800 of
+   4,900 crawl requests in run `204726-11ad74`); the crawl runs beside the model, so it does
+   not cost steps.
+7. Engine candidates from the failure list: an authenticated-session helper for the agent
+   (register, login, bearer token reuse), access-control differencing between two identities,
+   and a CLI command for the SQL UNION confirmation.
 
 ## Engine changes made for the benchmark so far
 
@@ -72,7 +76,9 @@ measured revision; run nothing CPU-heavy beside a model run.
 | Agent findings view | `7faed23`, `cec95b5` | used by the 3B model on the new Ollama; score effect unmeasured |
 | Application map (`surface/agent`), catch-all documents read once | `97fff7f` | engine-only: 477 → 365 requests, same routes and findings; agent effect unmeasured |
 | SQL UNION confirmation (`scan/sql-union`, tool `confirm_sql_union`) | `b922124` to `1f7e939` | Qwen4 scanner 4 → 7 of 74 (one run each); schema and user table read by step 10 |
-| Declared script calls: real scripts chosen by content type, base fields and mid-path parameters resolved | this commit | map on recorded Juice Shop traffic: 0 → 58 unsent declared calls (the write API); benchmark effect unmeasured |
+| Declared script calls: real scripts chosen by content type, base fields and mid-path parameters resolved | `0163cf4` | map on recorded Juice Shop traffic: 0 → 58 unsent declared calls (the write API); benchmark effect unmeasured |
+| `/metrics` probe; null-byte extension filter check on refused files (`active.null_byte_extension_filter_bypass`) | `f8a185a` | synthetic fixtures only; runs only when the model starts `scan_site` or `scan_request`, which Qwen4 rarely does |
+| Harness: grader read before each call (attribution v2), early `finish` declined up to twice, configurable trim depth | next commit after `f8a185a` | run `005508-898a3c` stopped itself at 36 of 120 minutes with 5 solves; effect of the refusal unmeasured |
 
 ## Known blockers and failed experiments
 

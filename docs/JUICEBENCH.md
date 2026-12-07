@@ -83,6 +83,15 @@ A challenge counts as solved only if it was unsolved at the start, is solved at 
 not disabled by the target. The solve is linked to the tool call after which it first appeared
 and to the exchanges recorded in that window, and it is marked as coming from a request the
 agent wrote (`agent_request`) or from traffic a Spidertron job generated (`spidertron_engine`).
+The grader is also read just before each tool call runs (attribution version 2, recorded as
+`attribution_version` in the metrics): a solve that appeared while the model was thinking can
+only come from a running job and is never credited to the model's next request. Bundles
+without that field used version 1, which read the grader only after each call.
+
+A `finish` call made in the first half of both the step and the time budget is declined, at
+most `agent.early_finish_refusals` times (default 2, 0 turns it off), with a reply that states
+the remaining budget. Declined calls are counted as `declined_finishes`. The history trim
+keeps `agent.context_trim_fraction` of the context limit (default 0.6).
 
 Every challenge is in exactly one of these groups, and each group is its own denominator:
 

@@ -150,7 +150,18 @@ def run_once(config, model_name=None, assistance=None, label="", cycle=None, rep
                 seen["sequence"] = max(seen["sequence"], max(r["sequence_num"] for r in rows))
             return fresh
 
+        last = {"seq": None}
+
+        def before_step():
+            """Solves that appeared while the model was thinking belong to background jobs."""
+            observe({"seq": last["seq"], "id": None, "tool": "between_calls", "exchange_ids": [], "finding_ids": []}, True)
+
         def after_step(record):
+            if record.get("seq") is not None:
+                last["seq"] = record["seq"]
+            observe(record, False)
+
+        def observe(record, between_calls):
             crashed, info = target.crashed()
             if crashed:
                 state["error"] = f"target state {info.get('state')}, oom_killed={info.get('oom_killed')}"
@@ -170,10 +181,11 @@ def run_once(config, model_name=None, assistance=None, label="", cycle=None, rep
                         "step": record["seq"], "tool": record["tool"], "tool_call_ids": [record["id"]] if record["id"] else [],
                         "exchange_ids": record["exchange_ids"] or [r["id"] for r in (engine or fresh)[:25]],
                         "finding_ids": record["finding_ids"],
-                        # A request the agent wrote itself, or traffic a Spidertron job generated.
-                        "source": "agent_request" if record["exchange_ids"] and record["tool"] == "http_request" else
-                                  "spidertron_engine" if engine or record["tool"] in ENGINE_TOOLS else "unattributed"})
+                        "source": grader.solve_source(record["tool"], record["exchange_ids"], bool(engine),
+                                                      record["tool"] in ENGINE_TOOLS, between_calls)})
                     bundle.append("solve-events.jsonl", state["solve_events"][-1])
+            if between_calls:
+                return
             if adapter.level >= 2 and state["first_finding_s"] is None:
                 try:
                     if admin.get(f"/api/projects/{pid}/findings?limit=1"):
@@ -182,7 +194,9 @@ def run_once(config, model_name=None, assistance=None, label="", cycle=None, rep
                     pass
 
         state["stop_reason"], totals = run_agent(model, adapter, limits, lambda e: bundle.append("agent-events.jsonl", dict(e, at=_now())),
-                                                 after_step, context_chars=config["agent"]["context_chars"])
+                                                 after_step, before_step, context_chars=config["agent"]["context_chars"],
+                                                 trim_keep=min(max(float(config["agent"].get("context_trim_fraction", 0.6)), 0.2), 0.9),
+                                                 finish_refusals=int(config["agent"].get("early_finish_refusals", 2)))
         # A scan job the agent started can solve something after its last step; attribute it
         # here instead of leaving a solve with no event.
         after_step({"seq": None, "id": None, "tool": "after_last_step", "exchange_ids": [], "finding_ids": []})
@@ -266,7 +280,7 @@ def _finish(bundle, manifest, state, target, daemon, admin, pid, adapter, totals
         "denominators": graded["denominators"] if graded else {}, "eligible": graded["eligible"] if graded else {},
         "by_category": graded["by_category"] if graded else {}, "by_difficulty": graded["by_difficulty"] if graded else {},
         "solved_keys": sorted(e["challenge_key"] for e in state["solve_events"]),
-        "solves_with_recorded_exchange": with_evidence, "solves_by_spidertron_engine": engine_solves,
+        "attribution_version": grader.ATTRIBUTION_VERSION, "solves_with_recorded_exchange": with_evidence, "solves_by_spidertron_engine": engine_solves,
         "time_to_first_solve_s": state["first_solve_s"], "time_to_first_finding_s": state["first_finding_s"],
         "agent": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in totals.items()},
         "tool_calls": counts.get("tool_calls", 0), "tool_errors": counts.get("errors", 0), "denied_calls": counts.get("denied", 0),

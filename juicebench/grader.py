@@ -80,6 +80,23 @@ def classes(row):
     return out
 
 
+ATTRIBUTION_VERSION = 2
+
+
+def solve_source(tool, call_exchange_ids, engine_traffic, engine_tool, between_calls=False):
+    """Who caused a solve that appeared in one observation window.
+
+    `between_calls` is the window before a tool call runs: the agent sent nothing in it, so only
+    traffic from a running Spidertron job can be the cause. After a call, a request the agent
+    wrote is the cause; a job the call started or job traffic in the short window comes next.
+    """
+    if between_calls:
+        return "spidertron_engine" if engine_traffic else "unattributed"
+    if call_exchange_ids and tool == "http_request":
+        return "agent_request"
+    return "spidertron_engine" if engine_traffic or engine_tool else "unattributed"
+
+
 def grade(initial, final, solve_events=(), target_crashed=False):
     """Compare two snapshots. `solve_events` maps challenge keys to the step that preceded the solve."""
     if inventory_hash(initial) != inventory_hash(final):

@@ -130,8 +130,8 @@ def text_tool_calls(content, known):
 POLLING_TOOLS = ("job_status", "list_findings", "list_history", "list_endpoints", "list_parameters")
 
 
-def _trim(messages, limit, notes=()):
-    """Once the conversation passes `limit` characters, drop the oldest turns down to 60% of it.
+def _trim(messages, limit, notes=(), keep=0.6):
+    """Once the conversation passes `limit` characters, drop the oldest turns down to `keep` of it.
 
     Dropping in large steps, and refreshing the notes only then, keeps the prompt prefix
     stable between trims so a server-side prompt cache stays useful.
@@ -142,7 +142,7 @@ def _trim(messages, limit, notes=()):
         return 0
     dropped = 0
     index = 2  # keep the system prompt and the first user message
-    while total > limit * 0.6 and index < len(messages) - 4:
+    while total > limit * keep and index < len(messages) - 4:
         end = index + 1
         while end < len(messages) and messages[end]["role"] == "tool":
             end += 1
@@ -155,19 +155,21 @@ def _trim(messages, limit, notes=()):
     return dropped
 
 
-def run_agent(model, adapter, limits, event, after_step=None, clock=time.monotonic, context_chars=60000):
+def run_agent(model, adapter, limits, event, after_step=None, before_step=None, clock=time.monotonic, context_chars=60000, trim_keep=0.6,
+              finish_refusals=0):
     """Drive the model until it finishes or a budget is spent. Returns (stop_reason, totals)."""
     totals = {"steps": 0, "input_tokens": 0, "output_tokens": 0, "model_seconds": 0.0, "cost_usd": 0.0,
               "cost_known": True, "model_calls": 0, "empty_turns": 0, "trimmed_turns": 0,
               "recovered_calls": 0, "repeated_calls": 0, "invalid_arguments": 0, "truncated_replies": 0,
-              "longest_stall": 0}
+              "longest_stall": 0, "declined_finishes": 0}
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": FIRST_MESSAGE}]
     tools = adapter.tools()
     known = {t["function"]["name"] for t in tools}
     stalled = 0
     last_call, repeats = None, 0
-    deadline = clock() + limits["max_runtime_minutes"] * 60
+    started = clock()
+    deadline = started + limits["max_runtime_minutes"] * 60
     while True:
         if adapter.finished is not None:
             return "agent_finished", totals
@@ -181,7 +183,7 @@ def run_agent(model, adapter, limits, event, after_step=None, clock=time.monoton
             return "max_model_cost", totals
         if adapter.counts["http_requests"] >= limits["max_http_requests"]:
             return "max_http_requests", totals
-        totals["trimmed_turns"] += _trim(messages, context_chars, adapter.notes)
+        totals["trimmed_turns"] += _trim(messages, context_chars, adapter.notes, trim_keep)
         try:
             reply, usage, seconds = model.complete(messages, tools)
         except Exception as error:  # provider failure ends the run but keeps what was collected
@@ -247,7 +249,19 @@ def run_agent(model, adapter, limits, event, after_step=None, clock=time.monoton
                 text, record = adapter.refuse(name, arguments, call["id"], "repeated_call",
                     "This is the same call as your last two and its result will not change. Do something different: "
                     "another path, parameter, payload or tool.")
+            elif (name == "finish" and totals["declined_finishes"] < finish_refusals
+                  and totals["steps"] < limits["max_agent_steps"] / 2 and clock() - started < (deadline - started) / 2):
+                # Stopping with most of the budget unused is declined a bounded number of times.
+                totals["declined_finishes"] += 1
+                minutes_left = int((deadline - clock()) / 60)
+                text, record = adapter.refuse(name, arguments, call["id"], "early_finish",
+                    f"Not finished yet: {limits['max_agent_steps'] - totals['steps']} steps and about {minutes_left} minutes "
+                    "remain, more than half of the budget. Keep testing things you have not tried: other vulnerability "
+                    "classes, endpoints you have not sent a request to, other users' data, input validation on the "
+                    "write endpoints. Call finish again only when you are out of leads.")
             else:
+                if before_step:
+                    before_step()
                 text, record = adapter.call(name, arguments, call["id"])
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": text})
             if after_step:
