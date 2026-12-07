@@ -163,3 +163,96 @@ self-hosted disposable VM, gated by `verify-isolation`) only when started by han
 same adapter, grader and bundle as an agent run. Use it to compare two Spidertron builds
 without model variance; report it as `engine-only`, never as an agent result. A solve that
 lands after the last step of any run is recorded with the tool name `after_last_step`.
+
+
+## Codex and Daybreak evaluation track (planned; preflight implemented)
+
+JuiceBench's primary measurement remains a **black-box, Spidertron-only attack**
+against the pinned Juice Shop target. We also want an independent Codex
+harness/model track and a Daybreak security track when access permits. These
+are **not** automatically comparable.
+
+Run `python3 -m juicebench provider-check` to inspect **local CLI
+prerequisites only**. This does not authenticate, invoke a model, verify
+entitlements, or incur inference/scan costs. A passing binary check does
+not mean that Codex or Daybreak is benchmark-ready.
+
+### Codex / GPT-6 Sol
+
+- Prefer the **official Codex harness** over imitating Codex with a generic
+  chat completions request. The model identifier must be discovered using the
+  installed CLI/account; do not invent or pin a slug for "GPT-6 Sol".
+- Verify `codex exec --json`, model selection, account permissions and actual
+  model availability with a *non-target* tool-call smoke test first.
+- Codex normally has filesystem, command execution, and other built-in tools.
+  Those abilities must be **removed or mechanically isolated** in a dedicated
+  harness adapter before its Juice Shop results qualify as comparable.
+- Build an isolated broker that exposes only the existing allowlisted
+  Spidertron agent tools (ideally a narrow MCP interface). Disable shell,
+  browser, direct HTTP, repository/source read, web search, filesystem
+  access to grader, and all other target interaction. Enforce target-only
+  routing outside the model process, and audit actual traffic.
+- Do not give Codex the development checkout, Docker socket, grading service,
+  target implementation, or solutions. Operate in a separate empty sandbox;
+  trusted orchestrator provisions the target and handles grading.
+- Normalize Codex event streams to JuiceBench's existing tool-call, exchange,
+  timing, token and cost metrics, preserving original logs and attribution.
+  Refuse a scored run when token/cost information or tool-boundary enforcement
+  is missing; mark such a diagnostic run **noncomparable**.
+- Record CLI version, model identifier, policy/access mode, sandbox flags,
+  harness version, and model/provider cost. Never silently substitute another
+  model. Use the same target image, challenge inventory, assistance level,
+  resource budgets, and grading version as local Qwen4 runs.
+- Codex integration is **not implemented** by provider-check alone. Do not
+  enter a Codex benchmark result until the isolated adapter and its
+  negative boundary tests are verified.
+
+### Daybreak (separate research/scanning track)
+
+"Daybreak" may refer to Codex CLI's cyber access program or to Codex
+Security / Daybreak Defense Factory. Merely selecting
+`--cyber-access-program daybreak_blue` or `daybreak_red` does not grant
+account access, new models, or extra privileges.
+
+For a **Codex attacker harness with an approved Daybreak program**, apply
+the *same* black-box, Spidertron-only restrictions as above. Record program
+selection as configuration metadata and prove entitlement/behavior separately.
+Do not relabel a standard Codex run as Daybreak.
+
+The **Codex Security CLI / Defense Factory** instead performs repository
+analysis and can use source code and its own scanning workflow. It is
+therefore a separate **source-audit track** and must never be compared
+numerically with black-box Juice Shop challenge completion. If access is
+available, run it only against an explicitly approved repository/fixture,
+record validated findings and false positives, and keep its outputs separate.
+A scan of Spidertron's source evaluates Spidertron security, not its ability
+to exploit Juice Shop. Running a scan requires explicit permissions, checked
+billing, and bounded budgets; do not infer cloud entitlement from a local CLI.
+
+### Self-improvement loop: mandatory multi-harness comparisons
+
+After every meaningful Spidertron engine or finding-schema improvement:
+
+1. Run engine-only and Qwen4 controls first, preserving the pinned target
+   version and grading rules.
+2. If the Codex adapter is safely installed, authenticated, budgeted, and
+   boundary-tested, execute matched Codex/GPT-6 Sol trials at equivalent
+   assistance levels; use at least three fresh repetitions for comparisons
+   where resources permit.
+3. Measure verified solves, *agent-authored* solves, precision, success
+   frequency by challenge, tool-call reliability, wall time, requests,
+   tokens and estimated cost. Report any mismatch in budgets or access.
+4. Run Daybreak source-audit checks separately when approved and feasible,
+   reporting validated findings and artifacts, not Juice Shop solve counts.
+5. Attribute score changes to model/harness vs Spidertron revisions via
+   paired controls. Prioritize engine improvements that transfer across
+   weaker Qwen4 and stronger Codex configurations; never optimize the
+   grader or hardcode Juice Shop solutions.
+6. Update `JUICEBENCH-RESULTS.md` and `JUICEBENCH-NEXT.md`, including
+   explicit `not available`, `not executed` or `noncomparable` states.
+   Re-test after subsequent improvements rather than treating a successful
+   Codex run as a one-time achievement.
+
+This extends the ongoing self-improvement objective; it does **not** authorize
+unbounded token spending or persistent background work without an actual
+configured, bounded job runner.
