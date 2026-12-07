@@ -1,0 +1,114 @@
+# Spidertron
+
+> Spidertron is an open-source (Apache 2.0) attack proxy for web security testing: a local node daemon that intercepts, records, replays, crawls and audits HTTP/HTTPS/WebSocket traffic, with a desktop client and a command-line tool. This file tells an AI agent how to install it, how to get access to a running node, and how to use it correctly.
+
+Use Spidertron only against systems the person you work for is authorized to test. Work inside the project and scope the operator gives you.
+
+## What gets installed
+
+Three programs, per user, no admin rights:
+
+- `spidertrond`: the node daemon. Runs the MITM proxy (default `127.0.0.1:8080`) and the Control API (default `http://127.0.0.1:8443`), and stores every request and response.
+- `spidertron`: the command-line tool. It talks to the node's Control API. This is what an agent should use.
+- `spidertron-desktop`: the operator's desktop client. It starts its own node when opened.
+
+## Install
+
+Linux and macOS:
+
+```
+curl -fsSL https://spidertron.org/install.sh | bash
+```
+
+Windows PowerShell:
+
+```
+irm https://spidertron.org/install.ps1 | iex
+```
+
+Both installers download the latest GitHub release for the platform and verify its SHA-256 checksum. On Linux and macOS the binaries go to `~/.local/bin` (set `SPIDERTRON_INSTALL_DIR` to change it); add that directory to `PATH` if the installer says so. Set `SPIDERTRON_NO_AUTO_UPDATE=1` to install without automatic update checks. Read the scripts before running them if you want: [install.sh](https://spidertron.org/install.sh), [install.ps1](https://spidertron.org/install.ps1).
+
+Check the install with `spidertron --about`. Update later with `spidertron update`.
+
+## Your options
+
+1. A node is already running (the operator has the desktop client open, or started `spidertrond`). Pair with it. This is the normal case.
+2. No node is running and the operator wants you to start one: run `spidertrond`. It prints a bearer token at start; that token is the operator's full-access token. You may also choose one with `spidertrond --token <TOKEN>`.
+3. No install is wanted: every command below is also a Control API call, listed in the API and CLI inventory linked at the end.
+
+To see whether a node is reachable, request `GET http://127.0.0.1:8443/api/health`. It needs no token and answers `{"ok": true, ...}`.
+
+## Get access: pair, do not ask for the operator's token
+
+Do not ask the operator to paste their token. Ask for your own:
+
+```
+spidertron pair --name <your-agent-name> --projects <project-name>
+```
+
+- The command needs no token. It prints a pairing code such as `CWK8C-VT3C8-VBGS6-9M3ZH-SWYZP-A`.
+- Show that code to the operator and ask them to approve the request with the same code. They approve it in the desktop client (a notice appears, or the Agents view) or with `spidertron pairing approve <code>`.
+- The command waits up to 10 minutes, then prints your token once, together with the ids of the projects it covers. Keep the token; it is not shown again.
+- Leave out `--projects` to ask for the node's active project. Name several with commas.
+- `--wait-secs 0` returns at once with a request id and a secret; collect later with `spidertron pair --request-id <id> --secret <secret>`.
+- To work in another project later, ask with your own token: `spidertron --token <token> pair --add-to-token --projects <other-project>`. Approval adds the project to the token you already hold.
+
+The operator may have set the node to approve or reject requests automatically; the command reports either outcome.
+
+## Use it correctly
+
+Pass your token and project on every command, or set them once:
+
+```
+export SPIDERTRON_TOKEN=<token>
+export SPIDERTRON_PROJECT=<project-id>
+```
+
+Rules that the node enforces or records:
+
+- Your token works only in the projects you were granted. Always name the project (`--project <id>` or `SPIDERTRON_PROJECT`); the node's active project may be someone else's.
+- Everything you do is recorded under your agent name. You cannot act as another agent or as a person.
+- The operator can confine agents to a project's scope. A request to a target outside the scope is then recorded and not sent, and its result says `agent scope enforcement`. Do not try to route around it; ask the operator to change the scope.
+- A paired agent cannot change scope rules, routing, or other agents' access. If a command answers 403, you need the operator.
+- Add `--json` for machine-readable output. Add `--task <task-id>` to link your requests to a task.
+- Active audit levels send attack-like requests. Use `passive` unless the operator asked for active testing, and use `--allow-state-changing` only when they said changing data on the target is acceptable.
+
+## Common commands
+
+```
+spidertron status                                   # node version, active project
+spidertron projects list                            # projects your token can see
+spidertron scope list                               # what is in scope
+spidertron tasks create "<title>"                   # say what you are about to do
+spidertron quickscan https://target.example         # crawl and passive audit
+spidertron quickscan https://target.example --audit-level basic-active
+spidertron scan-report                              # saved scans; add a job id for one report
+spidertron sitemap                                  # hosts, directories and endpoints seen so far
+spidertron history --host target.example --limit 50 # recorded requests
+spidertron history --httpql 'req.method.eq:"POST" AND resp.code.gte:400'
+spidertron show <exchange-id>                       # full raw request and response
+spidertron replay --host target.example --port 443 --tls --raw-file request.txt
+spidertron findings list                            # what the scanner and others reported
+spidertron report --help                            # export findings as HTML, SARIF, JSON or CSV
+```
+
+`spidertron replay` sends the bytes of the file exactly as written, so malformed requests, duplicate headers and unusual casing are preserved. Every command has `--help`, and `spidertron --help` lists all of them (fuzzing, sessions and login macros, authorization matrices, WebSocket replay, discovery, API definition import, out-of-band callbacks, decoding and comparison).
+
+To send a browser or another tool through the proxy, point it at `127.0.0.1:8080` and trust the node's CA certificate (`spidertron ca-export`). Traffic through the proxy port is recorded in the node's active project.
+
+## For the operator
+
+- `spidertron pairing list`, `pairing approve <code>`, `pairing reject <code>`: decide agent requests.
+- `spidertron pairing policy --mode ask|auto-approve|auto-reject`: what happens to new requests; `--auto-approve-projects a,b` approves requests for those projects without asking.
+- `spidertron agents list`, `agents activity <name>`: who is paired and what each agent has done.
+- `spidertron agents scope <project>`: confine agents to that project's scope (`--off` to lift it).
+- The desktop client's Agents view does the same and shows the operator token with a copy button.
+
+## Reference
+
+- [Source code and issues](https://github.com/pierce403/spidertron): Rust node and CLI, Vue desktop client
+- [Feature specification](https://github.com/pierce403/spidertron/blob/main/FEATURES.md): what each feature does and how it was verified
+- [API and CLI inventory](https://github.com/pierce403/spidertron/blob/main/docs/API-CLI-INVENTORY.md): every Control API route with its CLI command and required role
+- [HTTPQL](https://github.com/pierce403/spidertron/blob/main/docs/HTTPQL.md): the history query language
+- [Updates](https://github.com/pierce403/spidertron/blob/main/docs/UPDATES.md): how self-update works and how to turn it off
+- [Releases](https://github.com/pierce403/spidertron/releases/latest): archives and SHA-256 files for Linux, macOS and Windows on x86_64 and ARM64

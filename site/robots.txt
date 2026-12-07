@@ -1,4 +1,5 @@
 User-agent: *
 Allow: /
 
+# Guide for AI agents: https://spidertron.org/llms.txt
 Sitemap: https://spidertron.org/sitemap.xml

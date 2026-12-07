@@ -2,6 +2,7 @@
 """Verify spidertron.org static site assets, wrangler.jsonc, XML/SVGs, and strict CSP compliance."""
 import base64
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -51,6 +52,49 @@ class AuditParser(HTMLParser):
             self.inline_attrs += 1
 
 
+def check_llms_txt() -> None:
+    """The agent guide must keep naming commands and options that exist.
+
+    It is prose, so this cannot prove it is right; it catches the common way it goes
+    wrong, which is a command or flag being renamed or removed without the guide changing.
+    """
+    text = (SITE / "llms.txt").read_text()
+    lines = text.splitlines()
+    assert lines[0] == "# Spidertron" and any(line.startswith("> ") for line in lines[:4]), (
+        "llms.txt must open with the '# Spidertron' title and a '> ' summary"
+    )
+    index = (SITE / "index.html").read_text()
+    for needle in ("curl -fsSL https://spidertron.org/install.sh | bash", "irm https://spidertron.org/install.ps1 | iex"):
+        assert needle in text and needle in index, f"llms.txt and index.html must both give: {needle}"
+    assert 'href="/llms.txt"' in index, "index.html must link to /llms.txt"
+
+    cli = (ROOT / "crates/spidertron-cli/src/main.rs").read_text()
+    node = (ROOT / "crates/spidertron-node/src/main.rs").read_text()
+    block = cli[cli.index("enum Commands {"):]
+    block = block[: block.index("\n}\n")]
+    commands = {
+        re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()
+        for name in re.findall(r"^    ([A-Z][A-Za-z]+)\b", block, flags=re.M)
+    }
+    assert {"pair", "pairing", "agents", "quickscan"} <= commands, f"could not read the CLI command list: {sorted(commands)}"
+    used = set(re.findall(r"spidertron(?: --[a-z-]+(?: <[^>]+>)?)* ([a-z][a-z-]+)", text))
+    unknown = used - commands
+    assert not unknown, f"llms.txt names CLI commands that do not exist: {sorted(unknown)}"
+    assert len(used) >= 12, f"llms.txt should show the main commands, found only {sorted(used)}"
+
+    sources = cli + node + (SITE / "install.sh").read_text()
+    for flag in sorted(set(re.findall(r"(?<![\w-])--([a-z][a-z-]+)", text))):
+        if flag in ("help", "version"):
+            continue
+        field = flag.replace("-", "_")
+        assert re.search(rf'\b{field}\b|long = "{flag}"', sources), f"llms.txt names --{flag}, which no command defines"
+    for env in sorted(set(re.findall(r"\bSPIDERTRON_[A-Z_]+\b", text))):
+        assert re.search(rf"\b{env}\b", sources), f"llms.txt names {env}, which nothing reads"
+    for port in ("127.0.0.1:8080", "127.0.0.1:8443"):
+        assert port in text and port in node, f"llms.txt and spidertrond must agree on the default address {port}"
+    assert '"/api/health"' in (ROOT / "crates/spidertron-node/src/api.rs").read_text()
+
+
 def main() -> int:
     cfg = json.loads((ROOT / "wrangler.jsonc").read_text())
     assert cfg["name"] == "spidertron-org", f"unexpected worker name: {cfg}"
@@ -59,7 +103,9 @@ def main() -> int:
     for xml_rel in ("sitemap.xml", "assets/spidertron.svg", "assets/og-card.svg"):
         ET.parse(SITE / xml_rel)
 
-    for req in ("_headers", "robots.txt", "install.sh", "install.ps1", "assets/site.css", "assets/site.js"):
+    check_llms_txt()
+
+    for req in ("_headers", "robots.txt", "llms.txt", "install.sh", "install.ps1", "assets/site.css", "assets/site.js"):
         assert (SITE / req).is_file(), f"missing required site file: {req}"
 
     root_install = ROOT / "install.sh"
