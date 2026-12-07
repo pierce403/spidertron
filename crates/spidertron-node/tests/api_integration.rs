@@ -703,6 +703,30 @@ async fn quickscan_reports_null_byte_extension_filter_bypass_only_on_vulnerable_
             .filter(|row| row["check_id"] == "active.null_byte_extension_filter_bypass").collect();
         assert_eq!(rows.len(), 4, "{job}");
     }
+    // The direct single-request scan reaches the same check as the crawl audit.
+    let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?limit=1000"),
+        Some(token), None, None, None).await;
+    assert_eq!(code, 200);
+    let listed: serde_json::Value = serde_json::from_str(&response).unwrap();
+    let listed = listed.as_array().cloned()
+        .unwrap_or_else(|| listed["exchanges"].as_array().cloned().unwrap_or_default());
+    for (path, expected) in [("/files/backup.bak", vec!["/files/backup.bak%00.md", "/files/backup.bak%2500.md"]),
+        ("/safe/backup.bak", vec!["/safe/backup.bak%00.md", "/safe/backup.bak%2500.md",
+            "/safe/backup.bak%00.pdf", "/safe/backup.bak%2500.pdf"])] {
+        let baseline = listed.iter().find(|row| row["path"] == path && row["status_code"] == 403)
+            .unwrap_or_else(|| panic!("no refused {path} in {response}"));
+        hits.lock().unwrap().clear();
+        let body = serde_json::json!({ "exchange_id": baseline["id"] }).to_string();
+        let (code, response) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/active"),
+            Some(token), None, None, Some(&body)).await;
+        assert_eq!(code, 200, "{response}");
+        let summary: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let rows = summary["check_coverage"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 1, "{summary}");
+        assert_eq!(rows[0]["check_id"], "active.null_byte_extension_filter_bypass", "{summary}");
+        let seen = hits.lock().unwrap().clone();
+        assert_eq!(&seen[..expected.len()], &expected[..], "{seen:?}");
+    }
     node.shutdown();
     server.abort();
 }
@@ -7815,6 +7839,15 @@ async fn sql_union_confirmation_api_reports_a_template_and_an_agent_finding() {
     assert_eq!(report["reflected_columns"], serde_json::json!([2]), "{report}");
     let template = report["value_template"].as_str().unwrap();
     assert!(template.ends_with("') UNION SELECT NULL,{2}-- -"), "{template}");
+    assert!(report["schema"].is_null() && report["schema_note"].is_null(), "{report}");
+    // Opt-in schema read through the same UNION, here from a JSON response.
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scan/sql-union"),
+        Some(token), None, None, Some(&serde_json::json!({ "exchange_id": exchange_id, "read_schema": true }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let with_schema: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(with_schema["schema"]["source"], "sqlite_master", "{with_schema}");
+    assert_eq!(with_schema["schema"]["tables"], serde_json::json!([{"name": "items", "columns": ["id", "name"]}]), "{with_schema}");
+    assert_eq!(with_schema["probes_sent"].as_u64(), report["probes_sent"].as_u64().map(|sent| sent + 1));
 
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent?actionability=exploit_lead"), Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");

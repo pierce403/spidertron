@@ -3453,6 +3453,8 @@ struct SqlUnionReq {
     parameter: Option<String>,
     #[serde(default)]
     max_probes: Option<usize>,
+    #[serde(default)]
+    read_schema: bool,
 }
 
 /// Explicit, bounded confirmation on one recorded GET; not part of any audit profile.
@@ -3471,6 +3473,7 @@ async fn trigger_sql_union_confirmation(
             exchange_id: body.exchange_id.clone(),
             parameter: body.parameter.clone(),
             max_probes: body.max_probes,
+            read_schema: body.read_schema,
             attribution: attr.clone(),
         },
     )
@@ -3483,7 +3486,8 @@ async fn trigger_sql_union_confirmation(
         "exchange",
         &body.exchange_id,
         format!("Ran SQL UNION confirmation on exchange {} ({} probes, {:?})", body.exchange_id, report.probes_sent, report.status),
-        serde_json::json!({ "probes_sent": report.probes_sent, "status": report.status, "column_count": report.column_count }),
+        serde_json::json!({ "probes_sent": report.probes_sent, "status": report.status, "column_count": report.column_count,
+            "read_schema": body.read_schema, "schema_tables": report.schema.as_ref().map(|schema| schema.tables.len()) }),
     );
     Ok(Json(report))
 }

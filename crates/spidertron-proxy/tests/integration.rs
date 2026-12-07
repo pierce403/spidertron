@@ -8248,7 +8248,8 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
         assert_eq!(base.exchange.status_code, Some(expected), "{name}");
         let report = run_sql_union_confirmation(store.clone(), ctx.events.clone(), SqlUnionRequest {
             project_id: project_id.clone(), exchange_id: base.exchange.id.clone(), parameter: Some("q".into()),
-            max_probes: None, attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+            max_probes: None, read_schema: true,
+            attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
         }).await.unwrap();
         assert_eq!(report.probes_sent, report.probe_exchange_ids.len(), "{route}");
         for probe_id in &report.probe_exchange_ids {
@@ -8272,6 +8273,16 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
     assert_eq!((finding.rule_id.as_str(), finding.confidence.as_str()), ("active.sql_union_marker_extraction", "high"));
     assert!(finding.description.contains("parameter `q`") && finding.evidence.contains(template));
     assert_eq!(finding.exchange_id, nested.example_exchange_id);
+    // The requested schema read lists the real table and its columns; names stay out of the finding.
+    let items = spidertron_proxy::SqlUnionTable { name: "items".into(), columns: vec!["id".into(), "name".into(), "price".into()] };
+    for route in ["/nested", "/simple", "/numeric", "/limited", "/typed", "/failing"] {
+        let schema = reports[route].schema.as_ref().unwrap_or_else(|| panic!("{route}: {:?}", reports[route]));
+        assert_eq!((schema.source.as_str(), &schema.tables, schema.truncated), ("sqlite_master", &vec![items.clone()], false), "{route}");
+        assert_eq!(reports[route].probe_exchange_ids.last(), Some(&schema.exchange_id));
+        let evidence = &reports[route].finding.as_ref().unwrap().evidence;
+        assert!(evidence.contains("read 1 table definition(s) from sqlite_master") && !evidence.contains("price"), "{evidence}");
+    }
+    assert!(reports["/fixed"].schema.is_none() && reports["/echo"].schema.is_none() && reports["/fixed"].schema_note.is_none());
     // The template really reads another table when filled in as the finding says.
     let extraction = template.replace("{1}", "1").replace("{2}", "name").replace("{3}", "sql").replace("-- -", " FROM sqlite_master-- -");
     let encoded: String = extraction.bytes().map(|byte| format!("%{byte:02X}")).collect();
@@ -8316,15 +8327,24 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
     // A small budget stops early and says so; an unknown parameter and a missing exchange send nothing.
     let request = |exchange_id: &str, parameter: &str, max_probes| SqlUnionRequest {
         project_id: project_id.clone(), exchange_id: exchange_id.into(), parameter: Some(parameter.into()),
-        max_probes: Some(max_probes), attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
+        max_probes: Some(max_probes), read_schema: false,
+        attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
     };
     let partial = run_sql_union_confirmation(store.clone(), ctx.events.clone(), request(&baselines["/nested"], "q", 8)).await.unwrap();
     assert_eq!((partial.status.clone(), partial.probes_sent), (SqlUnionStatus::Incomplete, 8));
     assert!(partial.finding.is_none() && partial.reason.contains("budget"));
+    // Without the option no catalog request is sent.
+    let plain = run_sql_union_confirmation(store.clone(), ctx.events.clone(), request(&baselines["/simple"], "q", 80)).await.unwrap();
+    assert_eq!(plain.status, SqlUnionStatus::Confirmed);
+    assert!(plain.schema.is_none() && plain.schema_note.is_none() && plain.probes_sent + 1 == reports["/simple"].probes_sent, "{plain:?}");
+    for probe_id in &plain.probe_exchange_ids {
+        let probe = store.get_exchange(&project_id, probe_id).unwrap().unwrap();
+        assert!(!String::from_utf8_lossy(&probe.req_raw).contains("sqlite_master"));
+    }
     let unknown = run_sql_union_confirmation(store.clone(), ctx.events.clone(), request(&baselines["/nested"], "nope", 80)).await.unwrap();
     assert_eq!((unknown.status, unknown.probes_sent), (SqlUnionStatus::Skipped, 0));
     assert!(run_sql_union_confirmation(store.clone(), ctx.events.clone(), request("missing", "q", 80)).await.unwrap_err().contains("not found"));
     let findings = store.list_findings(&project_id).unwrap();
-    assert_eq!(findings.iter().filter(|finding| finding.rule_id == "active.sql_union_marker_extraction").count(), 6);
+    assert_eq!(findings.iter().filter(|finding| finding.rule_id == "active.sql_union_marker_extraction").count(), 7);
     target.abort();
 }

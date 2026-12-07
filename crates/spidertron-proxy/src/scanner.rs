@@ -2168,6 +2168,13 @@ pub async fn run_active_scan_with_limits(
         ));
     }
 
+    // A refused file request has no value to mutate; it gets the one path-level check,
+    // whichever workflow asked for the audit.
+    if crate::scanner_extension_filter::is_candidate(&base.summary) {
+        return crate::scanner_extension_filter::run_extension_filter_scan(
+            store, events, req, max_probes, rate_gate, cancelled).await;
+    }
+
     // The basic profile has no meaningful mutation for a JSON number. Keep
     // the baseline eligible for the extended numeric differential without
     // silently treating this POST as a query-parameter request.
