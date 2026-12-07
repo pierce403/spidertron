@@ -7,8 +7,8 @@ use spidertron_core::auth::{
     AuthContext,
 };
 use spidertron_core::pairing::{
-    grant_role, NewPairing, PairingBook, PairingError, PairingMode, PairingPolicy, PairingPoll,
-    PairingRequestView, MAX_TOKEN_LIFETIME_SECS,
+    grant_role, NewPairing, PairingBook, PairingError, PairingPolicy, PairingPoll,
+    PairingRequestView,
 };
 use spidertron_core::routing::ListenerSpec;
 use spidertron_core::updater::{
@@ -35,6 +35,16 @@ const META_PAIRING_POLICY_KEY: &str = "agent_pairing_policy_v1";
 
 tokio::task_local! {
     pub static ACTIVE_AUTH_CONTEXT: AuthContext;
+}
+
+/// Name prefix of a credential minted by pairing; it marks the holder as an agent.
+pub const PAIRED_TOKEN_PREFIX: &str = "paired:";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentSeen {
+    pub at_ms: i64,
+    pub project_id: Option<String>,
+    pub request: String,
 }
 
 pub fn current_auth_context() -> Option<AuthContext> {
@@ -306,6 +316,8 @@ pub struct NodeRuntime {
     pub extra_listeners: Mutex<HashMap<String, ProxyServer>>,
     pub update_status: RwLock<UpdateStatusSnapshot>,
     pub pairing: Mutex<PairingBook>,
+    /// Last authenticated request of each paired agent, by credential id. In memory only.
+    pub agent_seen: Mutex<HashMap<String, AgentSeen>>,
     pub update_target_exe: Option<PathBuf>,
     update_mutex: Arc<tokio::sync::Mutex<()>>,
     restart_hook: RwLock<Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>>,
@@ -430,25 +442,133 @@ impl NodeRuntime {
         self.pairing.lock().unwrap().list()
     }
 
-    /// A new request from an agent that has no credential. The policy may decide it at once.
+    /// Turns project names or ids into ids; nothing listed means the active project.
+    pub fn resolve_project_refs(&self, refs: &[String]) -> Result<Vec<String>, String> {
+        let refs: Vec<&str> = refs.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+        if refs.is_empty() {
+            return Ok(vec![self.proxy_ctx.current_project_id()]);
+        }
+        if refs.len() > spidertron_core::pairing::MAX_REQUESTED_PROJECTS {
+            return Err(format!("at most {} projects per request", spidertron_core::pairing::MAX_REQUESTED_PROJECTS));
+        }
+        let projects = self.store.list_projects().map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        for wanted in refs {
+            let found = projects.iter().find(|p| p.id == wanted)
+                .or_else(|| projects.iter().find(|p| p.name.eq_ignore_ascii_case(wanted)))
+                .ok_or_else(|| format!("unknown project '{wanted}'"))?;
+            if !ids.contains(&found.id) {
+                ids.push(found.id.clone());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The live credential of a paired agent, if `token_id` is one.
+    pub fn paired_agent_token(&self, token_id: &str) -> Option<ApiTokenRecord> {
+        self.load_api_tokens_raw().into_iter()
+            .find(|t| t.id == token_id && t.name.starts_with(PAIRED_TOKEN_PREFIX))
+    }
+
+    /// The agent behind the current request, when it authenticated with a pairing credential.
+    pub fn current_paired_agent(&self) -> Option<ApiTokenRecord> {
+        let token_id = current_auth_context()?.token_id?;
+        self.paired_agent_token(&token_id)
+    }
+
+    fn add_api_token_projects(&self, token_id: &str, project_ids: &[String]) -> Result<ApiTokenPublicView, String> {
+        let mut all = self.load_api_tokens_raw();
+        let now = now_ms();
+        let Some(found) = all.iter_mut().find(|t| t.id == token_id) else {
+            return Err(format!("token '{token_id}' not found"));
+        };
+        if found.revoked || found.expires_at_ms.is_some_and(|at| at <= now) {
+            return Err("the agent's credential is revoked or expired; it has to pair again".into());
+        }
+        // An empty list means every project, so there is nothing to add to it.
+        if !found.project_ids.is_empty() {
+            for id in project_ids {
+                if !found.project_ids.contains(id) {
+                    found.project_ids.push(id.clone());
+                }
+            }
+        }
+        let view = ApiTokenPublicView::from(&*found);
+        self.save_api_tokens_raw(&all)?;
+        Ok(view)
+    }
+
+    /// Takes projects away from a paired agent; with none left the credential is revoked.
+    pub fn remove_agent_project(&self, token_id: &str, project_id: &str) -> Result<ApiTokenPublicView, String> {
+        let mut all = self.load_api_tokens_raw();
+        let Some(found) = all.iter_mut().find(|t| t.id == token_id && t.name.starts_with(PAIRED_TOKEN_PREFIX)) else {
+            return Err(format!("agent credential '{token_id}' not found"));
+        };
+        if found.project_ids.is_empty() {
+            return Err("this credential is not limited to projects".into());
+        }
+        found.project_ids.retain(|id| id != project_id);
+        if found.project_ids.is_empty() {
+            // Never leave an empty list behind: it would mean every project.
+            found.project_ids.push(project_id.to_string());
+            found.revoked = true;
+            found.revoked_at_ms = Some(now_ms());
+        }
+        let view = ApiTokenPublicView::from(&*found);
+        self.save_api_tokens_raw(&all)?;
+        Ok(view)
+    }
+
+    pub fn note_agent_request(&self, token_id: &str, method: &str, path: &str) {
+        let project_id = path.strip_prefix("/api/projects/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let mut seen = self.agent_seen.lock().unwrap();
+        if seen.len() > 512 {
+            seen.clear();
+        }
+        let previous = seen.get(token_id).and_then(|s| s.project_id.clone());
+        seen.insert(token_id.to_string(), AgentSeen {
+            at_ms: now_ms(), project_id: project_id.or(previous), request: format!("{method} {path}"),
+        });
+    }
+
+    /// A pairing request. From an agent without a credential it asks for a new one; from a
+    /// paired agent (`existing`) it asks for more projects on the credential it holds. The
+    /// policy may decide it at once.
     pub fn pairing_request(
-        &self, agent_name: &str, requested_role: ApiTokenRole, remote_addr: Option<String>,
-    ) -> Result<NewPairing, PairingError> {
+        &self, agent_name: &str, requested_role: ApiTokenRole, project_refs: &[String],
+        existing: Option<&ApiTokenRecord>, remote_addr: Option<String>,
+    ) -> Result<NewPairing, String> {
         self.pairing_sweep();
+        let mut project_ids = self.resolve_project_refs(project_refs)?;
+        let (name, role) = match existing {
+            Some(token) => {
+                project_ids.retain(|id| !token.project_ids.contains(id));
+                if token.project_ids.is_empty() || project_ids.is_empty() {
+                    return Err("this credential already has access to those projects".into());
+                }
+                (token.principal.as_str(), token.role)
+            }
+            None => (agent_name, requested_role),
+        };
         let mut new = self.pairing.lock().unwrap()
-            .request(new_id(), agent_name, requested_role, remote_addr, now_ms())?;
-        let pid = self.proxy_ctx.current_project_id();
-        self.record_action(
-            &pid, &ActorAttribution::new(&new.view.agent_name, spidertron_core::attribution::ActorKind::Agent, None),
-            "pairing.request", "pairing", &new.view.id,
-            format!("Agent '{}' asked to pair (code {})", new.view.agent_name, new.view.pairing_code),
-            serde_json::json!({ "requested_role": new.view.requested_role, "remote_addr": new.view.remote_addr }),
-        );
-        let policy = self.pairing_policy();
-        let decided = match policy.mode {
-            PairingMode::Ask => None,
-            PairingMode::AutoApprove => self.pairing_approve(&new.view.id, "policy", None, None).ok(),
-            PairingMode::AutoReject => self.pairing_reject(&new.view.id, "policy").ok(),
+            .request(new_id(), name, role, project_ids.clone(), existing.map(|t| t.id.clone()), remote_addr, now_ms())
+            .map_err(|e| e.to_string())?;
+        for pid in &project_ids {
+            self.record_action(
+                pid, &ActorAttribution::new(&new.view.agent_name, spidertron_core::attribution::ActorKind::Agent, None),
+                "pairing.request", "pairing", &new.view.id,
+                format!("Agent '{}' asked for access (code {})", new.view.agent_name, new.view.pairing_code),
+                serde_json::json!({ "requested_role": new.view.requested_role, "remote_addr": new.view.remote_addr,
+                    "project_ids": project_ids, "existing_token_id": new.view.existing_token_id }),
+            );
+        }
+        let decided = match self.pairing_policy().decision_for(&project_ids) {
+            None => None,
+            Some(true) => self.pairing_approve(&new.view.id, "policy", None, None).ok(),
+            Some(false) => self.pairing_reject(&new.view.id, "policy").ok(),
         };
         match decided {
             Some(view) => new.view = view,
@@ -457,8 +577,10 @@ impl NodeRuntime {
         Ok(new)
     }
 
-    /// Mints a token scoped to the active project. `role` and `lifetime_secs` can only narrow
-    /// what the policy allows and what the agent asked for.
+    /// Grants the requested projects: a new credential for a new agent, or more projects on
+    /// the credential a paired agent already holds. `role` can only narrow what the policy
+    /// allows and what the agent asked for. `lifetime_secs` overrides the policy's lifetime;
+    /// `Some(0)` means no expiry.
     pub fn pairing_approve(
         &self, id: &str, decided_by: &str, role: Option<ApiTokenRole>, lifetime_secs: Option<i64>,
     ) -> Result<PairingRequestView, String> {
@@ -468,36 +590,54 @@ impl NodeRuntime {
         if pending.status != spidertron_core::pairing::PairingStatus::Pending {
             return Err(PairingError::NotPending.to_string());
         }
-        let ceiling = role.unwrap_or(policy.role);
-        if ceiling == ApiTokenRole::Admin {
-            return Err("pairing never grants the admin role".into());
+        // A project deleted while the request waited is not granted.
+        let known: Vec<String> = self.store.list_projects().map_err(|e| e.to_string())?.into_iter().map(|p| p.id).collect();
+        let project_ids: Vec<String> = pending.project_ids.iter().filter(|id| known.contains(id)).cloned().collect();
+        if project_ids.is_empty() {
+            return Err("none of the requested projects exist any more".into());
         }
-        let granted = grant_role(pending.requested_role, ceiling);
-        let lifetime = lifetime_secs.unwrap_or(policy.token_lifetime_secs);
-        if !(60..=MAX_TOKEN_LIFETIME_SECS).contains(&lifetime) {
-            return Err(format!("expires_in_secs must be between 60 and {MAX_TOKEN_LIFETIME_SECS}"));
-        }
-        let pid = self.proxy_ctx.current_project_id();
-        let (credential, plaintext) = self.create_api_token(
-            format!("paired:{}", pending.agent_name), pending.agent_name.clone(), granted,
-            vec![pid.clone()], Some(now_ms().saturating_add(lifetime.saturating_mul(1000))),
-        )?;
+        let (granted, token_id, plaintext, expires_at_ms) = if let Some(existing) = pending.existing_token_id.clone() {
+            let widened = self.add_api_token_projects(&existing, &project_ids)?;
+            (widened.role, widened.id, None, widened.expires_at_ms)
+        } else {
+            let ceiling = role.unwrap_or(policy.role);
+            if ceiling == ApiTokenRole::Admin {
+                return Err("pairing never grants the admin role".into());
+            }
+            let granted = grant_role(pending.requested_role, ceiling);
+            let lifetime = match lifetime_secs {
+                Some(0) => None,
+                Some(secs) => Some(secs),
+                None => policy.token_lifetime_secs,
+            };
+            spidertron_core::pairing::validate_lifetime(lifetime)?;
+            let (credential, plaintext) = self.create_api_token(
+                format!("{PAIRED_TOKEN_PREFIX}{}", pending.agent_name), pending.agent_name.clone(), granted,
+                project_ids.clone(), lifetime.map(|secs| now_ms().saturating_add(secs.saturating_mul(1000))),
+            )?;
+            (granted, credential.id, Some(plaintext), credential.expires_at_ms)
+        };
+        let minted = plaintext.is_some();
         let approved = self.pairing.lock().unwrap()
-            .approve(id, decided_by, granted, credential.id.clone(), plaintext, now_ms());
+            .approve(id, decided_by, granted, project_ids.clone(), token_id.clone(), plaintext, now_ms());
         let view = match approved {
             Ok(view) => view,
             Err(error) => {
-                // Lost a race with another decision: the token must not outlive it.
-                let _ = self.revoke_api_token(&credential.id);
+                // Lost a race with another decision: a new token must not outlive it.
+                if minted {
+                    let _ = self.revoke_api_token(&token_id);
+                }
                 return Err(error.to_string());
             }
         };
-        self.record_action(
-            &pid, &Self::pairing_attribution(decided_by), "pairing.approve", "pairing", id,
-            format!("Approved pairing for agent '{}' as {} ({decided_by})", view.agent_name, granted.as_str()),
-            serde_json::json!({ "token_id": credential.id, "role": granted, "project_ids": [pid],
-                "expires_at_ms": credential.expires_at_ms, "decided_by": decided_by }),
-        );
+        for pid in &project_ids {
+            self.record_action(
+                pid, &Self::pairing_attribution(decided_by), "pairing.approve", "pairing", id,
+                format!("Approved access for agent '{}' as {} ({decided_by})", view.agent_name, granted.as_str()),
+                serde_json::json!({ "token_id": token_id, "role": granted, "project_ids": project_ids,
+                    "expires_at_ms": expires_at_ms, "decided_by": decided_by, "added_to_existing_credential": !minted }),
+            );
+        }
         self.pairing_publish(&view);
         Ok(view)
     }
@@ -522,6 +662,84 @@ impl NodeRuntime {
             self.pairing_publish(&poll.view);
         }
         Ok(poll)
+    }
+
+    /// Every paired agent with its credential, when it was last seen and where.
+    pub fn agents_overview(&self) -> serde_json::Value {
+        let now = now_ms();
+        let seen = self.agent_seen.lock().unwrap().clone();
+        let projects = self.store.list_projects().unwrap_or_default();
+        let agents: Vec<serde_json::Value> = self.load_api_tokens_raw().iter()
+            .filter(|t| t.name.starts_with(PAIRED_TOKEN_PREFIX))
+            .map(|t| {
+                let state = if t.revoked { "revoked" } else if t.expires_at_ms.is_some_and(|at| at <= now) { "expired" } else { "active" };
+                let last = seen.get(&t.id);
+                serde_json::json!({
+                    "name": t.principal, "token_id": t.id, "token_prefix": t.token_prefix, "role": t.role,
+                    "project_ids": t.project_ids, "state": state, "created_at_ms": t.created_at_ms,
+                    "expires_at_ms": t.expires_at_ms, "last_seen_ms": last.map(|s| s.at_ms),
+                    "last_project_id": last.and_then(|s| s.project_id.clone()),
+                    "last_request": last.map(|s| s.request.clone()),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "agents": agents,
+            "projects": projects.iter().map(|p| serde_json::json!({ "id": p.id, "name": p.name })).collect::<Vec<_>>(),
+            "scope_enforced_project_ids": spidertron_proxy::agent_scope_enforced_projects(self.store.as_ref()),
+            "active_project_id": self.proxy_ctx.current_project_id(),
+        })
+    }
+
+    /// What one agent has been doing, per project it may work in: ledger entries, the tasks
+    /// it created or is assigned, the scans it started and its most recent requests.
+    pub fn agent_activity(&self, name: &str, limit: usize) -> serde_json::Value {
+        let limit = limit.clamp(1, 500);
+        let tokens: Vec<ApiTokenRecord> = self.load_api_tokens_raw().into_iter()
+            .filter(|t| t.name.starts_with(PAIRED_TOKEN_PREFIX) && t.principal == name)
+            .collect();
+        let all_projects = self.store.list_projects().unwrap_or_default();
+        let unrestricted = tokens.iter().any(|t| t.project_ids.is_empty());
+        let mut per_project = Vec::new();
+        for project in &all_projects {
+            let actions = self.store.list_actions(&project.id, &spidertron_store::ActionFilter {
+                actor_name: Some(name.to_string()), limit, ..Default::default()
+            }).unwrap_or_default();
+            let granted = unrestricted || tokens.iter().any(|t| t.project_ids.contains(&project.id));
+            if !granted && actions.is_empty() {
+                continue;
+            }
+            let tasks: Vec<_> = self.store.list_tasks(&project.id).unwrap_or_default().into_iter()
+                .filter(|t| t.created_by == name || t.assignee == name)
+                .collect();
+            let scans: Vec<serde_json::Value> = self.quickscan.list_jobs(&project.id).into_iter()
+                .filter(|job| job.actor_name == name)
+                .take(limit)
+                .map(|job| serde_json::json!({
+                    "id": job.id, "target": job.target_input, "status": job.status, "phase": job.phase,
+                    "pages_crawled": job.pages_crawled, "findings": job.findings_count,
+                    "created_at_ms": job.created_at_ms,
+                }))
+                .collect();
+            let exchanges = self.store.list_exchanges(&project.id, &spidertron_store::ExchangeFilter {
+                actor_name: Some(name.to_string()), limit: limit.min(50), ..Default::default()
+            }).unwrap_or_default();
+            let refused = exchanges.iter().filter(|e| e.failure_stage == spidertron_proxy::AGENT_SCOPE_STAGE).count();
+            per_project.push(serde_json::json!({
+                "project_id": project.id, "project_name": project.name, "granted": granted,
+                "scope_enforced": spidertron_proxy::agent_scope_enforced(self.store.as_ref(), &project.id),
+                "actions": actions, "tasks": tasks, "scans": scans,
+                "recent_exchanges": exchanges.iter().map(|e| serde_json::json!({
+                    "id": e.id, "sequence_num": e.sequence_num, "method": e.method, "host": e.host, "path": e.path,
+                    "status_code": e.status_code, "source": e.source, "task_id": e.task_id,
+                    "failure_stage": e.failure_stage, "created_at_ms": e.created_at_ms,
+                })).collect::<Vec<_>>(),
+                "recent_requests_refused_by_scope": refused,
+            }));
+        }
+        let seen = self.agent_seen.lock().unwrap();
+        let last = tokens.iter().filter_map(|t| seen.get(&t.id)).max_by_key(|s| s.at_ms).cloned();
+        serde_json::json!({ "name": name, "known": !tokens.is_empty(), "last_seen": last, "projects": per_project })
     }
 
     pub fn resolve_auth_token(
@@ -1002,6 +1220,7 @@ impl RunningNode {
             extra_listeners: Mutex::new(HashMap::new()),
             update_status: RwLock::new(UpdateStatusSnapshot::initial(auto_update_enabled)),
             pairing: Mutex::new(PairingBook::default()),
+            agent_seen: Mutex::new(HashMap::new()),
             update_target_exe: current_exe,
             update_mutex: Arc::new(tokio::sync::Mutex::new(())),
             restart_hook: RwLock::new(None),

@@ -8002,7 +8002,7 @@ async fn agent_pairing_needs_an_operator_decision_and_hands_the_token_to_the_req
     assert_eq!(code, 403);
     let (_, body) = http_call(node.api_addr, "GET", "/api/pairing", Some(token), None, None, None).await;
     let overview = json(&body);
-    assert_eq!(overview["policy"], serde_json::json!({"mode": "auto_approve", "role": "read_only", "token_lifetime_secs": 600}));
+    assert_eq!(overview["policy"], serde_json::json!({"mode": "auto_approve", "role": "read_only", "token_lifetime_secs": 600, "auto_approve_project_ids": []}));
     let by_policy = overview["requests"].as_array().unwrap().iter().find(|r| r["agent_name"] == "auto").unwrap();
     assert_eq!((by_policy["decided_by"].as_str(), by_policy["collected"].as_bool()), (Some("policy"), Some(true)), "{by_policy}");
 
@@ -8024,3 +8024,212 @@ async fn agent_pairing_needs_an_operator_decision_and_hands_the_token_to_the_req
     assert!(!body.contains(&secret) && !body.contains(&agent_token));
     node.shutdown();
 }
+
+#[tokio::test]
+async fn paired_agents_get_projects_keep_their_identity_and_stay_in_scope_where_confined() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Two loopback targets: one will be in scope, one never is.
+    let hits = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let mut ports = Vec::new();
+    for counter in &hits {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ports.push(listener.local_addr().unwrap().port());
+        let counter = Arc::clone(counter);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    if socket.read(&mut buf).await.unwrap_or(0) == 0 { return; }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                });
+            }
+        });
+    }
+    let (in_port, out_port) = (ports[0], ports[1]);
+
+    let root = "agents-root";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(root.into()),
+        upstream_proxy: None, default_project_name: "alpha".into(), no_auto_update: true,
+    }).await.unwrap();
+    let addr = node.api_addr;
+    let alpha = node.runtime.proxy_ctx.current_project_id();
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap_or_else(|_| panic!("{text}"));
+    let mut others = Vec::new();
+    for name in ["beta", "gamma"] {
+        let (code, body) = http_call(addr, "POST", "/api/projects", Some(root), None, None,
+            Some(&serde_json::json!({ "name": name }).to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        others.push(json(&body)["id"].as_str().unwrap().to_string());
+    }
+    let (beta, gamma) = (others[0].clone(), others[1].clone());
+    assert_eq!(node.runtime.proxy_ctx.current_project_id(), alpha);
+
+    let ask = |body: serde_json::Value, bearer: Option<String>| async move {
+        let header = bearer.map(|t| format!("Bearer {t}"));
+        let headers: Vec<(&str, &str)> = header.as_deref().map(|h| vec![("Authorization", h)]).unwrap_or_default();
+        let (code, _, text) = http_call_with_headers(addr, "POST", "/api/pair/request", &headers, Some(&body.to_string())).await;
+        (code, text)
+    };
+    let collect = |asked: serde_json::Value| async move {
+        let (_, _, body) = http_call_with_headers(addr, "GET", &format!("/api/pair/request/{}", asked["request_id"].as_str().unwrap()),
+            &[("X-Spidertron-Pairing-Secret", asked["secret"].as_str().unwrap())], None).await;
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+
+    // A project that does not exist is refused; a named project is resolved by name.
+    let (code, body) = ask(serde_json::json!({ "name": "a1", "projects": ["nope"] }), None).await;
+    assert_eq!((code, json(&body)["code"].as_str().map(str::to_string)), (404, Some("unknown_project".into())), "{body}");
+    let (code, body) = ask(serde_json::json!({ "name": "a1", "projects": ["BETA"] }), None).await;
+    assert_eq!(code, 200, "{body}");
+    let asked = json(&body);
+    assert_eq!((asked["status"].as_str(), asked["project_ids"].clone()), (Some("pending"), serde_json::json!([beta])), "{asked}");
+    let (code, body) = http_call(addr, "POST", &format!("/api/pairing/requests/{}/approve", asked["request_id"].as_str().unwrap()),
+        Some(root), None, None, Some("{}")).await;
+    assert_eq!(code, 200, "{body}");
+    let a1 = collect(asked).await;
+    let a1_token = a1["token"].as_str().unwrap_or_else(|| panic!("{a1}")).to_string();
+
+    // By default the credential does not expire and covers only the requested project.
+    let (_, body) = http_call(addr, "GET", "/api/tokens", Some(root), None, None, None).await;
+    let tokens = json(&body);
+    let credential = tokens.as_array().unwrap().iter().find(|t| t["principal"] == "a1").unwrap().clone();
+    assert!(credential["expires_at_ms"].is_null(), "{credential}");
+    assert_eq!(credential["project_ids"], serde_json::json!([beta]));
+    let a1_id = credential["id"].as_str().unwrap().to_string();
+    let (code, _) = http_call(addr, "GET", &format!("/api/projects/{beta}/tasks"), Some(&a1_token), None, None, None).await;
+    assert_eq!(code, 200);
+    let (code, _) = http_call(addr, "GET", &format!("/api/projects/{alpha}/tasks"), Some(&a1_token), None, None, None).await;
+    assert_eq!(code, 403);
+
+    // Projects on the automatic list are granted without asking; a mixed request still waits.
+    let policy = serde_json::json!({ "mode": "ask", "role": "request_gen", "auto_approve_project_ids": [gamma] });
+    let (code, body) = http_call(addr, "PUT", "/api/pairing/policy", Some(root), None, None, Some(&policy.to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(json(&body)["token_lifetime_secs"].is_null(), "{body}");
+    let (_, body) = ask(serde_json::json!({ "name": "a2", "projects": ["gamma"] }), None).await;
+    let asked = json(&body);
+    assert_eq!(asked["status"], "approved", "{asked}");
+    let a2 = collect(asked).await;
+    let a2_token = a2["token"].as_str().unwrap().to_string();
+    let (_, body) = ask(serde_json::json!({ "name": "a3", "projects": ["gamma", "alpha"] }), None).await;
+    assert_eq!(json(&body)["status"], "pending", "{body}");
+
+    // A paired agent asks for another project with its own credential: same token, more projects.
+    let (code, body) = ask(serde_json::json!({ "projects": ["beta"] }), Some(a1_token.clone())).await;
+    assert_eq!(code, 400, "already has beta: {body}");
+    let (code, body) = ask(serde_json::json!({ "projects": ["alpha"] }), Some(root.to_string())).await;
+    assert_eq!((code, json(&body)["code"].as_str().map(str::to_string)), (400, Some("not_a_paired_agent".into())), "{body}");
+    let (code, body) = ask(serde_json::json!({ "name": "someone-else", "projects": ["gamma"] }), Some(a1_token.clone())).await;
+    assert_eq!(code, 200, "{body}");
+    let more = json(&body);
+    assert_eq!((more["status"].as_str(), more["agent_name"].as_str(), more["adds_to_existing_credential"].as_bool()),
+        (Some("approved"), Some("a1"), Some(true)), "the name comes from the credential: {more}");
+    assert!(collect(more).await["token"].is_null());
+    let (code, _) = http_call(addr, "GET", &format!("/api/projects/{gamma}/tasks"), Some(&a1_token), None, None, None).await;
+    assert_eq!(code, 200, "the existing token now reaches gamma");
+
+    // An agent cannot pass as someone else or as a person, and cannot move the active project.
+    let (code, body) = http_call_with_headers(addr, "POST", &format!("/api/projects/{beta}/tasks"),
+        &[("Authorization", &format!("Bearer {a1_token}")), ("X-Spidertron-Actor", "operator"), ("X-Spidertron-Actor-Kind", "human")],
+        Some(r#"{"title":"map the login flow"}"#)).await.pipe(|(c, _, b)| (c, b));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(json(&body)["created_by"], "a1", "{body}");
+    let (code, body) = http_call(addr, "POST", "/api/projects/active", Some(&a1_token), None, None,
+        Some(&serde_json::json!({ "project_id": beta }).to_string())).await;
+    assert_eq!(code, 403, "{body}");
+    assert_eq!(node.runtime.proxy_ctx.current_project_id(), alpha);
+
+    // Confinement: beta gets one Include rule and agents are held to it.
+    let oneshot = |pid: String, token: String, port: u16, extra: serde_json::Value| async move {
+        let mut body = serde_json::json!({ "target_host": "127.0.0.1", "target_port": port,
+            "raw_request_text": format!("GET /x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n") });
+        for (k, v) in extra.as_object().unwrap() { body[k] = v.clone(); }
+        http_call(addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"), Some(&token), None, None, Some(&body.to_string())).await
+    };
+    let none = serde_json::json!({});
+    let (code, _) = oneshot(beta.clone(), a1_token.clone(), out_port, none.clone()).await;
+    assert_eq!((code, hits[1].load(Ordering::SeqCst)), (200, 1), "unconfined agents reach any target");
+    let rule = serde_json::json!({ "rule_type": "include", "host_pattern": "127.0.0.1", "port": in_port });
+    let (code, body) = http_call(addr, "POST", &format!("/api/projects/{beta}/scope"), Some(root), None, None, Some(&rule.to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    let (code, _) = http_call(addr, "PUT", "/api/agents/scope", Some(&a1_token), None, None,
+        Some(&serde_json::json!({ "project_id": beta, "enforced": false }).to_string())).await;
+    assert_eq!(code, 403, "an agent cannot change confinement");
+    let (code, body) = http_call(addr, "PUT", "/api/agents/scope", Some(root), None, None,
+        Some(&serde_json::json!({ "project_id": "beta", "enforced": true }).to_string())).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(json(&body)["scope_enforced_project_ids"], serde_json::json!([beta]));
+
+    let (code, body) = oneshot(beta.clone(), a1_token.clone(), in_port, none.clone()).await;
+    assert_eq!((code, hits[0].load(Ordering::SeqCst)), (200, 1), "{body}");
+    let (code, body) = oneshot(beta.clone(), a1_token.clone(), out_port, none.clone()).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("agent_scope") || body.contains("agent scope enforcement"), "{body}");
+    assert_eq!(hits[1].load(Ordering::SeqCst), 1, "nothing was sent outside the scope");
+    // Naming the in-scope host while connecting elsewhere is refused too.
+    let (_, body) = oneshot(beta.clone(), a1_token.clone(), in_port, serde_json::json!({ "connect_ip": format!("127.0.0.1:{out_port}") })).await;
+    assert!(body.contains("connect address"), "{body}");
+    assert_eq!((hits[0].load(Ordering::SeqCst), hits[1].load(Ordering::SeqCst)), (1, 1));
+    // The agent can neither widen the scope nor reroute, and a scan cannot add scope for it.
+    let widen = serde_json::json!({ "rule_type": "include", "host_pattern": "127.0.0.1", "port": out_port });
+    let (code, body) = http_call(addr, "POST", &format!("/api/projects/{beta}/scope"), Some(&a1_token), None, None, Some(&widen.to_string())).await;
+    assert_eq!(code, 403, "{body}");
+    let (code, _) = http_call(addr, "PUT", &format!("/api/projects/{beta}/routing"), Some(&a1_token), None, None, Some("{}")).await;
+    assert_eq!(code, 403);
+    let (code, body) = http_call(addr, "POST", &format!("/api/projects/{beta}/quickscan"), Some(&a1_token), None, None,
+        Some(&serde_json::json!({ "target": format!("http://127.0.0.1:{out_port}/"), "max_pages": 1 }).to_string())).await;
+    assert!(code >= 400 && body.contains("agent scope enforcement"), "{code} {body}");
+    assert_eq!(hits[1].load(Ordering::SeqCst), 1);
+    // The operator is not confined, and neither is an agent in a project without confinement.
+    let (_, _) = oneshot(beta.clone(), root.to_string(), out_port, none.clone()).await;
+    assert_eq!(hits[1].load(Ordering::SeqCst), 2);
+    let (_, _) = oneshot(gamma.clone(), a2_token.clone(), out_port, none.clone()).await;
+    assert_eq!(hits[1].load(Ordering::SeqCst), 3, "two agents work in different projects at once");
+
+    // The operator sees each agent, where it last worked and what it did.
+    let (code, _) = http_call(addr, "GET", "/api/agents", Some(&a1_token), None, None, None).await;
+    assert_eq!(code, 403);
+    let (code, body) = http_call(addr, "GET", "/api/agents", Some(root), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let overview = json(&body);
+    let agent = |name: &str| overview["agents"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap().clone();
+    assert_eq!((agent("a1")["state"].as_str(), agent("a1")["last_project_id"].as_str()), (Some("active"), Some(beta.as_str())), "{overview}");
+    assert_eq!(agent("a2")["last_project_id"].as_str(), Some(gamma.as_str()));
+    assert_eq!(agent("a1")["project_ids"], serde_json::json!([beta, gamma]));
+    assert!(!body.contains(&a1_token));
+    let (code, body) = http_call(addr, "GET", "/api/agents/a1/activity", Some(root), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    let activity = json(&body);
+    let in_beta = activity["projects"].as_array().unwrap().iter().find(|p| p["project_id"] == beta.as_str()).unwrap().clone();
+    assert_eq!((in_beta["scope_enforced"].as_bool(), in_beta["tasks"][0]["title"].as_str()), (Some(true), Some("map the login flow")), "{in_beta}");
+    assert!(in_beta["actions"].as_array().unwrap().iter().any(|a| a["action_type"] == "replay.oneshot" && a["actor_kind"] == "agent"), "{in_beta}");
+    assert_eq!(in_beta["recent_requests_refused_by_scope"], 2, "{in_beta}");
+    assert_eq!(in_beta["recent_exchanges"].as_array().unwrap().len(), 4);
+    assert!(activity["projects"].as_array().unwrap().iter().all(|p| p["project_id"] != alpha.as_str()), "{activity}");
+
+    // Taking a project away narrows the token; taking the last one revokes it.
+    let (code, body) = http_call(addr, "POST", &format!("/api/agents/{a1_id}/projects/{gamma}/remove"), Some(root), None, None, None).await;
+    assert_eq!((code, json(&body)["project_ids"].clone(), json(&body)["revoked"].as_bool()), (200, serde_json::json!([beta]), Some(false)), "{body}");
+    let (code, _) = http_call(addr, "GET", &format!("/api/projects/{gamma}/tasks"), Some(&a1_token), None, None, None).await;
+    assert_eq!(code, 403);
+    let (_, body) = http_call(addr, "POST", &format!("/api/agents/{a1_id}/projects/{beta}/remove"), Some(root), None, None, None).await;
+    assert_eq!(json(&body)["revoked"], true, "{body}");
+    let (code, _) = http_call(addr, "GET", &format!("/api/projects/{beta}/tasks"), Some(&a1_token), None, None, None).await;
+    assert_eq!(code, 401);
+
+    node.shutdown();
+}
+
+trait Pipe: Sized {
+    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T { f(self) }
+}
+impl<T> Pipe for T {}

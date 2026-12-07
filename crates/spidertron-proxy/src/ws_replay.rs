@@ -240,6 +240,11 @@ pub async fn replay_ws_conversation(
         .unwrap_or_default();
 
     let scheme = if conv.use_tls { "https" } else { "http" };
+    if let Some(reason) = crate::agent_scope::agent_scope_violation(
+        store.as_ref(), &conv.project_id, &attribution, scheme, &conv.target_host, conv.target_port, &path,
+    ) {
+        return Err(reason);
+    }
     let scope_rules = store.list_scope_rules(&conv.project_id).unwrap_or_default();
     let in_scope = is_in_scope(
         &scope_rules,

@@ -186,6 +186,18 @@ pub async fn execute_replay_group(
     session_id: Option<String>,
 ) -> Result<ReplayGroupRunResult, String> {
     collection.validate()?;
+    // Three of the four modes open their own connections, so a confined agent is checked
+    // against every step before anything is sent.
+    for step in &collection.steps {
+        let raw = decode_step_bytes(step).unwrap_or_default();
+        let path = crate::agent_scope::raw_request_path(&raw);
+        let scheme = if step.use_tls { "https" } else { "http" };
+        if let Some(reason) = crate::agent_scope::agent_scope_violation(
+            store.as_ref(), project_id, &attribution, scheme, &step.target_host, step.target_port, &path,
+        ) {
+            return Err(reason);
+        }
+    }
     match collection.execution_mode {
         GroupExecutionMode::SequentialSeparate => {
             run_sequential_separate(store, events, project_id, collection, attribution, session_id)

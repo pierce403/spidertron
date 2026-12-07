@@ -370,7 +370,7 @@ async fn cli_pairing_prints_a_code_the_operator_approves_and_collects_the_token(
     // Policy from the CLI; a waiting `pair` returns the token as soon as the policy approves.
     let (ok, out, err) = run_cli(&api_url, root, &["pairing", "policy", "--mode", "auto-approve", "--token-lifetime-secs", "900"]).await;
     assert!(ok, "{err}");
-    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), serde_json::json!({"mode": "auto_approve", "role": "request_gen", "token_lifetime_secs": 900}));
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), serde_json::json!({"mode": "auto_approve", "role": "request_gen", "token_lifetime_secs": 900, "auto_approve_project_ids": []}));
     let (ok, out, err) = run_cli_plain(&api_url, None, &["--json", "pair", "--name", "auto-agent", "--wait-secs", "30"]).await;
     assert!(ok, "{err}");
     let first: Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
@@ -383,5 +383,57 @@ async fn cli_pairing_prints_a_code_the_operator_approves_and_collects_the_token(
     assert!(!ok && err.contains("pairing request was rejected"), "{err}");
     let (ok, _, err) = run_cli(&api_url, root, &["pairing", "policy", "--mode", "sometimes"]).await;
     assert!(!ok, "{err}");
+
+    // With the operator token the CLI sets up a project, lets it be granted without asking
+    // and makes tokens permanent; an agent then asks for that project by name.
+    let (ok, out, err) = run_cli(&api_url, root, &["projects", "create", "beta"]).await;
+    assert!(ok, "{err}");
+    let beta = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().to_string();
+    let (ok, out, err) = run_cli(&api_url, root, &["pairing", "policy", "--mode", "ask", "--no-expiry", "--auto-approve-projects", "BETA"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(),
+        serde_json::json!({"mode": "ask", "role": "request_gen", "token_lifetime_secs": null, "auto_approve_project_ids": [beta]}));
+    let (ok, _, err) = run_cli(&api_url, root, &["pairing", "policy", "--auto-approve-projects", "nope"]).await;
+    assert!(!ok && err.contains("unknown project"), "{err}");
+    let (ok, out, err) = run_cli_plain(&api_url, None, &["pair", "--name", "multi", "--projects", "beta", "--wait-secs", "30"]).await;
+    assert!(ok, "{err}");
+    let multi = field(&out, "Token:").expect("token");
+    assert!(out.contains(&format!("Projects: {beta}")), "{out}");
+
+    // The agent asks for a second project on the same token; that one waits for the operator.
+    let (ok, _, err) = run_cli_plain(&api_url, None, &["pair", "--add-to-token", "--projects", "cli-pairing", "--wait-secs", "0"]).await;
+    assert!(!ok && err.contains("needs the agent's own token"), "{err}");
+    let (ok, out, err) = run_cli_plain(&api_url, Some(&multi), &["pair", "--add-to-token", "--projects", "cli-pairing", "--wait-secs", "0"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("Agent name:   multi"), "{out}");
+    let (more_code, more_id, more_secret) = (field(&out, "Pairing code:").unwrap(), field(&out, "Request id:").unwrap(), field(&out, "Secret:").unwrap());
+    let (ok, _, err) = run_cli(&api_url, root, &["pairing", "approve", &more_code]).await;
+    assert!(ok, "{err}");
+    let (ok, out, err) = run_cli_plain(&api_url, None, &["pair", "--request-id", &more_id, "--secret", &more_secret]).await;
+    assert!(ok && out.contains("Your existing token now also covers"), "{out} {err}");
+
+    // Agents from the operator side: list, confine, inspect, take a project away.
+    let (ok, out, err) = run_cli(&api_url, root, &["agents", "list"]).await;
+    assert!(ok, "{err}");
+    let agents: Value = serde_json::from_str(&out).unwrap();
+    let entry = agents["agents"].as_array().unwrap().iter().find(|a| a["name"] == "multi").unwrap();
+    assert_eq!((entry["project_ids"].as_array().unwrap().len(), entry["expires_at_ms"].is_null(), entry["state"].as_str()), (2, true, Some("active")), "{entry}");
+    let (ok, _, err) = run_cli(&api_url, &multi, &["agents", "list"]).await;
+    assert!(!ok && err.contains("403"), "{err}");
+    let (ok, out, err) = run_cli(&api_url, root, &["agents", "scope", "beta"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["scope_enforced_project_ids"], serde_json::json!([beta]));
+    let (ok, out, err) = run_cli(&api_url, &multi, &["--project", &beta, "tasks", "create", "enumerate endpoints"]).await;
+    assert!(ok, "{out} {err}");
+    let (ok, out, err) = run_cli(&api_url, root, &["agents", "activity", "multi"]).await;
+    assert!(ok, "{err}");
+    let activity: Value = serde_json::from_str(&out).unwrap();
+    let in_beta = activity["projects"].as_array().unwrap().iter().find(|p| p["project_id"] == beta.as_str()).unwrap();
+    assert_eq!((in_beta["scope_enforced"].as_bool(), in_beta["tasks"][0]["title"].as_str()), (Some(true), Some("enumerate endpoints")), "{in_beta}");
+    let (ok, out, err) = run_cli(&api_url, root, &["agents", "scope", "beta", "--off"]).await;
+    assert!(ok && serde_json::from_str::<Value>(&out).unwrap()["scope_enforced_project_ids"] == serde_json::json!([]), "{out} {err}");
+    let (ok, out, err) = run_cli(&api_url, root, &["agents", "remove-project", "multi", "beta"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["project_ids"].as_array().unwrap().len(), 1, "{out}");
     node.shutdown();
 }

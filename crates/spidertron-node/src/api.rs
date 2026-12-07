@@ -157,6 +157,10 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/pairing/policy", put(pairing_set_policy))
         .route("/api/pairing/requests/{rid}/approve", post(pairing_approve))
         .route("/api/pairing/requests/{rid}/reject", post(pairing_reject))
+        .route("/api/agents", get(agents_overview))
+        .route("/api/agents/scope", put(agents_set_scope))
+        .route("/api/agents/{name}/activity", get(agent_activity))
+        .route("/api/agents/{tid}/projects/{pid}/remove", post(agent_remove_project))
         // Sequenced Event Cursors & Live WebSocket Stream (PAR-28)
         .route("/api/events", get(list_events_since))
         .route("/api/ws", get(ws_events))
@@ -446,9 +450,13 @@ async fn health() -> impl IntoResponse {
 
 #[derive(Deserialize)]
 struct PairRequestBody {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     role: Option<String>,
+    /// Project names or ids; none means the node's active project.
+    #[serde(default)]
+    projects: Vec<String>,
 }
 
 fn pairing_error(error: spidertron_core::pairing::PairingError) -> ApiErr {
@@ -467,6 +475,7 @@ fn pairing_agent_view(view: &spidertron_core::pairing::PairingRequestView) -> se
     serde_json::json!({
         "request_id": view.id, "agent_name": view.agent_name, "pairing_code": view.pairing_code,
         "status": view.status, "requested_role": view.requested_role, "granted_role": view.granted_role,
+        "project_ids": view.project_ids, "adds_to_existing_credential": view.existing_token_id.is_some(),
         "expires_at_ms": view.expires_at_ms, "poll_path": format!("/api/pair/request/{}", view.id),
     })
 }
@@ -474,11 +483,38 @@ fn pairing_agent_view(view: &spidertron_core::pairing::PairingRequestView) -> se
 async fn pair_request(
     State(rt): State<Arc<NodeRuntime>>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PairRequestBody>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
+    use spidertron_core::pairing::PairingError as E;
     let role = spidertron_core::pairing::parse_requested_role(body.role.as_deref())
         .map_err(|e| typed_err(StatusCode::BAD_REQUEST, "invalid_role", e))?;
-    let new = rt.pairing_request(&body.name, role, Some(peer.ip().to_string())).map_err(pairing_error)?;
+    // This route is open, so a credential is read here: a paired agent that sends its own
+    // token is asking for more projects on it.
+    let existing = match headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ")).map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let ctx = rt.resolve_auth_token(Some(raw))
+                .map_err(|(status, code, msg)| typed_err(StatusCode::from_u16(status).unwrap_or(StatusCode::UNAUTHORIZED), code, msg))?;
+            let token = ctx.token_id.as_deref().and_then(|id| rt.paired_agent_token(id));
+            Some(token.ok_or_else(|| typed_err(StatusCode::BAD_REQUEST, "not_a_paired_agent",
+                "only a credential obtained by pairing can ask for more projects"))?)
+        }
+        None => None,
+    };
+    let new = rt.pairing_request(&body.name, role, &body.projects, existing.as_ref(), Some(peer.ip().to_string()))
+        .map_err(|text| {
+            if text == E::TooManyPending.to_string() {
+                typed_err(StatusCode::TOO_MANY_REQUESTS, "too_many_pairing_requests", text)
+            } else if text.starts_with("unknown project") {
+                typed_err(StatusCode::NOT_FOUND, "unknown_project", text)
+            } else if text.contains("agent name") {
+                typed_err(StatusCode::BAD_REQUEST, "invalid_agent_name", text)
+            } else {
+                typed_err(StatusCode::BAD_REQUEST, "invalid_pairing_request", text)
+            }
+        })?;
     let mut out = pairing_agent_view(&new.view);
     out["secret"] = serde_json::json!(new.secret);
     out["secret_header"] = serde_json::json!("X-Spidertron-Pairing-Secret");
@@ -517,7 +553,8 @@ async fn pairing_set_policy(
     let pid = rt.proxy_ctx.current_project_id();
     let attr = attribution_from_headers(&headers, &rt, None, None, None);
     rt.record_action(&pid, &attr, "pairing.policy", "pairing", "policy",
-        format!("Set agent pairing policy to {:?} (role {}, {} s)", policy.mode, policy.role.as_str(), policy.token_lifetime_secs),
+        format!("Set agent pairing policy to {:?} (role {}, {})", policy.mode, policy.role.as_str(),
+            policy.token_lifetime_secs.map(|secs| format!("{secs} s")).unwrap_or_else(|| "no expiry".into())),
         serde_json::json!({ "policy": policy }));
     Ok(Json(policy))
 }
@@ -558,6 +595,63 @@ async fn pairing_reject(
     Path(rid): Path<String>,
 ) -> Result<Json<spidertron_core::pairing::PairingRequestView>, ApiErr> {
     rt.pairing_reject(&rid, "operator").map(Json).map_err(pairing_decision_error)
+}
+
+async fn agents_overview(State(rt): State<Arc<NodeRuntime>>) -> Json<serde_json::Value> {
+    Json(rt.agents_overview())
+}
+
+#[derive(Deserialize)]
+struct AgentActivityQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn agent_activity(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(name): Path<String>,
+    Query(q): Query<AgentActivityQuery>,
+) -> Json<serde_json::Value> {
+    Json(rt.agent_activity(&name, q.limit.unwrap_or(50)))
+}
+
+#[derive(Deserialize)]
+struct AgentScopeBody {
+    project_id: String,
+    enforced: bool,
+}
+
+async fn agents_set_scope(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<AgentScopeBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let ids = rt.resolve_project_refs(std::slice::from_ref(&body.project_id))
+        .map_err(|e| typed_err(StatusCode::NOT_FOUND, "unknown_project", e))?;
+    let pid = &ids[0];
+    spidertron_proxy::set_agent_scope_enforced(rt.store.as_ref(), pid, body.enforced)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(pid, &attr, "agents.scope", "project", pid,
+        format!("Agents are {} this project's scope", if body.enforced { "now confined to" } else { "no longer confined to" }),
+        serde_json::json!({ "enforced": body.enforced }));
+    Ok(Json(serde_json::json!({
+        "project_id": pid, "enforced": body.enforced,
+        "scope_enforced_project_ids": spidertron_proxy::agent_scope_enforced_projects(rt.store.as_ref()),
+    })))
+}
+
+async fn agent_remove_project(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Path((tid, pid)): Path<(String, String)>,
+) -> Result<Json<ApiTokenPublicView>, ApiErr> {
+    let view = rt.remove_agent_project(&tid, &pid).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(&pid, &attr, "agents.remove_project", "token", &tid,
+        format!("Removed this project from agent '{}'{}", view.principal, if view.revoked { " and revoked its credential" } else { "" }),
+        serde_json::json!({ "token_id": tid, "revoked": view.revoked }));
+    Ok(Json(view))
 }
 
 async fn auth_middleware(
@@ -636,6 +730,10 @@ async fn auth_middleware(
         return resp;
     }
 
+    if let Some(agent) = auth_ctx.token_id.as_deref().and_then(|id| rt.paired_agent_token(id)) {
+        rt.note_agent_request(&agent.id, req.method().as_str(), req.uri().path());
+    }
+
     req.extensions_mut().insert(auth_ctx.clone());
     let mut resp = ACTIVE_AUTH_CONTEXT
         .scope(auth_ctx, next.run(req))
@@ -654,6 +752,18 @@ fn attribution_from_headers(
     kind_override: Option<&str>,
     task_override: Option<&str>,
 ) -> ActorAttribution {
+    // A paired agent is always itself: it cannot name another actor or call itself a person,
+    // which is what scope confinement and the activity view rely on.
+    if let Some(agent) = rt.current_paired_agent() {
+        let task = task_override
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                headers.get("x-spidertron-task").and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.trim().is_empty()).map(|s| s.to_string())
+            });
+        return ActorAttribution::new(agent.principal, ActorKind::Agent, task);
+    }
     let actor = actor_override
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {

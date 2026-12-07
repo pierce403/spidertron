@@ -19,7 +19,7 @@ pub const COLLECT_LIFETIME_MS: i64 = 10 * 60 * 1000;
 pub const MAX_AGENT_NAME_CHARS: usize = 64;
 /// Characters of a pairing code: 26 symbols of 5 bits, 130 bits.
 pub const PAIRING_CODE_SYMBOLS: usize = 26;
-pub const DEFAULT_TOKEN_LIFETIME_SECS: i64 = 24 * 60 * 60;
+pub const MAX_REQUESTED_PROJECTS: usize = 16;
 pub const MAX_TOKEN_LIFETIME_SECS: i64 = 90 * 24 * 60 * 60;
 
 /// No I, L, O or U: the code is read by a person comparing two screens.
@@ -42,22 +42,22 @@ pub struct PairingPolicy {
     /// The most a paired agent can be granted; `admin` is never granted by pairing.
     #[serde(default = "default_role")]
     pub role: ApiTokenRole,
-    /// Lifetime of a granted token.
-    #[serde(default = "default_lifetime")]
-    pub token_lifetime_secs: i64,
+    /// Lifetime of a granted token; absent means it does not expire.
+    #[serde(default)]
+    pub token_lifetime_secs: Option<i64>,
+    /// While the mode is `ask`, a request that names only these projects is approved without
+    /// asking. Has no effect in the two automatic modes.
+    #[serde(default)]
+    pub auto_approve_project_ids: Vec<String>,
 }
 
 fn default_role() -> ApiTokenRole {
     ApiTokenRole::RequestGen
 }
 
-fn default_lifetime() -> i64 {
-    DEFAULT_TOKEN_LIFETIME_SECS
-}
-
 impl Default for PairingPolicy {
     fn default() -> Self {
-        Self { mode: PairingMode::Ask, role: default_role(), token_lifetime_secs: default_lifetime() }
+        Self { mode: PairingMode::Ask, role: default_role(), token_lifetime_secs: None, auto_approve_project_ids: Vec::new() }
     }
 }
 
@@ -66,10 +66,32 @@ impl PairingPolicy {
         if self.role == ApiTokenRole::Admin {
             return Err("pairing never grants the admin role; create an admin token explicitly".into());
         }
-        if !(60..=MAX_TOKEN_LIFETIME_SECS).contains(&self.token_lifetime_secs) {
-            return Err(format!("token_lifetime_secs must be between 60 and {MAX_TOKEN_LIFETIME_SECS}"));
+        validate_lifetime(self.token_lifetime_secs)?;
+        if self.auto_approve_project_ids.len() > 256 {
+            return Err("at most 256 projects can be approved automatically".into());
         }
         Ok(())
+    }
+
+    /// What the policy decides for a request for `project_ids`, if anything.
+    pub fn decision_for(&self, project_ids: &[String]) -> Option<bool> {
+        match self.mode {
+            PairingMode::AutoApprove => Some(true),
+            PairingMode::AutoReject => Some(false),
+            PairingMode::Ask => (!project_ids.is_empty()
+                && project_ids.iter().all(|id| self.auto_approve_project_ids.contains(id)))
+                .then_some(true),
+        }
+    }
+}
+
+/// A token lifetime is either absent (no expiry) or between a minute and ninety days.
+pub fn validate_lifetime(secs: Option<i64>) -> Result<(), String> {
+    match secs {
+        Some(secs) if !(60..=MAX_TOKEN_LIFETIME_SECS).contains(&secs) => Err(format!(
+            "token lifetime must be between 60 and {MAX_TOKEN_LIFETIME_SECS} seconds, or absent for no expiry"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -90,6 +112,13 @@ pub struct PairingRequestView {
     /// Shown to the agent and to the operator, who compares the two.
     pub pairing_code: String,
     pub requested_role: ApiTokenRole,
+    /// Projects the agent asks to work in, already resolved to existing project ids.
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    /// Set when a paired agent asks for more projects: the credential that would be widened.
+    /// Absent for a new agent, which gets a new credential.
+    #[serde(default)]
+    pub existing_token_id: Option<String>,
     pub status: PairingStatus,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
@@ -268,8 +297,10 @@ impl PairingBook {
         (changed, uncollected)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn request(
         &mut self, id: String, agent_name: &str, requested_role: ApiTokenRole,
+        project_ids: Vec<String>, existing_token_id: Option<String>,
         remote_addr: Option<String>, now_ms: i64,
     ) -> Result<NewPairing, PairingError> {
         let agent_name = validate_agent_name(agent_name)?;
@@ -280,6 +311,7 @@ impl PairingBook {
         let secret = generate_pairing_secret();
         let view = PairingRequestView {
             id, agent_name, pairing_code: generate_pairing_code(), requested_role,
+            project_ids, existing_token_id,
             status: PairingStatus::Pending, created_at_ms: now_ms,
             expires_at_ms: now_ms + PENDING_LIFETIME_MS, remote_addr,
             decided_by: None, decided_at_ms: None, granted_role: None, token_id: None, collected: false,
@@ -306,18 +338,22 @@ impl PairingBook {
         Ok(entry)
     }
 
-    /// Records an approval with the token minted for it.
+    /// Records an approval. `token` is the new credential's plaintext, or `None` when an
+    /// existing credential was widened and there is nothing to collect.
+    #[allow(clippy::too_many_arguments)]
     pub fn approve(
         &mut self, id: &str, decided_by: &str, granted_role: ApiTokenRole,
-        token_id: String, token: String, now_ms: i64,
+        project_ids: Vec<String>, token_id: String, token: Option<String>, now_ms: i64,
     ) -> Result<PairingRequestView, PairingError> {
         let entry = self.pending_mut(id)?;
+        entry.view.project_ids = project_ids;
+        entry.view.collected = token.is_none();
         entry.view.status = PairingStatus::Approved;
         entry.view.decided_by = Some(decided_by.to_string());
         entry.view.decided_at_ms = Some(now_ms);
         entry.view.granted_role = Some(granted_role);
         entry.view.token_id = Some(token_id);
-        entry.token = Some(token);
+        entry.token = token;
         Ok(entry.view.clone())
     }
 
@@ -382,21 +418,35 @@ mod tests {
         assert_eq!(grant_role(ApiTokenRole::ReadOnly, ApiTokenRole::RequestGen), ApiTokenRole::ReadOnly);
         assert_eq!(grant_role(ApiTokenRole::RequestGen, ApiTokenRole::RequestGen), ApiTokenRole::RequestGen);
         let mut policy = PairingPolicy::default();
-        assert_eq!((policy.mode, policy.role, policy.token_lifetime_secs), (PairingMode::Ask, ApiTokenRole::RequestGen, 86_400));
+        // A granted token does not expire unless the operator sets a lifetime.
+        assert_eq!((policy.mode, policy.role, policy.token_lifetime_secs), (PairingMode::Ask, ApiTokenRole::RequestGen, None));
         assert!(policy.validate().is_ok());
         policy.role = ApiTokenRole::Admin;
         assert!(policy.validate().is_err());
-        policy = PairingPolicy { token_lifetime_secs: 59, ..PairingPolicy::default() };
+        policy = PairingPolicy { token_lifetime_secs: Some(59), ..PairingPolicy::default() };
         assert!(policy.validate().is_err());
+        policy.token_lifetime_secs = Some(3_600);
+        assert!(policy.validate().is_ok() && validate_lifetime(None).is_ok() && validate_lifetime(Some(MAX_TOKEN_LIFETIME_SECS + 1)).is_err());
+        // Listed projects are approved without asking; anything else waits for the operator.
+        let (a, b, c) = ("a".to_string(), "b".to_string(), "c".to_string());
+        let listed = PairingPolicy { auto_approve_project_ids: vec![a.clone(), b.clone()], ..PairingPolicy::default() };
+        assert_eq!(listed.decision_for(&[a.clone()]), Some(true));
+        assert_eq!(listed.decision_for(&[a.clone(), b.clone()]), Some(true));
+        assert_eq!(listed.decision_for(&[a.clone(), c.clone()]), None);
+        assert_eq!(listed.decision_for(&[]), None);
+        assert_eq!(PairingPolicy::default().decision_for(&[a.clone()]), None);
+        assert_eq!(PairingPolicy { mode: PairingMode::AutoReject, ..listed.clone() }.decision_for(&[a.clone()]), Some(false));
+        assert_eq!(PairingPolicy { mode: PairingMode::AutoApprove, ..PairingPolicy::default() }.decision_for(&[c]), Some(true));
         // An older saved policy without the newer fields still loads.
         let loaded: PairingPolicy = serde_json::from_str(r#"{"mode":"auto_reject"}"#).unwrap();
-        assert_eq!((loaded.mode, loaded.role), (PairingMode::AutoReject, ApiTokenRole::RequestGen));
+        assert_eq!((loaded.mode, loaded.role, loaded.token_lifetime_secs), (PairingMode::AutoReject, ApiTokenRole::RequestGen, None));
+        assert!(loaded.auto_approve_project_ids.is_empty());
     }
 
     #[test]
     fn a_request_is_decided_once_and_its_token_is_collected_once_with_the_secret() {
         let mut book = PairingBook::default();
-        let new = book.request("r1".into(), "recon-bot", ApiTokenRole::RequestGen, Some("127.0.0.1".into()), 1_000).unwrap();
+        let new = book.request("r1".into(), "recon-bot", ApiTokenRole::RequestGen, vec!["p1".into()], None, Some("127.0.0.1".into()), 1_000).unwrap();
         assert_eq!((new.view.status, new.view.expires_at_ms), (PairingStatus::Pending, 1_000 + PENDING_LIFETIME_MS));
         assert!(!format!("{:?}", new.view).contains(&new.secret));
 
@@ -405,9 +455,9 @@ mod tests {
         let waiting = book.poll("r1", &new.secret).unwrap();
         assert_eq!((waiting.view.status, waiting.token), (PairingStatus::Pending, None));
 
-        let approved = book.approve("r1", "operator", ApiTokenRole::RequestGen, "t1".into(), "spdr_secret".into(), 2_000).unwrap();
+        let approved = book.approve("r1", "operator", ApiTokenRole::RequestGen, vec!["p1".into()], "t1".into(), Some("spdr_secret".into()), 2_000).unwrap();
         assert_eq!((approved.status, approved.token_id.as_deref(), approved.collected), (PairingStatus::Approved, Some("t1"), false));
-        assert_eq!(book.approve("r1", "operator", ApiTokenRole::RequestGen, "t2".into(), "x".into(), 2_001), Err(PairingError::NotPending));
+        assert_eq!(book.approve("r1", "operator", ApiTokenRole::RequestGen, vec![], "t2".into(), Some("x".into()), 2_001), Err(PairingError::NotPending));
         assert_eq!(book.reject("r1", "operator", 2_001), Err(PairingError::NotPending));
         // The list never carries the token or the secret.
         let listed = serde_json::to_string(&book.list()).unwrap();
@@ -419,29 +469,35 @@ mod tests {
         let second = book.poll("r1", &new.secret).unwrap();
         assert_eq!((second.token, second.view.collected, second.view.status), (None, true, PairingStatus::Approved));
 
-        let other = book.request("r2".into(), "other", ApiTokenRole::ReadOnly, None, 3_000).unwrap();
+        let other = book.request("r2".into(), "other", ApiTokenRole::ReadOnly, vec![], None, None, 3_000).unwrap();
         assert_eq!(book.reject("r2", "policy", 3_001).unwrap().status, PairingStatus::Rejected);
         assert_eq!(book.poll("r2", &other.secret).unwrap().token, None);
         assert_eq!(book.list().iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["r2", "r1"]);
+
+        // Widening an existing credential leaves nothing to collect.
+        book.request("r3".into(), "recon-bot", ApiTokenRole::RequestGen, vec!["p2".into()], Some("t1".into()), None, 4_000).unwrap();
+        let widened = book.approve("r3", "operator", ApiTokenRole::RequestGen, vec!["p2".into()], "t1".into(), None, 4_001).unwrap();
+        assert_eq!((widened.collected, widened.existing_token_id.as_deref(), widened.project_ids.clone()), (true, Some("t1"), vec!["p2".to_string()]));
+        assert!(book.sweep(4_001 + COLLECT_LIFETIME_MS).1.is_empty(), "a widened credential is never revoked by the sweep");
     }
 
     #[test]
     fn pending_requests_are_capped_and_expire_and_uncollected_tokens_are_handed_back() {
         let mut book = PairingBook::default();
         for n in 0..MAX_PENDING_REQUESTS {
-            book.request(format!("p{n}"), "bot", ApiTokenRole::RequestGen, None, 0).unwrap();
+            book.request(format!("p{n}"), "bot", ApiTokenRole::RequestGen, vec![], None, None, 0).unwrap();
         }
-        assert_eq!(book.request("extra".into(), "bot", ApiTokenRole::RequestGen, None, 0).unwrap_err(), PairingError::TooManyPending);
-        book.approve("p0", "operator", ApiTokenRole::RequestGen, "tok-0".into(), "plain".into(), 10).unwrap();
+        assert_eq!(book.request("extra".into(), "bot", ApiTokenRole::RequestGen, vec![], None, None, 0).unwrap_err(), PairingError::TooManyPending);
+        book.approve("p0", "operator", ApiTokenRole::RequestGen, vec![], "tok-0".into(), Some("plain".into()), 10).unwrap();
         // A decision frees a slot.
-        book.request("extra".into(), "bot", ApiTokenRole::RequestGen, None, 20).unwrap();
+        book.request("extra".into(), "bot", ApiTokenRole::RequestGen, vec![], None, None, 20).unwrap();
 
         let (changed, revoke) = book.sweep(PENDING_LIFETIME_MS - 1);
         assert!(changed.is_empty() && revoke.is_empty());
         let (changed, revoke) = book.sweep(PENDING_LIFETIME_MS);
         assert_eq!(changed.len(), MAX_PENDING_REQUESTS - 1);
         assert!(changed.iter().all(|view| view.status == PairingStatus::Expired) && revoke.is_empty());
-        assert_eq!(book.approve("p1", "operator", ApiTokenRole::RequestGen, "t".into(), "x".into(), PENDING_LIFETIME_MS), Err(PairingError::NotPending));
+        assert_eq!(book.approve("p1", "operator", ApiTokenRole::RequestGen, vec![], "t".into(), Some("x".into()), PENDING_LIFETIME_MS), Err(PairingError::NotPending));
         // The approved but never collected token is revoked after its window.
         let (changed, revoke) = book.sweep(10 + COLLECT_LIFETIME_MS);
         assert_eq!(revoke, vec!["tok-0".to_string()]);
@@ -452,7 +508,7 @@ mod tests {
         // Resolved history is bounded.
         let mut book = PairingBook::default();
         for n in 0..(MAX_RESOLVED_REQUESTS + 5) {
-            book.request(format!("h{n}"), "bot", ApiTokenRole::RequestGen, None, n as i64).unwrap();
+            book.request(format!("h{n}"), "bot", ApiTokenRole::RequestGen, vec![], None, None, n as i64).unwrap();
             book.reject(&format!("h{n}"), "operator", n as i64).unwrap();
         }
         book.sweep(1_000);

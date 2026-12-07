@@ -226,6 +226,12 @@ enum Commands {
         /// Role to ask for: request_gen or read_only
         #[arg(long, default_value = "request_gen")]
         role: String,
+        /// Projects to ask for, by name or id, comma separated; the node's active project when absent
+        #[arg(long = "projects", value_delimiter = ',')]
+        projects: Vec<String>,
+        /// Ask for more projects on the credential given with --token instead of a new one
+        #[arg(long)]
+        add_to_token: bool,
         /// Seconds to wait for the decision; 0 prints the request and returns at once
         #[arg(long, default_value_t = 600)]
         wait_secs: u64,
@@ -240,6 +246,12 @@ enum Commands {
     Pairing {
         #[command(subcommand)]
         cmd: PairingCmd,
+    },
+    /// Operator view of paired agents: who they are, what they are doing, and whether a
+    /// project confines them to its scope
+    Agents {
+        #[command(subcommand)]
+        cmd: AgentsCmd,
     },
     /// Fetch sequenced node events using a monotonic cursor (PAR-28)
     Events {
@@ -786,8 +798,12 @@ enum PairingCmd {
         /// Grant less than the policy allows: read_only or request_gen
         #[arg(long)]
         role: Option<String>,
-        #[arg(long)]
+        /// Token lifetime for this approval, overriding the policy
+        #[arg(long, conflicts_with = "no_expiry")]
         expires_in_secs: Option<i64>,
+        /// Give this approval a token that does not expire, overriding the policy
+        #[arg(long)]
+        no_expiry: bool,
     },
     Reject { code_or_id: String },
     /// Show the policy, or change it when an option is given
@@ -798,9 +814,41 @@ enum PairingCmd {
         /// Most a paired agent can get: read_only or request_gen
         #[arg(long)]
         role: Option<String>,
-        #[arg(long)]
+        /// Lifetime of tokens granted from now on, 60 seconds to 90 days
+        #[arg(long, conflicts_with = "no_expiry")]
         token_lifetime_secs: Option<i64>,
+        /// Granted tokens do not expire (the default)
+        #[arg(long)]
+        no_expiry: bool,
+        /// Projects whose requests are approved without asking, by name or id, comma
+        /// separated; replaces the list
+        #[arg(long = "auto-approve-projects", value_delimiter = ',', conflicts_with = "ask_for_every_project")]
+        auto_approve_projects: Vec<String>,
+        /// Empty the list of projects approved without asking
+        #[arg(long)]
+        ask_for_every_project: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum AgentsCmd {
+    /// Paired agents with role, projects, state and where each was last seen
+    List,
+    /// What one agent has done: ledger entries, tasks, scans and recent requests per project
+    Activity {
+        name: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Confine agents to a project's Include scope, or lift that (project by name or id)
+    Scope {
+        project: String,
+        /// Lift the confinement instead of setting it
+        #[arg(long)]
+        off: bool,
+    },
+    /// Take a project away from an agent; taking its last project revokes the credential
+    RemoveProject { agent: String, project: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1113,6 +1161,21 @@ impl ApiClient {
             .map(|s| s.to_string())
             .ok_or_else(|| anyhow!("could not determine active project id"))
     }
+}
+
+fn pairing_project_list(view: &Value) -> String {
+    let ids: Vec<&str> = view["project_ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+    if ids.is_empty() { "-".into() } else { ids.join(", ") }
+}
+
+/// A project id from a name or an id, as the operator typed it.
+async fn resolve_project_ref(client: &ApiClient, wanted: &str) -> Result<String> {
+    let projects = client.request_json("GET", "/api/projects", None).await?;
+    let list = projects["projects"].as_array().cloned().unwrap_or_default();
+    list.iter().find(|p| p["id"] == wanted)
+        .or_else(|| list.iter().find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(wanted))))
+        .and_then(|p| p["id"].as_str().map(str::to_string))
+        .ok_or_else(|| anyhow!("unknown project '{wanted}'"))
 }
 
 fn urlencode(s: &str) -> String {
@@ -1604,7 +1667,7 @@ async fn async_main() -> Result<()> {
     let mut client = ApiClient::new(&cli)?;
 
     match command {
-        Commands::Pair { name, role, wait_secs, request_id, secret } => {
+        Commands::Pair { name, role, projects, add_to_token, wait_secs, request_id, secret } => {
             let (request_id, secret) = match request_id {
                 Some(id) => {
                     let secret = secret.or_else(|| std::env::var("SPIDERTRON_PAIRING_SECRET").ok())
@@ -1612,10 +1675,21 @@ async fn async_main() -> Result<()> {
                     (id, secret)
                 }
                 None => {
-                    let name = name.ok_or_else(|| anyhow!("--name is required to ask for pairing"))?;
-                    // A request is anonymous by definition; a stale token must not make it fail.
-                    client.token = None;
-                    let asked = client.request_json("POST", "/api/pair/request", Some(json!({ "name": name, "role": role }))).await?;
+                    let name = if add_to_token {
+                        if client.token.is_none() {
+                            return Err(anyhow!("--add-to-token needs the agent's own token (--token or SPIDERTRON_TOKEN)"));
+                        }
+                        if projects.is_empty() {
+                            return Err(anyhow!("--add-to-token needs --projects"));
+                        }
+                        name.unwrap_or_default()
+                    } else {
+                        // A first request is anonymous; a stale token must not make it fail.
+                        client.token = None;
+                        name.ok_or_else(|| anyhow!("--name is required to ask for pairing"))?
+                    };
+                    let asked = client.request_json("POST", "/api/pair/request",
+                        Some(json!({ "name": name, "role": role, "projects": projects }))).await?;
                     let code = asked["pairing_code"].as_str().unwrap_or_default().to_string();
                     if cli.json {
                         // One compact line first, so a caller can show the code while this waits.
@@ -1623,6 +1697,7 @@ async fn async_main() -> Result<()> {
                     } else {
                         println!("Pairing code: {code}");
                         println!("Agent name:   {}", asked["agent_name"].as_str().unwrap_or(&name));
+                        println!("Projects:     {}", pairing_project_list(&asked));
                         println!("Show this code to the operator and ask them to approve the pairing request with the same code in Spidertron (Agents view, or `spidertron pairing approve {code}`).");
                         if wait_secs == 0 {
                             println!("Request id:   {}", asked["request_id"].as_str().unwrap_or_default());
@@ -1645,6 +1720,14 @@ async fn async_main() -> Result<()> {
             loop {
                 let state = client.request_json("GET", &path, None).await?;
                 match state["status"].as_str().unwrap_or("") {
+                    "approved" if state["adds_to_existing_credential"] == true => {
+                        if cli.json {
+                            print_output(true, &state);
+                        } else {
+                            println!("Approved. Your existing token now also covers: {}", pairing_project_list(&state));
+                        }
+                        return Ok(());
+                    }
                     "approved" => {
                         if state["token"].is_null() {
                             return Err(anyhow!("pairing was approved but the token has already been collected; ask to pair again"));
@@ -1654,7 +1737,8 @@ async fn async_main() -> Result<()> {
                         } else {
                             println!("Approved as {}.", state["granted_role"].as_str().unwrap_or("?"));
                             println!("Token: {}", state["token"].as_str().unwrap_or_default());
-                            println!("Use it with --token or SPIDERTRON_TOKEN. It is shown once.");
+                            println!("Projects: {}", pairing_project_list(&state));
+                            println!("Use it with --token or SPIDERTRON_TOKEN, and name the project with --project <id>. It is shown once.");
                         }
                         return Ok(());
                     }
@@ -1673,7 +1757,8 @@ async fn async_main() -> Result<()> {
                 let val = client.request_json("GET", "/api/pairing", None).await?;
                 print_output(cli.json, &val);
             }
-            PairingCmd::Approve { code_or_id, role, expires_in_secs } => {
+            PairingCmd::Approve { code_or_id, role, expires_in_secs, no_expiry } => {
+                let expires_in_secs = if no_expiry { Some(0) } else { expires_in_secs };
                 let id = resolve_pairing_request(&client, &code_or_id).await?;
                 let val = client.request_json("POST", &format!("/api/pairing/requests/{id}/approve"),
                     Some(json!({ "role": role, "expires_in_secs": expires_in_secs }))).await?;
@@ -1684,10 +1769,12 @@ async fn async_main() -> Result<()> {
                 let val = client.request_json("POST", &format!("/api/pairing/requests/{id}/reject"), Some(json!({}))).await?;
                 print_output(cli.json, &val);
             }
-            PairingCmd::Policy { mode, role, token_lifetime_secs } => {
+            PairingCmd::Policy { mode, role, token_lifetime_secs, no_expiry, auto_approve_projects, ask_for_every_project } => {
                 let overview = client.request_json("GET", "/api/pairing", None).await?;
                 let mut policy = overview["policy"].clone();
-                if mode.is_none() && role.is_none() && token_lifetime_secs.is_none() {
+                let unchanged = mode.is_none() && role.is_none() && token_lifetime_secs.is_none() && !no_expiry
+                    && auto_approve_projects.is_empty() && !ask_for_every_project;
+                if unchanged {
                     print_output(cli.json, &policy);
                 } else {
                     if let Some(mode) = mode {
@@ -1699,9 +1786,48 @@ async fn async_main() -> Result<()> {
                     if let Some(secs) = token_lifetime_secs {
                         policy["token_lifetime_secs"] = json!(secs);
                     }
+                    if no_expiry {
+                        policy["token_lifetime_secs"] = Value::Null;
+                    }
+                    if ask_for_every_project {
+                        policy["auto_approve_project_ids"] = json!([]);
+                    }
+                    if !auto_approve_projects.is_empty() {
+                        let mut ids = Vec::new();
+                        for wanted in &auto_approve_projects {
+                            ids.push(resolve_project_ref(&client, wanted).await?);
+                        }
+                        policy["auto_approve_project_ids"] = json!(ids);
+                    }
                     let val = client.request_json("PUT", "/api/pairing/policy", Some(policy)).await?;
                     print_output(cli.json, &val);
                 }
+            }
+        },
+        Commands::Agents { cmd } => match cmd {
+            AgentsCmd::List => {
+                let val = client.request_json("GET", "/api/agents", None).await?;
+                print_output(cli.json, &val);
+            }
+            AgentsCmd::Activity { name, limit } => {
+                let val = client.request_json("GET", &format!("/api/agents/{}/activity?limit={limit}", urlencode(&name)), None).await?;
+                print_output(cli.json, &val);
+            }
+            AgentsCmd::Scope { project, off } => {
+                let val = client.request_json("PUT", "/api/agents/scope",
+                    Some(json!({ "project_id": project, "enforced": !off }))).await?;
+                print_output(cli.json, &val);
+            }
+            AgentsCmd::RemoveProject { agent, project } => {
+                let overview = client.request_json("GET", "/api/agents", None).await?;
+                let pid = resolve_project_ref(&client, &project).await?;
+                let token_id = overview["agents"].as_array().into_iter().flatten()
+                    .find(|a| (a["name"] == agent.as_str() || a["token_id"] == agent.as_str()) && a["state"] == "active")
+                    .and_then(|a| a["token_id"].as_str())
+                    .ok_or_else(|| anyhow!("no active paired agent named '{agent}'"))?
+                    .to_string();
+                let val = client.request_json("POST", &format!("/api/agents/{token_id}/projects/{pid}/remove"), Some(json!({}))).await?;
+                print_output(cli.json, &val);
             }
         },
         Commands::Status => {

@@ -1267,8 +1267,13 @@ onBeforeUnmount(() => {
     <div v-if="pendingPairings.length && activeView !== 'agents'" class="pairing-alerts" role="alert" aria-label="Agents asking to pair">
       <div v-for="r in pendingPairings.slice(0, 3)" :key="r.id" class="pairing-alert">
         <div>
-          <strong>{{ r.agent_name }}</strong> is asking to pair
+          <strong>{{ r.agent_name }}</strong>
+          {{ r.existing_token_id ? "asks for more projects" : "is asking to pair" }}
           <span class="muted">({{ r.requested_role }}<template v-if="r.remote_addr">, from {{ r.remote_addr }}</template>)</span>
+        </div>
+        <div>
+          Projects:
+          <strong>{{ (r.project_ids ?? []).map((id) => projects.find((p) => p.id === id)?.name ?? id.slice(0, 8)).join(", ") || "-" }}</strong>
         </div>
         <div class="mono pairing-code">{{ r.pairing_code }}</div>
         <div class="muted">Approve only if the agent shows you the same code.</div>

@@ -24,6 +24,11 @@ mod scanner_ssrf;
 mod scanner_time_sql;
 mod scanner_host;
 mod scanner_extension_filter;
+mod agent_scope;
+pub use agent_scope::{
+    agent_scope_enforced, agent_scope_enforced_projects, agent_scope_violation,
+    set_agent_scope_enforced, AGENT_SCOPE_STAGE,
+};
 mod scanner_dispatch;
 mod scanner_redirect;
 pub mod scanner_sql_union;

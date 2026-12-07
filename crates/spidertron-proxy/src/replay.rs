@@ -225,21 +225,50 @@ pub(crate) async fn send_raw_request_direct(
     };
 
     let start = Instant::now();
-    let tx_out = transmit_dispatch(
-        &endpoint,
-        &routing_cfg,
-        fallback_upstream.as_deref(),
-        &req_bytes,
-        &method,
-        &scheme,
-        params.protocol,
-        params.raw_h2_headers.as_deref(),
-        limits,
-        &events,
-        &exchange_id,
-        &params.project_id,
+    // Every request the node originates passes here, so this is where a confined agent stops:
+    // the attempt is recorded like any other failure and nothing reaches the network.
+    let refusal = crate::agent_scope::agent_scope_violation(
+        store.as_ref(), &params.project_id, &params.attribution,
+        &scheme, &params.target_host, params.target_port, &path,
     )
-    .await;
+    .or_else(|| {
+        // A connect address of the agent's choosing would make the named host meaningless.
+        (params.connect_ip.is_some()
+            && params.attribution.actor_kind == spidertron_core::attribution::ActorKind::Agent
+            && crate::agent_scope::agent_scope_enforced(store.as_ref(), &params.project_id))
+        .then(|| "agent scope enforcement: a confined agent cannot choose the connect address".to_string())
+    });
+    let tx_out = if let Some(reason) = refusal {
+        TransmitOutcome {
+            req_bytes_stored: req_bytes.clone(),
+            resp_bytes: Vec::new(),
+            interim_raw: Vec::new(),
+            http_version: "HTTP/1.1".into(),
+            status_code: None,
+            resp_headers: Vec::new(),
+            attempt_state: "failed".into(),
+            failure_stage: crate::agent_scope::AGENT_SCOPE_STAGE.into(),
+            truncated: false,
+            error_text: reason,
+            transforms: Vec::new(),
+        }
+    } else {
+        transmit_dispatch(
+            &endpoint,
+            &routing_cfg,
+            fallback_upstream.as_deref(),
+            &req_bytes,
+            &method,
+            &scheme,
+            params.protocol,
+            params.raw_h2_headers.as_deref(),
+            limits,
+            &events,
+            &exchange_id,
+            &params.project_id,
+        )
+        .await
+    };
     let duration_ms = start.elapsed().as_millis() as i64;
     transforms.extend(tx_out.transforms);
 

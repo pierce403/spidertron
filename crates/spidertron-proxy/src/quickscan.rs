@@ -2608,6 +2608,16 @@ impl QuickScanRunner {
             false,
         );
 
+        // A confined agent cannot widen the scope it is confined to by starting a scan.
+        let confined = req.attribution.actor_kind == spidertron_core::attribution::ActorKind::Agent
+            && crate::agent_scope::agent_scope_enforced(store.as_ref(), &req.project_id);
+        if confined && !already_included {
+            return Err(format!(
+                "agent scope enforcement: {} is outside this project's scope and agents are confined to it",
+                target.url.display_url()
+            ));
+        }
+
         if !already_included {
             let rule = ScopeRule {
                 id: new_id(),

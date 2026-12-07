@@ -724,7 +724,59 @@ export type PairingMode = "ask" | "auto_approve" | "auto_reject";
 export interface PairingPolicy {
   mode: PairingMode;
   role: "read_only" | "request_gen";
-  token_lifetime_secs: number;
+  /** Absent or null: granted tokens do not expire. */
+  token_lifetime_secs?: number | null;
+  /** While the mode is "ask", requests for only these projects are approved without asking. */
+  auto_approve_project_ids?: string[];
+}
+
+export interface PairedAgent {
+  name: string;
+  token_id: string;
+  token_prefix: string;
+  role: string;
+  project_ids: string[];
+  state: "active" | "revoked" | "expired";
+  created_at_ms: number;
+  expires_at_ms?: number | null;
+  last_seen_ms?: number | null;
+  last_project_id?: string | null;
+  last_request?: string | null;
+}
+
+export interface AgentsOverview {
+  agents: PairedAgent[];
+  projects: { id: string; name: string }[];
+  scope_enforced_project_ids: string[];
+  active_project_id: string;
+}
+
+export interface AgentProjectActivity {
+  project_id: string;
+  project_name: string;
+  granted: boolean;
+  scope_enforced: boolean;
+  actions: { id: string; action_type: string; summary: string; task_id?: string | null; created_at_ms: number }[];
+  tasks: { id: string; title: string; status: string; assignee: string; created_by: string; updated_at_ms: number }[];
+  scans: { id: string; target: string; status: string; phase: string; pages_crawled: number; findings: number; created_at_ms: number }[];
+  recent_exchanges: {
+    id: string;
+    sequence_num: number;
+    method: string;
+    host: string;
+    path: string;
+    status_code?: number | null;
+    failure_stage: string;
+    created_at_ms: number;
+  }[];
+  recent_requests_refused_by_scope: number;
+}
+
+export interface AgentActivity {
+  name: string;
+  known: boolean;
+  last_seen?: { at_ms: number; project_id?: string | null; request: string } | null;
+  projects: AgentProjectActivity[];
 }
 
 export interface PairingRequestView {
@@ -732,6 +784,9 @@ export interface PairingRequestView {
   agent_name: string;
   pairing_code: string;
   requested_role: string;
+  project_ids?: string[];
+  /** Set when a paired agent asks for more projects on the credential it already holds. */
+  existing_token_id?: string | null;
   status: "pending" | "approved" | "rejected" | "expired";
   created_at_ms: number;
   expires_at_ms: number;

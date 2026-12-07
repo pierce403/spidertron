@@ -755,3 +755,34 @@ dialog.modal::backdrop {
   background: var(--bg-raised);
   font-size: 12px;
 }
+
+.agents-column {
+  overflow-y: auto;
+}
+
+.agents-column .table-wrap {
+  flex: none;
+  max-height: 260px;
+}
+
+.agent-activity {
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.agent-project {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-project ul {
+  margin: 0 0 4px;
+  padding-left: 16px;
+}
