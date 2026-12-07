@@ -239,7 +239,9 @@ class Adapter:
             return (parts.path or "/") + ("?" + parts.query if parts.query else "")
         return None
 
-    def t_http_request(self, method, path, headers=None, body=None, json_body=None):
+    def t_http_request(self, path, method=None, headers=None, body=None, json_body=None):
+        if not method:  # models leave it out for plain reads
+            method = "POST" if (body or json_body) else "GET"
         path = self._local_path(path)
         if path is None:
             return {"error": "path must start with / (the target host is fixed; other hosts cannot be reached)"}
@@ -262,6 +264,17 @@ class Adapter:
         elif json_body is not None and json_body is not False:
             body = json_body if isinstance(json_body, str) else json.dumps(json_body)
             merged.setdefault("Content-Type", "application/json")
+        if body and not any(k.lower() == "content-type" for k in merged):
+            # A body without a type is usually rejected by the server; name the obvious ones.
+            text = str(body).strip()
+            if text[:1] in "{[":
+                try:
+                    json.loads(text)
+                    merged["Content-Type"] = "application/json"
+                except ValueError:
+                    pass
+            elif re.fullmatch(r"[^=&\s]+=[^&\s]*(&[^=&\s]+=[^&\s]*)*", text):
+                merged["Content-Type"] = "application/x-www-form-urlencoded"
         lines = [f"{str(method).upper()} {path} HTTP/1.1", f"Host: {self.host}:{self.port}"]
         for key, value in merged.items():
             if key.lower() in HOP_HEADERS or "\n" in value or "\r" in value:
@@ -347,7 +360,12 @@ class Adapter:
 
     def t_set_session_headers(self, headers):
         self.session_headers = {str(k): str(v) for k, v in (headers or {}).items() if k.lower() not in HOP_HEADERS}
-        return {"session_headers": sorted(self.session_headers)}
+        view = {"session_headers": sorted(self.session_headers)}
+        auth = next((v for k, v in self.session_headers.items() if k.lower() == "authorization"), "")
+        if auth and " " not in auth.strip() and auth.count(".") == 2:
+            view["note"] = ("the Authorization value is a bare token with no scheme; "
+                            "most applications expect 'Bearer <token>'")
+        return view
 
     def t_note(self, text):
         if str(text)[:400] in self.notes:
