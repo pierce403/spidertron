@@ -85,3 +85,33 @@ measured revision; run nothing CPU-heavy beside a model run.
 - Once verified, compare Qwen4 with Codex at matched assistance levels on fresh instances, repeated where affordable, after each meaningful engine change. Update the results ledger and keep all unsupported/unavailable configurations explicit.
 - Treat Codex Security / Daybreak Defense Factory as a **separate source-code security audit track**, not a black-box Juice Shop competitor. Daybreak cyber-access mode in Codex requires independent account entitlement and does not grant model access. Do not launch paid scans without authorization and budgets.
 - Full details and required feedback-loop behavior: [JUICEBENCH.md](JUICEBENCH.md#codex-and-daybreak-evaluation-track-planned-preflight-implemented).
+
+## Operator clarification: prioritize Codex Daybreak Blue comparison
+
+The operator expects the **Framework benchmark machine** to have Codex with
+**Daybreak Blue** enabled. Treat this as an availability hypothesis, not proof
+of entitlement or benchmark readiness. As the next optional evaluation task:
+
+1. On that machine, run `python3 -m juicebench provider-check`; inspect
+   the installed Codex CLI, authenticated model list, and available cyber
+   access modes. Confirm the actual GPT-6 Sol model identifier and whether
+   Daybreak Blue is authorized; do not silently fall back.
+2. Implement and test the isolated Spidertron-only Codex adapter before any
+   scored attack run. Keep shell, browsing, general networking, target source
+   and grader completely inaccessible to the attacking agent.
+3. Run one budgeted, fresh-instance, safe-mode Codex/Daybreak Blue diagnostic
+   benchmark, then matched repeated comparisons against Qwen4 if valid.
+4. **Beyond solves**, capture and analyze specific missing Spidertron
+   capabilities exposed by the stronger agent: required operation, blocked
+   step, evidence IDs, whether it was a harness failure or engine gap,
+   generalized fix proposal, expected benefit to Qwen4, and regression test.
+5. Feed validated proposals into `FEATURES.md` as tracked requirements and
+   into the next optimization cycle. Implement general fixes in Spidertron,
+   rerun Qwen4 and Codex controls, and document actual before/after changes.
+   Do not treat unverified model suggestions as confirmed vulnerabilities.
+6. Record entitlement failures, cost/accounting limits, unavailable
+   configurations, and incomplete runs honestly. Never bypass Daybreak
+   access restrictions or unsafe-mode isolation requirements.
+
+This workstream is a *priority*, not a statement that Codex has already
+been run or that Daybreak Blue access is verified.
