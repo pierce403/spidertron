@@ -213,8 +213,9 @@ const pendingPairings = computed(() => pairingRequests.value.filter((r) => r.sta
 async function loadPairing() {
   try {
     const overview = await client.get<{ policy: PairingPolicy; requests: PairingRequestView[] }>("/api/pairing");
-    pairingPolicy.value = overview.policy;
-    pairingRequests.value = overview.requests;
+    // A node without pairing answers with something else; treat that as nothing to show.
+    pairingPolicy.value = overview?.policy ?? null;
+    pairingRequests.value = Array.isArray(overview?.requests) ? overview.requests : [];
   } catch {
     // A credential that is not an unrestricted admin cannot see pairing; show nothing.
     pairingPolicy.value = null;
