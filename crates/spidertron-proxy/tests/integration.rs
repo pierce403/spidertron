@@ -8190,6 +8190,23 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
                             let input: String = input.chars().take(120).collect();
                             rows(&conn, &format!("SELECT id, name, price, id, name, price, id, name, price FROM items WHERE ((name LIKE '%{input}%' OR price LIKE '%{input}%')) ORDER BY name"), None, &[1, 2])
                         }
+                        // The application needs numbers in its first and last column and fails
+                        // on anything else, including NULL, without a database error.
+                        "/typed" => (|| {
+                            let sql = format!("SELECT id, name, price, id FROM items WHERE ((name LIKE '%{input}%')) ORDER BY name");
+                            {
+                                let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
+                                let mut result = statement.query([]).map_err(|error| error.to_string())?;
+                                while let Some(row) = result.next().map_err(|error| error.to_string())? {
+                                    for column in [0, 3] {
+                                        if !matches!(row.get::<_, rusqlite::types::Value>(column), Ok(rusqlite::types::Value::Integer(_))) {
+                                            return Err("TypeError: value.toFixed is not a function".to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            rows(&conn, &sql, None, &[0, 1, 2])
+                        })(),
                         "/fixed" => rows(&conn, "SELECT name FROM items WHERE name = ?1", Some(&input), &[0]),
                         // Injectable, but the page shows the input instead of rows.
                         "/echo" => rows(&conn, &format!("SELECT name FROM items WHERE name = '{input}'"), None, &[0])
@@ -8199,6 +8216,7 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
                 };
                 let (status, body) = match result {
                     Ok(body) => ("200 OK", body),
+                    Err(error) if error.starts_with("TypeError") => ("500 Internal Server Error", error),
                     Err(error) => ("500 Internal Server Error", format!("SQLITE_ERROR: {error}")),
                 };
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -8214,7 +8232,9 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
 
     let mut reports = std::collections::HashMap::new();
     let mut baselines = std::collections::HashMap::new();
-    for (route, value) in [("/nested", "alpha"), ("/simple", "alpha"), ("/numeric", "1"), ("/limited", "1"), ("/fixed", "alpha"), ("/echo", "alpha")] {
+    for (route, value) in [("/nested", "alpha"), ("/simple", "alpha"), ("/numeric", "1"), ("/limited", "1"), ("/typed", "alpha"), ("/failing", "alpha'"), ("/fixed", "alpha"), ("/echo", "alpha")] {
+        // "/failing" is the nested route recorded with the tester's own broken quote.
+        let (name, route, expected) = if route == "/failing" { (route, "/nested", 500) } else { (route, route, 200) };
         let base = send_raw_request(store.clone(), ctx.events.clone(), ReplayRequestParams {
             project_id: project_id.clone(), target_host: "127.0.0.1".into(), target_port: port,
             use_tls: false,
@@ -8225,7 +8245,7 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
             protocol: Default::default(), raw_h2_headers: None, session_id: None,
             protected_fields: Vec::new(),
         }).await;
-        assert_eq!(base.exchange.status_code, Some(200), "{route}");
+        assert_eq!(base.exchange.status_code, Some(expected), "{name}");
         let report = run_sql_union_confirmation(store.clone(), ctx.events.clone(), SqlUnionRequest {
             project_id: project_id.clone(), exchange_id: base.exchange.id.clone(), parameter: Some("q".into()),
             max_probes: None, attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task_id.clone())),
@@ -8238,8 +8258,8 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
             let text = String::from_utf8_lossy(&probe.req_raw).into_owned();
             assert!(text.contains("?page=2&q=") && text.contains("X-Dup: a\r\nX-Dup: b\r\n"), "{text}");
         }
-        baselines.insert(route, base.exchange.id.clone());
-        reports.insert(route, report);
+        baselines.insert(name, base.exchange.id.clone());
+        reports.insert(name, report);
     }
 
     let nested = &reports["/nested"];
@@ -8247,7 +8267,7 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
     assert_eq!((nested.context_prefix.as_deref(), nested.column_count), (Some("'))"), Some(3)));
     assert_eq!(nested.reflected_columns, vec![2, 3]);
     let template = nested.value_template.as_deref().unwrap();
-    assert!(template.ends_with("')) UNION SELECT {1},{2},{3}-- -"), "{template}");
+    assert!(template.ends_with("')) UNION SELECT NULL,{2},{3}-- -"), "{template}");
     let finding = nested.finding.as_ref().unwrap();
     assert_eq!((finding.rule_id.as_str(), finding.confidence.as_str()), ("active.sql_union_marker_extraction", "high"));
     assert!(finding.description.contains("parameter `q`") && finding.evidence.contains(template));
@@ -8277,6 +8297,16 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
     assert_eq!(limited.reflected_columns, vec![2, 3]);
     assert!(limited.value_template.as_deref().unwrap().len() < 80);
 
+    // Text is found one column at a time when the application rejects it elsewhere.
+    let typed = &reports["/typed"];
+    assert_eq!((typed.status.clone(), typed.context_prefix.as_deref(), typed.column_count), (SqlUnionStatus::Confirmed, Some("'))"), Some(4)), "{typed:?}");
+    assert_eq!(typed.reflected_columns, vec![2, 3]);
+    assert!(typed.value_template.as_deref().unwrap().ends_with("')) UNION SELECT 1,{2},{3},4-- -"), "{typed:?}");
+    assert!(typed.reason.contains("text"));
+    // A recorded request that already failed is replaced by a plain value first.
+    let failing = &reports["/failing"];
+    assert_eq!((failing.status.clone(), failing.context_prefix.as_deref(), failing.column_count), (SqlUnionStatus::Confirmed, Some("'))"), Some(3)), "{failing:?}");
+
     let fixed = &reports["/fixed"];
     assert_eq!((fixed.status.clone(), fixed.probes_sent), (SqlUnionStatus::NotSyntaxSensitive, 7), "{fixed:?}");
     let echo = &reports["/echo"];
@@ -8295,6 +8325,6 @@ async fn sql_union_confirmation_finds_context_and_columns_on_real_sqlite_and_rej
     assert_eq!((unknown.status, unknown.probes_sent), (SqlUnionStatus::Skipped, 0));
     assert!(run_sql_union_confirmation(store.clone(), ctx.events.clone(), request("missing", "q", 80)).await.unwrap_err().contains("not found"));
     let findings = store.list_findings(&project_id).unwrap();
-    assert_eq!(findings.iter().filter(|finding| finding.rule_id == "active.sql_union_marker_extraction").count(), 4);
+    assert_eq!(findings.iter().filter(|finding| finding.rule_id == "active.sql_union_marker_extraction").count(), 6);
     target.abort();
 }

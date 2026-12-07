@@ -112,7 +112,7 @@ TOOL_SPECS = [
     (2, _tool("confirm_sql_union", "When a GET query parameter looks SQL-injectable, let Spidertron work out how to "
               "close the query, how many UNION columns it needs and which columns are returned. Returns a value "
               "template to fill in; use it instead of guessing parentheses and column counts by hand.",
-              {"exchange_id": {**S, "description": "A recorded GET request with a 2xx response"},
+              {"exchange_id": {**S, "description": "Any recorded GET request to the endpoint, even one that returned an error"},
                "parameter": {**S, "description": "Query parameter name; the first one when omitted"}}, ["exchange_id"])),
     (2, _tool("scan_site", "Crawl the target and audit every page found. Returns a job id.",
               {"audit_level": {**S, "enum": ["passive", "basic_active", "extended_active"]},
@@ -461,7 +461,7 @@ class Adapter:
         view = {k: report.get(k) for k in ("status", "reason", "parameter", "probes_sent", "context_prefix", "column_count",
                                            "reflected_columns", "value_template", "example_exchange_id")}
         if report.get("status") == "confirmed":
-            view["how_to_use"] = ("Replace the {n} of a reflected column with an expression and the others with constants, "
+            view["how_to_use"] = ("Replace each {n} with an expression and leave the other columns as they are, "
                                   "add FROM <table> before the trailing comment, and send it as the parameter value "
                                   "(http_request encodes spaces; encode other special characters yourself).")
         return view

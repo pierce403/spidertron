@@ -7681,7 +7681,7 @@ async fn sql_union_confirmation_api_reports_a_template_and_an_agent_finding() {
         (Some("q"), Some("')"), Some(2)), "{report}");
     assert_eq!(report["reflected_columns"], serde_json::json!([2]), "{report}");
     let template = report["value_template"].as_str().unwrap();
-    assert!(template.ends_with("') UNION SELECT {1},{2}-- -"), "{template}");
+    assert!(template.ends_with("') UNION SELECT NULL,{2}-- -"), "{template}");
 
     let (code, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings/agent?actionability=exploit_lead"), Some(token), None, None, None).await;
     assert_eq!(code, 200, "{body}");

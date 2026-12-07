@@ -146,6 +146,40 @@ What the runs show:
   lead, `active.sql_error_anomaly` on `q`; the other 56 findings were missing-header and
   cleartext notices.
 
+### After the first engine and adapter changes (same model and limits, `context_chars = 60000`)
+
+| Run | Assistance | Daemon / harness | Stop | Steps | Model calls | Solved / 74 | Agent-authored | Engine-caused | Tokens in / out | Wall s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `142147-a8d09d` | scanner | `081073f` / `081073f` | max_runtime | 97 | 35 | **5 (6.8%)** | 2 | 3 | 563,112 / 21,595 | 7,451 |
+| `162608-1d94b7` | scanner | `7774643` / `7774643` | max_runtime | 76 | 47 | **6 (8.1%)** | 3 | 2 (+1 unattributed) | 789,481 / 19,145 | 7,703 |
+
+New solves against the scanner baseline: `weakPasswordChallenge` (both runs) and
+`unionSqlInjectionChallenge` (second run, by the model's own requests after 27 steps of
+guessing; the harness could not attribute it to one call). One run per build: the direction
+is consistent, **the size is not established.**
+
+What changed between baseline and these runs: `list_endpoints` served from the application
+map (86 endpoints, 60 API routes on first call), HTML responses without style and script,
+the request-body fix, and the `confirm_sql_union` tool.
+
+**The new tool was called in every run and failed every time.** The model reached for it
+within 8 steps, which shows the tool is discoverable, but:
+
+1. `081073f`: `not_confirmed` after 70 probes. The recorded value was the digit `1` inside a
+   quoted string, so the unquoted context variants looked clean and consumed the context
+   budget; long markers would also have exceeded the target's 200-character value cap.
+   Fixed in `7774643` with a length-capped fixture.
+2. `7774643`: `skipped`, because the model passed the exchange of its own failed quote
+   probe (status 500) and the check required a 2xx baseline.
+3. `7774643` (confirmed-level run): right context found, `not_confirmed` after 70 probes.
+   With the right column count the database accepted the query, but the application
+   failed on a row made only of text values, with its own error instead of a database
+   error. The model's hand-written payload with integers in the same columns worked.
+
+2 and 3 are fixed in the commit that adds this paragraph (NULL-based column count, integer
+retry, text tested one column at a time, plain-value baseline), with SQLite fixtures for
+both. Its benchmark effect is the next measurement.
+
 **Validity caveats.** The model recognises Juice Shop from the page title and uses attacks
 it remembers (default credentials, known routes). Scores here overstate what it would do on
 an unknown application. A workspace test suite ran at low priority beside part of the
