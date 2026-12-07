@@ -156,17 +156,18 @@ def _trim(messages, limit, notes=(), keep=0.6):
 
 
 def run_agent(model, adapter, limits, event, after_step=None, before_step=None, clock=time.monotonic, context_chars=60000, trim_keep=0.6,
-              finish_refusals=0):
+              finish_refusals=0, provider_retries=0):
     """Drive the model until it finishes or a budget is spent. Returns (stop_reason, totals)."""
     totals = {"steps": 0, "input_tokens": 0, "output_tokens": 0, "model_seconds": 0.0, "cost_usd": 0.0,
               "cost_known": True, "model_calls": 0, "empty_turns": 0, "trimmed_turns": 0,
               "recovered_calls": 0, "repeated_calls": 0, "invalid_arguments": 0, "truncated_replies": 0,
-              "longest_stall": 0, "declined_finishes": 0}
+              "longest_stall": 0, "declined_finishes": 0, "provider_retries": 0}
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": FIRST_MESSAGE}]
     tools = adapter.tools()
     known = {t["function"]["name"] for t in tools}
     stalled = 0
+    provider_failures = 0
     last_call, repeats = None, 0
     started = clock()
     deadline = started + limits["max_runtime_minutes"] * 60
@@ -187,8 +188,16 @@ def run_agent(model, adapter, limits, event, after_step=None, before_step=None, 
         try:
             reply, usage, seconds = model.complete(messages, tools)
         except Exception as error:  # provider failure ends the run but keeps what was collected
+            # A local model server rejects a reply it cannot parse (a malformed tool call) with an
+            # error; the same request usually succeeds on the next sample. Bounded, and counted.
+            if provider_failures < provider_retries:
+                provider_failures += 1
+                totals["provider_retries"] += 1
+                event({"type": "provider_retry", "attempt": provider_failures, "error": str(error)[:500]})
+                continue
             event({"type": "provider_error", "error": str(error)[:500]})
             return "provider_error", totals
+        provider_failures = 0
         totals["model_calls"] += 1
         totals["input_tokens"] += usage["prompt_tokens"]
         totals["output_tokens"] += usage["completion_tokens"]

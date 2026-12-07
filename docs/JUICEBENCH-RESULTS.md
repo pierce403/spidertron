@@ -156,6 +156,8 @@ What the runs show:
 | `204726-11ad74` | scanner | `1f7e939` / `1f7e939` | max_runtime | 76 | 45 | **7 (9.5%)** | 6 | 1 | 688,407 / 14,791 | 7,315 |
 | `224921-307bda` | confirmed | `1f7e939` / `1f7e939` | max_runtime | 83 | 46 | **7 (9.5%)** | 6 | 0 (+1 unattributed) | 787,043 / 15,986 | 7,543 |
 | `005508-898a3c` | scanner | `0163cf4` / `0163cf4` | **agent_finished** | 34 | 17 | **5 (6.8%)** | 5 | 0 | 186,969 / 5,309 | 2,164 |
+| `013112-6aa781` | confirmed | `0163cf4` / `0163cf4` | max_runtime | 77 | 44 | **5 (6.8%)** | 4 | 1 | 602,395 / 16,864 | 7,224 |
+| `033147-d7a3d8` | scanner | `f8a185a` / `b9e96c5` | **provider_error** | 4 | 2 | 1 (1.4%), not a full run | 0 | 1 | 4,283 / 284 | 376 |
 
 Run `204726-11ad74` is the first in which the model used `confirm_sql_union` successfully:
 called at step 8, a ten-column template after 39 probes, the schema read at step 9
@@ -190,7 +192,24 @@ which earlier runs got from crawler traffic or an early look at `/ftp`. An early
 a harness matter: from the next run on, a `finish` in the first half of the budget is declined
 up to twice (`agent.early_finish_refusals`).
 
-Attribution in every row above is version 1, which credits a solve to the agent when the
+Run `013112-6aa781` (`confirmed`, same build) solved `errorHandling` (crawler), the UNION
+injection, the administrator login with its weak password, and the `/ftp` listing. It did
+not solve `dbSchema`, which three earlier runs had: `confirm_sql_union` succeeded at call 12
+and returned a template whose seventh column must stay as written, and the model then sent
+eight requests that changed that column and failed with status 500 before a plain
+`email,password ... FROM Users` worked; its one catalog request selected `name`, not the
+definitions. It also asked `scan_request` to audit a refused `/ftp` file and got three
+unrelated value probes, and its own `%00` attempt was answered 400. Both are addressed in
+`0f70a14`: the confirmation can read the table definitions itself (`read_schema`), and the
+direct scan reaches the refused-file check that until then only crawl audits ran.
+
+Run `033147-d7a3d8` is **not a benchmark result**. The local model server answered the third
+model call with HTTP 500 ("XML syntax error ... element <function> closed by </parameter>":
+the model's tool call was malformed), and the harness ended the run as `provider_error`
+after 6 minutes. Its one solve came from the crawl. From the next harness commit a failed
+model call is retried up to `agent.provider_retries` times (default 2) and counted.
+
+Attribution in rows up to `013112-6aa781` is version 1, which credits a solve to the agent when the
 agent's request and background job traffic fall in the same observation window. Recomputed
 from the saved bundles, these agent-credited solves had crawler or scanner traffic in their
 window and are therefore ambiguous: `122018-6550ca` all three, `162608-1d94b7`

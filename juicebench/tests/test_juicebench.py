@@ -323,7 +323,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_sql_union_confirmation_is_a_scanner_level_tool_that_counts_its_probes(self):
         self.assertNotIn("confirm_sql_union", [t["function"]["name"] for t in make_adapter(level="discovery")[0].tools()])
-        adapter, client, _ = make_adapter(limits={**LIMITS, "max_http_requests": 100})
+        adapter, client, _ = make_adapter(limits={**LIMITS, "max_http_requests": 100, "max_scanner_jobs": 2})
         client.sql_union = {"status": "confirmed", "reason": "r", "parameter": "q", "probes_sent": 12, "context_prefix": "'))",
                             "column_count": 3, "reflected_columns": [2], "value_template": "x')) UNION SELECT {1},{2},{3}-- -",
                             "example_exchange_id": "e9", "probe_exchange_ids": ["p"] * 12, "finding": {"id": "f1"}}
@@ -331,7 +331,12 @@ class AdapterTests(unittest.TestCase):
         view = json.loads(result)
         self.assertEqual((view["column_count"], view["context_prefix"], "how_to_use" in view, "probe_exchange_ids" in view), (3, "'))", True, False))
         self.assertEqual((record["finding_ids"], adapter.counts["http_requests"], adapter.counts["scanner_jobs"]), (["f1"], 12, 1))
-        self.assertEqual(client.requests[-1][1:], ("/api/projects/p1/scan/sql-union", {"exchange_id": "e1", "parameter": "q"}))
+        self.assertEqual(client.requests[-1][1:], ("/api/projects/p1/scan/sql-union", {"exchange_id": "e1", "read_schema": True, "parameter": "q"}))
+        self.assertNotIn("tables", view)
+        client.sql_union = {**client.sql_union, "schema": {"source": "sqlite_master", "exchange_id": "s1", "truncated": False,
+                                                           "tables": [{"name": "Users", "columns": ["id", "email"]}]}}
+        view = json.loads(adapter.call("confirm_sql_union", {"exchange_id": "e1"})[0])
+        self.assertEqual((view.get("tables"), view.get("schema_exchange_id")), ({"Users": ["id", "email"]}, "s1"), view)
 
     def test_unknown_arguments_are_dropped_and_reported_and_notes_are_not_duplicated(self):
         adapter, _, log = make_adapter()
@@ -481,6 +486,19 @@ class AgentTests(unittest.TestCase):
         stop, totals, _, events = self.run_script([get], fail_at=3)
         self.assertEqual((stop, totals["steps"]), ("provider_error", 2))
         self.assertEqual(events[-1]["type"], "provider_error")
+        # With retries the failed call is repeated and the run goes on; the retry is counted.
+        adapter, _client, _log = make_adapter(limits={**LIMITS, "max_http_requests": 100})
+        events = []
+        stop, totals = run_agent(ScriptedModel([get], fail_at=3), adapter, adapter.limits, events.append, provider_retries=2)
+        self.assertEqual((stop, totals["provider_retries"]), ("max_agent_steps", 1))
+        self.assertEqual([e["type"] for e in events if e["type"].startswith("provider")], ["provider_retry"])
+
+        class Down(ScriptedModel):
+            def complete(self, messages, tools):
+                raise ProviderError("HTTP 500: down")
+        adapter, _client, _log = make_adapter()
+        stop, totals = run_agent(Down([get]), adapter, adapter.limits, lambda e: None, provider_retries=2)
+        self.assertEqual((stop, totals["provider_retries"], totals["steps"]), ("provider_error", 2, 0))
         self.assertEqual(self.run_script([(None, None)])[0], "agent_stalled")
         get = ("http_request", {"method": "GET", "path": "/"})
         mixed = [(None, None)] * 5 + [get] + [(None, None)] * 5 + [get, ("finish", {"summary": "x"})]

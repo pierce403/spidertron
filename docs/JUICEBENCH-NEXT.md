@@ -48,11 +48,16 @@ measured revision; run nothing CPU-heavy beside a model run.
 
 ## Next actions, in order
 
-State on 2026-12-07 01:45: daemon `tmp/juicebench-bin/spidertrond-f8a185a` is the current
-build; the `confirmed` run on `0163cf4` (label `qwen4-surface-confirmed`) is in progress.
+State on 2026-12-07 04:10: daemon `tmp/juicebench-bin/spidertrond-0f70a14` is the current
+build (schema read after a UNION confirmation; refused-file check reachable from
+`scan_request`). Harness has provider retries. One `scanner` run on `f8a185a`
+(`033803-2f0044`, label `qwen4-finish-scanner-2`) was in progress and is not yet recorded;
+the run before it (`033147-d7a3d8`) died on a provider error and does not count.
 
-1. Run Qwen4 `scanner` on `f8a185a` with the new harness (early finish declined, attribution
-   v2), three times, so the configuration has a spread instead of single runs.
+1. Run Qwen4 `scanner` on `0f70a14` three times with the current harness, so the
+   configuration has a spread instead of single runs. Check that `dbSchema` now comes from
+   `confirm_sql_union` (engine-caused) and whether a `scan_request` on a refused `/ftp` file
+   produces the null-byte finding.
 2. Then one run with `context_trim_fraction = 0.35` in the models file: three history trims
    cost about 29% of run `204726-11ad74` because the whole prompt is re-read after each.
 3. Measure runner thread counts (6, 12, 16) on one fixed prompt while no run is active.
@@ -65,7 +70,8 @@ build; the `confirmed` run on `0163cf4` (label `qwen4-surface-confirmed`) is in 
    not cost steps.
 7. Engine candidates from the failure list: an authenticated-session helper for the agent
    (register, login, bearer token reuse), access-control differencing between two identities,
-   and a CLI command for the SQL UNION confirmation.
+   and a CLI command for the SQL UNION confirmation. The model pastes a full bearer token
+   into every authenticated call (run `013112-6aa781`), which fills the context.
 
 ## Engine changes made for the benchmark so far
 
@@ -79,6 +85,7 @@ build; the `confirmed` run on `0163cf4` (label `qwen4-surface-confirmed`) is in 
 | Declared script calls: real scripts chosen by content type, base fields and mid-path parameters resolved | `0163cf4` | map on recorded Juice Shop traffic: 0 → 58 unsent declared calls (the write API); benchmark effect unmeasured |
 | `/metrics` probe; null-byte extension filter check on refused files (`active.null_byte_extension_filter_bypass`) | `f8a185a` | synthetic fixtures only; runs only when the model starts `scan_site` or `scan_request`, which Qwen4 rarely does |
 | Harness: grader read before each call (attribution v2), early `finish` declined up to twice, configurable trim depth | next commit after `f8a185a` | run `005508-898a3c` stopped itself at 36 of 120 minutes with 5 solves; effect of the refusal unmeasured |
+| Schema read after a UNION confirmation (`read_schema`, SQLite only); refused-file check from direct scans | `0f70a14` | fixtures only; no benchmark run yet |
 
 ## Known blockers and failed experiments
 

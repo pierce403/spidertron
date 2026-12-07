@@ -93,6 +93,12 @@ most `agent.early_finish_refusals` times (default 2, 0 turns it off), with a rep
 the remaining budget. Declined calls are counted as `declined_finishes`. The history trim
 keeps `agent.context_trim_fraction` of the context limit (default 0.6).
 
+A model call that fails (for example a local server rejecting a malformed tool call with
+HTTP 500) is retried up to `agent.provider_retries` consecutive times (default 2, at most 5)
+before the run ends as `provider_error`; retries are counted as `provider_retries` and
+logged as `provider_retry` events. `confirm_sql_union` asks Spidertron for the schema read
+(`read_schema`) and shows the model table and column names when the catalog came back.
+
 Every challenge is in exactly one of these groups, and each group is its own denominator:
 
 | Group | Meaning |

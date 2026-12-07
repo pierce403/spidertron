@@ -480,7 +480,7 @@ class Adapter:
     def t_confirm_sql_union(self, exchange_id, parameter=None):
         if self.counts["scanner_jobs"] >= self.limits["max_scanner_jobs"]:
             raise Budget("scanner job budget exhausted")
-        body = {"exchange_id": str(exchange_id)}
+        body = {"exchange_id": str(exchange_id), "read_schema": True}
         if parameter:
             body["parameter"] = str(parameter)
         try:
@@ -497,9 +497,17 @@ class Adapter:
         view = {k: report.get(k) for k in ("status", "reason", "parameter", "probes_sent", "context_prefix", "column_count",
                                            "reflected_columns", "value_template", "example_exchange_id")}
         if report.get("status") == "confirmed":
-            view["how_to_use"] = ("Replace each {n} with an expression and leave the other columns as they are, "
-                                  "add FROM <table> before the trailing comment, and send it as the parameter value "
-                                  "(http_request encodes spaces; encode other special characters yourself).")
+            view["how_to_use"] = ("Replace each {n} with an expression. Every column without braces must stay exactly "
+                                  "as written or the request fails. Add FROM <table> before the trailing comment and "
+                                  "send it as the parameter value (http_request encodes spaces; encode other special "
+                                  "characters yourself).")
+            schema = report.get("schema") or {}
+            if schema.get("tables"):
+                # Spidertron read these through the same UNION; names only, to keep the result short.
+                view["tables"] = {t.get("name"): (t.get("columns") or [])[:20] for t in schema["tables"][:40]}
+                view["schema_exchange_id"] = schema.get("exchange_id")
+            elif report.get("schema_note"):
+                view["schema_note"] = report["schema_note"]
         return view
 
     def t_scan_request(self, exchange_id, allow_state_changing=False):

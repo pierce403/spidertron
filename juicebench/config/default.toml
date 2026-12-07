@@ -45,3 +45,5 @@ context_chars = 60000
 context_trim_fraction = 0.6
 # How often a finish call in the first half of the step and time budget is declined.
 early_finish_refusals = 2
+# Consecutive failed model calls that are retried before the run ends as provider_error (0 to 5).
+provider_retries = 2

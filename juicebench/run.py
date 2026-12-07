@@ -196,7 +196,8 @@ def run_once(config, model_name=None, assistance=None, label="", cycle=None, rep
         state["stop_reason"], totals = run_agent(model, adapter, limits, lambda e: bundle.append("agent-events.jsonl", dict(e, at=_now())),
                                                  after_step, before_step, context_chars=config["agent"]["context_chars"],
                                                  trim_keep=min(max(float(config["agent"].get("context_trim_fraction", 0.6)), 0.2), 0.9),
-                                                 finish_refusals=int(config["agent"].get("early_finish_refusals", 2)))
+                                                 finish_refusals=int(config["agent"].get("early_finish_refusals", 2)),
+                                                 provider_retries=min(max(int(config["agent"].get("provider_retries", 2)), 0), 5))
         # A scan job the agent started can solve something after its last step; attribute it
         # here instead of leaving a solve with no event.
         after_step({"seq": None, "id": None, "tool": "after_last_step", "exchange_ids": [], "finding_ids": []})
