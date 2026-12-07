@@ -76,3 +76,12 @@ measured revision; run nothing CPU-heavy beside a model run.
 - `qwen2.5:3b` on Ollama 0.6.2: stalled in every run; do not use that backend.
 - Larger local models on the old Ollama (24B): about 2 tokens per second, unusable.
 - Category-level failure classes are coarse; per-challenge diagnosis needs a model that acts.
+
+## New evaluation workstream: Codex / Daybreak
+
+- Run `python3 -m juicebench provider-check` to inspect Codex CLI flags **without invoking a model, authenticating, or incurring charges**. This is a prerequisite probe, not a working Codex benchmark adapter.
+- Implement an isolated Codex harness bridge exposing only the same Spidertron allowlisted tools through an audited broker. Explicitly deny the Codex shell, browser, web and other target access; prove this with negative tests before scoring any runs.
+- Check whether the user has access to **GPT-6 Sol** in their official Codex installation. Discover its actual available model identifier; don't guess a model slug or silently substitute a different one. Use the provider's actual event stream, track tokens, cost and tool calls, and preserve equivalent benchmark targets/limits.
+- Once verified, compare Qwen4 with Codex at matched assistance levels on fresh instances, repeated where affordable, after each meaningful engine change. Update the results ledger and keep all unsupported/unavailable configurations explicit.
+- Treat Codex Security / Daybreak Defense Factory as a **separate source-code security audit track**, not a black-box Juice Shop competitor. Daybreak cyber-access mode in Codex requires independent account entitlement and does not grant model access. Do not launch paid scans without authorization and budgets.
+- Full details and required feedback-loop behavior: [JUICEBENCH.md](JUICEBENCH.md#codex-and-daybreak-evaluation-track-planned-preflight-implemented).
