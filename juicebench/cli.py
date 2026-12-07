@@ -181,6 +181,13 @@ def cmd_report(args):
     return 0
 
 
+def cmd_provider_check(args):
+    """Read-only availability check; no model invocation or paid scans."""
+    from .provider_check import probe
+    print(json.dumps(probe(), indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_verify_isolation(args):
     failures = verify_unsafe_isolation()
     for failure in failures:
@@ -225,6 +232,8 @@ def main(argv=None):
     p = sub.add_parser("report", parents=[common], help="render a run bundle, or show the development ledger")
     p.add_argument("path", nargs="?")
     p.set_defaults(func=cmd_report)
+    p = sub.add_parser("provider-check", help="inspect optional Codex/Daybreak CLI prerequisites without running scans")
+    p.set_defaults(func=cmd_provider_check)
     p = sub.add_parser("verify-isolation", help="check whether unsafe mode is allowed on this machine")
     p.set_defaults(func=cmd_verify_isolation)
     args = parser.parse_args(argv)
