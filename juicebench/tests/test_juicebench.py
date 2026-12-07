@@ -598,3 +598,31 @@ class AggregateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OptionalProviderPreflightTests(unittest.TestCase):
+    def test_missing_codex_is_reported_without_running_any_command(self):
+        from juicebench.provider_check import probe
+        def forbidden(*args, **kwargs):
+            raise AssertionError("probe must not execute anything without codex")
+        report = probe(which=lambda name: None, runner=forbidden)
+        self.assertFalse(report["codex"]["installed"])
+        self.assertFalse(report["codex"]["benchmark_ready"])
+        self.assertFalse(report["daybreak_security"]["benchmark_ready"])
+
+    def test_codex_help_does_not_claim_benchmark_eligibility(self):
+        from juicebench.provider_check import probe
+        class Result:
+            returncode = 0
+            stdout = "Usage: codex exec --json --model MODEL --cyber-access-program MODE"
+            stderr = ""
+        calls = []
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            return Result()
+        report = probe(which=lambda name: "/usr/bin/codex" if name == "codex" else None, runner=fake_run)
+        self.assertEqual(calls, [["/usr/bin/codex", "--version"], ["/usr/bin/codex", "exec", "--help"]])
+        self.assertTrue(report["codex"]["exec_json"])
+        self.assertTrue(report["codex"]["model_selection"])
+        self.assertFalse(report["codex"]["spidertron_only_adapter"])
+        self.assertFalse(report["codex"]["benchmark_ready"])
