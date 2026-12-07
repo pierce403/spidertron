@@ -158,6 +158,7 @@ What the runs show:
 | `005508-898a3c` | scanner | `0163cf4` / `0163cf4` | **agent_finished** | 34 | 17 | **5 (6.8%)** | 5 | 0 | 186,969 / 5,309 | 2,164 |
 | `013112-6aa781` | confirmed | `0163cf4` / `0163cf4` | max_runtime | 77 | 44 | **5 (6.8%)** | 4 | 1 | 602,395 / 16,864 | 7,224 |
 | `033147-d7a3d8` | scanner | `f8a185a` / `b9e96c5` | **provider_error** | 4 | 2 | 1 (1.4%), not a full run | 0 | 1 | 4,283 / 284 | 376 |
+| `033803-2f0044` | scanner | `f8a185a` / `b8d6842` | max_runtime | 67 | 38 | **5 (6.8%)** | 4 | 1 | 546,856 / 16,578 | 7,939 |
 
 Run `204726-11ad74` is the first in which the model used `confirm_sql_union` successfully:
 called at step 8, a ten-column template after 39 probes, the schema read at step 9
@@ -208,6 +209,13 @@ model call with HTTP 500 ("XML syntax error ... element <function> closed by </p
 the model's tool call was malformed), and the harness ended the run as `provider_error`
 after 6 minutes. Its one solve came from the crawl. From the next harness commit a failed
 model call is retried up to `agent.provider_retries` times (default 2) and counted.
+
+Run `033803-2f0044` (`scanner`, label `qwen4-finish-scanner-2`) solved `directoryListing`,
+`errorHandling`, `loginAdmin`, `registerAdmin` and `unionSqlInjection`; one of the five is
+credited to engine traffic (attribution version 2). Its daemon is the saved binary
+`spidertrond-f8a185a`, which reports commit `0163cf4` in `--about`, and the working tree was
+dirty when the harness read it. It predates the direct-scan fix, schema read and provider
+retry (`0f70a14`, `6eaaf0b`), so it says nothing about those; no run has measured them yet.
 
 Attribution in rows up to `013112-6aa781` is version 1, which credits a solve to the agent when the
 agent's request and background job traffic fall in the same observation window. Recomputed
