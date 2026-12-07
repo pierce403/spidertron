@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-cli"
-version = "0.1.162"
+version = "0.1.163"
 dependencies = [
  "anyhow",
  "base64",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-core"
-version = "0.1.162"
+version = "0.1.163"
 dependencies = [
  "base64",
  "chrono",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-node"
-version = "0.1.162"
+version = "0.1.163"
 dependencies = [
  "anyhow",
  "axum",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-proxy"
-version = "0.1.162"
+version = "0.1.163"
 dependencies = [
  "base64",
  "bytes",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "spidertron-store"
-version = "0.1.162"
+version = "0.1.163"
 dependencies = [
  "base64",
  "postgres",
