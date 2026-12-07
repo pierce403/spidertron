@@ -69,6 +69,8 @@ def cmd_smoke(args):
     from . import smoke
     config = _config(args)
     config["benchmark"]["max_model_cost_usd"] = 0
+    # The script ends with one deliberate finish; declining it would only make the script repeat itself.
+    config["agent"]["early_finish_refusals"] = 0
     config["models"]["scripted"] = {"base_url": "none", "model": "juicebench-smoke-script"}
     metrics = run_once(config, model_name="scripted", assistance="confirmed", label="smoke", model_factory=smoke.ScriptedModel)
     print(report.terminal_summary(metrics))
