@@ -23,6 +23,7 @@ mod scanner_numeric_sql;
 mod scanner_ssrf;
 mod scanner_time_sql;
 mod scanner_host;
+mod scanner_extension_filter;
 mod scanner_dispatch;
 mod scanner_redirect;
 pub mod scanner_sql_union;

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 26;
+pub const ACTIVE_CHECK_REGISTRY_VERSION: u32 = 27;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveCheckCatalog {
@@ -63,7 +63,7 @@ impl ActiveCheckCoverage {
 pub fn active_check_catalog() -> ActiveCheckCatalog {
     ActiveCheckCatalog {
         version: ACTIVE_CHECK_REGISTRY_VERSION,
-        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or bounded numeric JSON number scalar, Origin-header, Host-header, and X-Forwarded-Host-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and bounded numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. The separately selected intrusive profile adds four bracketed PostgreSQL timing probes on a bounded numeric input, or a bounded string input when no numeric candidate exists, then two Host and two X-Forwarded-Host redirect influence probes on successful GET baselines; ordinary extended audits do not send them. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
+        coverage_boundary: "Only the listed bounded query-value, opted-in recorded URL-encoded POST form-value, JSON string-value or bounded numeric JSON number scalar, Origin-header, Host-header, and X-Forwarded-Host-header signal checks execute. Basic and extended GET/POST baseline checks address up to six validated fields, including repeated query and form names by occurrence; opted-in POST form and JSON strings support the three basic signals, paired string-context and bounded numeric-context Boolean SQL differentials, paired Unix and Windows file-read traversal on path-like fields, paired server-side redirect on destination-like fields, paired template arithmetic, and command-like POSIX shell arithmetic output signal. JSON number scalars support only the numeric Boolean SQL differential in extended audit. The HTTP URL-fetch check also requires a running configured OAST listener and two correlated callbacks. The separately selected intrusive profile adds four bracketed PostgreSQL timing probes on a bounded numeric input, or a bounded string input when no numeric candidate exists, then two Host and two X-Forwarded-Host redirect influence probes on successful GET baselines; ordinary extended audits do not send them. A recorded 403 GET for a file name gets one path-level check that appends an encoded null byte and a permitted extension. An implemented check does not cover its whole issue class or confirm exploitability; unlisted classes have no automatic active check.",
         checks: vec![
             ActiveCheckDescriptor {
                 id: "active.reflected_html_marker",
@@ -241,6 +241,17 @@ pub fn active_check_catalog() -> ActiveCheckCatalog {
                 upstream_reference: "https://wstg.owasp.org/stable/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection/",
                 synthetic_fixture: "intrusive_host_and_forwarded_redirect_checks_require_two_markers_and_keep_scope",
             },
+            ActiveCheckDescriptor {
+                id: "active.null_byte_extension_filter_bypass",
+                status: "implemented",
+                profile: "basic_active",
+                insertion_point: "file_name_of_a_query_free_get_refused_with_403",
+                evidence_type: "refused file returned with 200 after an encoded null byte and a permitted extension, with a missing-name control that is not served",
+                prerequisites: "recorded 403 GET for a file name, a permitted extension named by the refusal or served beside the file, up to four probes and one control, explicit target scope",
+                disposition: "confirmed_with_missing_name_control",
+                upstream_reference: "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/05-Authorization_Testing/01-Testing_Directory_Traversal_File_Include",
+                synthetic_fixture: "quickscan_reports_null_byte_extension_filter_bypass_only_on_vulnerable_file_server",
+            },
         ],
     }
 }
@@ -253,9 +264,10 @@ mod tests {
     #[test]
     fn catalog_is_versioned_and_lists_only_executable_checks() {
         let catalog = active_check_catalog();
-        assert_eq!(catalog.version, 26);
+        assert_eq!(catalog.version, 27);
         let ids: HashSet<_> = catalog.checks.iter().map(|check| check.id).collect();
-        assert_eq!(ids.len(), 16);
+        assert_eq!(ids.len(), 17);
+        assert!(ids.contains("active.null_byte_extension_filter_bypass"));
         assert!(ids.contains("active.host_header_redirect_influence"));
         assert!(ids.contains("active.forwarded_host_redirect_influence"));
         assert!(ids.contains("active.pg_time_sqli_numeric"));
@@ -295,6 +307,7 @@ mod tests {
             .all(|check| check.status == "implemented"
                 && !check.synthetic_fixture.is_empty()
                 && (check.disposition == "heuristic_signal"
+                    || check.disposition == "confirmed_with_missing_name_control"
                     || check.disposition == "server_side_fetch_signal_not_internal_ssrf_confirmation")
                 && check
                     .upstream_reference

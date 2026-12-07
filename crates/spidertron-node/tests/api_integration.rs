@@ -427,7 +427,7 @@ async fn check_saved_site_map(database_url: Option<String>) {
     assert_eq!(code, 200, "{body}");
     let catalog: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(catalog["version"], spidertron_proxy::ACTIVE_CHECK_REGISTRY_VERSION);
-    assert_eq!(catalog["checks"].as_array().unwrap().len(), 16);
+    assert_eq!(catalog["checks"].as_array().unwrap().len(), 17);
     assert!(catalog["checks"].as_array().unwrap().iter().any(|check| check["id"] == "active.boolean_sqli_string"));
     let attr = ActorAttribution::new("fabian", ActorKind::Agent, None);
 
@@ -584,6 +584,127 @@ async fn check_saved_site_map(database_url: Option<String>) {
     assert!(art["content_hash"].as_str().unwrap().starts_with("sha256:"));
 
     node.shutdown();
+}
+
+#[tokio::test]
+async fn quickscan_reports_null_byte_extension_filter_bypass_only_on_vulnerable_file_server() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break; };
+            let server_hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { return; }
+                let path = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap()
+                    .split_whitespace().nth(1).unwrap_or("/").to_string();
+                server_hits.lock().unwrap().push(path.clone());
+                let refusal = "<h1>Error: Only .md and .pdf files are allowed!</h1>";
+                let (status, kind, body) = match path.as_str() {
+                    "/" => ("200 OK", "text/html", "<html><a href='/files/notes.md'>n</a><a href='/files/backup.bak'>b</a>\
+                        <a href='/safe/notes.md'>n</a><a href='/safe/backup.bak'>b</a>\
+                        <a href='/all/notes.md'>n</a><a href='/all/backup.bak'>b</a>\
+                        <a href='/quiet/notes.md'>n</a><a href='/quiet/backup.bak'>b</a></html>"),
+                    "/files/notes.md" | "/safe/notes.md" | "/all/notes.md" | "/quiet/notes.md" => ("200 OK", "text/markdown", "# notes"),
+                    "/files/backup.bak" | "/safe/backup.bak" | "/all/backup.bak" => ("403 Forbidden", "text/html", refusal),
+                    // This directory refuses without naming a type; the served sibling supplies one.
+                    "/quiet/backup.bak" => ("403 Forbidden", "text/plain", "Forbidden"),
+                    // Vulnerable: the name is checked whole, the file is opened up to the decoded null byte.
+                    "/files/backup.bak%2500.md" | "/quiet/backup.bak%2500.md" => ("200 OK", "application/octet-stream", "synthetic-backup-canary"),
+                    // A catch-all serves the same page for any name with a permitted extension.
+                    p if p.starts_with("/all/") && p.ends_with(".md") => ("200 OK", "text/markdown", "# generic page"),
+                    p if p.contains("%00") => ("400 Bad Request", "text/plain", "bad request"),
+                    p if p.starts_with("/safe/") && p.contains('%') => ("403 Forbidden", "text/html", refusal),
+                    _ => ("404 Not Found", "text/plain", "missing"),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let token = "extension-filter-test";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "extension-filter".into(), no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    for (level, expect_probes) in [("passive", false), ("basic_active", true)] {
+        hits.lock().unwrap().clear();
+        let body = serde_json::json!({
+            "target": format!("http://127.0.0.1:{port}/"), "engine": "static",
+            "mode": "crawl_and_audit", "audit_level": level, "max_pages": 60, "max_depth": 2, "concurrency": 2,
+        }).to_string();
+        let (code, started) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
+            Some(token), None, None, Some(&body)).await;
+        assert_eq!(code, 200, "{started}");
+        let mut job: serde_json::Value = serde_json::from_str(&started).unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        for _ in 0..800 {
+            if job["status"] != "running" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (code, response) = http_call(node.api_addr, "GET",
+                &format!("/api/projects/{pid}/quickscan/{id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200);
+            job = serde_json::from_str(&response).unwrap();
+        }
+        assert_eq!(job["status"], "completed", "{job}");
+        let seen = hits.lock().unwrap().clone();
+        let probes: Vec<&String> = seen.iter().filter(|p| p.contains('%')).collect();
+        if !expect_probes {
+            assert!(probes.is_empty(), "{probes:?}");
+            continue;
+        }
+        // Vulnerable directory: %00 refused, %2500 served, then one missing-name control.
+        let in_dir = |dir: &str| probes.iter().filter(|p| p.starts_with(dir)).map(|p| p.as_str()).collect::<Vec<_>>();
+        let files = in_dir("/files/");
+        assert_eq!(files.len(), 3, "{files:?}");
+        assert_eq!(&files[..2], ["/files/backup.bak%00.md", "/files/backup.bak%2500.md"]);
+        assert!(files[2].starts_with("/files/spdr-") && files[2].ends_with(".bak%2500.md"), "{files:?}");
+        // Fixed directory: both encodings for both named extensions, no control.
+        assert_eq!(in_dir("/safe/"), ["/safe/backup.bak%00.md", "/safe/backup.bak%2500.md",
+            "/safe/backup.bak%00.pdf", "/safe/backup.bak%2500.pdf"]);
+        // Catch-all directory: the first hit is retracted by its control.
+        let all = in_dir("/all/");
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[1].starts_with("/all/spdr-"), "{all:?}");
+        // The silent refusal takes its extension from the served sibling.
+        assert_eq!(in_dir("/quiet/").len(), 3, "{probes:?}");
+
+        let (code, response) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/findings"),
+            Some(token), None, None, None).await;
+        assert_eq!(code, 200);
+        let findings: Vec<serde_json::Value> = serde_json::from_str(&response).unwrap();
+        let bypass: Vec<&serde_json::Value> = findings.iter()
+            .filter(|f| f["rule_id"] == "active.null_byte_extension_filter_bypass").collect();
+        assert_eq!(bypass.len(), 2, "{findings:?}");
+        for finding in &bypass {
+            assert!(!finding.to_string().contains("synthetic-backup-canary"));
+            let exchange_id = finding["exchange_id"].as_str().unwrap();
+            let (code, response) = http_call(node.api_addr, "GET",
+                &format!("/api/projects/{pid}/exchanges/{exchange_id}"), Some(token), None, None, None).await;
+            assert_eq!(code, 200, "{response}");
+            assert!(response.contains("backup.bak%2500.md"), "{response}");
+        }
+        let coverage = job["audit_check_coverage"].as_array()
+            .cloned().unwrap_or_default();
+        let rows: Vec<&serde_json::Value> = coverage.iter()
+            .filter(|row| row["check_id"] == "active.null_byte_extension_filter_bypass").collect();
+        assert_eq!(rows.len(), 4, "{job}");
+    }
+    node.shutdown();
+    server.abort();
 }
 
 #[tokio::test]
@@ -775,6 +896,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                             <a href="/not-sitemap.xml">HTML sitemap fallback</a>
                             <a href="/commented-sitemap.xml">Sitemap with commented locations</a>
                             <a href="/not-status?auto">Unrelated status text</a>
+                            <a href="/not-metrics">Unrelated metrics text</a>
                             <a href="/login">Login</a>
                             <a href="/redirect">Redirect</a>
                             <a href="/excluded/secret">Excluded</a>
@@ -939,6 +1061,12 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
                         "text/plain",
                         "",
                         "localhost\nServerVersion: Apache/2.4.59 (Unix) synthetic-private-host\nServerUptimeSeconds: 4321\nBusyWorkers: 1\nIdleWorkers: 3\nScoreboard: _W__\n",
+                    ),
+                    "/metrics" | "/not-metrics" => (
+                        "200 OK",
+                        "text/plain; version=0.0.4",
+                        "",
+                        "# TYPE synthetic_private_requests counter\nsynthetic_private_requests{route=\"/x\"} 4\n# TYPE process_up gauge\nprocess_up 1\n# TYPE latency histogram\nlatency_bucket{le=\"+Inf\"} 2\nlatency_sum 0.5\nlatency_count 2\n",
                     ),
                     "/robots.txt" => (
                         "200 OK",
@@ -1186,6 +1314,8 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert!(paths.contains(&"/phpinfo.php"), "paths={paths:?}");
     assert!(paths.contains(&"/server-status"), "paths={paths:?}");
     assert!(paths.contains(&"/not-status"), "paths={paths:?}");
+    assert!(paths.contains(&"/metrics"), "paths={paths:?}");
+    assert!(paths.contains(&"/not-metrics"), "paths={paths:?}");
     assert!(paths.contains(&"/not-env"), "paths={paths:?}");
     assert!(paths.contains(&"/robots.txt"), "paths={paths:?}");
     assert!(paths.contains(&"/sitemap.xml"), "paths={paths:?}");
@@ -1278,6 +1408,9 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
     assert_eq!(count_rule("passive.exposed_apache_server_status"), 1);
     let status = findings.iter().find(|f| f["rule_id"] == "passive.exposed_apache_server_status").unwrap();
     assert!(!status["evidence"].as_str().unwrap().contains("synthetic-private-host"));
+    assert_eq!(count_rule("passive.exposed_prometheus_metrics"), 1);
+    let metrics = findings.iter().find(|f| f["rule_id"] == "passive.exposed_prometheus_metrics").unwrap();
+    assert!(!metrics["evidence"].as_str().unwrap().contains("synthetic_private_requests"));
 
     // Verify quickscan.start audit action was recorded
     let (a_code, a_body) = http_call(
@@ -3144,7 +3277,7 @@ async fn quickscan_follows_www_redirect_within_single_domain() {
         Some(token),
         None,
         None,
-        Some(&format!(r#"{{"target":"http://site.test:{target_port}/","max_pages":20,"max_depth":3}}"#)),
+        Some(&format!(r#"{{"target":"http://site.test:{target_port}/","max_pages":24,"max_depth":3}}"#)),
     )
     .await;
     assert_eq!(start_code, 200, "{start_body}");

@@ -138,6 +138,13 @@ async fn run_audit_candidate(
     cancelled: Option<&AtomicBool>,
     oast: Option<&OastManager>,
 ) -> Result<ActiveScanSummary, String> {
+    // A refused file request has no value to mutate; it gets the one path-level check.
+    let refused_file = store.get_exchange(&request.project_id, &request.exchange_id).ok().flatten()
+        .is_some_and(|detail| crate::scanner_extension_filter::is_candidate(&detail.summary));
+    if refused_file {
+        return crate::scanner_extension_filter::run_extension_filter_scan(
+            store, events, request, max_probes, rate_gate, cancelled).await;
+    }
     if level == AuditLevel::IntrusiveActive {
         run_intrusive_active_scan_with_oast(store, events, request, max_probes, rate_gate, cancelled, oast).await
     } else if level == AuditLevel::ExtendedActive {
@@ -3574,7 +3581,7 @@ fn extract_links_from_outcome(
 ) -> Vec<CrawlUrl> {
     // A configured-file probe is a terminal discovery request, even when an
     // application serves its HTML fallback or login redirect at this path.
-    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.git/index" | "/.env" | "/.htpasswd" | "/web.config" | "/appsettings.json" | "/actuator/env" | "/phpinfo.php")
+    if matches!(url.path.as_str(), "/.git/config" | "/.git/HEAD" | "/.git/index" | "/.env" | "/.htpasswd" | "/web.config" | "/appsettings.json" | "/actuator/env" | "/phpinfo.php" | "/metrics")
         || (url.path == "/server-status" && url.query == "auto") {
         return Vec::new();
     }
@@ -3739,6 +3746,7 @@ fn is_active_audit_candidate(
                             && crate::scanner_json::json_number_fields(&detail.req_raw).is_some());
     }
     if !exchange.method.eq_ignore_ascii_case("GET") { return false; }
+    if crate::scanner_extension_filter::is_candidate(exchange) { return true; }
     if exchange.status_code.is_some_and(|code| (200..300).contains(&code)) {
         return level == AuditLevel::IntrusiveActive
             || exchange.content_type.to_ascii_lowercase().contains("text/html")
@@ -3796,6 +3804,7 @@ fn is_crawl_metadata(url: &CrawlUrl) -> bool {
         || path == "/appsettings.json"
         || path == "/actuator/env"
         || path == "/phpinfo.php"
+        || path == "/metrics"
         || (path == "/server-status" && url.query == "auto")
         || is_openapi_json_path(&path)
         || path.ends_with(".xml")
@@ -3824,6 +3833,7 @@ fn initial_metadata_urls(seed: &CrawlUrl, mode: QuickScanMode) -> Vec<CrawlUrl> 
             seed.with_path("/actuator/env"),
             seed.with_path("/phpinfo.php"),
             CrawlUrl { query: "auto".into(), ..seed.with_path("/server-status") },
+            seed.with_path("/metrics"),
         ]);
     }
     urls.extend([seed.with_path("/openapi.json"), seed.with_path("/swagger.json")]);

@@ -1178,6 +1178,48 @@ fn exposed_phpinfo_html(body: &str) -> bool {
     title.is_match(body) && version.is_match(body) && configuration_row.is_match(body)
 }
 
+/// A Prometheus text exposition: `# TYPE` declarations with a known metric type and sample
+/// lines for the declared names. Requires three declared families that each have a numeric
+/// sample, so a page that merely mentions the format is not a metrics endpoint.
+fn exposed_prometheus_metrics(body: &str) -> bool {
+    if body.len() > 2 * 1024 * 1024 { return false; }
+    let mut declared: Vec<&str> = Vec::new();
+    let mut sampled = HashSet::new();
+    for line in body.lines().take(20_000) {
+        let line = line.trim_end();
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.split_ascii_whitespace();
+            let (Some(name), Some(kind), None) = (parts.next(), parts.next(), parts.next()) else { continue; };
+            if matches!(kind, "counter" | "gauge" | "histogram" | "summary" | "untyped")
+                && prometheus_metric_name(name)
+                && declared.len() < 4096
+            {
+                declared.push(name);
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let name_end = line.find(|c: char| c == '{' || c == ' ').unwrap_or(line.len());
+        let name = &line[..name_end];
+        if !prometheus_metric_name(name) { return false; }
+        let Some(value) = line.rsplit_once('}').map(|(_, v)| v).or_else(|| line.split_once(' ').map(|(_, v)| v)) else { return false; };
+        let Some(value) = value.split_ascii_whitespace().next() else { return false; };
+        if value.parse::<f64>().is_err() && !matches!(value, "NaN" | "+Inf" | "-Inf") { return false; }
+        let family = declared.iter().find(|d| {
+            name == **d || name.strip_prefix(**d).is_some_and(|suffix| matches!(suffix, "_bucket" | "_sum" | "_count" | "_total"))
+        });
+        if let Some(family) = family { sampled.insert(*family); }
+    }
+    sampled.len() >= 3
+}
+
+fn prometheus_metric_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+}
+
 fn exposed_apache_server_status(body: &str) -> bool {
     if body.len() > 64 * 1024 { return false; }
     let mut version = 0;
@@ -1432,6 +1474,25 @@ impl PassiveCheck for BuiltinSecretAndDisclosureCheck {
                 description: "The root server-status?auto endpoint returned a recognizable Apache worker-status report.".into(),
                 evidence: "GET /server-status?auto returned HTTP 200 with Apache status fields; server details omitted (see linked exchange)".into(),
                 remediation: "Restrict the Apache mod_status handler to authorized operators or trusted networks.".into(),
+            });
+        }
+
+        if ex.summary.method.eq_ignore_ascii_case("GET")
+            && ex.summary.path == "/metrics"
+            && ex.summary.query.is_empty()
+            && ex.summary.status_code == Some(200)
+            && !ex.summary.content_type.to_ascii_lowercase().contains("html")
+            && exposed_prometheus_metrics(decoded_body)
+        {
+            out.push(CandidateFinding {
+                rule_id: "passive.exposed_prometheus_metrics",
+                title: "Prometheus metrics endpoint exposed",
+                severity: "low",
+                category: "disclosure",
+                confidence: "high",
+                description: "The root metrics endpoint returned a Prometheus text exposition with typed metric families and samples. Such reports commonly reveal runtime, route, and usage details.".into(),
+                evidence: "GET /metrics returned HTTP 200 with typed Prometheus metric families; names and values omitted (see linked exchange)".into(),
+                remediation: "Serve the metrics endpoint on an internal listener or require authentication from the monitoring system.".into(),
             });
         }
 
@@ -2647,7 +2708,7 @@ pub(crate) fn mutate_form_param_occurrence(raw: &[u8], param: &str, occurrence: 
 
 #[cfg(test)]
 mod tests {
-    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, x_frame_options_block_cross_origin, exposed_actuator_env_value, exposed_apache_server_status, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, frame_ancestors_allow_wildcard, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
+    use super::{authenticated_shared_cache_directive, cookie_has_flag, csp_allows_arbitrary_inline_scripts, rejected_cookie_attributes, mixed_content_tag, effective_nosniff, x_frame_options_block_cross_origin, exposed_actuator_env_value, exposed_apache_server_status, exposed_prometheus_metrics, exposed_appsettings_credentials, exposed_dotenv, exposed_git_config, exposed_git_head, exposed_git_index, exposed_htpasswd, exposed_phpinfo_html, exposed_source_map, exposed_sqlite_database, exposed_web_config, frame_ancestors_allow_wildcard, hsts_max_age, unsafe_referrer_policy, form_parameter_names, mutate_form_param, mutate_form_param_occurrence,
         mutate_query_param, mutate_query_param_occurrence};
 
     #[test]
@@ -2767,6 +2828,20 @@ mod tests {
             prefix_only: 2, decode_failed: 1, unsupported_encoding: 1,
         });
         assert_eq!(exported.reason_unavailable, 0);
+    }
+
+    #[test]
+    fn prometheus_metrics_require_typed_families_with_samples() {
+        let report = "# HELP process_cpu_seconds_total Total CPU time.\n# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 1.25\n# TYPE http_requests gauge\nhttp_requests{code=\"200\",path=\"/a b\"} 7 1700000000000\n# TYPE latency histogram\nlatency_bucket{le=\"+Inf\"} 3\nlatency_sum 0.5\nlatency_count 3\n";
+        assert!(exposed_prometheus_metrics(report));
+        // Two families are not enough, and declarations without samples do not count.
+        assert!(!exposed_prometheus_metrics("# TYPE a counter\na 1\n# TYPE b gauge\nb 2\n"));
+        assert!(!exposed_prometheus_metrics("# TYPE a counter\n# TYPE b gauge\n# TYPE c gauge\n"));
+        // Prose, HTML and non-numeric samples are rejected.
+        assert!(!exposed_prometheus_metrics(&format!("{report}<html>not metrics</html>\n")));
+        assert!(!exposed_prometheus_metrics(&report.replace("process_cpu_seconds_total 1.25", "process_cpu_seconds_total many")));
+        assert!(!exposed_prometheus_metrics(&report.replace("# TYPE latency histogram", "# TYPE latency chart")));
+        assert!(!exposed_prometheus_metrics(&format!("{}\n{report}", " ".repeat(2 * 1024 * 1024))));
     }
 
     #[test]
