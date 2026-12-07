@@ -164,6 +164,7 @@ pub fn authorize_request(
 
     // 2. Global administrative surfaces always require unrestricted Admin credentials
     let is_global_admin_route = path.starts_with("/api/tokens")
+        || path.starts_with("/api/pairing")
         || path.starts_with("/api/listeners")
         || path.starts_with("/api/ca/import")
         || path.starts_with("/api/ca/rotate")
@@ -311,6 +312,11 @@ mod tests {
             authorize_request(&rg, "POST", "/api/tokens").unwrap_err().1,
             "insufficient_role"
         );
+        // A paired agent can neither see nor decide other pairing requests.
+        for (method, path) in [("GET", "/api/pairing"), ("PUT", "/api/pairing/policy"), ("POST", "/api/pairing/requests/r1/approve")] {
+            assert_eq!(authorize_request(&rg, method, path).unwrap_err().1, "insufficient_role", "{method} {path}");
+            assert_eq!(authorize_request(&ro, method, path).unwrap_err().1, "insufficient_role", "{method} {path}");
+        }
         assert_eq!(
             authorize_request(&rg, "POST", "/api/projects/proj-b/fuzz")
                 .unwrap_err()

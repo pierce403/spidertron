@@ -19,6 +19,7 @@ import ScannerView from "./components/ScannerView.vue";
 import ScopeView from "./components/ScopeView.vue";
 import SiteMapView from "./components/SiteMapView.vue";
 import TasksAuditView from "./components/TasksAuditView.vue";
+import AgentsView from "./components/AgentsView.vue";
 import WebSocketsView from "./components/WebSocketsView.vue";
 import { createCoalescedRefresh } from "./coalescedRefresh";
 import type {
@@ -34,6 +35,8 @@ import type {
   ReplaySession,
   TaskRecord,
   UpdateStatusSnapshot,
+  PairingPolicy,
+  PairingRequestView,
 } from "./types";
 
 type NavView =
@@ -47,7 +50,8 @@ type NavView =
   | "scope"
   | "decoder"
   | "comparer"
-  | "tasks";
+  | "tasks"
+  | "agents";
 
 const settings = reactive(loadConnectionSettings());
 const client = new SpidertronClient(settings);
@@ -65,6 +69,7 @@ const VALID_VIEWS: NavView[] = [
   "decoder",
   "comparer",
   "tasks",
+  "agents",
 ];
 
 function loadWorkbenchPrefs(): { view: NavView; compactSidebar: boolean } {
@@ -198,6 +203,63 @@ const comparerRightSeed = ref<ComparerSeed | null>(null);
 
 const toastMsg = ref("");
 let toastTimer: number | undefined;
+
+// Agent pairing: requests stay on screen until the operator decides them.
+const pairingRequests = ref<PairingRequestView[]>([]);
+const pairingPolicy = ref<PairingPolicy | null>(null);
+const pairingTick = ref(0);
+const pendingPairings = computed(() => pairingRequests.value.filter((r) => r.status === "pending"));
+
+async function loadPairing() {
+  try {
+    const overview = await client.get<{ policy: PairingPolicy; requests: PairingRequestView[] }>("/api/pairing");
+    pairingPolicy.value = overview.policy;
+    pairingRequests.value = overview.requests;
+  } catch {
+    // A credential that is not an unrestricted admin cannot see pairing; show nothing.
+    pairingPolicy.value = null;
+    pairingRequests.value = [];
+  }
+}
+
+function onPairingUpdated(view: PairingRequestView) {
+  const known = pairingRequests.value.some((r) => r.id === view.id);
+  pairingRequests.value = [view, ...pairingRequests.value.filter((r) => r.id !== view.id)]
+    .sort((a, b) => b.created_at_ms - a.created_at_ms);
+  pairingTick.value += 1;
+  if (!known && view.status === "pending") {
+    notify(`Agent '${view.agent_name}' is asking to pair`);
+  } else if (view.decided_by === "policy" && !view.collected && view.status !== "expired") {
+    notify(`Agent '${view.agent_name}' was ${view.status} by the pairing policy`);
+  }
+}
+
+async function approvePairing(id: string, role = "") {
+  try {
+    onPairingUpdated(await client.post<PairingRequestView>(`/api/pairing/requests/${id}/approve`, role ? { role } : {}));
+  } catch (err) {
+    notify(`Approve failed: ${String(err)}`);
+    void loadPairing();
+  }
+}
+
+async function rejectPairing(id: string) {
+  try {
+    onPairingUpdated(await client.post<PairingRequestView>(`/api/pairing/requests/${id}/reject`));
+  } catch (err) {
+    notify(`Reject failed: ${String(err)}`);
+    void loadPairing();
+  }
+}
+
+async function setPairingPolicy(policy: PairingPolicy) {
+  try {
+    pairingPolicy.value = await client.put<PairingPolicy>("/api/pairing/policy", policy);
+    notify(`New pairing requests: ${policy.mode.replace("_", " ")}`);
+  } catch (err) {
+    notify(`Pairing policy not saved: ${String(err)}`);
+  }
+}
 let disconnectWs: (() => void) | null = null;
 let lastHistoryQuery: Record<string, string> = {};
 let historyQueryVersion = 0;
@@ -255,6 +317,7 @@ async function refreshAll() {
     }
     settings.taskId = st.active_task_id ?? "";
     if (upd) updateInfo.value = upd;
+    void loadPairing();
     await refreshProjectData();
   } catch (err) {
     notify(`Node connection error (${settings.apiUrl}): ${String(err)}`);
@@ -528,6 +591,8 @@ function onNodeEvent(ev: NodeEvent) {
     }
   } else if (ev.type === "update_status_changed") {
     updateInfo.value = ev.data as UpdateStatusSnapshot;
+  } else if (ev.type === "pairing_updated") {
+    onPairingUpdated(ev.data as PairingRequestView);
   } else if (ev.type === "resync_required") {
     notify("Event stream cursor lagged — refreshing workbench state");
     void refreshAll();
@@ -740,6 +805,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => [
   { id: "nav-decoder", category: "View", label: "Go to Decoder & Inspector", shortcut: "Alt+8", run: () => (activeView.value = "decoder") },
   { id: "nav-comparer", category: "View", label: "Go to Comparer", shortcut: "Alt+C", run: () => (activeView.value = "comparer") },
   { id: "nav-tasks", category: "View", label: "Go to Tasks & Audit Ledger", shortcut: "Alt+9", run: () => (activeView.value = "tasks") },
+  { id: "nav-agents", category: "View", label: "Go to Agents & Pairing", shortcut: "Alt+A", run: () => (activeView.value = "agents") },
   {
     id: "act-intercept",
     category: "Action",
@@ -846,6 +912,8 @@ function onGlobalKeydown(e: KeyboardEvent) {
     "c": "comparer",
     "C": "comparer",
     "9": "tasks",
+    "a": "agents",
+    "A": "agents",
   };
   if (map[e.key]) {
     e.preventDefault();
@@ -992,6 +1060,10 @@ onBeforeUnmount(() => {
         <button type="button" class="nav-btn" :class="{ active: activeView === 'tasks' }" :aria-current="activeView === 'tasks' ? 'page' : undefined" title="9. Tasks & Audit (Alt+9)" @click="activeView = 'tasks'">
           <span>9<span class="nav-label">. Tasks &amp; Audit</span></span>
           <span class="badge-count">{{ tasks.length }}</span>
+        </button>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'agents' }" :aria-current="activeView === 'agents' ? 'page' : undefined" title="A. Agents & Pairing (Alt+A)" @click="activeView = 'agents'">
+          <span>A<span class="nav-label">. Agents</span></span>
+          <span v-if="pendingPairings.length" class="badge-count hot">{{ pendingPairings.length }}</span>
         </button>
         <button type="button" class="nav-btn" title="Open a browser window whose traffic is logged through the proxy (Alt+B)" @click="openBrowser">
           <span>B<span class="nav-label">. Open Browser</span></span>
@@ -1177,7 +1249,38 @@ onBeforeUnmount(() => {
           @activate-task="setActiveTask"
           @notify="notify"
         />
+
+        <AgentsView
+          v-else-if="activeView === 'agents'"
+          :client="client"
+          :requests="pairingRequests"
+          :policy="pairingPolicy"
+          :refresh-tick="pairingTick"
+          @approve="approvePairing"
+          @reject="rejectPairing"
+          @set-policy="setPairingPolicy"
+          @notify="notify"
+        />
       </main>
+    </div>
+
+    <div v-if="pendingPairings.length && activeView !== 'agents'" class="pairing-alerts" role="alert" aria-label="Agents asking to pair">
+      <div v-for="r in pendingPairings.slice(0, 3)" :key="r.id" class="pairing-alert">
+        <div>
+          <strong>{{ r.agent_name }}</strong> is asking to pair
+          <span class="muted">({{ r.requested_role }}<template v-if="r.remote_addr">, from {{ r.remote_addr }}</template>)</span>
+        </div>
+        <div class="mono pairing-code">{{ r.pairing_code }}</div>
+        <div class="muted">Approve only if the agent shows you the same code.</div>
+        <div class="pairing-alert-actions">
+          <button type="button" class="btn btn-mint" @click="approvePairing(r.id)">Approve</button>
+          <button type="button" class="btn btn-danger" @click="rejectPairing(r.id)">Reject</button>
+          <button type="button" class="btn" @click="activeView = 'agents'">Details</button>
+        </div>
+      </div>
+      <button v-if="pendingPairings.length > 3" type="button" class="btn" @click="activeView = 'agents'">
+        {{ pendingPairings.length - 3 }} more waiting
+      </button>
     </div>
 
     <div v-if="toastMsg" class="toast" role="status" aria-live="polite">{{ toastMsg }}</div>

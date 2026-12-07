@@ -719,6 +719,43 @@ export interface FuzzCheckpoint {
   updated_at_ms: number;
 }
 
+export type PairingMode = "ask" | "auto_approve" | "auto_reject";
+
+export interface PairingPolicy {
+  mode: PairingMode;
+  role: "read_only" | "request_gen";
+  token_lifetime_secs: number;
+}
+
+export interface PairingRequestView {
+  id: string;
+  agent_name: string;
+  pairing_code: string;
+  requested_role: string;
+  status: "pending" | "approved" | "rejected" | "expired";
+  created_at_ms: number;
+  expires_at_ms: number;
+  remote_addr?: string | null;
+  decided_by?: string | null;
+  decided_at_ms?: number | null;
+  granted_role?: string | null;
+  token_id?: string | null;
+  collected?: boolean;
+}
+
+export interface ApiTokenView {
+  id: string;
+  name: string;
+  principal: string;
+  role: string;
+  project_ids: string[];
+  token_prefix: string;
+  revoked: boolean;
+  created_at_ms: number;
+  expires_at_ms: number | null;
+  revoked_at_ms: number | null;
+}
+
 export interface NodeEvent {
   seq?: number;
   timestamp_ms?: number;

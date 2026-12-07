@@ -7866,3 +7866,161 @@ async fn sql_union_confirmation_api_reports_a_template_and_an_agent_finding() {
     target.abort();
     node.shutdown();
 }
+
+#[tokio::test]
+async fn agent_pairing_needs_an_operator_decision_and_hands_the_token_to_the_requester_once() {
+    let token = "pairing-root";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(token.into()),
+        upstream_proxy: None, default_project_name: "pairing".into(), no_auto_update: true,
+    }).await.unwrap();
+    let pid = node.runtime.proxy_ctx.current_project_id();
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap_or_else(|_| panic!("{text}"));
+    let ask = |name: &'static str, role: Option<&'static str>| async move {
+        let body = match role {
+            Some(role) => serde_json::json!({ "name": name, "role": role }),
+            None => serde_json::json!({ "name": name }),
+        }.to_string();
+        http_call(node.api_addr, "POST", "/api/pair/request", None, None, None, Some(&body)).await
+    };
+    let poll = |id: String, secret: String| async move {
+        let (code, _, body) = http_call_with_headers(node.api_addr, "GET", &format!("/api/pair/request/{id}"),
+            &[("X-Spidertron-Pairing-Secret", secret.as_str())], None).await;
+        (code, body)
+    };
+
+    // Without a credential an agent can ask, and nothing else.
+    let (code, _) = http_call(node.api_addr, "GET", "/api/pairing", None, None, None, None).await;
+    assert_eq!(code, 401);
+    let (code, body) = ask("recon-bot", None).await;
+    assert_eq!(code, 200, "{body}");
+    let asked = json(&body);
+    let (id, secret) = (asked["request_id"].as_str().unwrap().to_string(), asked["secret"].as_str().unwrap().to_string());
+    let pairing_code = asked["pairing_code"].as_str().unwrap().to_string();
+    assert_eq!((asked["status"].as_str(), asked["requested_role"].as_str()), (Some("pending"), Some("request_gen")), "{asked}");
+    assert_eq!(pairing_code.chars().filter(|c| *c != '-').count(), 26, "{pairing_code}");
+    assert!(asked["token"].is_null());
+    for (name, role) in [("", None), ("<script>", None), ("ok", Some("admin")), ("ok", Some("root"))] {
+        let (code, body) = ask(name, role).await;
+        assert_eq!(code, 400, "{name:?} {role:?} {body}");
+    }
+
+    // The operator sees the name and the same code, never the secret.
+    let (code, body) = http_call(node.api_addr, "GET", "/api/pairing", Some(token), None, None, None).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(!body.contains(&secret), "{body}");
+    let overview = json(&body);
+    assert_eq!(overview["policy"]["mode"], "ask");
+    let listed = &overview["requests"][0];
+    assert_eq!((listed["agent_name"].as_str(), listed["pairing_code"].as_str(), listed["remote_addr"].as_str()),
+        (Some("recon-bot"), Some(pairing_code.as_str()), Some("127.0.0.1")), "{overview}");
+
+    // Polling needs the secret; a pending request yields no token.
+    let (code, _) = poll(id.clone(), "spdp_wrong".into()).await;
+    assert_eq!(code, 404);
+    let (code, _) = http_call(node.api_addr, "GET", &format!("/api/pair/request/{id}"), Some(token), None, None, None).await;
+    assert_eq!(code, 404);
+    let (code, body) = poll(id.clone(), secret.clone()).await;
+    assert_eq!((code, json(&body)["status"].as_str().map(str::to_string), json(&body)["token"].is_null()), (200, Some("pending".into()), true));
+
+    // Approval cannot grant admin; a valid approval mints one project-scoped token.
+    let approve_path = format!("/api/pairing/requests/{id}/approve");
+    let (code, _) = http_call(node.api_addr, "POST", &approve_path, None, None, None, Some("{}")).await;
+    assert_eq!(code, 401);
+    let (code, body) = http_call(node.api_addr, "POST", &approve_path, Some(token), None, None, Some(r#"{"role":"admin"}"#)).await;
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = http_call(node.api_addr, "POST", &approve_path, Some(token), None, None, Some(r#"{"expires_in_secs":3600}"#)).await;
+    assert_eq!(code, 200, "{body}");
+    let approved = json(&body);
+    assert_eq!((approved["status"].as_str(), approved["decided_by"].as_str(), approved["granted_role"].as_str()),
+        (Some("approved"), Some("operator"), Some("request_gen")), "{approved}");
+    assert!(!body.contains("spdr_"), "{body}");
+    let (code, _) = http_call(node.api_addr, "POST", &approve_path, Some(token), None, None, Some("{}")).await;
+    assert_eq!(code, 409);
+    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/pairing/requests/{id}/reject"), Some(token), None, None, None).await;
+    assert_eq!(code, 409);
+
+    // The requester collects the token exactly once.
+    let (code, body) = poll(id.clone(), secret.clone()).await;
+    assert_eq!(code, 200, "{body}");
+    let agent_token = json(&body)["token"].as_str().expect("token").to_string();
+    assert!(agent_token.starts_with("spdr_"));
+    let (_, body) = poll(id.clone(), secret.clone()).await;
+    assert!(json(&body)["token"].is_null() && json(&body)["collected"] == true, "{body}");
+
+    // The token works for its project and role and cannot manage pairing or tokens.
+    let (code, _) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?limit=1"), Some(&agent_token), None, None, None).await;
+    assert_eq!(code, 200);
+    for (method, path) in [("GET", "/api/pairing"), ("GET", "/api/tokens"), ("POST", approve_path.as_str())] {
+        let (code, _) = http_call(node.api_addr, method, path, Some(&agent_token), None, None, Some("{}")).await;
+        assert_eq!(code, 403, "{method} {path}");
+    }
+    let (_, body) = http_call(node.api_addr, "GET", "/api/tokens", Some(token), None, None, None).await;
+    let credential = json(&body).as_array().unwrap().iter().find(|t| t["principal"] == "recon-bot").cloned().expect("credential");
+    assert_eq!((credential["role"].as_str(), credential["project_ids"].clone(), credential["name"].as_str()),
+        (Some("request_gen"), serde_json::json!([pid]), Some("paired:recon-bot")), "{credential}");
+    let lifetime = credential["expires_at_ms"].as_i64().unwrap() - credential["created_at_ms"].as_i64().unwrap();
+    assert!((3_599_000..=3_601_000).contains(&lifetime), "{lifetime}");
+
+    // Pairing events reach the operator's event feed and not the paired agent's.
+    let (_, body) = http_call(node.api_addr, "GET", "/api/events?since=0&limit=500", Some(token), None, None, None).await;
+    assert!(body.contains("\"pairing_updated\"") && !body.contains(&secret) && !body.contains(&agent_token), "{body}");
+    let (code, body) = http_call(node.api_addr, "GET", "/api/events?since=0&limit=500", Some(&agent_token), None, None, None).await;
+    assert_eq!(code, 200);
+    assert!(!body.contains("\"pairing_updated\""), "{body}");
+
+    // A rejected request never yields a token; a read-only request is granted read-only.
+    let (_, body) = ask("noisy", None).await;
+    let noisy = json(&body);
+    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/pairing/requests/{}/reject", noisy["request_id"].as_str().unwrap()), Some(token), None, None, None).await;
+    assert_eq!(code, 200);
+    let (_, body) = poll(noisy["request_id"].as_str().unwrap().into(), noisy["secret"].as_str().unwrap().into()).await;
+    assert_eq!((json(&body)["status"].as_str().map(str::to_string), json(&body)["token"].is_null()), (Some("rejected".into()), true));
+
+    // Policy: invalid values are refused, auto-reject and auto-approve decide at request time.
+    let (code, _) = http_call(node.api_addr, "PUT", "/api/pairing/policy", Some(token), None, None, Some(r#"{"mode":"auto_approve","role":"admin"}"#)).await;
+    assert_eq!(code, 400);
+    let (code, _) = http_call(node.api_addr, "PUT", "/api/pairing/policy", Some(&agent_token), None, None, Some(r#"{"mode":"auto_approve"}"#)).await;
+    assert_eq!(code, 403);
+    let (code, body) = http_call(node.api_addr, "PUT", "/api/pairing/policy", Some(token), None, None, Some(r#"{"mode":"auto_reject"}"#)).await;
+    assert_eq!(code, 200, "{body}");
+    let (_, body) = ask("late", None).await;
+    assert_eq!((json(&body)["status"].as_str().map(str::to_string), json(&body)["token"].is_null()), (Some("rejected".into()), true), "{body}");
+    let (code, body) = http_call(node.api_addr, "PUT", "/api/pairing/policy", Some(token), None, None,
+        Some(r#"{"mode":"auto_approve","role":"read_only","token_lifetime_secs":600}"#)).await;
+    assert_eq!(code, 200, "{body}");
+    let (_, body) = ask("auto", None).await;
+    let auto = json(&body);
+    assert_eq!((auto["status"].as_str(), auto["granted_role"].as_str()), (Some("approved"), Some("read_only")), "{auto}");
+    assert!(auto["token"].is_null(), "the token is collected with the secret, not returned by the request");
+    let (_, body) = poll(auto["request_id"].as_str().unwrap().into(), auto["secret"].as_str().unwrap().into()).await;
+    let read_token = json(&body)["token"].as_str().expect("token").to_string();
+    let (code, _) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/exchanges?limit=1"), Some(&read_token), None, None, None).await;
+    assert_eq!(code, 200);
+    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/replay/oneshot"), Some(&read_token), None, None, Some("{}")).await;
+    assert_eq!(code, 403);
+    let (_, body) = http_call(node.api_addr, "GET", "/api/pairing", Some(token), None, None, None).await;
+    let overview = json(&body);
+    assert_eq!(overview["policy"], serde_json::json!({"mode": "auto_approve", "role": "read_only", "token_lifetime_secs": 600}));
+    let by_policy = overview["requests"].as_array().unwrap().iter().find(|r| r["agent_name"] == "auto").unwrap();
+    assert_eq!((by_policy["decided_by"].as_str(), by_policy["collected"].as_bool()), (Some("policy"), Some(true)), "{by_policy}");
+
+    // Pending requests are capped.
+    let (code, _) = http_call(node.api_addr, "PUT", "/api/pairing/policy", Some(token), None, None, Some(r#"{"mode":"ask"}"#)).await;
+    assert_eq!(code, 200);
+    for n in 0..16 {
+        let (code, body) = ask("flood", None).await;
+        assert_eq!(code, 200, "{n} {body}");
+    }
+    let (code, body) = ask("flood", None).await;
+    assert_eq!(code, 429, "{body}");
+
+    // The audit ledger records request and decision.
+    let (_, body) = http_call(node.api_addr, "GET", &format!("/api/projects/{pid}/actions?limit=200"), Some(token), None, None, None).await;
+    for kind in ["pairing.request", "pairing.approve", "pairing.reject", "pairing.policy"] {
+        assert!(body.contains(kind), "{kind} missing from {body}");
+    }
+    assert!(!body.contains(&secret) && !body.contains(&agent_token));
+    node.shutdown();
+}

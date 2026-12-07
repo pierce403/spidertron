@@ -696,3 +696,62 @@ dialog.modal::backdrop {
     scroll-behavior: auto !important;
   }
 }
+
+/* Agent pairing: a request stays visible until the operator decides it. */
+.pairing-alerts {
+  position: fixed;
+  right: 16px;
+  top: 56px;
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 420px;
+}
+
+.pairing-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-raised);
+  border: 1px solid var(--amber);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  font-size: 12px;
+}
+
+.pairing-alert-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.pairing-code {
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.pairing-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46%;
+  overflow-y: auto;
+}
+
+.pairing-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--amber);
+  background: var(--bg-raised);
+  font-size: 12px;
+}

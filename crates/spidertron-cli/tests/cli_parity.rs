@@ -300,3 +300,88 @@ async fn par28_authenticated_cli_workflow_parity_end_to_end() {
     target_task.abort();
     node.shutdown();
 }
+
+/// Runs the CLI as a new agent would: no token, plain text output.
+async fn run_cli_plain(api_url: &str, token: Option<&str>, args: &[&str]) -> (bool, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spidertron"));
+    command.arg("--api-url").arg(api_url).env_remove("SPIDERTRON_TOKEN");
+    if let Some(token) = token {
+        command.arg("--token").arg(token);
+    }
+    let out = command.args(args).output().await.expect("failed to run spidertron CLI binary");
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_pairing_prints_a_code_the_operator_approves_and_collects_the_token() {
+    let root = "cli-pairing-root";
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
+        db_path: None, database_url: None, auth_token: Some(root.into()),
+        upstream_proxy: None, default_project_name: "cli-pairing".into(), no_auto_update: true,
+    }).await.unwrap();
+    let api_url = format!("http://{}", node.api_addr);
+    let field = |out: &str, label: &str| out.lines().find_map(|line| line.strip_prefix(label)).map(|v| v.trim().to_string());
+
+    // The agent asks without a token and is told what to show the operator.
+    let (ok, out, err) = run_cli_plain(&api_url, None, &["pair", "--name", "cli-agent", "--wait-secs", "0"]).await;
+    assert!(ok, "{err}");
+    let code = field(&out, "Pairing code:").expect("pairing code");
+    assert_eq!(code.chars().filter(|c| *c != '-').count(), 26, "{out}");
+    assert!(out.contains("Show this code to the operator") && out.contains("Agent name:   cli-agent"), "{out}");
+    let (id, secret) = (field(&out, "Request id:").unwrap(), field(&out, "Secret:").unwrap());
+
+    // Collecting before a decision fails without revealing anything; a wrong secret is not found.
+    let (ok, _, err) = run_cli_plain(&api_url, None, &["pair", "--request-id", &id, "--secret", &secret, "--wait-secs", "0"]).await;
+    assert!(!ok && err.contains("still waiting for the operator"), "{err}");
+    let (ok, _, err) = run_cli_plain(&api_url, None, &["pair", "--request-id", &id, "--secret", "spdp_wrong", "--wait-secs", "0"]).await;
+    assert!(!ok && err.contains("404"), "{err}");
+
+    // The operator sees name and code, and approves by typing the code in any case or grouping.
+    let (ok, out, err) = run_cli(&api_url, root, &["pairing", "list"]).await;
+    assert!(ok, "{err}");
+    let listed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((listed["requests"][0]["agent_name"].as_str(), listed["requests"][0]["pairing_code"].as_str()), (Some("cli-agent"), Some(code.as_str())));
+    assert!(!out.contains(&secret));
+    let (ok, _, err) = run_cli(&api_url, root, &["pairing", "approve", &code[..11]]).await;
+    assert!(!ok && err.contains("whole code must match"), "{err}");
+    let (ok, _, err) = run_cli_plain(&api_url, None, &["pairing", "approve", &code]).await;
+    assert!(!ok && err.contains("401"), "{err}");
+    let typed = code.replace('-', " ").to_ascii_lowercase();
+    let (ok, out, err) = run_cli(&api_url, root, &["pairing", "approve", &typed, "--role", "read_only"]).await;
+    assert!(ok, "{err}");
+    let approved: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((approved["status"].as_str(), approved["granted_role"].as_str()), (Some("approved"), Some("read_only")));
+    let (ok, _, err) = run_cli(&api_url, root, &["pairing", "approve", &code]).await;
+    assert!(!ok && err.contains("already approved"), "{err}");
+
+    // The agent collects its token once and can use it.
+    let (ok, out, err) = run_cli_plain(&api_url, None, &["pair", "--request-id", &id, "--secret", &secret]).await;
+    assert!(ok, "{err}");
+    let token = field(&out, "Token:").expect("token");
+    assert!(token.starts_with("spdr_") && out.contains("Approved as read_only."), "{out}");
+    let (ok, _, err) = run_cli_plain(&api_url, None, &["pair", "--request-id", &id, "--secret", &secret]).await;
+    assert!(!ok && err.contains("already been collected"), "{err}");
+    let (ok, _, err) = run_cli(&api_url, &token, &["status"]).await;
+    assert!(ok, "{err}");
+    let (ok, _, err) = run_cli(&api_url, &token, &["pairing", "list"]).await;
+    assert!(!ok && err.contains("403"), "{err}");
+
+    // Policy from the CLI; a waiting `pair` returns the token as soon as the policy approves.
+    let (ok, out, err) = run_cli(&api_url, root, &["pairing", "policy", "--mode", "auto-approve", "--token-lifetime-secs", "900"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), serde_json::json!({"mode": "auto_approve", "role": "request_gen", "token_lifetime_secs": 900}));
+    let (ok, out, err) = run_cli_plain(&api_url, None, &["--json", "pair", "--name", "auto-agent", "--wait-secs", "30"]).await;
+    assert!(ok, "{err}");
+    let first: Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!((first["status"].as_str(), first["token"].is_null()), (Some("approved"), true), "{out}");
+    let rest: Value = serde_json::from_str(&out[out.find('\n').unwrap()..]).unwrap();
+    assert!(rest["token"].as_str().unwrap().starts_with("spdr_") && rest["granted_role"] == "request_gen", "{rest}");
+    let (ok, _, err) = run_cli(&api_url, root, &["pairing", "policy", "--mode", "auto-reject"]).await;
+    assert!(ok, "{err}");
+    let (ok, _, err) = run_cli_plain(&api_url, None, &["pair", "--name", "late-agent", "--wait-secs", "30"]).await;
+    assert!(!ok && err.contains("pairing request was rejected"), "{err}");
+    let (ok, _, err) = run_cli(&api_url, root, &["pairing", "policy", "--mode", "sometimes"]).await;
+    assert!(!ok, "{err}");
+    node.shutdown();
+}

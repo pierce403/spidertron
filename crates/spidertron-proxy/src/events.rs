@@ -1,6 +1,7 @@
 use crate::intercept::PendingInterceptView;
 use crate::quickscan::QuickScanJobRecord;
 use serde::{Deserialize, Serialize};
+use spidertron_core::pairing::PairingRequestView;
 use spidertron_core::updater::UpdateStatusSnapshot;
 use spidertron_store::{
     ActionRecord, ExchangeSummary, FindingRecord, FuzzJobRecord, FuzzResultRecord, WsFrameRecord,
@@ -25,6 +26,8 @@ pub enum NodeEvent {
     FindingRecorded(FindingRecord),
     ActionRecorded(ActionRecord),
     UpdateStatusChanged(UpdateStatusSnapshot),
+    /// An agent asked to pair, or a request was decided, collected or expired. Carries no secret.
+    PairingUpdated(PairingRequestView),
     StreamChunk {
         exchange_id: String,
         project_id: String,

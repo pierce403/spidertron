@@ -6,6 +6,10 @@ use spidertron_core::auth::{
     generate_scoped_token, hash_token_sha256, ApiTokenPublicView, ApiTokenRecord, ApiTokenRole,
     AuthContext,
 };
+use spidertron_core::pairing::{
+    grant_role, NewPairing, PairingBook, PairingError, PairingMode, PairingPolicy, PairingPoll,
+    PairingRequestView, MAX_TOKEN_LIFETIME_SECS,
+};
 use spidertron_core::routing::ListenerSpec;
 use spidertron_core::updater::{
     self, ApplyOutcome, CheckOutcome, UpdateEvent, UpdatePhase, UpdateStatusSnapshot,
@@ -27,6 +31,7 @@ use tokio::task::AbortHandle;
 use tracing::{info, warn};
 
 const META_API_TOKENS_KEY: &str = "api_tokens_v1";
+const META_PAIRING_POLICY_KEY: &str = "agent_pairing_policy_v1";
 
 tokio::task_local! {
     pub static ACTIVE_AUTH_CONTEXT: AuthContext;
@@ -66,11 +71,16 @@ pub fn event_project_id(ev: &NodeEvent) -> Option<&str> {
         NodeEvent::FindingRecorded(f) => Some(&f.project_id),
         NodeEvent::ActionRecorded(a) => Some(&a.project_id),
         NodeEvent::UpdateStatusChanged(_) => None,
+        NodeEvent::PairingUpdated(_) => None,
         NodeEvent::StreamChunk { project_id, .. } => Some(project_id),
     }
 }
 
 pub fn event_allowed_for_auth(ev: &NodeEvent, auth: &AuthContext) -> bool {
+    // Who is asking to pair is the operator's business, not another agent's.
+    if matches!(ev, NodeEvent::PairingUpdated(_)) {
+        return auth.role == ApiTokenRole::Admin && auth.allowed_projects.is_empty();
+    }
     if auth.allowed_projects.is_empty() {
         return true;
     }
@@ -295,6 +305,7 @@ pub struct NodeRuntime {
     pub proxy_listen_addr: RwLock<String>,
     pub extra_listeners: Mutex<HashMap<String, ProxyServer>>,
     pub update_status: RwLock<UpdateStatusSnapshot>,
+    pub pairing: Mutex<PairingBook>,
     pub update_target_exe: Option<PathBuf>,
     update_mutex: Arc<tokio::sync::Mutex<()>>,
     restart_hook: RwLock<Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>>,
@@ -377,6 +388,140 @@ impl NodeRuntime {
         let view = ApiTokenPublicView::from(&*found);
         self.save_api_tokens_raw(&all)?;
         Ok(view)
+    }
+
+    // --- Agent pairing ---
+
+    pub fn pairing_policy(&self) -> PairingPolicy {
+        self.store.get_meta(META_PAIRING_POLICY_KEY).ok().flatten()
+            .and_then(|json| serde_json::from_str::<PairingPolicy>(&json).ok())
+            .filter(|policy| policy.validate().is_ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_pairing_policy(&self, policy: &PairingPolicy) -> Result<(), String> {
+        policy.validate()?;
+        let json = serde_json::to_string(policy).map_err(|e| e.to_string())?;
+        self.store.set_meta(META_PAIRING_POLICY_KEY, &json).map_err(|e| e.to_string())
+    }
+
+    fn pairing_attribution(decided_by: &str) -> ActorAttribution {
+        ActorAttribution::new(decided_by, spidertron_core::attribution::ActorKind::Human, None)
+    }
+
+    fn pairing_publish(&self, view: &PairingRequestView) {
+        let _ = self.proxy_ctx.events.send(NodeEvent::PairingUpdated(view.clone()));
+        self.event_log.sync_from_raw();
+    }
+
+    /// Expires overdue requests and revokes approved tokens nobody collected.
+    pub fn pairing_sweep(&self) {
+        let (changed, uncollected) = self.pairing.lock().unwrap().sweep(now_ms());
+        for token_id in uncollected {
+            let _ = self.revoke_api_token(&token_id);
+        }
+        for view in &changed {
+            self.pairing_publish(view);
+        }
+    }
+
+    pub fn pairing_list(&self) -> Vec<PairingRequestView> {
+        self.pairing_sweep();
+        self.pairing.lock().unwrap().list()
+    }
+
+    /// A new request from an agent that has no credential. The policy may decide it at once.
+    pub fn pairing_request(
+        &self, agent_name: &str, requested_role: ApiTokenRole, remote_addr: Option<String>,
+    ) -> Result<NewPairing, PairingError> {
+        self.pairing_sweep();
+        let mut new = self.pairing.lock().unwrap()
+            .request(new_id(), agent_name, requested_role, remote_addr, now_ms())?;
+        let pid = self.proxy_ctx.current_project_id();
+        self.record_action(
+            &pid, &ActorAttribution::new(&new.view.agent_name, spidertron_core::attribution::ActorKind::Agent, None),
+            "pairing.request", "pairing", &new.view.id,
+            format!("Agent '{}' asked to pair (code {})", new.view.agent_name, new.view.pairing_code),
+            serde_json::json!({ "requested_role": new.view.requested_role, "remote_addr": new.view.remote_addr }),
+        );
+        let policy = self.pairing_policy();
+        let decided = match policy.mode {
+            PairingMode::Ask => None,
+            PairingMode::AutoApprove => self.pairing_approve(&new.view.id, "policy", None, None).ok(),
+            PairingMode::AutoReject => self.pairing_reject(&new.view.id, "policy").ok(),
+        };
+        match decided {
+            Some(view) => new.view = view,
+            None => self.pairing_publish(&new.view),
+        }
+        Ok(new)
+    }
+
+    /// Mints a token scoped to the active project. `role` and `lifetime_secs` can only narrow
+    /// what the policy allows and what the agent asked for.
+    pub fn pairing_approve(
+        &self, id: &str, decided_by: &str, role: Option<ApiTokenRole>, lifetime_secs: Option<i64>,
+    ) -> Result<PairingRequestView, String> {
+        self.pairing_sweep();
+        let policy = self.pairing_policy();
+        let pending = self.pairing.lock().unwrap().get(id).ok_or_else(|| PairingError::NotFound.to_string())?;
+        if pending.status != spidertron_core::pairing::PairingStatus::Pending {
+            return Err(PairingError::NotPending.to_string());
+        }
+        let ceiling = role.unwrap_or(policy.role);
+        if ceiling == ApiTokenRole::Admin {
+            return Err("pairing never grants the admin role".into());
+        }
+        let granted = grant_role(pending.requested_role, ceiling);
+        let lifetime = lifetime_secs.unwrap_or(policy.token_lifetime_secs);
+        if !(60..=MAX_TOKEN_LIFETIME_SECS).contains(&lifetime) {
+            return Err(format!("expires_in_secs must be between 60 and {MAX_TOKEN_LIFETIME_SECS}"));
+        }
+        let pid = self.proxy_ctx.current_project_id();
+        let (credential, plaintext) = self.create_api_token(
+            format!("paired:{}", pending.agent_name), pending.agent_name.clone(), granted,
+            vec![pid.clone()], Some(now_ms().saturating_add(lifetime.saturating_mul(1000))),
+        )?;
+        let approved = self.pairing.lock().unwrap()
+            .approve(id, decided_by, granted, credential.id.clone(), plaintext, now_ms());
+        let view = match approved {
+            Ok(view) => view,
+            Err(error) => {
+                // Lost a race with another decision: the token must not outlive it.
+                let _ = self.revoke_api_token(&credential.id);
+                return Err(error.to_string());
+            }
+        };
+        self.record_action(
+            &pid, &Self::pairing_attribution(decided_by), "pairing.approve", "pairing", id,
+            format!("Approved pairing for agent '{}' as {} ({decided_by})", view.agent_name, granted.as_str()),
+            serde_json::json!({ "token_id": credential.id, "role": granted, "project_ids": [pid],
+                "expires_at_ms": credential.expires_at_ms, "decided_by": decided_by }),
+        );
+        self.pairing_publish(&view);
+        Ok(view)
+    }
+
+    pub fn pairing_reject(&self, id: &str, decided_by: &str) -> Result<PairingRequestView, String> {
+        self.pairing_sweep();
+        let view = self.pairing.lock().unwrap().reject(id, decided_by, now_ms()).map_err(|e| e.to_string())?;
+        let pid = self.proxy_ctx.current_project_id();
+        self.record_action(
+            &pid, &Self::pairing_attribution(decided_by), "pairing.reject", "pairing", id,
+            format!("Rejected pairing for agent '{}' ({decided_by})", view.agent_name),
+            serde_json::json!({ "decided_by": decided_by }),
+        );
+        self.pairing_publish(&view);
+        Ok(view)
+    }
+
+    pub fn pairing_poll(&self, id: &str, secret: &str) -> Result<PairingPoll, PairingError> {
+        self.pairing_sweep();
+        let poll = self.pairing.lock().unwrap().poll(id, secret)?;
+        if poll.token.is_some() {
+            self.pairing_publish(&poll.view);
+        }
+        Ok(poll)
     }
 
     pub fn resolve_auth_token(
@@ -856,6 +1001,7 @@ impl RunningNode {
             proxy_listen_addr: RwLock::new(proxy_addr.to_string()),
             extra_listeners: Mutex::new(HashMap::new()),
             update_status: RwLock::new(UpdateStatusSnapshot::initial(auto_update_enabled)),
+            pairing: Mutex::new(PairingBook::default()),
             update_target_exe: current_exe,
             update_mutex: Arc::new(tokio::sync::Mutex::new(())),
             restart_hook: RwLock::new(None),
@@ -892,7 +1038,7 @@ impl RunningNode {
         );
 
         tokio::spawn(async move {
-            let server = axum::serve(api_listener, app).with_graceful_shutdown(async {
+            let server = axum::serve(api_listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             });
             if let Err(err) = server.await {

@@ -217,6 +217,30 @@ enum Commands {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+    /// Ask the operator for access as a new agent: prints a pairing code to show the
+    /// operator, waits for their decision, then prints the scoped token. Needs no token.
+    Pair {
+        /// Name the operator will see next to the pairing code
+        #[arg(long)]
+        name: Option<String>,
+        /// Role to ask for: request_gen or read_only
+        #[arg(long, default_value = "request_gen")]
+        role: String,
+        /// Seconds to wait for the decision; 0 prints the request and returns at once
+        #[arg(long, default_value_t = 600)]
+        wait_secs: u64,
+        /// Collect an earlier request instead of starting one (with --secret)
+        #[arg(long)]
+        request_id: Option<String>,
+        /// Secret of the earlier request; SPIDERTRON_PAIRING_SECRET is read when absent
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    /// Operator side of agent pairing: list requests, approve or reject one, set the policy
+    Pairing {
+        #[command(subcommand)]
+        cmd: PairingCmd,
+    },
     /// Fetch sequenced node events using a monotonic cursor (PAR-28)
     Events {
         #[arg(long, default_value_t = 0)]
@@ -753,6 +777,33 @@ enum TokenCmd {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+enum PairingCmd {
+    /// Show the policy and every request with its agent name and pairing code
+    List,
+    /// Approve a pending request, named by the pairing code the agent showed or by its id
+    Approve {
+        code_or_id: String,
+        /// Grant less than the policy allows: read_only or request_gen
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        expires_in_secs: Option<i64>,
+    },
+    Reject { code_or_id: String },
+    /// Show the policy, or change it when an option is given
+    Policy {
+        /// ask, auto-approve or auto-reject
+        #[arg(long)]
+        mode: Option<String>,
+        /// Most a paired agent can get: read_only or request_gen
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        token_lifetime_secs: Option<i64>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 enum ReplaySessionCmd {
     List,
     Create {
@@ -954,6 +1005,30 @@ struct ApiClient {
     task: Option<String>,
     api_version: String,
     idempotency_key: Option<String>,
+    /// Sent as `X-Spidertron-Pairing-Secret` while an agent collects its pairing result.
+    pairing_secret: Option<String>,
+}
+
+/// Pairing codes compare without dashes, spaces or case.
+fn normalize_pairing_code(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// The pending request an operator means by a pairing code or a request id.
+async fn resolve_pairing_request(client: &ApiClient, code_or_id: &str) -> Result<String> {
+    let overview = client.request_json("GET", "/api/pairing", None).await?;
+    let wanted = normalize_pairing_code(code_or_id);
+    let requests = overview["requests"].as_array().cloned().unwrap_or_default();
+    let matches: Vec<&Value> = requests.iter().filter(|request| {
+        request["id"].as_str() == Some(code_or_id.trim())
+            || (!wanted.is_empty() && normalize_pairing_code(request["pairing_code"].as_str().unwrap_or("")) == wanted)
+    }).collect();
+    match matches.as_slice() {
+        [one] if one["status"] == "pending" => Ok(one["id"].as_str().unwrap_or_default().to_string()),
+        [one] => Err(anyhow!("pairing request for agent '{}' is already {}", one["agent_name"].as_str().unwrap_or("?"), one["status"].as_str().unwrap_or("decided"))),
+        [] => Err(anyhow!("no pairing request has that code or id; the whole code must match (run `spidertron pairing list`)")),
+        _ => Err(anyhow!("more than one pairing request matches; use the request id")),
+    }
 }
 
 impl ApiClient {
@@ -974,6 +1049,7 @@ impl ApiClient {
             task: cli.task.clone(),
             api_version: cli.api_version.clone(),
             idempotency_key: cli.idempotency_key.clone(),
+            pairing_secret: None,
         })
     }
 
@@ -991,6 +1067,9 @@ impl ApiClient {
         }
         if let Some(ref idem) = self.idempotency_key {
             req.push_str(&format!("Idempotency-Key: {idem}\r\n"));
+        }
+        if let Some(ref secret) = self.pairing_secret {
+            req.push_str(&format!("X-Spidertron-Pairing-Secret: {secret}\r\n"));
         }
         if let Some(b) = body {
             req.push_str(&format!(
@@ -1522,9 +1601,109 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let client = ApiClient::new(&cli)?;
+    let mut client = ApiClient::new(&cli)?;
 
     match command {
+        Commands::Pair { name, role, wait_secs, request_id, secret } => {
+            let (request_id, secret) = match request_id {
+                Some(id) => {
+                    let secret = secret.or_else(|| std::env::var("SPIDERTRON_PAIRING_SECRET").ok())
+                        .ok_or_else(|| anyhow!("--request-id needs --secret or SPIDERTRON_PAIRING_SECRET"))?;
+                    (id, secret)
+                }
+                None => {
+                    let name = name.ok_or_else(|| anyhow!("--name is required to ask for pairing"))?;
+                    // A request is anonymous by definition; a stale token must not make it fail.
+                    client.token = None;
+                    let asked = client.request_json("POST", "/api/pair/request", Some(json!({ "name": name, "role": role }))).await?;
+                    let code = asked["pairing_code"].as_str().unwrap_or_default().to_string();
+                    if cli.json {
+                        // One compact line first, so a caller can show the code while this waits.
+                        println!("{}", serde_json::to_string(&asked).unwrap_or_default());
+                    } else {
+                        println!("Pairing code: {code}");
+                        println!("Agent name:   {}", asked["agent_name"].as_str().unwrap_or(&name));
+                        println!("Show this code to the operator and ask them to approve the pairing request with the same code in Spidertron (Agents view, or `spidertron pairing approve {code}`).");
+                        if wait_secs == 0 {
+                            println!("Request id:   {}", asked["request_id"].as_str().unwrap_or_default());
+                            println!("Secret:       {}", asked["secret"].as_str().unwrap_or_default());
+                            println!("Collect later with: spidertron pair --request-id <id> --secret <secret>");
+                        }
+                    }
+                    use std::io::Write as _;
+                    let _ = std::io::stdout().flush();
+                    if wait_secs == 0 && asked["status"] == "pending" {
+                        return Ok(());
+                    }
+                    (asked["request_id"].as_str().unwrap_or_default().to_string(), asked["secret"].as_str().unwrap_or_default().to_string())
+                }
+            };
+            client.token = None;
+            client.pairing_secret = Some(secret);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+            let path = format!("/api/pair/request/{request_id}");
+            loop {
+                let state = client.request_json("GET", &path, None).await?;
+                match state["status"].as_str().unwrap_or("") {
+                    "approved" => {
+                        if state["token"].is_null() {
+                            return Err(anyhow!("pairing was approved but the token has already been collected; ask to pair again"));
+                        }
+                        if cli.json {
+                            print_output(true, &state);
+                        } else {
+                            println!("Approved as {}.", state["granted_role"].as_str().unwrap_or("?"));
+                            println!("Token: {}", state["token"].as_str().unwrap_or_default());
+                            println!("Use it with --token or SPIDERTRON_TOKEN. It is shown once.");
+                        }
+                        return Ok(());
+                    }
+                    "pending" => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(anyhow!("still waiting for the operator; collect later with: spidertron pair --request-id {request_id} --secret <secret>"));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    other => return Err(anyhow!("pairing request was {other}")),
+                }
+            }
+        }
+        Commands::Pairing { cmd } => match cmd {
+            PairingCmd::List => {
+                let val = client.request_json("GET", "/api/pairing", None).await?;
+                print_output(cli.json, &val);
+            }
+            PairingCmd::Approve { code_or_id, role, expires_in_secs } => {
+                let id = resolve_pairing_request(&client, &code_or_id).await?;
+                let val = client.request_json("POST", &format!("/api/pairing/requests/{id}/approve"),
+                    Some(json!({ "role": role, "expires_in_secs": expires_in_secs }))).await?;
+                print_output(cli.json, &val);
+            }
+            PairingCmd::Reject { code_or_id } => {
+                let id = resolve_pairing_request(&client, &code_or_id).await?;
+                let val = client.request_json("POST", &format!("/api/pairing/requests/{id}/reject"), Some(json!({}))).await?;
+                print_output(cli.json, &val);
+            }
+            PairingCmd::Policy { mode, role, token_lifetime_secs } => {
+                let overview = client.request_json("GET", "/api/pairing", None).await?;
+                let mut policy = overview["policy"].clone();
+                if mode.is_none() && role.is_none() && token_lifetime_secs.is_none() {
+                    print_output(cli.json, &policy);
+                } else {
+                    if let Some(mode) = mode {
+                        policy["mode"] = json!(mode.trim().to_ascii_lowercase().replace('-', "_"));
+                    }
+                    if let Some(role) = role {
+                        policy["role"] = json!(role);
+                    }
+                    if let Some(secs) = token_lifetime_secs {
+                        policy["token_lifetime_secs"] = json!(secs);
+                    }
+                    let val = client.request_json("PUT", "/api/pairing/policy", Some(policy)).await?;
+                    print_output(cli.json, &val);
+                }
+            }
+        },
         Commands::Status => {
             let val = client.request_json("GET", "/api/status", None).await?;
             print_output(cli.json, &val);

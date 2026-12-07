@@ -27,7 +27,12 @@ This document is the authoritative contract for Spidertron's local Control API (
 | **Node & Health** | Check / apply self-update | `GET /api/update`, `POST /api/update/check`, `POST /api/update/apply` | `read_only` / `admin` | `update [--check]` | About dialog | Planned |
 | **Credentials** | List scoped API tokens | `GET /api/tokens` | Global `admin` | `tokens list` | — (CLI/API) | Planned |
 | **Credentials** | Create scoped API token | `POST /api/tokens` | Global `admin` | `tokens create` | — (CLI/API) | Planned |
-| **Credentials** | Revoke API token | `POST /api/tokens/{tid}/revoke` | Global `admin` | `tokens revoke` | — (CLI/API) | Planned |
+| **Credentials** | Revoke API token | `POST /api/tokens/{tid}/revoke` | Global `admin` | `tokens revoke` | Agents view | Planned |
+| **Pairing** | Ask to pair as a new agent | `POST /api/pair/request` | None (unauthenticated) | `pair --name` | — (agent side) | Planned |
+| **Pairing** | Collect the pairing result once | `GET /api/pair/request/{id}` + `X-Spidertron-Pairing-Secret` | Pairing secret | `pair --request-id --secret` | — (agent side) | Planned |
+| **Pairing** | List requests and policy | `GET /api/pairing` | Global `admin` | `pairing list` | Agents view, pending notice | Planned |
+| **Pairing** | Approve or reject a request | `POST /api/pairing/requests/{id}/approve\|reject` | Global `admin` | `pairing approve\|reject <code-or-id>` | Agents view, pending notice | Planned |
+| **Pairing** | Set ask / auto approve / auto reject | `PUT /api/pairing/policy` | Global `admin` | `pairing policy` | Agents view | Planned |
 | **Events** | Poll events from cursor | `GET /api/events?since=&limit=` | `read_only` (project-filtered) | `events --since` | — | Planned |
 | **Events** | Live WS event stream + cursor replay | `GET /api/ws?since=` | `read_only` (project-filtered) | — (use `events`) | Auto cursor reconnect | Planned |
 | **CA & Listeners** | Export / inspect Root CA | `GET /api/ca.pem`, `GET /api/ca.der`, `GET /api/ca/info` | `read_only` | `ca-export`, `ca info` | Scope & TLS tab | Planned |

@@ -153,6 +153,10 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         // Scoped Revocable Credentials (PAR-28)
         .route("/api/tokens", get(list_api_tokens).post(create_api_token))
         .route("/api/tokens/{tid}/revoke", post(revoke_api_token))
+        .route("/api/pairing", get(pairing_overview))
+        .route("/api/pairing/policy", put(pairing_set_policy))
+        .route("/api/pairing/requests/{rid}/approve", post(pairing_approve))
+        .route("/api/pairing/requests/{rid}/reject", post(pairing_reject))
         // Sequenced Event Cursors & Live WebSocket Stream (PAR-28)
         .route("/api/events", get(list_events_since))
         .route("/api/ws", get(ws_events))
@@ -425,13 +429,135 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        // The only unauthenticated mutation: an agent without a credential asks to pair and
+        // later collects its token with the secret it was given.
+        .route("/api/pair/request", post(pair_request))
+        .route("/api/pair/request/{rid}", get(pair_poll))
         .merge(authed_routes)
         .layer(cors)
         .with_state(runtime)
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "service": "spidertrond" }))
+    Json(serde_json::json!({ "ok": true, "service": "spidertrond", "pairing": "/api/pair/request" }))
+}
+
+// --- Agent pairing ---
+
+#[derive(Deserialize)]
+struct PairRequestBody {
+    name: String,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+fn pairing_error(error: spidertron_core::pairing::PairingError) -> ApiErr {
+    use spidertron_core::pairing::PairingError as E;
+    let text = error.to_string();
+    match error {
+        E::InvalidName(_) => typed_err(StatusCode::BAD_REQUEST, "invalid_agent_name", text),
+        E::TooManyPending => typed_err(StatusCode::TOO_MANY_REQUESTS, "too_many_pairing_requests", text),
+        // A wrong secret and an unknown id look the same from outside.
+        E::NotFound | E::BadSecret => typed_err(StatusCode::NOT_FOUND, "pairing_not_found", "pairing request not found"),
+        E::NotPending => typed_err(StatusCode::CONFLICT, "pairing_not_pending", text),
+    }
+}
+
+fn pairing_agent_view(view: &spidertron_core::pairing::PairingRequestView) -> serde_json::Value {
+    serde_json::json!({
+        "request_id": view.id, "agent_name": view.agent_name, "pairing_code": view.pairing_code,
+        "status": view.status, "requested_role": view.requested_role, "granted_role": view.granted_role,
+        "expires_at_ms": view.expires_at_ms, "poll_path": format!("/api/pair/request/{}", view.id),
+    })
+}
+
+async fn pair_request(
+    State(rt): State<Arc<NodeRuntime>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(body): Json<PairRequestBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let role = spidertron_core::pairing::parse_requested_role(body.role.as_deref())
+        .map_err(|e| typed_err(StatusCode::BAD_REQUEST, "invalid_role", e))?;
+    let new = rt.pairing_request(&body.name, role, Some(peer.ip().to_string())).map_err(pairing_error)?;
+    let mut out = pairing_agent_view(&new.view);
+    out["secret"] = serde_json::json!(new.secret);
+    out["secret_header"] = serde_json::json!("X-Spidertron-Pairing-Secret");
+    out["instructions"] = serde_json::json!(
+        "Show pairing_code to the operator and ask them to approve the request with that code in Spidertron. \
+         Then GET poll_path with the secret header until status is approved; the token is returned once.");
+    Ok(Json(out))
+}
+
+async fn pair_poll(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(rid): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let secret = headers.get("x-spidertron-pairing-secret").and_then(|v| v.to_str().ok()).unwrap_or("").trim();
+    let poll = rt.pairing_poll(&rid, secret).map_err(pairing_error)?;
+    let mut out = pairing_agent_view(&poll.view);
+    if let Some(token) = poll.token {
+        out["token"] = serde_json::json!(token);
+        out["token_id"] = serde_json::json!(poll.view.token_id);
+    }
+    out["collected"] = serde_json::json!(poll.view.collected);
+    Ok(Json(out))
+}
+
+async fn pairing_overview(State(rt): State<Arc<NodeRuntime>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "policy": rt.pairing_policy(), "requests": rt.pairing_list() }))
+}
+
+async fn pairing_set_policy(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(policy): Json<spidertron_core::pairing::PairingPolicy>,
+) -> Result<Json<spidertron_core::pairing::PairingPolicy>, ApiErr> {
+    rt.set_pairing_policy(&policy).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let pid = rt.proxy_ctx.current_project_id();
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(&pid, &attr, "pairing.policy", "pairing", "policy",
+        format!("Set agent pairing policy to {:?} (role {}, {} s)", policy.mode, policy.role.as_str(), policy.token_lifetime_secs),
+        serde_json::json!({ "policy": policy }));
+    Ok(Json(policy))
+}
+
+#[derive(Deserialize, Default)]
+struct PairingApproveBody {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    expires_in_secs: Option<i64>,
+}
+
+fn pairing_decision_error(text: String) -> ApiErr {
+    if text.contains("not found") {
+        typed_err(StatusCode::NOT_FOUND, "pairing_not_found", text)
+    } else if text.contains("no longer pending") {
+        typed_err(StatusCode::CONFLICT, "pairing_not_pending", text)
+    } else {
+        err_resp(StatusCode::BAD_REQUEST, text)
+    }
+}
+
+async fn pairing_approve(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(rid): Path<String>,
+    body: Option<Json<PairingApproveBody>>,
+) -> Result<Json<spidertron_core::pairing::PairingRequestView>, ApiErr> {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let role = match body.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => Some(ApiTokenRole::parse(text).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?),
+        None => None,
+    };
+    rt.pairing_approve(&rid, "operator", role, body.expires_in_secs).map(Json).map_err(pairing_decision_error)
+}
+
+async fn pairing_reject(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(rid): Path<String>,
+) -> Result<Json<spidertron_core::pairing::PairingRequestView>, ApiErr> {
+    rt.pairing_reject(&rid, "operator").map(Json).map_err(pairing_decision_error)
 }
 
 async fn auth_middleware(
