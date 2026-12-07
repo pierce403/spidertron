@@ -69,7 +69,7 @@ pub fn path_shape(path: &str) -> String {
 
 fn is_asset(path: &str) -> bool {
     const EXTENSIONS: &[&str] = &[".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
-        ".webp", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".webm"];
+        ".webp", ".avif", ".bmp", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".mp3", ".webm"];
     let lower = path.to_ascii_lowercase();
     EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -200,6 +200,25 @@ pub fn agent_surface(
     }
 }
 
+/// The exchanges whose response is a script worth reading for declared calls: one per path,
+/// largest first. A catch-all HTML page answers any `.js` path, so the content type decides.
+pub fn script_exchange_ids(exchanges: &[ExchangeSummary], limit: usize) -> Vec<String> {
+    let mut scripts: HashMap<&str, (i64, &str)> = HashMap::new();
+    for summary in exchanges {
+        let content_type = summary.content_type.to_ascii_lowercase();
+        let named = summary.path.ends_with(".js") || summary.path.ends_with(".mjs");
+        let script = summary.status_code == Some(200) && summary.method == "GET"
+            && (content_type.contains("javascript") || content_type.contains("ecmascript")
+                || (named && !content_type.contains("html")));
+        if !script { continue; }
+        let entry = scripts.entry(summary.path.as_str()).or_insert((summary.resp_len, summary.id.as_str()));
+        if summary.resp_len > entry.0 { *entry = (summary.resp_len, summary.id.as_str()); }
+    }
+    let mut ranked: Vec<(i64, &str, &str)> = scripts.into_iter().map(|(path, (len, id))| (len, path, id)).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    ranked.into_iter().take(limit).map(|(_, _, id)| id.to_string()).collect()
+}
+
 /// Parameter names of a request body: top-level JSON object keys or URL-encoded form names.
 pub fn request_body_parameters(raw_request: &[u8]) -> Vec<String> {
     let Some((_, offset, _)) = spidertron_core::http::find_header_end(raw_request) else { return Vec::new(); };
@@ -313,5 +332,22 @@ mod tests {
         for other in [&b"POST /l HTTP/1.1\r\nHost: t\r\n\r\n<xml a=\"1\"/>"[..], b"POST /l HTTP/1.1\r\nHost: t\r\n\r\n[1,2]", b"GET / HTTP/1.1\r\n\r\n", b"junk"] {
             assert!(request_body_parameters(other).is_empty());
         }
+    }
+    #[test]
+    fn scripts_are_chosen_by_content_type_and_size_not_by_name() {
+        use TrafficSource::Crawler;
+        // A catch-all page answers every `.js` path under a client-side route.
+        let mut exchanges: Vec<ExchangeSummary> = (0..30)
+            .map(|n| exchange(&format!("f{n}"), "GET", &format!("/route{n}/main.js"), "", 200, "text/html; charset=utf-8", 900, Crawler))
+            .collect();
+        exchanges.push(exchange("small", "GET", "/polyfills.js", "", 200, "application/javascript", 300, Crawler));
+        exchanges.push(exchange("bundle", "GET", "/main.js", "", 200, "application/javascript; charset=UTF-8", 90_000, Crawler));
+        exchanges.push(exchange("older", "GET", "/main.js", "", 200, "application/javascript", 100, Crawler));
+        exchanges.push(exchange("plain", "GET", "/legacy.js", "", 200, "text/plain", 500, Crawler));
+        exchanges.push(exchange("typed", "GET", "/api/loader", "", 200, "text/javascript", 400, Crawler));
+        exchanges.push(exchange("missing", "GET", "/gone.js", "", 404, "application/javascript", 50_000, Crawler));
+        exchanges.push(exchange("posted", "POST", "/upload.js", "", 200, "application/javascript", 50_000, Crawler));
+        assert_eq!(script_exchange_ids(&exchanges, 20), ["bundle", "plain", "typed", "small"]);
+        assert_eq!(script_exchange_ids(&exchanges, 2), ["bundle", "plain"]);
     }
 }

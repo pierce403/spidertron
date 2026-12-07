@@ -56,6 +56,9 @@ measured revision; run nothing CPU-heavy beside a model run.
    whether `confirm_sql_union` is called and whether its template is used.
 4. If the score moves, repeat the better configuration to three runs before claiming it.
 5. Then the `raw` and `discovery` levels for the four-level comparison.
+   Observed 2026-12-06: the crawler still requests bundle names under client-side routes
+   (`/20/socket.io/main.js`, about 4,800 of 4,900 crawl requests in run `204726-11ad74`).
+   Wasteful but not blocking; fix when the crawl budget matters.
 6. Next engine candidates from the failure list: an authenticated-session helper for the
    agent (register, login, bearer token reuse), access-control differencing between two
    identities, and a CLI command for the SQL UNION confirmation.
@@ -68,7 +71,8 @@ measured revision; run nothing CPU-heavy beside a model run.
 | Scripts never parsed as HTML | `7faed23` | API routes requested 0 → 40; first SQL lead |
 | Agent findings view | `7faed23`, `cec95b5` | used by the 3B model on the new Ollama; score effect unmeasured |
 | Application map (`surface/agent`), catch-all documents read once | `97fff7f` | engine-only: 477 → 365 requests, same routes and findings; agent effect unmeasured |
-| SQL UNION confirmation (`scan/sql-union`, tool `confirm_sql_union`) | this commit series | loopback SQLite fixtures pass; benchmark effect unmeasured |
+| SQL UNION confirmation (`scan/sql-union`, tool `confirm_sql_union`) | `b922124` to `1f7e939` | Qwen4 scanner 4 → 7 of 74 (one run each); schema and user table read by step 10 |
+| Declared script calls: real scripts chosen by content type, base fields and mid-path parameters resolved | this commit | map on recorded Juice Shop traffic: 0 → 58 unsent declared calls (the write API); benchmark effect unmeasured |
 
 ## Known blockers and failed experiments
 

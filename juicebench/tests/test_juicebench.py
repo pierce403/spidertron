@@ -268,6 +268,15 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(page["endpoints"][1], {"method": "DELETE", "path": "/api/items/{id}", "kind": "api", "observed": False})
         self.assertIn("contains=POST", client.requests[-1][1])
         self.assertIn("kind=api", client.requests[-1][1])
+        # A long list is one line per endpoint, unsent declared calls apart from seen ones.
+        client.surface["endpoints"] = client.surface["endpoints"][1:] + [
+            {"method": "GET", "path": f"/api/r{n}", "kind": "api", "observed": True, "statuses": [200, 401],
+             "query_parameters": ["q"] if n == 0 else [], "sample_exchange_id": f"s{n}"} for n in range(9)]
+        page = json.loads(adapter.call("list_endpoints", {})[0])
+        self.assertEqual(page["not_sent_yet"], ["DELETE /api/items/{id}"])
+        self.assertEqual(page["seen"][:2], ["POST /rest/login body:email,password -> 401", "GET /api/r0?q -> 200,401"])
+        self.assertEqual(page["total"], 11)
+        self.assertNotIn("endpoints", page)
         # A build without the map falls back to the passive summary.
         client.surface = None
         self.assertEqual(json.loads(adapter.call("list_endpoints", {})[0])["endpoints"], [])

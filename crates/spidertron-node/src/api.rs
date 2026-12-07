@@ -3290,8 +3290,6 @@ async fn agent_surface_handler(
             if exchanges.len() >= MAX_EXCHANGES { more = true; break; }
         }
         let mut bodies = std::collections::HashMap::new();
-        let mut scripts = std::collections::HashSet::new();
-        let mut declared = Vec::new();
         for summary in &exchanges {
             let probe = matches!(summary.source, TrafficSource::Scanner | TrafficSource::Automate);
             let has_body = !matches!(summary.method.as_str(), "GET" | "HEAD" | "OPTIONS") && summary.req_len > 0;
@@ -3300,15 +3298,14 @@ async fn agent_surface_handler(
                     bodies.insert(summary.id.clone(), request_body_parameters(&detail.req_raw));
                 }
             }
-            let script = summary.status_code == Some(200) && summary.method == "GET"
-                && (summary.content_type.contains("javascript") || summary.path.ends_with(".js") || summary.path.ends_with(".mjs"));
-            if script && scripts.len() < MAX_SCRIPTS && scripts.insert(summary.path.clone()) {
-                if let Some(detail) = store.get_exchange(&pid, &summary.id)? {
-                    if let Ok(parsed) = spidertron_core::http::parse_raw_response(&detail.resp_raw) {
-                        let offset = spidertron_core::http::find_header_end(&detail.resp_raw).map(|(_, o, _)| o).unwrap_or(detail.resp_raw.len());
-                        let body = spidertron_core::http::decoded_body_view_bounded(&detail.resp_raw, &parsed.headers, offset, MAX_SCRIPT_BYTES);
-                        declared.extend(spidertron_core::crawl::extract_js_endpoint_calls(&String::from_utf8_lossy(&body.bytes), 400));
-                    }
+        }
+        let mut declared = Vec::new();
+        for id in crate::agent_surface::script_exchange_ids(&exchanges, MAX_SCRIPTS) {
+            if let Some(detail) = store.get_exchange(&pid, &id)? {
+                if let Ok(parsed) = spidertron_core::http::parse_raw_response(&detail.resp_raw) {
+                    let offset = spidertron_core::http::find_header_end(&detail.resp_raw).map(|(_, o, _)| o).unwrap_or(detail.resp_raw.len());
+                    let body = spidertron_core::http::decoded_body_view_bounded(&detail.resp_raw, &parsed.headers, offset, MAX_SCRIPT_BYTES);
+                    declared.extend(spidertron_core::crawl::extract_js_endpoint_calls(&String::from_utf8_lossy(&body.bytes), 400));
                 }
             }
         }

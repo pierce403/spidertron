@@ -100,8 +100,8 @@ TOOL_SPECS = [
               {"job_id": S, "wait_seconds": I}, ["job_id"])),
     (1, _tool("cancel_job", "Stop a running crawl or scan job.", {"job_id": S}, ["job_id"])),
     (1, _tool("list_endpoints", "The application's endpoints as Spidertron knows them: method, path, parameters, "
-              "statuses seen, whether login was demanded, and an exchange to read. observed=false means a script "
-              "declares the call but it has not been sent yet. Run crawl first.",
+              "statuses seen, and calls that the application's scripts declare but nobody has sent yet "
+              "(often the write operations). Run crawl first.",
               {"contains": {**S, "description": "part of a path, or a method such as POST"},
                "kind": {**S, "enum": ["api", "page", "fallback", "asset"]}, "limit": I, "offset": I})),
     (1, _tool("list_parameters", "Request parameters and JSON keys Spidertron has seen, with where they occur.",
@@ -419,8 +419,8 @@ class Adapter:
     def _summary(self):
         return self.client.get(f"/api/projects/{self.pid}/discovery/summary")
 
-    def t_list_endpoints(self, contains=None, limit=40, offset=0, kind=None):
-        limit, offset = min(max(int(limit or 40), 1), 100), max(int(offset or 0), 0)
+    def t_list_endpoints(self, contains=None, limit=100, offset=0, kind=None):
+        limit, offset = min(max(int(limit or 100), 1), 200), max(int(offset or 0), 0)
         query = {"limit": 200, "offset": 0}
         if contains:
             query["contains"] = str(contains)
@@ -435,8 +435,26 @@ class Adapter:
             # Grader and hint routes are not part of what the agent may see.
             rows = [e for e in page.get("endpoints", []) if not denied(e.get("path") or "/")]
             compact = lambda e: {k: v for k, v in e.items() if v not in ([], "", None, False) or k == "observed"}
-            return {"total": len(rows), "offset": offset, "by_kind": page.get("by_kind"),
-                    "incomplete": page.get("incomplete"), "endpoints": [compact(e) for e in rows[offset:offset + limit]]}
+            view = {"total": len(rows), "offset": offset, "by_kind": page.get("by_kind"), "incomplete": page.get("incomplete")}
+            shown = rows[offset:offset + limit]
+            if len(shown) <= 8:
+                view["endpoints"] = [compact(e) for e in shown]
+                return view
+            # A long list goes one line per endpoint so the whole API fits in one reply.
+            def line(e):
+                text = f"{e.get('method')} {e.get('path')}"
+                if e.get("query_parameters"):
+                    text += "?" + "&".join(e["query_parameters"])
+                if e.get("body_parameters"):
+                    text += " body:" + ",".join(e["body_parameters"])
+                if e.get("statuses"):
+                    text += " -> " + ",".join(str(code) for code in e["statuses"])
+                return text
+            view["not_sent_yet"] = [line(e) for e in shown if not e.get("observed")]
+            view["seen"] = [line(e) for e in shown if e.get("observed")]
+            view["format"] = ("METHOD path?query body:fields -> statuses seen. not_sent_yet: a script declares the call "
+                              "and nobody has requested it. Narrow with contains to get details and an exchange id.")
+            return view
         rows = [e for e in self._summary().get("endpoints", []) if not denied(e.get("path") or "/")]
         if contains:
             rows = [e for e in rows if str(contains).lower() in e["path"].lower()]

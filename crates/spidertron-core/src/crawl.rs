@@ -1,7 +1,7 @@
 use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1341,38 +1341,125 @@ pub struct JsEndpointCall {
     pub query_parameters: Vec<String>,
 }
 
-/// Extract HTTP client calls (`x.get("/path")`, `x.post(host + `/path/${id}`, body)`) from
-/// JavaScript without sending anything. Only a literal root-relative path directly inside the
-/// call is accepted, optionally after one `name +` or one leading interpolation. The result is
-/// an inventory of what the script says it can request, not proof that a route exists.
+/// One part of a call's first argument: a name or interpolation, or literal text.
+enum JsArgPiece { Name(String), Text(String) }
+
+/// Read the first argument of a call as `term (+ term)*`, where a term is a name chain or a
+/// string or template literal. Anything else ends the argument with an unknown dynamic part.
+fn js_call_argument(js: &str, start: usize) -> Option<Vec<JsArgPiece>> {
+    let bytes = js.as_bytes();
+    let end = (start + 400).min(bytes.len());
+    let name_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let mut pieces = Vec::new();
+    let mut i = start;
+    loop {
+        while i < end && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i >= end { return None; }
+        match bytes[i] {
+            quote @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                let mut text = String::new();
+                loop {
+                    if i >= end { return None; }
+                    let b = bytes[i];
+                    if b == quote { i += 1; break; }
+                    if b == b'\\' || !b.is_ascii() || b == b'\n' { return None; }
+                    if quote == b'`' && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                        let close = bytes[i + 2..end.min(i + 84)].iter().position(|c| *c == b'}')?;
+                        let inner = &bytes[i + 2..i + 2 + close];
+                        if inner.contains(&b'{') { return None; }
+                        if !text.is_empty() { pieces.push(JsArgPiece::Text(std::mem::take(&mut text))); }
+                        let chain = inner.iter().all(|c| name_byte(*c)) && !inner.is_empty();
+                        pieces.push(JsArgPiece::Name(if chain { String::from_utf8_lossy(inner).into_owned() } else { String::new() }));
+                        i += close + 3;
+                        continue;
+                    }
+                    text.push(b as char);
+                    i += 1;
+                }
+                if !text.is_empty() { pieces.push(JsArgPiece::Text(text)); }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {
+                let from = i;
+                while i < end && i - from < 60 && name_byte(bytes[i]) { i += 1; }
+                pieces.push(JsArgPiece::Name(js[from..i].to_string()));
+            }
+            _ => { pieces.push(JsArgPiece::Name(String::new())); return Some(pieces); }
+        }
+        while i < end && bytes[i].is_ascii_whitespace() { i += 1; }
+        match bytes.get(i) {
+            Some(b'+') => i += 1,
+            Some(b',' | b')') => return Some(pieces),
+            _ => { pieces.push(JsArgPiece::Name(String::new())); return Some(pieces); }
+        }
+    }
+}
+
+/// The path most recently assigned to a name before `before`, as in
+/// `host = this.hostServer + "/api/Users"`. Only a nearby assignment is trusted.
+fn js_assigned_path(js: &str, before: usize, chain: &str, cache: &mut HashMap<String, Option<Regex>>) -> Option<String> {
+    let name = chain.rsplit('.').next().unwrap_or("");
+    if name.is_empty() || name.len() > 40 { return None; }
+    let re = cache.entry(name.to_string()).or_insert_with(|| Regex::new(&format!(
+        r#"\b{}\s*=\s*(?:[A-Za-z_$][A-Za-z0-9_$.]{{0,60}}\s*\+\s*)?["'`](?:\$\{{[^{{}}`]{{1,80}}\}})?(/[A-Za-z0-9._~/-]{{1,100}})["'`]\s*[;,}})]"#,
+        regex::escape(name))).ok()).as_ref()?;
+    let mut from = before.saturating_sub(6_000);
+    while !js.is_char_boundary(from) { from += 1; }
+    let window = &js[from..before];
+    re.captures_iter(window).last().map(|caps| caps[1].trim_end_matches('/').to_string())
+}
+
+/// Extract HTTP client calls (`x.get("/path")`, `x.post(host + `/path/${id}/sub`, body)`) from
+/// JavaScript without sending anything. The first argument must be literal path text, optionally
+/// after one name; a name that was assigned a path nearby (`host = server + "/api/Users"`)
+/// contributes that path. Each dynamic part after a `/` becomes `{id}`. The result is an
+/// inventory of what the script says it can request, not proof that a route exists.
 pub fn extract_js_endpoint_calls(js: &str, limit: usize) -> Vec<JsEndpointCall> {
     static CALL_RE: OnceLock<Regex> = OnceLock::new();
     let re = CALL_RE.get_or_init(|| {
-        Regex::new(concat!(
-            r#"\.(get|post|put|patch|delete)\s*(?:<[^<>()]{0,80}>)?\(\s*"#,
-            r#"(?:[A-Za-z_$][A-Za-z0-9_$.]{0,60}\s*\+\s*)?"#,
-            r#"["'`](?:\$\{[^{}`]{1,80}\})?"#,
-            r#"(/[A-Za-z0-9._~/-]{1,100})(\?[A-Za-z0-9._~=&%-]{1,80})?(\$\{|["'`]\s*\+)?"#,
-        )).expect("valid js endpoint call regex")
+        Regex::new(r#"\.(get|post|put|patch|delete)\s*(?:<[^<>()]{0,80}>)?\("#).expect("valid js endpoint call regex")
     });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut assigned: HashMap<String, Option<Regex>> = HashMap::new();
     for caps in re.captures_iter(js) {
         if out.len() >= limit { break; }
-        let raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        if raw.starts_with("//") || raw.contains("..") || raw.len() < 2 { continue; }
-        let continues = caps.get(4).is_some();
-        let has_query = caps.get(3).is_some();
-        let mut path = raw.to_string();
-        if continues && !has_query && path.ends_with('/') {
-            path.push_str("{id}");
-        } else if path.len() > 1 {
-            path = path.trim_end_matches('/').to_string();
+        let whole = caps.get(0).expect("match");
+        let Some(pieces) = js_call_argument(js, whole.end()) else { continue; };
+        let literal = pieces.iter().any(|piece| matches!(piece, JsArgPiece::Text(_)));
+        let mut target = String::new();
+        let mut valid = true;
+        for (index, piece) in pieces.iter().enumerate() {
+            match piece {
+                JsArgPiece::Text(text) => {
+                    if target.is_empty() && !text.starts_with('/') { valid = false; break; }
+                    target.push_str(text);
+                }
+                JsArgPiece::Name(chain) if target.is_empty() => {
+                    // One leading name: a server prefix, or a field holding the resource path.
+                    if index > 0 || chain.is_empty() { valid = false; break; }
+                    if !literal && !chain.starts_with("this.") { valid = false; break; }
+                    if let Some(base) = js_assigned_path(js, whole.start(), chain, &mut assigned) { target = base; }
+                    else if !literal { valid = false; break; }
+                }
+                JsArgPiece::Name(_) => {
+                    if target.ends_with('/') && !target.contains('?') { target.push_str("{id}"); }
+                }
+            }
         }
-        let query_parameters: Vec<String> = caps.get(3)
-            .map(|m| m.as_str()[1..].split('&')
+        if !valid || target.is_empty() { continue; }
+        let (raw_path, query) = match target.split_once('?') { Some((p, q)) => (p, Some(q)), None => (target.as_str(), None) };
+        let mut path = raw_path.replace("//", "/");
+        if path.len() > 1 { path = path.trim_end_matches('/').to_string(); }
+        let path_ok = path.len() >= 2 && path.len() <= 160 && path.starts_with('/') && !path.contains("..")
+            && !raw_path.starts_with("//")
+            && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b'-' | b'{' | b'}'));
+        if !path_ok { continue; }
+        let query_parameters: Vec<String> = query
+            .map(|q| q.split('&')
                 .filter_map(|pair| pair.split('=').next())
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.is_empty() && name.len() <= 64
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'%' | b'-')))
                 .map(str::to_string).collect())
             .unwrap_or_default();
         let call = JsEndpointCall { method: caps[1].to_ascii_uppercase(), path, query_parameters };
@@ -1492,6 +1579,11 @@ mod tests {
             "again(){return this.http.post(this.hostServer+\"/api/Users/\",{})}",
             "m.get(key);cache.get('name');x.post(url);y.get(`//evil.test/a`);z.get('/a/../b');",
             "// q.patch('/in/comment') is still text to a lexer-free scan\n",
+            "class F{host=this.hostServer+`/api/Feedbacks`;find(p){return this.http.get(this.host,{params:p})}",
+            "save(e){return this.http.post(this.host+`/`,e)}one(i){return this.http.get(`${this.host}/${i}`)}",
+            "sub(i){return this.http.put(`${this.host}/${i}/vote`,{})}}",
+            "pay(t,c){return this.http.put(`${this.hostServer}/rest/basket/${t}/coupon/${c}`,{})}",
+            "cache.get(this.unknown);m.get(local);y.post(`${fn()}/x`);z.get(`http://other.test/a`);",
         );
         let calls: Vec<(String, String, Vec<String>)> = extract_js_endpoint_calls(js, 50).into_iter()
             .map(|c| (c.method, c.path, c.query_parameters)).collect();
@@ -1503,6 +1595,11 @@ mod tests {
             (s("DELETE"), s("/api/BasketItems/{id}"), vec![]),
             (s("PUT"), s("/api/Feedbacks/{id}"), vec![]),
             (s("PATCH"), s("/in/comment"), vec![]),
+            (s("GET"), s("/api/Feedbacks"), vec![]),
+            (s("POST"), s("/api/Feedbacks"), vec![]),
+            (s("GET"), s("/api/Feedbacks/{id}"), vec![]),
+            (s("PUT"), s("/api/Feedbacks/{id}/vote"), vec![]),
+            (s("PUT"), s("/rest/basket/{id}/coupon/{id}"), vec![]),
         ]);
         assert_eq!(extract_js_endpoint_calls(js, 2).len(), 2);
     }
