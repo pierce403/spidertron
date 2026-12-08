@@ -278,6 +278,19 @@ async fn captured_image_and_vault_are_analysed_through_the_api_and_the_cli() {
     assert_eq!(r["image"]["trailing_data"]["detected"]["kind"], "zip");
     assert_eq!(r["image"]["trailing_data"]["length"], zip.len());
     assert!(r["extractable"].as_array().unwrap().contains(&json!("@trailing")));
+    assert!(r.get("preview_image").is_none(), "captured image bytes are returned only on explicit request");
+    let (code, preview_body) = inspect(json!({ "exchange_id": photo_id, "preview_image": true })).await;
+    assert_eq!(code, 200, "{preview_body}");
+    let preview = json_of(&preview_body);
+    assert_eq!(preview["preview_image"]["mime"], "image/png");
+    let preview_bytes = base64::engine::general_purpose::STANDARD
+        .decode(preview["preview_image"]["data_base64"].as_str().unwrap()).unwrap();
+    assert_eq!(preview_bytes, photo, "preview uses the decoded captured body");
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "preview must not request the target again");
+    let (_, non_image) = inspect(json!({ "exchange_id": vault_id, "preview_image": true })).await;
+    assert!(json_of(&non_image).get("preview_image").is_none(), "vault bytes are never returned as an image");
+    let (_, wrong_part) = inspect(json!({ "exchange_id": photo_id, "part": "request-body", "preview_image": true })).await;
+    assert!(json_of(&wrong_part).get("preview_image").is_none());
     let extracted = base64::engine::general_purpose::STANDARD.decode(r["extracted"]["data_base64"].as_str().unwrap()).unwrap();
     assert_eq!(extracted, zip);
     assert!(r["strings"]["strings"].as_array().unwrap().iter().any(|s| s["text"].as_str().unwrap().contains("synthetic photo wall image")));
@@ -332,9 +345,10 @@ async fn captured_image_and_vault_are_analysed_through_the_api_and_the_cli() {
         }
     };
     let ro = mint(pid.clone()).await;
-    let req = json!({ "exchange_id": photo_id }).to_string();
-    let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/artifacts/inspect"), &ro, Some(&req)).await;
+    let req = json!({ "exchange_id": photo_id, "preview_image": true }).to_string();
+    let (code, read_only_preview) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/artifacts/inspect"), &ro, Some(&req)).await;
     assert_eq!(code, 200);
+    assert_eq!(json_of(&read_only_preview)["preview_image"]["mime"], "image/png");
     let ro_other = mint(other_pid).await;
     let (code, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/artifacts/inspect"), &ro_other, Some(&req)).await;
     assert_eq!(code, 403);

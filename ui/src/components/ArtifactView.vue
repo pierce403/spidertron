@@ -51,6 +51,7 @@ async function loadFile(event: Event) {
   input.value = "";
   if (!file) return;
   clearPreview();
+  report.value = null;
   const bytes = new Uint8Array(await file.arrayBuffer());
   fileBase64.value = toBase64(bytes);
   fileName.value = file.name;
@@ -88,12 +89,17 @@ async function inspect() {
   if (!source || !props.projectId) return;
   busy.value = true;
   try {
-    const body = { ...source, ...credentials(), ...(withStrings.value ? { strings: { min_len: 6, max_strings: 500 } } : {}) };
+    const body = { ...source, ...credentials(), ...(exchangeSource.value ? { preview_image: true } : {}), ...(withStrings.value ? { strings: { min_len: 6, max_strings: 500 } } : {}) };
     const res = await props.client.post<ArtifactReport>(`/api/projects/${props.projectId}/artifacts/inspect`, body);
     report.value = res;
     clearPreview();
-    if (previewBlob && PREVIEW_KINDS.includes(res.detected.kind)) {
-      previewUrl.value = URL.createObjectURL(new Blob([previewBlob], { type: res.detected.mime }));
+    if (PREVIEW_KINDS.includes(res.detected.kind)) {
+      let image = previewBlob;
+      if (res.preview_image?.data_base64) {
+        const bytes = Uint8Array.from(atob(res.preview_image.data_base64), (c) => c.charCodeAt(0));
+        image = new Blob([bytes]);
+      }
+      if (image) previewUrl.value = URL.createObjectURL(new Blob([image], { type: res.detected.mime }));
     }
   } catch (err) {
     emit("notify", `Artifact analysis failed: ${err}`);
@@ -139,6 +145,7 @@ watch(
     fileLabel.value = "";
     previewBlob = null;
     clearPreview();
+    report.value = null;
     void inspect();
   },
   { immediate: true }
@@ -287,8 +294,9 @@ const fmtBytes = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MiB
       <div class="panel-head"><span>{{ previewUrl ? "Preview" : "Strings" }}</span></div>
       <div class="panel-body">
         <LocalImagePreview v-if="previewUrl" :key="previewUrl" :src="previewUrl" />
+        <p v-if="!previewUrl && report?.preview_image?.error" class="muted">Preview unavailable: {{ report.preview_image.error }}</p>
         <pre v-if="report?.strings" class="code-view">{{ report.strings.strings.map((s) => `${s.offset.toString(16).padStart(8, " ")}  ${s.text}`).join("\n") }}{{ report.strings.truncated ? "\n…" : "" }}</pre>
-        <p v-else-if="!previewUrl" class="muted">Tick “Strings” to list printable strings.</p>
+        <p v-else-if="!previewUrl && !report?.preview_image?.error" class="muted">Tick “Strings” to list printable strings.</p>
       </div>
     </section>
   </div>

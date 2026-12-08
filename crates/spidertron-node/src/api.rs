@@ -4664,6 +4664,9 @@ const ARTIFACT_MAX_BYTES: usize = 32 * 1024 * 1024;
 const ARTIFACT_MAX_REQUEST_BYTES: usize = ARTIFACT_MAX_BYTES / 3 * 4 + 64 * 1024;
 /// Largest decoded exchange body analysed.
 const ARTIFACT_MAX_EXCHANGE_BODY: usize = 64 * 1024 * 1024;
+/// Only a bounded, complete raster response is returned to the desktop for preview.
+const ARTIFACT_MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+const ARTIFACT_MAX_PREVIEW_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// Analyses running at once. A KeePass unlock may use 256 MiB for Argon2, so this keeps the
 /// worst case bounded.
@@ -4701,6 +4704,9 @@ struct ArtifactInspectReq {
     /// Also return one archive entry (or `@trailing` / `@thumbnail`) as base64.
     #[serde(default)]
     extract_entry: Option<String>,
+    /// Return a bounded captured raster body for the desktop preview.
+    #[serde(default)]
+    preview_image: bool,
 }
 
 impl std::fmt::Debug for ArtifactInspectReq {
@@ -4740,7 +4746,7 @@ fn decode_base64_lenient(text: &str) -> Option<Vec<u8>> {
 }
 
 /// One part of a captured exchange: a decoded body or a raw message.
-fn exchange_part(detail: &spidertron_store::ExchangeDetail, part: &str) -> Result<Vec<u8>, ApiErr> {
+fn exchange_part(detail: &spidertron_store::ExchangeDetail, part: &str) -> Result<(Vec<u8>, bool), ApiErr> {
     let (raw, headers) = match part {
         "response-body" | "response" => (&detail.resp_raw, &detail.resp_headers),
         "request-body" | "request" => (&detail.req_raw, &detail.req_headers),
@@ -4752,11 +4758,34 @@ fn exchange_part(detail: &spidertron_store::ExchangeDetail, part: &str) -> Resul
         }
     };
     if part == "response" || part == "request" {
-        return Ok(raw.clone());
+        return Ok((raw.clone(), false));
     }
     let offset = spidertron_core::http::find_header_end(raw).map(|(_, o, _)| o).unwrap_or(raw.len());
     let view = spidertron_core::http::decoded_body_view_bounded(raw, headers, offset, ARTIFACT_MAX_EXCHANGE_BODY);
-    Ok(view.bytes)
+    let complete = !view.decoding_failed
+        && !view.truncated
+        && !detail.summary.truncated
+        && detail.summary.attempt_state == "completed";
+    Ok((view.bytes, complete))
+}
+
+fn artifact_preview(kind: &str, mime: &str, bytes: &[u8], complete: bool, dimensions: Option<(u32, u32)>) -> Option<serde_json::Value> {
+    if !matches!(kind, "png" | "jpeg" | "gif" | "webp" | "bmp") {
+        return None;
+    }
+    if !complete {
+        return Some(serde_json::json!({ "error": "capture or decoding is incomplete" }));
+    }
+    if bytes.len() > ARTIFACT_MAX_PREVIEW_BYTES {
+        return Some(serde_json::json!({ "error": format!("image exceeds the {}-byte preview limit", ARTIFACT_MAX_PREVIEW_BYTES) }));
+    }
+    let Some((width, height)) = dimensions else {
+        return Some(serde_json::json!({ "error": "image dimensions are unavailable" }));
+    };
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > ARTIFACT_MAX_PREVIEW_PIXELS {
+        return Some(serde_json::json!({ "error": "image dimensions exceed the preview limit" }));
+    }
+    Some(serde_json::json!({ "mime": mime, "data_base64": STANDARD.encode(bytes) }))
 }
 
 async fn artifact_inspect_handler(
@@ -4771,7 +4800,7 @@ async fn artifact_inspect_handler(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("project '{pid}' not found")))?;
     let part = body.part.as_deref().unwrap_or("response-body").trim().to_ascii_lowercase().replace('_', "-");
-    let (bytes, source, hint_name, hint_type) = match (&body.data_base64, &body.exchange_id) {
+    let (bytes, source, hint_name, hint_type, preview_complete) = match (&body.data_base64, &body.exchange_id) {
         (Some(_), Some(_)) | (None, None) => {
             return Err(err_resp(StatusCode::BAD_REQUEST, "give exactly one of data_base64 and exchange_id"));
         }
@@ -4780,7 +4809,7 @@ async fn artifact_inspect_handler(
                 return Err(err_resp(StatusCode::PAYLOAD_TOO_LARGE, format!("the artifact is larger than {ARTIFACT_MAX_BYTES} bytes")));
             }
             let bytes = decode_base64_lenient(data).ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "data_base64 is not valid base64"))?;
-            (bytes, serde_json::json!({ "kind": "upload" }), None, None)
+            (bytes, serde_json::json!({ "kind": "upload" }), None, None, false)
         }
         (None, Some(eid)) => {
             let detail = rt
@@ -4788,13 +4817,13 @@ async fn artifact_inspect_handler(
                 .get_exchange(&pid, eid)
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
                 .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "exchange not found"))?;
-            let bytes = exchange_part(&detail, &part)?;
+            let (bytes, complete) = exchange_part(&detail, &part)?;
             let response = part.starts_with("response");
             let name = response
                 .then(|| detail.summary.path.rsplit('/').next().unwrap_or("").to_string())
                 .filter(|n| !n.is_empty());
             let ctype = (part == "response-body" && !detail.summary.content_type.is_empty()).then(|| detail.summary.content_type.clone());
-            (bytes, serde_json::json!({ "kind": "exchange", "exchange_id": eid, "part": part }), name, ctype)
+            (bytes, serde_json::json!({ "kind": "exchange", "exchange_id": eid, "part": part }), name, ctype, complete)
         }
     };
     let key_file = body
@@ -4813,6 +4842,7 @@ async fn artifact_inspect_handler(
     };
     let strings = body.strings.clone();
     let extract = body.extract_entry.clone();
+    let preview_requested = body.preview_image && body.exchange_id.is_some() && part == "response-body";
     let _slot = artifact_slots()
         .acquire()
         .await
@@ -4821,14 +4851,23 @@ async fn artifact_inspect_handler(
         let report = artifact::inspect(&bytes, &options);
         let strings = strings.map(|o| artifact::extract_strings(&bytes, &o));
         let extracted = extract.map(|name| artifact::extract_entry(&bytes, &name, &options.limits));
-        (report, strings, extracted)
+        let preview = if preview_requested {
+            let dimensions = report.image.as_ref().and_then(|image| Some((image.width?, image.height?)));
+            artifact_preview(report.detected.kind, report.detected.mime, &bytes, preview_complete, dimensions)
+        } else {
+            None
+        };
+        (report, strings, extracted, preview)
     })
     .await
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (report, strings, extracted) = analysed;
+    let (report, strings, extracted, preview) = analysed;
 
     let mut value = serde_json::to_value(&report).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     value["source"] = source.clone();
+    if let Some(image) = preview {
+        value["preview_image"] = image;
+    }
     if let Some(s) = strings {
         value["strings"] = serde_json::to_value(&s).unwrap_or_default();
     }
@@ -4866,6 +4905,25 @@ async fn artifact_inspect_handler(
         }),
     );
     Ok(Json(value))
+}
+
+#[cfg(test)]
+mod artifact_preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_requires_a_complete_bounded_raster_body() {
+        assert!(artifact_preview("zip", "application/zip", b"PK", true, None).is_none());
+        assert_eq!(artifact_preview("png", "image/png", b"png", false, Some((1, 1))).unwrap()["error"], "capture or decoding is incomplete");
+        assert!(artifact_preview("png", "image/png", &vec![0; ARTIFACT_MAX_PREVIEW_BYTES + 1], true, Some((1, 1))).unwrap()["error"]
+            .as_str().unwrap().contains("preview limit"));
+        assert_eq!(artifact_preview("png", "image/png", b"png", true, None).unwrap()["error"], "image dimensions are unavailable");
+        assert!(artifact_preview("png", "image/png", b"png", true, Some((8192, 8192))).unwrap()["error"]
+            .as_str().unwrap().contains("preview limit"));
+        let preview = artifact_preview("png", "image/png", b"png", true, Some((1, 1))).unwrap();
+        assert_eq!(preview["mime"], "image/png");
+        assert_eq!(preview["data_base64"], "cG5n");
+    }
 }
 
 // --- Upload payload builders (C4) ---

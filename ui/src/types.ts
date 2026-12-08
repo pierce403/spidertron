@@ -1089,6 +1089,7 @@ export interface ArtifactReport {
   source: { kind: string; exchange_id?: string; part?: string };
   strings?: { strings: { offset: number; encoding: string; text: string }[]; truncated: boolean };
   extracted?: { name: string; size: number; crc_ok?: boolean; data_base64?: string; error?: string };
+  preview_image?: { mime?: string; data_base64?: string; error?: string };
 }
 
 // --- Interactive browser sessions (R2) ---
