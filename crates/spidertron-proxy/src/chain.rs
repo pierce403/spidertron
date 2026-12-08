@@ -225,9 +225,9 @@ async fn resolve_rpc(url: RpcUrl, chain_id: u64) -> Result<ResolvedRpc> {
     })
 }
 
-pub fn validate_approved_rpc_url(rpc_url: &str, approved_rpc_url: &str) -> Result<()> {
-    if rpc_url != approved_rpc_url {
-        bail!("rpc_url must exactly match approved_rpc_url")
+pub fn validate_rpc_url(rpc_url: &str) -> Result<()> {
+    if rpc_url.len() > 2048 {
+        bail!("RPC URL exceeds the 2048-byte limit")
     }
     RpcUrl::parse(rpc_url)?;
     Ok(())
@@ -522,6 +522,9 @@ async fn execute_chain_inner(args: ChainRequest) -> Result<Value> {
     allowed_chain(args.chain_id, args.allow_testnet)?;
     let url = RpcUrl::parse(&args.rpc_url)?;
     enforce_local_rpc_host(args.chain_id, &url.host)?;
+    if !LOCAL_CHAINS.contains(&args.chain_id) && !url.tls {
+        bail!("public testnet RPC requires HTTPS")
+    }
     let target = resolve_rpc(url, args.chain_id).await?;
     let actual = quantity(&rpc(&target, "eth_chainId", json!([])).await?)?;
     if actual != args.chain_id {
@@ -698,9 +701,7 @@ mod tests {
         assert!(RpcUrl::parse("http://127.0.0.1:8545/a b").is_err());
         let too_large = format!("0x{}", "00".repeat(MAX_TRANSACTION_BYTES + 1));
         assert!(validate_transaction_hex("transaction", &too_large).is_err());
-        assert!(
-            validate_approved_rpc_url("http://localhost:8545", "http://localhost:8546").is_err()
-        );
+        assert!(validate_rpc_url(&format!("http://localhost/{}", "a".repeat(2048))).is_err());
         assert!(is_forbidden_public_rpc_ip(
             "169.254.169.254".parse().unwrap()
         ));
@@ -710,6 +711,21 @@ mod tests {
         assert!(!is_forbidden_public_rpc_ip("8.8.8.8".parse().unwrap()));
         let ipv6 = RpcUrl::parse("http://[::1]:8545/rpc").unwrap();
         assert_eq!(rpc_host_header(&ipv6), "[::1]:8545");
+    }
+
+    #[tokio::test]
+    async fn public_testnet_requires_https_before_network() {
+        let result = execute_chain(ChainRequest {
+            rpc_url: "http://example.com/rpc".into(),
+            chain_id: 11155111,
+            allow_testnet: true,
+            command: ChainCommand::State {
+                address: "0x0000000000000000000000000000000000000000".into(),
+                block: "latest".into(),
+            },
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("requires HTTPS"));
     }
 
     #[test]
