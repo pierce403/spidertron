@@ -129,8 +129,23 @@ jobs:
 
       - name: Run full workspace unit & loopback integration tests
         # A hung test fails the step with its log kept; a job-level timeout cancels it and loses the log.
-        timeout-minutes: 20
-        run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" != Linux ]; then
+            exec cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
+          fi
+          # Linux: compile first, then bound the test run itself and print the process tree if it hangs.
+          cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }} --no-run
+          ( sleep 720 </dev/null >/dev/null 2>&1
+            echo "::warning::workspace tests still running after 12 minutes"
+            ps -eo pid,ppid,pgid,stat,etime,rss,args --forest | cut -c1-220 | head -150
+            free -m ) &
+          watchdog=$!
+          status=0
+          timeout -k 30 900 cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }} || status=$?
+          kill "$watchdog" 2>/dev/null || true
+          exit "$status"
 
       - name: Verify PostgreSQL store and node on a live database
         if: matrix.target == 'linux-x86_64'
