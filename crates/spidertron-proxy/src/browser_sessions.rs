@@ -1473,14 +1473,33 @@ enum Dispatched {
 }
 
 /// Kill Chrome's whole process group (renderers, GPU and utility helpers included).
+///
+/// This calls kill(2) directly. Never run the `kill` command with a negative PID argument:
+/// procps-ng 4.0.4 (Ubuntu 24.04) reads only the first digit of `-12345`, so
+/// `kill -KILL -12345` became `kill(-1, SIGKILL)` and killed every process of the user,
+/// including the GitHub Actions runner.
 fn kill_process_group(pid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = pid.filter(|p| *p > 1) {
-        let _ = std::process::Command::new("kill").arg("-KILL").arg(format!("-{pid}"))
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    if let Some(pgid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()).filter(|p| *p > 1) {
+        // SAFETY: kill(2) takes no pointers. A negative argument names exactly one process
+        // group, and `pgid > 1` excludes 0 (our own group) and 1 (every process we may signal).
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// Kill one process by PID with kill(2).
+#[cfg(target_os = "linux")]
+fn kill_process(pid: u32) {
+    if let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 1) {
+        // SAFETY: kill(2) takes no pointers; a positive argument names exactly one process.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
 }
 
 /// Chrome keeps its singleton socket in a separate temporary directory, named by a symlink
@@ -1546,8 +1565,7 @@ pub fn cleanup_stale_session_profiles() -> usize {
             if let Some(chrome) = info["chrome_pid"].as_u64().map(|p| p as u32) {
                 if process_alive(chrome) && process_cmdline_contains(chrome, &dir.display().to_string()) {
                     kill_process_group(Some(chrome));
-                    let _ = std::process::Command::new("kill").arg("-KILL").arg(chrome.to_string())
-                        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                    kill_process(chrome);
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
@@ -2015,5 +2033,41 @@ mod tests {
         assert_eq!(raw_request_target("http://h:1"), "/");
         assert_eq!(raw_request_target("http://h:1?q"), "/?q");
         assert_eq!(raw_request_target("https://h/%2e%2e/x"), "/%2e%2e/x");
+    }
+
+    /// The group kill reaches every member of Chrome's group and nothing outside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_process_group_stops_the_whole_group_and_nothing_else() {
+        use std::io::BufRead;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::{Command, Stdio};
+
+        // A group leader with one background member, like Chrome and a renderer.
+        let mut group = Command::new("sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!; wait"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the group leader");
+        let mut line = String::new();
+        std::io::BufReader::new(group.stdout.take().expect("leader stdout")).read_line(&mut line).expect("member pid");
+        let member: u32 = line.trim().parse().expect("numeric member pid");
+        // A bystander in another group must survive.
+        let mut bystander = Command::new("sleep").arg("30").process_group(0).spawn().expect("spawn the bystander");
+
+        kill_process_group(Some(group.id()));
+
+        let status = group.wait().expect("reap the leader");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(member) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!process_alive(member), "a member of the group outlived the group kill");
+        assert!(matches!(bystander.try_wait(), Ok(None)), "a process outside the group was killed");
+        let _ = bystander.kill();
+        let _ = bystander.wait();
     }
 }

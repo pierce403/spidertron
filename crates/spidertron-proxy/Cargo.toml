@@ -32,5 +32,8 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 rusqlite.workspace = true
