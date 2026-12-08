@@ -942,6 +942,23 @@ These requirements extend the implemented baselines above. Their market evidence
   - [x] Active discovery refuses out-of-scope targets (`HTTP 403`), enforces shared PAR-10 budgets, and tags `active_probe` provenance distinctly from `passive_traffic`/`passive_js_link` facts (`par20_*`).
   - [x] Passive surface summaries report `total_exchanges_scanned`, `total_exchanges_in_project`, and `bounded_incomplete` explicitly rather than returning a silent recent-only map (`spidertron-core::discovery::tests`, `par20_*`).
 
+### C1 — Bounded Public-Source Research
+
+- **Stability**: in-progress
+- **Priority**: P1
+- **Dependencies**: PAR-28 (project-scoped Control API roles)
+- **Description**: An explicitly invoked, read-only HTTP(S) research surface for public profiles, repository history, advisories, public logs, and image metadata. It is deliberately separate from target capture and does not contain target-specific answers, solution guides, or challenge-verification logic.
+- **Properties**:
+  - Every run requires `enabled: true`, one or more exact allowlisted domains, and exact source URLs. Subdomains are not implicit, URL credentials and fragments are refused, redirects are not followed, and private/local destinations require a second explicit `allow_private_networks` opt-in.
+  - Requests are fixed credential-free `GET`s with a research-specific User-Agent. They inherit no project sessions, cookies, Authorization headers, proxy credentials, mTLS identities, routing rules, or target DNS overrides. HTTPS certificates are verified against public WebPKI roots even though ordinary attack-proxy routing defaults to permissive target trust.
+  - At most 20 sources are accepted per run, with bounded connect/read time, headers, response bytes per source, and total response bytes. A response that exceeds or violates its framing budget is an error rather than a partial citation.
+  - Provenance is stored in a research-only project metadata ledger, never `exchanges`: exact URL and domain, fetch time, status, media type, body byte count and SHA-256, plus a bounded HTML title or PNG/GIF dimensions when available. Response bodies and credentials are not copied into the ledger.
+  - API: `GET|POST /api/projects/{pid}/research/runs`. CLI: `spidertron research run --enable --allow-domain DOMAIN --source URL` and `spidertron research list`.
+  - Limits: HTTP/1.1 only; no search-engine adapter, browser rendering, redirect traversal, robots-policy interpretation, body-text archive, EXIF/OCR, or GUI. Operators must independently ensure that a source is lawful and appropriate to access.
+- **Test Criteria**:
+  - [x] Unit tests cover mandatory opt-in, exact positive/negative domain scope, URL credential rejection, private-network second opt-in, resource-budget rejection, bounded title extraction, and image metadata extraction (`spidertron-node::research::tests`).
+  - [ ] A node/CLI loopback integration fixture verifies wire requests, citations, research-ledger persistence, no target `exchanges`, redirects, oversized responses, and cross-project authorization.
+
 <a id="par-21"></a>
 ### PAR-21 — Token Analysis and Authentication Format Utilities
 

@@ -392,6 +392,8 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             get(discovery_references_handler),
         )
         .route("/api/projects/{pid}/discovery/probe", post(discovery_probe_handler))
+        // Explicitly separated, credential-free public-source research (C1)
+        .merge(crate::research::routes())
         // API Definitions & Structured Protocol Import (PAR-12)
         .route("/api/specs/matrix", get(spec_matrix_handler))
         .route("/api/projects/{pid}/specs/import", post(spec_import_handler))

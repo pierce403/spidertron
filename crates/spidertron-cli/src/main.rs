@@ -520,6 +520,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: DiscoverCmd,
     },
+    /// Run or inspect bounded, credential-free public-source research (C1)
+    Research {
+        #[command(subcommand)]
+        cmd: ResearchCmd,
+    },
     /// Import OpenAPI/Swagger, Postman v2.1, or GraphQL introspection definitions (PAR-12)
     Specs {
         #[command(subcommand)]
@@ -1062,6 +1067,33 @@ enum FindingCmd {
         /// open, confirmed, false_positive, fixed
         status: String,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ResearchCmd {
+    /// Fetch explicitly listed sources and record provenance in the separate research ledger
+    Run {
+        /// Required acknowledgement; research never runs implicitly
+        #[arg(long, default_value_t = false)]
+        enable: bool,
+        /// Exact domain to allow; repeat for multiple domains
+        #[arg(long = "allow-domain", required = true)]
+        allowed_domains: Vec<String>,
+        /// Exact HTTP(S) source URL; repeat for multiple sources
+        #[arg(long = "source", required = true)]
+        sources: Vec<String>,
+        #[arg(long, default_value_t = 262_144)]
+        max_bytes_per_source: usize,
+        #[arg(long, default_value_t = 1_048_576)]
+        max_total_bytes: usize,
+        #[arg(long, default_value_t = 10_000)]
+        timeout_ms: u64,
+        /// Second opt-in for localhost, IP literals, and non-public hostnames
+        #[arg(long, default_value_t = false)]
+        allow_private_networks: bool,
+    },
+    /// List persisted citations and run limits; target exchange history is not included
+    List,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -3643,6 +3675,24 @@ async fn async_main() -> Result<()> {
                     print_output(cli.json, &val);
                 }
             }
+        }
+        Commands::Research { cmd } => {
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let val = match cmd {
+                ResearchCmd::List => client.request_json("GET", &format!("/api/projects/{pid}/research/runs"), None).await?,
+                ResearchCmd::Run { enable, allowed_domains, sources, max_bytes_per_source, max_total_bytes, timeout_ms, allow_private_networks } => {
+                    client.request_json("POST", &format!("/api/projects/{pid}/research/runs"), Some(json!({
+                        "enabled": enable,
+                        "allowed_domains": allowed_domains,
+                        "sources": sources,
+                        "max_bytes_per_source": max_bytes_per_source,
+                        "max_total_bytes": max_total_bytes,
+                        "timeout_ms": timeout_ms,
+                        "allow_private_networks": allow_private_networks,
+                    }))).await?
+                }
+            };
+            print_output(cli.json, &val);
         }
         Commands::Specs { cmd } => match cmd {
             SpecsCmd::Matrix => {

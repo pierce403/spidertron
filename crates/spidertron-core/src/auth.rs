@@ -258,7 +258,9 @@ pub fn authorize_request(
                 || path.contains("/tasks")
                 || path.ends_with("/artifacts/inspect")
                 // Interactive browser sessions send target traffic like Replay does.
-                || path.contains("/browser/sessions");
+                || path.contains("/browser/sessions")
+                // Public-source research sends bounded credential-free requests.
+                || path.ends_with("/research/runs");
 
             if allowed_mutation {
                 Ok(())
@@ -314,6 +316,15 @@ mod tests {
             assert!(authorize_request(&ctx, "GET", "/api/projects/proj-a/exchanges/e/sse").is_ok(), "{role:?}");
             assert_eq!(authorize_request(&ctx, "GET", "/api/projects/proj-b/exchanges/e/sse").unwrap_err().1, "project_forbidden");
         }
+    }
+
+    #[test]
+    fn research_runs_are_read_by_auditors_and_started_by_request_generators() {
+        let ctx = |role| AuthContext { principal: "p".into(), role, allowed_projects: vec!["proj-a".into()], token_id: Some("t".into()) };
+        assert!(authorize_request(&ctx(ApiTokenRole::ReadOnly), "GET", "/api/projects/proj-a/research/runs").is_ok());
+        assert_eq!(authorize_request(&ctx(ApiTokenRole::ReadOnly), "POST", "/api/projects/proj-a/research/runs").unwrap_err().1, "insufficient_role");
+        assert!(authorize_request(&ctx(ApiTokenRole::RequestGen), "POST", "/api/projects/proj-a/research/runs").is_ok());
+        assert_eq!(authorize_request(&ctx(ApiTokenRole::RequestGen), "POST", "/api/projects/proj-b/research/runs").unwrap_err().1, "project_forbidden");
     }
 
     #[test]
