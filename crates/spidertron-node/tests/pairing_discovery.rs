@@ -429,7 +429,8 @@ async fn operator_minted_agent_credential_behaves_like_a_paired_one() {
     let entry = agents["agents"].as_array().unwrap().iter().find(|a| a["name"] == "recon-bot").cloned().expect("listed");
     assert_eq!((entry["state"].as_str(), entry["role"].as_str()), (Some("active"), Some("request_gen")));
     let eight_hours = entry["expires_at_ms"].as_i64().unwrap() - entry["created_at_ms"].as_i64().unwrap();
-    assert_eq!(eight_hours, 8 * 3600 * 1000);
+    // created_at and expires_at come from separate clock reads, so allow a few milliseconds.
+    assert!((8 * 3600 * 1000 - 50..=8 * 3600 * 1000).contains(&eight_hours), "8 hours: {entry}");
     let token_id = entry["token_id"].as_str().unwrap().to_string();
 
     // Forced attribution: whatever actor it names, its traffic is its own.
