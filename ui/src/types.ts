@@ -429,8 +429,11 @@ export interface ActionRecord {
   created_at_ms: number;
 }
 
+/** A decoder operation: a plain name, or an object such as {"hashids_decode": {"salt": "..."}}. */
+export type CodecOpSpec = string | Record<string, Record<string, unknown>>;
+
 export interface CodecStepResult {
-  op: string;
+  op: CodecOpSpec;
   output_text: string;
   output_base64: string;
   byte_len: number;

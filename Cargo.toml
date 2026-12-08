@@ -16,11 +16,13 @@ license = "Apache-2.0"
 repository = "https://github.com/pierce403/spidertron"
 
 [workspace.dependencies]
+aes = "0.8"
 anyhow = "1.0"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
 bytes = "1.10"
+cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
@@ -29,6 +31,7 @@ flate2 = "1.1"
 futures-util = "0.3"
 h2 = "0.4"
 hex = "0.4"
+hmac = "0.12"
 http = "1"
 libc = "0.2"
 md-5 = "0.10"
@@ -37,6 +40,7 @@ postgres = "0.19"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["x509-parser", "pem"] }
 regex = "1.11"
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"

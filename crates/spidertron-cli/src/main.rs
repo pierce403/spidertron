@@ -13,13 +13,16 @@ use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+mod cmd_tokens;
+mod input;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "spidertron",
     version = spidertron_core::build_info::VERSION,
     about = "Headless CLI controller for spidertrond"
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Print build version, compile timestamp (UTC), and source commit then exit
     #[arg(long, default_value_t = false)]
     about: bool,
@@ -445,12 +448,27 @@ enum Commands {
     /// Run Decoder/Codec transformations locally (offline-capable)
     Decode {
         #[arg(long)]
-        input: String,
+        /// The text to decode (or give --input-file, --stdin or --input-exchange instead)
+        input: Option<String>,
         /// Auto-detect and recursively peel nested encodings instead of specifying explicit ops
         #[arg(long, default_value_t = false)]
         smart: bool,
+        /// Operations in order, e.g. base64_decode rot13. Parameterised operations take
+        /// name=value pairs after a colon, where each value may be @FILE, env:NAME, hex:.. or
+        /// base64:.. so keys stay out of the command line:
+        /// aes_cbc_decrypt:key=env:AES_KEY,iv=hex:000102..,padding=pkcs7 and
+        /// hashids_decode:salt=@salt.txt,min_length=8,alphabet=abc...
         ops: Vec<String>,
+        #[command(flatten)]
+        inputs: input::InputArgs,
+        /// Write the final output bytes to this file instead of printing them
+        #[arg(long, value_name = "PATH")]
+        output_file: Option<PathBuf>,
     },
+    /// Read, edit and sign JSON Web Tokens
+    Jwt(cmd_tokens::JwtArgs),
+    /// Compute a time-based one-time password (RFC 6238) from a Base32 seed or otpauth:// URI
+    Totp(cmd_tokens::TotpArgs),
     /// Check for or apply a checksum-verified self-update from GitHub Releases
     Update {
         /// Check for a newer stable release without downloading or modifying binaries
@@ -1044,7 +1062,7 @@ enum RewriteCmd {
     Delete { rule_id: String },
 }
 
-struct ApiClient {
+pub(crate) struct ApiClient {
     host: String,
     port: u16,
     token: Option<String>,
@@ -1080,7 +1098,7 @@ async fn resolve_pairing_request(client: &ApiClient, code_or_id: &str) -> Result
 }
 
 impl ApiClient {
-    fn new(cli: &Cli) -> Result<Self> {
+    pub(crate) fn new(cli: &Cli) -> Result<Self> {
         let stripped = cli
             .api_url
             .trim()
@@ -1101,7 +1119,7 @@ impl ApiClient {
         })
     }
 
-    async fn request_bytes(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+    pub(crate) async fn request_bytes(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
         let mut stream = TcpStream::connect(format!("{}:{}", self.host, self.port)).await?;
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nX-Spidertron-API-Version: {}\r\nX-Spidertron-Actor: {}\r\nX-Spidertron-Actor-Kind: {}\r\n",
@@ -1140,7 +1158,7 @@ impl ApiClient {
         Ok((parsed.status_code, body_bytes))
     }
 
-    async fn request_json(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+    pub(crate) async fn request_json(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
         let payload = body.map(|v| serde_json::to_vec(&v).unwrap_or_default());
         let (status, bytes) = self.request_bytes(method, path, payload.as_deref()).await?;
         let val: Value = serde_json::from_slice(&bytes)
@@ -1151,7 +1169,7 @@ impl ApiClient {
         Ok(val)
     }
 
-    async fn resolve_project_id(&self, explicit: &Option<String>) -> Result<String> {
+    pub(crate) async fn resolve_project_id(&self, explicit: &Option<String>) -> Result<String> {
         if let Some(p) = explicit {
             return Ok(p.clone());
         }
@@ -1178,13 +1196,13 @@ async fn resolve_project_ref(client: &ApiClient, wanted: &str) -> Result<String>
         .ok_or_else(|| anyhow!("unknown project '{wanted}'"))
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let bytes = spidertron_core::codec::apply_single(s.as_bytes(), &CodecOp::UrlEncode)
         .unwrap_or_else(|_| s.as_bytes().to_vec());
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-fn print_output(json_mode: bool, val: &Value) {
+pub(crate) fn print_output(json_mode: bool, val: &Value) {
     if json_mode {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
     } else {
@@ -1452,6 +1470,38 @@ fn print_sitemap_node(node: &Value, depth: usize) {
     }
 }
 
+/// Parse one decoder operation: a plain name (`base64_decode`), a JSON object, or a name with
+/// `key=value` parameters after a colon whose values go through `input::read_value`.
+fn parse_codec_op(spec: &str) -> Result<CodecOp> {
+    let spec = spec.trim();
+    if spec.starts_with('{') {
+        return serde_json::from_str(spec).map_err(|e| anyhow!("invalid codec op JSON: {e}"));
+    }
+    let Some((name, params)) = spec.split_once(':') else {
+        return serde_json::from_value(Value::String(spec.to_string()))
+            .map_err(|_| anyhow!("unknown codec op '{spec}'"));
+    };
+    let mut fields = serde_json::Map::new();
+    for pair in params.split(',').filter(|p| !p.trim().is_empty()) {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow!("parameter '{pair}' of {name} needs the form name=value"))?;
+        let key = key.trim();
+        let value = match key {
+            "key" | "iv" => {
+                let bytes = input::read_value(value)?;
+                fields.insert(format!("{key}_hex"), Value::String(hex::encode(bytes)));
+                continue;
+            }
+            "min_length" => Value::from(value.trim().parse::<u64>().map_err(|_| anyhow!("min_length must be a number"))?),
+            _ => Value::String(input::read_value_text(value)?),
+        };
+        fields.insert(key.to_string(), value);
+    }
+    serde_json::from_value(json!({ name: Value::Object(fields) }))
+        .map_err(|e| anyhow!("invalid parameters for {name}: {e}"))
+}
+
 fn main() -> Result<()> {
     // Run on an 8 MiB stack so Windows (1 MiB default main-thread stack) matches Linux/macOS
     // even in unoptimized debug builds of the large CLI subcommand state machine.
@@ -1492,10 +1542,17 @@ async fn async_main() -> Result<()> {
         ref input,
         smart,
         ref ops,
+        ref inputs,
+        ref output_file,
     } = command
     {
+        let loaded = inputs.read(&cli, input.as_deref()).await?;
+        if let input::InputOrigin::Exchange { exchange_id, part, .. } = &loaded.origin {
+            eprintln!("input: {part} of exchange {exchange_id} ({} bytes)", loaded.bytes.len());
+        }
+        let input_bytes = loaded.bytes;
         if smart {
-            let res = smart_decode(input.as_bytes(), 8, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES);
+            let res = smart_decode(&input_bytes, 8, DEFAULT_MAX_CODEC_DECOMPRESSED_BYTES);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -1519,16 +1576,26 @@ async fn async_main() -> Result<()> {
                 "provide one or more codec ops or pass --smart for automatic detection"
             ));
         }
-        let parsed_ops: Vec<CodecOp> = ops
-            .iter()
-            .map(|s| serde_json::from_value(Value::String(s.clone())))
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| anyhow!("invalid codec op: {e}"))?;
-        let steps = apply_pipeline(input.as_bytes(), &parsed_ops)?;
+        let parsed_ops: Vec<CodecOp> = ops.iter().map(|s| parse_codec_op(s)).collect::<Result<_>>()?;
+        let steps = apply_pipeline(&input_bytes, &parsed_ops)?;
+        let last_bytes = match steps.last() {
+            Some(last) => base64::engine::general_purpose::STANDARD.decode(&last.output_base64)?,
+            None => Vec::new(),
+        };
+        if let Some(path) = output_file {
+            input::write_output_bytes(Some(path), &last_bytes)?;
+            eprintln!("wrote {} bytes to {}", last_bytes.len(), path.display());
+        }
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&steps)?);
-        } else if let Some(last) = steps.last() {
-            println!("{}", last.output_text);
+        } else if output_file.is_none() {
+            match std::str::from_utf8(&last_bytes) {
+                Ok(text) => println!("{text}"),
+                Err(_) => {
+                    eprintln!("(the output is binary, {} bytes; shown as a hexdump; use --output-file for the raw bytes)", last_bytes.len());
+                    print!("{}", spidertron_core::codec::format_hexdump(&last_bytes));
+                }
+            }
         }
         return Ok(());
     }
@@ -1662,6 +1729,14 @@ async fn async_main() -> Result<()> {
             }
         }
         return Ok(());
+    }
+
+    // Commands that live in their own modules. Each decides whether it needs the daemon, so
+    // local tools such as `jwt` and `totp` work without one.
+    match &command {
+        Commands::Jwt(args) => return Box::pin(cmd_tokens::run_jwt(&cli, args.clone())).await,
+        Commands::Totp(args) => return Box::pin(cmd_tokens::run_totp(&cli, args.clone())).await,
+        _ => {}
     }
 
     let mut client = ApiClient::new(&cli)?;
@@ -3618,7 +3693,10 @@ async fn async_main() -> Result<()> {
                 print_output(cli.json, &val);
             }
         },
-        Commands::Decode { .. } | Commands::Update { .. } => unreachable!(),
+        Commands::Decode { .. }
+        | Commands::Update { .. }
+        | Commands::Jwt(_)
+        | Commands::Totp(_) => unreachable!(),
     }
 
     Ok(())

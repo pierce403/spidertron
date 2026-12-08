@@ -92,6 +92,19 @@ spidertron findings list                            # what the scanner and other
 spidertron report --help                            # export findings as HTML, SARIF, JSON or CSV
 ```
 
+Tools that run inside the CLI (only `--input-exchange` reads from the node):
+
+```
+spidertron decode --input-file body.bin base64_decode rot13          # ROT13/47, base32, z85, hashids, aes_cbc_*
+spidertron decode --input-exchange <id> --smart                      # peel nested encodings of a captured body
+spidertron decode --input-file ct.bin "aes_cbc_decrypt:key=env:AES_KEY,iv=hex:000102030405060708090a0b0c0d0e0f" --output-file plain.bin
+spidertron jwt forge env:TOKEN --alg HS256 --key file:public.pem --set role=admin
+spidertron jwt verify env:TOKEN --key file:public.pem
+spidertron totp env:MFA_SEED                                         # Base32 seed or otpauth:// URI
+```
+
+Give secrets as `env:NAME` or `file:PATH` rather than literally, so they stay out of the process list. In a session login macro, `{{totp:NAME}}` sends the current code for the seed stored in the session variable `NAME`.
+
 `spidertron replay` sends the bytes of the file exactly as written, so malformed requests, duplicate headers and unusual casing are preserved. Every command has `--help`, and `spidertron --help` lists all of them (fuzzing, sessions and login macros, authorization matrices, WebSocket replay, discovery, API definition import, out-of-band callbacks, decoding and comparison).
 
 To send a browser or another tool through the proxy, point it at `127.0.0.1:8080` and trust the node's CA certificate (`spidertron ca-export`). Traffic through the proxy port is recorded in the node's active project.

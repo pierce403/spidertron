@@ -5,14 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes.workspace = true
 base64.workspace = true
+cbc.workspace = true
 chrono.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 hex.workspace = true
+hmac.workspace = true
 md-5.workspace = true
 mime.workspace = true
 regex.workspace = true
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

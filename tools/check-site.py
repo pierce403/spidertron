@@ -82,7 +82,11 @@ def check_llms_txt() -> None:
     assert not unknown, f"llms.txt names CLI commands that do not exist: {sorted(unknown)}"
     assert len(used) >= 12, f"llms.txt should show the main commands, found only {sorted(used)}"
 
-    sources = cli + node + (SITE / "install.sh").read_text()
+    # Commands that live in their own modules define their flags there.
+    cli_modules = "".join(
+        path.read_text() for path in sorted((ROOT / "crates/spidertron-cli/src").glob("*.rs")) if path.name != "main.rs"
+    )
+    sources = cli + cli_modules + node + (SITE / "install.sh").read_text()
     for flag in sorted(set(re.findall(r"(?<![\w-])--([a-z][a-z-]+)", text))):
         if flag in ("help", "version"):
             continue

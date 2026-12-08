@@ -494,12 +494,24 @@ pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
 }
 
 /// Expand `{{key}}` placeholders inside raw bytes using `vars`, returning redacted trace labels.
+///
+/// `{{totp:NAME}}` expands to the current one-time password for the variable `NAME`, whose value
+/// is a Base32 seed or an `otpauth://totp/...` URI (which sets digits, period and algorithm).
+/// The code is computed at expansion time, so every send and every retry gets a fresh one.
 pub fn expand_template_bytes(
     raw: &[u8],
     vars: &BTreeMap<String, EnvVar>,
 ) -> (Vec<u8>, Vec<String>) {
-    let mut out = raw.to_vec();
-    let mut traces = Vec::new();
+    expand_template_bytes_at(raw, vars, crate::totp::unix_now())
+}
+
+/// [`expand_template_bytes`] with an explicit clock for `{{totp:NAME}}` placeholders.
+pub fn expand_template_bytes_at(
+    raw: &[u8],
+    vars: &BTreeMap<String, EnvVar>,
+    unix_time: u64,
+) -> (Vec<u8>, Vec<String>) {
+    let (mut out, mut traces) = expand_totp_placeholders(raw, vars, unix_time);
     for (k, ev) in vars {
         let needle = format!("{{{{{k}}}}}");
         let nb = needle.as_bytes();
@@ -523,6 +535,70 @@ pub fn expand_template_bytes(
         }
     }
     (out, traces)
+}
+
+const TOTP_PREFIX: &[u8] = b"{{totp:";
+
+fn expand_totp_placeholders(raw: &[u8], vars: &BTreeMap<String, EnvVar>, unix_time: u64) -> (Vec<u8>, Vec<String>) {
+    let mut traces = Vec::new();
+    if !raw.windows(TOTP_PREFIX.len()).any(|w| w == TOTP_PREFIX) {
+        return (raw.to_vec(), traces);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i..].starts_with(TOTP_PREFIX) {
+            let name_start = i + TOTP_PREFIX.len();
+            if let Some(len) = raw[name_start..].windows(2).take(128).position(|w| w == b"}}") {
+                let name = String::from_utf8_lossy(&raw[name_start..name_start + len]).trim().to_string();
+                let code = vars
+                    .get(&name)
+                    .ok_or_else(|| "no such variable".to_string())
+                    .and_then(|var| crate::totp::config_from_seed(&var.value))
+                    .and_then(|config| config.totp_at(unix_time, 0));
+                match code {
+                    Ok(code) => {
+                        out.extend_from_slice(code.as_bytes());
+                        traces.push(format!("session.totp:{name}"));
+                        i = name_start + len + 2;
+                        continue;
+                    }
+                    Err(reason) => traces.push(format!("session.totp_failed:{name}: {reason}")),
+                }
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    (out, traces)
+}
+
+#[cfg(test)]
+mod totp_template_tests {
+    use super::*;
+
+    #[test]
+    fn totp_placeholders_expand_to_the_current_code_without_leaking_the_seed() {
+        let seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let mut vars = BTreeMap::new();
+        vars.insert("mfa".to_string(), EnvVar { key: "mfa".into(), value: seed.into(), is_secret: true });
+        vars.insert(
+            "mfa8".to_string(),
+            EnvVar { key: "mfa8".into(), value: format!("otpauth://totp/x?secret={seed}&digits=8"), is_secret: true },
+        );
+        let raw = b"POST /login HTTP/1.1\r\n\r\n{\"otp\":\"{{totp:mfa}}\",\"otp8\":\"{{totp:mfa8}}\",\"x\":\"{{totp:missing}}\"}\xff";
+        let (out, traces) = expand_template_bytes_at(raw, &vars, 59);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\"otp\":\"287082\""), "{text}");
+        assert!(text.contains("\"otp8\":\"94287082\""), "{text}");
+        assert!(text.contains("{{totp:missing}}"), "an unknown variable is left as written");
+        assert_eq!(out.last(), Some(&0xff), "other bytes are untouched");
+        let (later, _) = expand_template_bytes_at(raw, &vars, 89);
+        assert_ne!(later, out, "the next time step gives a fresh code");
+        let joined = traces.join(" ");
+        assert!(!joined.contains(seed) && joined.contains("session.totp:mfa"), "{joined}");
+        assert!(!text.contains(seed));
+    }
 }
 
 pub fn expand_template_string(tpl: &str, vars: &BTreeMap<String, EnvVar>) -> String {

@@ -46,6 +46,57 @@ pub enum CodecOp {
     Sha256,
     JwtDecode,
     Hexdump,
+    Rot13,
+    Rot47,
+    Base32Encode,
+    Base32Decode,
+    Z85Encode,
+    Z85Decode,
+    /// Key and IV are hex. They are accepted but never serialized back, so a stored or
+    /// returned pipeline does not carry them.
+    AesCbcEncrypt {
+        #[serde(skip_serializing, default)]
+        key_hex: String,
+        #[serde(skip_serializing, default)]
+        iv_hex: String,
+        #[serde(default)]
+        padding: crate::codec_ext::CbcPadding,
+    },
+    AesCbcDecrypt {
+        #[serde(skip_serializing, default)]
+        key_hex: String,
+        #[serde(skip_serializing, default)]
+        iv_hex: String,
+        #[serde(default)]
+        padding: crate::codec_ext::CbcPadding,
+    },
+    /// Input: decimal numbers separated by commas or spaces. Output: the hash.
+    HashidsEncode {
+        #[serde(default)]
+        salt: String,
+        #[serde(default)]
+        min_length: usize,
+        #[serde(default = "default_hashids_alphabet")]
+        alphabet: String,
+    },
+    /// Input: a hash. Output: the decoded numbers separated by commas.
+    HashidsDecode {
+        #[serde(default)]
+        salt: String,
+        #[serde(default)]
+        min_length: usize,
+        #[serde(default = "default_hashids_alphabet")]
+        alphabet: String,
+    },
+}
+
+fn default_hashids_alphabet() -> String {
+    crate::codec_ext::HASHIDS_DEFAULT_ALPHABET.to_string()
+}
+
+fn hex_param(name: &str, value: &str) -> Result<Vec<u8>, CodecError> {
+    let compact: String = value.chars().filter(|c| !c.is_ascii_whitespace() && *c != ':').collect();
+    hex::decode(compact).map_err(|_| CodecError::Decode(format!("aes-cbc: {name} must be hexadecimal")))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +341,40 @@ pub fn apply_single_bounded(
             Ok(formatted.into_bytes())
         }
         CodecOp::Hexdump => Ok(format_hexdump(input).into_bytes()),
+        CodecOp::Rot13 => Ok(crate::codec_ext::rot13(input)),
+        CodecOp::Rot47 => Ok(crate::codec_ext::rot47(input)),
+        CodecOp::Base32Encode => Ok(crate::codec_ext::base32_encode(input)),
+        CodecOp::Base32Decode => crate::codec_ext::base32_decode(input),
+        CodecOp::Z85Encode => crate::codec_ext::z85_encode(input),
+        CodecOp::Z85Decode => crate::codec_ext::z85_decode(input),
+        CodecOp::AesCbcEncrypt { key_hex, iv_hex, padding } => crate::codec_ext::aes_cbc_encrypt(
+            input,
+            &hex_param("key_hex", key_hex)?,
+            &hex_param("iv_hex", iv_hex)?,
+            *padding,
+        ),
+        CodecOp::AesCbcDecrypt { key_hex, iv_hex, padding } => crate::codec_ext::aes_cbc_decrypt(
+            input,
+            &hex_param("key_hex", key_hex)?,
+            &hex_param("iv_hex", iv_hex)?,
+            *padding,
+        ),
+        CodecOp::HashidsEncode { salt, min_length, alphabet } => {
+            let hashids = crate::codec_ext::Hashids::new(salt, *min_length, alphabet)?;
+            Ok(hashids.encode(&crate::codec_ext::parse_number_list(input)?).into_bytes())
+        }
+        CodecOp::HashidsDecode { salt, min_length, alphabet } => {
+            let hashids = crate::codec_ext::Hashids::new(salt, *min_length, alphabet)?;
+            let text = std::str::from_utf8(input)
+                .map_err(|_| CodecError::Decode("hashids: the hash is not text".into()))?;
+            let numbers = hashids.decode(text.trim());
+            if numbers.is_empty() {
+                return Err(CodecError::Decode(
+                    "hashids: not a valid hash for this salt, minimum length and alphabet".into(),
+                ));
+            }
+            Ok(numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(",").into_bytes())
+        }
     }
 }
 
@@ -386,6 +471,29 @@ fn looks_like_jwt(bytes: &[u8]) -> bool {
         && matches!(serde_json::from_slice::<serde_json::Value>(&p), Ok(serde_json::Value::Object(_)))
 }
 
+const COMMON_WORDS: &[&str] = &[
+    "the", "and", "you", "that", "this", "with", "for", "are", "not", "have", "your", "was", "from",
+    "secret", "password", "flag", "key", "admin", "user", "hello", "is", "of", "to", "in", "it",
+];
+
+fn english_score(text: &str) -> usize {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| COMMON_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+        .count()
+}
+
+/// Positive evidence for ROT13: at least two common English words appear after rotation and
+/// the rotated text has at least three times the input's count. Ordinary English, identifiers
+/// and encodings fail this.
+fn rot13_reads_better(text: &str) -> bool {
+    if text.len() > 64 * 1024 || text.bytes().filter(u8::is_ascii_alphabetic).count() < 6 {
+        return false;
+    }
+    let rotated = String::from_utf8(crate::codec_ext::rot13(text.as_bytes())).unwrap_or_default();
+    let after = english_score(&rotated);
+    after >= 2 && after >= 3 * english_score(text).max(1)
+}
+
 fn detect_next_layer(
     input: &[u8],
     max_bytes: usize,
@@ -474,6 +582,18 @@ fn detect_next_layer(
                 }
             }
         }
+        // 7a. Base32 (RFC 4648 upper-case alphabet, whole 8-symbol groups with padding)
+        if trimmed.len() >= 8
+            && trimmed.len() % 8 == 0
+            && trimmed.bytes().all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b) || b == b'=')
+            && trimmed.bytes().any(|b| (b'2'..=b'7').contains(&b) || b == b'=')
+        {
+            if let Ok(decoded) = crate::codec_ext::base32_decode(trimmed.as_bytes()) {
+                if looks_like_printable_utf8_or_magic(&decoded) {
+                    return Some(("base32", CodecOp::Base32Decode, Some(CodecOp::Base32Encode), Ok(decoded)));
+                }
+            }
+        }
         // 7. Standard Base64
         if trimmed.len() >= 8
             && trimmed.len() % 4 == 0
@@ -509,6 +629,22 @@ fn detect_next_layer(
                     ));
                 }
             }
+        }
+        // 9. Z85: whole 5-character groups, at least one Z85 punctuation character, and the
+        // result must be printable text or a known format (plain words decode to binary).
+        if trimmed.len() >= 10
+            && trimmed.len() % 5 == 0
+            && trimmed.bytes().any(|b| b".-:+=^!/*?&<>()[]{}@%$#".contains(&b))
+        {
+            if let Ok(decoded) = crate::codec_ext::z85_decode(trimmed.as_bytes()) {
+                if looks_like_printable_utf8_or_magic(&decoded) {
+                    return Some(("z85", CodecOp::Z85Decode, Some(CodecOp::Z85Encode), Ok(decoded)));
+                }
+            }
+        }
+        // 10. ROT13: only when the rotated text reads as English and the input clearly does not.
+        if rot13_reads_better(s) {
+            return Some(("rot13", CodecOp::Rot13, Some(CodecOp::Rot13), Ok(crate::codec_ext::rot13(input))));
         }
     }
     None
@@ -589,6 +725,55 @@ pub fn reencode_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_codecs_work_in_pipelines_and_parameters_stay_private() {
+        let op: CodecOp = serde_json::from_str(r#"{"aes_cbc_decrypt":{"key_hex":"000102030405060708090a0b0c0d0e0f","iv_hex":"0f0e0d0c0b0a09080706050403020100"}}"#).unwrap();
+        let cipher = hex::decode("400a07a976bd97776e4d3e6b1749dc50").unwrap();
+        assert_eq!(apply_single(&cipher, &op).unwrap(), b"attack at dawn");
+        let shown = serde_json::to_string(&op).unwrap();
+        assert!(!shown.contains("0001020304"), "the key must not be serialized back: {shown}");
+        let plain: CodecOp = serde_json::from_str("\"rot13\"").unwrap();
+        assert_eq!(plain, CodecOp::Rot13);
+        let steps = apply_pipeline(b"1,2,3", &[serde_json::from_str(r#"{"hashids_encode":{"salt":"this is my salt"}}"#).unwrap()]).unwrap();
+        assert_eq!(steps[0].output_text, "laHquq");
+        let back: CodecOp = serde_json::from_str(r#"{"hashids_decode":{"salt":"this is my salt"}}"#).unwrap();
+        assert_eq!(apply_single(b"laHquq", &back).unwrap(), b"1,2,3");
+        assert!(apply_single(b"laHquX", &back).is_err());
+    }
+
+    #[test]
+    fn smart_decode_finds_rot13_base32_and_z85_only_on_evidence() {
+        let inner = crate::codec_ext::rot13(b"the secret password is under the mat");
+        let wrapped = STANDARD.encode(&inner);
+        let res = smart_decode(wrapped.as_bytes(), 8, 1 << 20);
+        let names: Vec<&str> = res.layers.iter().map(|l| l.detected_encoding.as_str()).collect();
+        assert_eq!(names, ["base64", "rot13"], "{res:?}");
+        assert_eq!(res.final_text, "the secret password is under the mat");
+        assert_eq!(reencode_layers(res.final_text.as_bytes(), &res.reverse_ops, 1 << 20).unwrap(), wrapped.as_bytes());
+
+        let b32 = crate::codec_ext::base32_encode(b"hello from base32");
+        let res = smart_decode(&b32, 8, 1 << 20);
+        assert_eq!(res.layers[0].detected_encoding, "base32");
+        assert_eq!(res.final_text, "hello from base32");
+
+        let z = crate::codec_ext::z85_encode(b"a z85 encoded sentence!!").unwrap();
+        let res = smart_decode(&z, 8, 1 << 20);
+        assert_eq!(res.layers.first().map(|l| l.detected_encoding.as_str()), Some("z85"), "{}", String::from_utf8_lossy(&z));
+
+        for negative in [
+            "The quick brown fox jumps over the lazy dog and you know that",
+            "HelloWorld",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "user_id=12345&session=abcdef",
+            "deadbeefcafebabe",
+        ] {
+            let res = smart_decode(negative.as_bytes(), 8, 1 << 20);
+            assert!(res.layers.is_empty(), "{negative}: {:?}", res.layers);
+        }
+        let binary_b64 = STANDARD.encode([0u8, 159, 146, 150, 255, 1, 2, 3, 200, 201]);
+        assert!(smart_decode(binary_b64.as_bytes(), 8, 1 << 20).layers.iter().all(|l| l.detected_encoding != "rot13"));
+    }
 
     #[test]
     fn roundtrips_all_codecs_and_jwt() {
