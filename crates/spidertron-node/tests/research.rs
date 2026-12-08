@@ -16,10 +16,30 @@ async fn http_call(
     token: &str,
     body: Option<&str>,
 ) -> (u16, String) {
+    http_call_attributed(addr, method, path, token, None, None, body).await
+}
+
+async fn http_call_attributed(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    actor: Option<&str>,
+    task: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n"
     );
+    if let Some(actor) = actor {
+        request.push_str(&format!(
+            "X-Spidertron-Actor: {actor}\r\nX-Spidertron-Actor-Kind: human\r\n"
+        ));
+    }
+    if let Some(task) = task {
+        request.push_str(&format!("X-Spidertron-Task: {task}\r\n"));
+    }
     if let Some(body) = body {
         request.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -122,9 +142,17 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
     let (status, body) = http_call(
         node.api_addr,
         "POST",
-        "/api/tokens",
+        "/api/agents",
         root,
-        Some(&mint("request_gen", "c1-researcher")),
+        Some(
+            &json!({
+                "name": "c1-researcher",
+                "role": "request_gen",
+                "projects": [&pid],
+                "expires_in_secs": 0
+            })
+            .to_string(),
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -139,6 +167,17 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
     .await;
     assert_eq!(status, 200, "{body}");
     let read_token = as_json(&body)["token"].as_str().unwrap().to_string();
+    let tasks_route = format!("/api/projects/{pid}/tasks");
+    let (status, body) = http_call(
+        node.api_addr,
+        "POST",
+        &tasks_route,
+        root,
+        Some(r#"{"title":"C1 public research"}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let task_id = as_json(&body)["id"].as_str().unwrap().to_string();
 
     let run_body = json!({
         "enabled": true,
@@ -168,8 +207,18 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
         let route = route.clone();
         let token = request_token.clone();
         let body = run_body.clone();
+        let task_id = task_id.clone();
         handles.push(tokio::spawn(async move {
-            http_call(api_addr, "POST", &route, &token, Some(&body)).await
+            http_call_attributed(
+                api_addr,
+                "POST",
+                &route,
+                &token,
+                Some("forged-operator-name"),
+                Some(&task_id),
+                Some(&body),
+            )
+            .await
         }));
     }
     let mut run_ids = HashSet::new();
@@ -180,6 +229,13 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
         assert_eq!(run["citations"].as_array().unwrap().len(), 1, "{run}");
         assert_eq!(run["citations"][0]["title"], "Public Fixture Advisory");
         assert_eq!(run["errors"].as_array().unwrap().len(), 0, "{run}");
+        assert_eq!(
+            run["actor_name"], "c1-researcher",
+            "paired identity was forgeable: {run}"
+        );
+        assert_eq!(run["actor_kind"], "agent");
+        assert_eq!(run["attribution_basis"], "agent_token");
+        assert_eq!(run["task_id"], task_id);
         assert!(
             run_ids.insert(run["id"].as_str().unwrap().to_string()),
             "duplicate run id: {run}"
@@ -198,6 +254,42 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
         .to_ascii_lowercase()
         .contains("authorization:"));
     assert!(!source_request.to_ascii_lowercase().contains("cookie:"));
+
+    let actions_path = format!("/api/projects/{pid}/actions?actor_name=c1-researcher&limit=50");
+    let (status, body) = http_call(node.api_addr, "GET", &actions_path, &read_token, None).await;
+    assert_eq!(status, 200, "{body}");
+    let actions = as_json(&body);
+    let research_actions: Vec<_> = actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["action_type"] == "research.run")
+        .collect();
+    assert_eq!(research_actions.len(), 8, "{actions}");
+    for action in research_actions {
+        assert_eq!(action["actor_name"], "c1-researcher");
+        assert_eq!(action["actor_kind"], "agent");
+        assert_eq!(action["task_id"], task_id);
+        assert_eq!(action["details"]["attribution_basis"], "agent_token");
+        assert_eq!(action["details"]["status"], "completed");
+        assert_eq!(action["details"]["source_count"], 1);
+        assert_eq!(action["details"]["citation_count"], 1);
+        assert_eq!(action["details"]["error_count"], 0);
+        assert!(action["details"]["total_bytes"].as_u64().unwrap() > 0);
+        let serialized = action.to_string();
+        assert!(
+            !serialized.contains("/advisory"),
+            "action leaked a fetched URL: {action}"
+        );
+        assert!(
+            !serialized.contains("Public Fixture Advisory"),
+            "action leaked fetched content: {action}"
+        );
+        assert!(
+            !serialized.contains(&request_token),
+            "action leaked its credential: {action}"
+        );
+    }
 
     let history = format!("/api/projects/{pid}/exchanges?limit=50");
     let (status, body) = http_call(node.api_addr, "GET", &history, &read_token, None).await;

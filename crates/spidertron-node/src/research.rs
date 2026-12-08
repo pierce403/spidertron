@@ -3,16 +3,20 @@
 //! This deliberately does not use Replay or the proxy capture store. Research requests carry no
 //! project sessions, cookies, authorization headers, routing credentials, or target exchange IDs.
 
-use crate::runtime::NodeRuntime;
+use crate::{api::attribution_from_headers, runtime::NodeRuntime};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::get,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use spidertron_core::{attribution::new_id, http::parse_raw_response, routing::RoutingConfig};
+use spidertron_core::{
+    attribution::{new_id, ActorKind, AttributionBasis},
+    http::parse_raw_response,
+    routing::RoutingConfig,
+};
 use spidertron_proxy::{connect_target, TargetEndpoint, WireReadLimits};
 use std::{
     net::IpAddr,
@@ -76,12 +80,24 @@ pub struct ResearchCitation {
 pub struct ResearchRun {
     pub id: String,
     pub project_id: String,
+    #[serde(default)]
+    pub actor_name: String,
+    #[serde(default = "default_research_actor_kind")]
+    pub actor_kind: ActorKind,
+    #[serde(default)]
+    pub attribution_basis: AttributionBasis,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub separation: String,
     pub credential_policy: String,
     pub allowed_domains: Vec<String>,
     pub citations: Vec<ResearchCitation>,
     pub errors: Vec<String>,
     pub total_bytes: usize,
+}
+
+fn default_research_actor_kind() -> ActorKind {
+    ActorKind::External
 }
 
 #[derive(Debug, Clone)]
@@ -427,11 +443,20 @@ async fn list_runs(
 async fn run_research(
     Path(pid): Path<String>,
     State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
     Json(req): Json<ResearchRequest>,
 ) -> Result<Json<ResearchRun>, (StatusCode, Json<serde_json::Value>)> {
     let (allowed, urls) = validate_request(&req)
         .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_research_scope", e))?;
-    let mut run = ResearchRun { id: format!("research-{}", new_id()), project_id: pid.clone(), separation: "research ledger; never target exchange history".into(), credential_policy: "fixed credential-free GET; no project sessions, cookies, authorization, mTLS, proxy credentials, or redirects".into(), allowed_domains: allowed, citations: Vec::new(), errors: Vec::new(), total_bytes: 0 };
+    let mut attribution = attribution_from_headers(&headers, &rt, None, None, None);
+    if attribution
+        .task_id
+        .as_deref()
+        .is_some_and(|task_id| rt.store.get_task(&pid, task_id).ok().flatten().is_none())
+    {
+        attribution.task_id = None;
+    }
+    let mut run = ResearchRun { id: format!("research-{}", new_id()), project_id: pid.clone(), actor_name: attribution.actor_name.clone(), actor_kind: attribution.actor_kind.clone(), attribution_basis: attribution.basis, task_id: attribution.task_id.clone(), separation: "research ledger; never target exchange history".into(), credential_policy: "fixed credential-free GET; no project sessions, cookies, authorization, mTLS, proxy credentials, or redirects".into(), allowed_domains: allowed, citations: Vec::new(), errors: Vec::new(), total_bytes: 0 };
     for url in urls {
         let remaining = req.max_total_bytes.saturating_sub(run.total_bytes);
         if remaining == 0 {
@@ -455,7 +480,7 @@ async fn run_research(
     }
     // Fetches run concurrently, but this makes the ledger's read/append/write sequence atomic
     // within the node process so two completions cannot overwrite one another.
-    let _append_guard = ledger_append_lock().lock().await;
+    let append_guard = ledger_append_lock().lock().await;
     let mut runs = load_runs(&rt, &pid);
     runs.push(run.clone());
     if runs.len() > 100 {
@@ -470,6 +495,29 @@ async fn run_research(
                 e.to_string(),
             )
         })?;
+    drop(append_guard);
+    let status = if run.citations.is_empty() {
+        "failed"
+    } else if run.errors.is_empty() {
+        "completed"
+    } else {
+        "partial"
+    };
+    rt.record_action(
+        &pid,
+        &attribution,
+        "research.run",
+        "research_run",
+        &run.id,
+        format!("Public-source research run {status}"),
+        serde_json::json!({
+            "status": status,
+            "source_count": req.sources.len(),
+            "citation_count": run.citations.len(),
+            "error_count": run.errors.len(),
+            "total_bytes": run.total_bytes,
+        }),
+    );
     Ok(Json(run))
 }
 
