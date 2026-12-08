@@ -515,7 +515,7 @@ pub fn build_archive(entries: &[ArchiveEntry], options: &ArchiveOptions) -> Resu
     }
     for l in &entries_layout {
         if let Some(why) = &l.unsafe_name {
-            warnings.push(format!("entry {} name {:?} is {why}", l.index + 1, l.name.text));
+            warnings.push(format!("entry {} name {:?}: {why}", l.index + 1, l.name.text));
         }
         if l.kind == EntryKind::Symlink {
             warnings.push(format!("entry {} is a symlink to {:?}", l.index + 1, l.link_target.as_ref().map(|t| t.text.as_str()).unwrap_or("")));

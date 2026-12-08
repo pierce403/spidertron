@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
-import type { ArtifactSeed, ComparerSeed, ExchangeDetail, ExchangeSummary, TaskRecord } from "../types";
+import type { ArtifactSeed, ComparerSeed, ExchangeDetail, ExchangeSummary, SseReport, TaskRecord } from "../types";
 import MessageInspectorPanel from "./MessageInspectorPanel.vue";
 import { basisDescription, basisLabel, basisVerified } from "../attribution";
 
@@ -77,10 +77,30 @@ const httpqlError = ref("");
 const detail = ref<ExchangeDetail | null>(null);
 const auditPostForms = ref(false);
 const reqTab = ref<"raw" | "original" | "inspector" | "headers" | "hex">("raw");
-const respTab = ref<"raw" | "original" | "interim" | "inspector" | "headers" | "hex">("raw");
+const respTab = ref<"raw" | "original" | "interim" | "inspector" | "headers" | "hex" | "events">("raw");
 const notesDraft = ref("");
 const tagsDraft = ref("");
 const artifactPreview = ref("");
+const sseReport = ref<SseReport | null>(null);
+const sseError = ref("");
+
+const isEventStream = computed(() => (detail.value?.summary.content_type ?? "").toLowerCase().includes("text/event-stream"));
+
+/** Server-sent events of the selected response, interpreted by the node. */
+async function showEvents() {
+  respTab.value = "events";
+  artifactPreview.value = "";
+  if (!detail.value || sseReport.value?.exchange_id === detail.value.summary.id) return;
+  sseError.value = "";
+  try {
+    sseReport.value = await props.client.get<SseReport>(
+      `/api/projects/${props.projectId}/exchanges/${detail.value.summary.id}/sse`
+    );
+  } catch (err) {
+    sseReport.value = null;
+    sseError.value = String(err);
+  }
+}
 
 const taskTitleMap = computed(() => {
   const m = new Map<string, string>();
@@ -168,6 +188,8 @@ watch(() => props.projectId, loadSavedQueries, { immediate: true });
 
 async function loadDetail(id: string | null) {
   artifactPreview.value = "";
+  sseReport.value = null;
+  sseError.value = "";
   if (!id || !props.projectId) {
     detail.value = null;
     return;
@@ -177,6 +199,10 @@ async function loadDetail(id: string | null) {
       `/api/projects/${props.projectId}/exchanges/${id}`
     );
     detail.value = d;
+    if (respTab.value === "events") {
+      if (isEventStream.value) void showEvents();
+      else respTab.value = "raw";
+    }
     notesDraft.value = d.summary.notes;
     tagsDraft.value = d.summary.tags.join(", ");
   } catch (err) {
@@ -493,6 +519,16 @@ async function exportArtifact() {
             <button type="button" class="tab-chip" :class="{ active: respTab === 'headers' }" @click="respTab = 'headers'">Headers</button>
             <button type="button" class="tab-chip" :class="{ active: respTab === 'hex' }" @click="respTab = 'hex'">Hex</button>
             <button
+              v-if="isEventStream"
+              type="button"
+              class="tab-chip"
+              :class="{ active: respTab === 'events' }"
+              title="Server-sent events in this text/event-stream response, interpreted as a browser would"
+              @click="showEvents"
+            >
+              Events
+            </button>
+            <button
               type="button"
               class="btn"
               title="Send response to Comparer Left (A)"
@@ -535,6 +571,36 @@ async function exportArtifact() {
         <pre v-else-if="respTab === 'raw'" class="code-view">{{ detail.resp_text || detail.summary.error_text || "(empty response)" }}</pre>
         <pre v-else-if="respTab === 'original'" class="code-view">{{ detail.resp_original_text }}</pre>
         <pre v-else-if="respTab === 'interim'" class="code-view">{{ detail.interim_responses_text.join("\n---\n") }}</pre>
+        <div v-else-if="respTab === 'events'" class="panel-body mono" style="font-size: 12px">
+          <p v-if="sseError" class="pill err">{{ sseError }}</p>
+          <p v-else-if="!sseReport" class="muted">Loading events…</p>
+          <template v-else>
+            <div class="muted">
+              {{ sseReport.events.length }} events<template v-for="(n, t) in sseReport.event_types" :key="t"> · {{ t }} ×{{ n }}</template>
+              · {{ sseReport.comment_count }} comments · {{ sseReport.empty_blocks }} empty blocks
+              <template v-if="sseReport.last_event_id"> · Last-Event-ID on reconnect: {{ sseReport.last_event_id }}</template>
+              <template v-if="sseReport.reconnection_time_ms !== null"> · retry {{ sseReport.reconnection_time_ms }} ms</template>
+            </div>
+            <div v-for="w in sseReport.warnings" :key="w" class="pill warn">{{ w }}</div>
+            <table class="grid">
+              <thead><tr><th>#</th><th>Event</th><th>ID</th><th>Data</th></tr></thead>
+              <tbody>
+                <tr v-for="e in sseReport.events" :key="e.index">
+                  <td style="text-align: right">{{ e.index }}</td>
+                  <td>{{ e.event }}<span v-if="e.retry_ms !== null" class="muted"> retry {{ e.retry_ms }}</span></td>
+                  <td>{{ e.id }}<span v-if="!e.id_in_block && e.id" class="muted" title="inherited from an earlier event"> ↑</span></td>
+                  <td>
+                    <pre style="margin: 0; white-space: pre-wrap; word-break: break-all">{{ e.data }}</pre>
+                    <div v-for="(c, i) in e.comments" :key="i" class="muted">:{{ c }}</div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-if="sseReport.discarded_tail" class="muted">
+              {{ sseReport.discarded_tail.length }} bytes at the end did not form a complete event and were discarded, as a browser would.
+            </div>
+          </template>
+        </div>
         <MessageInspectorPanel
           v-else-if="respTab === 'inspector'"
           :client="client"

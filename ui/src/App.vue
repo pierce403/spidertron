@@ -14,6 +14,7 @@ import AutomateView from "./components/AutomateView.vue";
 import ComparerView from "./components/ComparerView.vue";
 import DecoderView from "./components/DecoderView.vue";
 import ArtifactView from "./components/ArtifactView.vue";
+import BuildersView from "./components/BuildersView.vue";
 import HistoryView from "./components/HistoryView.vue";
 import InterceptView from "./components/InterceptView.vue";
 import ReplayView from "./components/ReplayView.vue";
@@ -27,6 +28,7 @@ import { createCoalescedRefresh } from "./coalescedRefresh";
 import type {
   ComparerSeed,
   ArtifactSeed,
+  RawReplaySeed,
   ExchangeDetail,
   ExchangeSummary,
   FindingRecord,
@@ -53,6 +55,7 @@ type NavView =
   | "scope"
   | "decoder"
   | "artifacts"
+  | "builders"
   | "comparer"
   | "tasks"
   | "agents";
@@ -72,6 +75,7 @@ const VALID_VIEWS: NavView[] = [
   "scope",
   "decoder",
   "artifacts",
+  "builders",
   "comparer",
   "tasks",
   "agents",
@@ -741,6 +745,26 @@ function sendExchangeToAutomate(detail: ExchangeDetail) {
   notify("Loaded exchange into Automate — wrap payload targets in §markers§");
 }
 
+/** Open a built raw request in a new Replay session (nothing is sent until Send). */
+async function openRawInReplay(seed: RawReplaySeed) {
+  try {
+    const created = await client.post<ReplaySession>(`/api/projects/${activeProjectId.value}/replay`, {
+      name: seed.name,
+      target_host: seed.host,
+      target_port: seed.port,
+      use_tls: seed.useTls,
+      raw_request_base64: seed.rawBase64,
+      auto_content_length: true,
+    });
+    replaySessions.value = [created, ...replaySessions.value];
+    activeReplaySessionId.value = created.id;
+    activeView.value = "replay";
+    notify("Opened the built request in Replay");
+  } catch (err) {
+    notify(`Could not open Replay: ${err}`);
+  }
+}
+
 function sendToArtifacts(seed: ArtifactSeed) {
   artifactSeed.value = { ...seed };
   activeView.value = "artifacts";
@@ -837,6 +861,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => [
   { id: "nav-scope", category: "View", label: "Go to Scope, Rewrite & Routing", shortcut: "Alt+7", run: () => (activeView.value = "scope") },
   { id: "nav-decoder", category: "View", label: "Go to Decoder & Inspector", shortcut: "Alt+8", run: () => (activeView.value = "decoder") },
   { id: "nav-artifacts", category: "View", label: "Go to Artifact Analysis (files, images, archives, KeePass)", shortcut: "Alt+F", run: () => (activeView.value = "artifacts") },
+  { id: "nav-builders", category: "View", label: "Go to Upload Builders (multipart, ZIP, tar)", shortcut: "Alt+U", run: () => (activeView.value = "builders") },
   { id: "nav-comparer", category: "View", label: "Go to Comparer", shortcut: "Alt+C", run: () => (activeView.value = "comparer") },
   { id: "nav-tasks", category: "View", label: "Go to Tasks & Audit Ledger", shortcut: "Alt+9", run: () => (activeView.value = "tasks") },
   { id: "nav-agents", category: "View", label: "Go to Agents & Pairing", shortcut: "Alt+A", run: () => (activeView.value = "agents") },
@@ -945,6 +970,8 @@ function onGlobalKeydown(e: KeyboardEvent) {
     "8": "decoder",
     "f": "artifacts",
     "F": "artifacts",
+    "u": "builders",
+    "U": "builders",
     "c": "comparer",
     "C": "comparer",
     "9": "tasks",
@@ -1093,6 +1120,9 @@ onBeforeUnmount(() => {
         </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'artifacts' }" :aria-current="activeView === 'artifacts' ? 'page' : undefined" title="F. Artifact analysis (Alt+F)" @click="activeView = 'artifacts'">
           <span>F<span class="nav-label">. Artifacts</span></span>
+        </button>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'builders' }" :aria-current="activeView === 'builders' ? 'page' : undefined" title="U. Upload builders (Alt+U)" @click="activeView = 'builders'">
+          <span>U<span class="nav-label">. Builders</span></span>
         </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'comparer' }" :aria-current="activeView === 'comparer' ? 'page' : undefined" title="C. Comparer (Alt+C)" @click="activeView = 'comparer'">
           <span>C<span class="nav-label">. Comparer</span></span>
@@ -1267,6 +1297,13 @@ onBeforeUnmount(() => {
           v-else-if="activeView === 'decoder'"
           :client="client"
           @notify="notify"
+        />
+
+        <BuildersView
+          v-else-if="activeView === 'builders'"
+          :client="client"
+          @notify="notify"
+          @open-in-replay="openRawInReplay"
         />
 
         <ArtifactView

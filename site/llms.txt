@@ -108,6 +108,7 @@ spidertron sitemap                                  # hosts, directories and end
 spidertron history --host target.example --limit 50 # recorded requests
 spidertron history --httpql 'req.method.eq:"POST" AND resp.code.gte:400'
 spidertron show <exchange-id>                       # full raw request and response
+spidertron sse <exchange-id>                        # events of a captured text/event-stream response
 spidertron replay --host target.example --port 443 --tls --raw-file request.txt
 spidertron findings list                            # what the scanner and others reported
 spidertron report --help                            # export findings as HTML, SARIF, JSON or CSV
@@ -126,7 +127,11 @@ spidertron artifact inspect --input-exchange <id>                    # image Exi
 spidertron artifact inspect --input-file vault.kdbx --kdbx-password env:VAULT_PW   # KeePass entries; passwords masked
 spidertron artifact extract --input-file photo.png --entry @trailing --output tail.bin
 spidertron artifact strings --input-file firmware.bin --min-len 8
+spidertron build zip --entry 'name=../../tmp/x.txt,data=text:hi' --output-file upload.zip
+spidertron build multipart --part name=user,body=alice --part 'name=file,filename=../../x.php,type=image/png,body=file:upload.zip' --request-url http://target.example/upload --output-file upload.http
 ```
+
+`build` writes names, file names and bytes exactly as given (`../`, absolute paths, NUL, CR/LF) and warns about them; malformed multipart (`--line-ending lf`, `--no-final-boundary`, `--duplicate-part N`) only when asked. With `--request-url` the output is a whole request for `spidertron replay --raw-file upload.http --host ... --port ...`; nothing is sent by `build` itself. `spidertron sse <exchange-id> --data-only` prints one line per event, so two attempts can be compared with `spidertron compare --left-file A --right-file B`.
 
 `artifact` never runs or renders a file. KeePass passwords and other protected values stay masked unless you add `--reveal-secrets`. `extract` writes only where `--output` or `--output-dir` says, refuses entry names that are absolute or contain `..`, and caps how much an entry may expand. The same analysis is available as `POST /api/projects/{pid}/artifacts/inspect` with `data_base64` or `exchange_id`.
 

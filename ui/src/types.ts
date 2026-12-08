@@ -879,6 +879,104 @@ export interface ArtifactSeed {
   label: string;
 }
 
+/** A raw request to open in a new Replay session. */
+export interface RawReplaySeed {
+  name: string;
+  host: string;
+  port: number;
+  useTls: boolean;
+  rawBase64: string;
+}
+
+/** `GET /api/projects/{pid}/exchanges/{eid}/sse` */
+export interface SseEvent {
+  index: number;
+  event: string;
+  data: string;
+  data_lines: number;
+  id: string;
+  id_in_block: boolean;
+  retry_ms: number | null;
+  comments: string[];
+  data_is_json: boolean;
+  start: number;
+  end: number;
+}
+
+export interface SseReport {
+  exchange_id: string;
+  status_code: number | null;
+  content_type: string;
+  is_event_stream: boolean;
+  body_decoding_failed: boolean;
+  capture_truncated: boolean;
+  events: SseEvent[];
+  event_types: Record<string, number>;
+  bytes: number;
+  truncated: boolean;
+  bom: boolean;
+  invalid_utf8: boolean;
+  line_endings: { lf: number; crlf: number; cr: number };
+  comment_count: number;
+  empty_blocks: number;
+  reconnection_time_ms: number | null;
+  last_event_id: string;
+  discarded_tail: { start: number; length: number; had_data: boolean; partial_line: boolean } | null;
+  warnings: string[];
+}
+
+export interface BytesInfo {
+  text: string;
+  hex?: string;
+}
+
+/** `POST /api/tools/build/multipart` */
+export interface BuiltMultipart {
+  content_type: string;
+  boundary: string;
+  body_length: number;
+  body_sha256: string;
+  body_base64: string;
+  parts: {
+    index: number;
+    source_index: number;
+    name: BytesInfo;
+    filename?: BytesInfo;
+    content_type?: string;
+    headers_offset: number;
+    body_offset: number;
+    body_length: number;
+    body_sha256: string;
+  }[];
+  variants: string[];
+  warnings: string[];
+  request?: { host: string; port: number; use_tls: boolean; target: string; head_length: number };
+  raw_request_base64?: string;
+}
+
+/** `POST /api/tools/build/archive` */
+export interface BuiltArchive {
+  format: string;
+  length: number;
+  sha256: string;
+  data_base64: string;
+  entries: {
+    index: number;
+    name: BytesInfo;
+    kind: "file" | "dir" | "symlink";
+    size: number;
+    compressed_size?: number;
+    method?: string;
+    link_target?: BytesInfo;
+    mode: string;
+    mtime: string;
+    crc32?: string;
+    offset: number;
+    unsafe_name?: string;
+  }[];
+  warnings: string[];
+}
+
 export interface ArtifactDetection {
   kind: string;
   mime: string;
