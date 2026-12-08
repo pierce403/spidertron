@@ -309,8 +309,13 @@ fn read_disposable_key(
                 if std::fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
                     bail!("key file permissions must not grant group or other access")
                 }
+                std::fs::read_to_string(path).context("read disposable key file")?
             }
-            std::fs::read_to_string(path).context("read disposable key file")?
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                bail!("--key-file is unavailable without permission checks; use --key-env")
+            }
         }
         (None, Some(name)) => std::env::var(name)
             .with_context(|| format!("read key from environment variable {name}"))?,
@@ -673,6 +678,14 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    #[cfg(not(unix))]
+    #[test]
+    fn key_file_is_rejected_without_permission_checks() {
+        let error = read_disposable_key(Some(std::path::Path::new("missing-key")), None)
+            .err()
+            .expect("unsupported key-file mode must fail before a file read");
+        assert!(error.to_string().contains("use --key-env"));
+    }
     #[test]
     fn safety_rejects_mainnet_and_unconfirmed_testnet() {
         assert!(allowed_chain(1, true).is_err());
