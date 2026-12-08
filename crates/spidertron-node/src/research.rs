@@ -12,11 +12,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use spidertron_core::{http::parse_raw_response, routing::RoutingConfig};
+use spidertron_core::{attribution::new_id, http::parse_raw_response, routing::RoutingConfig};
 use spidertron_proxy::{connect_target, TargetEndpoint, WireReadLimits};
 use std::{
     net::IpAddr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::io::AsyncWriteExt;
@@ -26,6 +26,11 @@ const MAX_SOURCES: usize = 20;
 const MAX_SOURCE_BYTES: usize = 1_048_576;
 const MAX_TOTAL_BYTES: usize = 4_194_304;
 const MAX_TIMEOUT_MS: u64 = 30_000;
+static LEDGER_APPEND_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn ledger_append_lock() -> &'static tokio::sync::Mutex<()> {
+    LEDGER_APPEND_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResearchRequest {
@@ -426,7 +431,7 @@ async fn run_research(
 ) -> Result<Json<ResearchRun>, (StatusCode, Json<serde_json::Value>)> {
     let (allowed, urls) = validate_request(&req)
         .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_research_scope", e))?;
-    let mut run = ResearchRun { id: format!("research-{}", now_ms()), project_id: pid.clone(), separation: "research ledger; never target exchange history".into(), credential_policy: "fixed credential-free GET; no project sessions, cookies, authorization, mTLS, proxy credentials, or redirects".into(), allowed_domains: allowed, citations: Vec::new(), errors: Vec::new(), total_bytes: 0 };
+    let mut run = ResearchRun { id: format!("research-{}", new_id()), project_id: pid.clone(), separation: "research ledger; never target exchange history".into(), credential_policy: "fixed credential-free GET; no project sessions, cookies, authorization, mTLS, proxy credentials, or redirects".into(), allowed_domains: allowed, citations: Vec::new(), errors: Vec::new(), total_bytes: 0 };
     for url in urls {
         let remaining = req.max_total_bytes.saturating_sub(run.total_bytes);
         if remaining == 0 {
@@ -448,6 +453,9 @@ async fn run_research(
             Err(e) => run.errors.push(format!("{}: {e}", url.canonical)),
         }
     }
+    // Fetches run concurrently, but this makes the ledger's read/append/write sequence atomic
+    // within the node process so two completions cannot overwrite one another.
+    let _append_guard = ledger_append_lock().lock().await;
     let mut runs = load_runs(&rt, &pid);
     runs.push(run.clone());
     if runs.len() > 100 {

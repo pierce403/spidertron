@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use spidertron_core::http::{decoded_body_view, find_header_end, parse_raw_response};
 use spidertron_node::{NodeConfig, RunningNode};
 use spidertron_proxy::wire::read_raw_http_response;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -161,20 +162,35 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
         "denied call reached source"
     );
 
-    let (status, body) = http_call(
-        node.api_addr,
-        "POST",
-        &route,
-        &request_token,
-        Some(&run_body),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let run = as_json(&body);
-    assert_eq!(run["citations"].as_array().unwrap().len(), 1, "{run}");
-    assert_eq!(run["citations"][0]["title"], "Public Fixture Advisory");
-    assert_eq!(run["errors"].as_array().unwrap().len(), 0, "{run}");
-    let run_id = run["id"].as_str().unwrap().to_string();
+    let mut handles = Vec::new();
+    let api_addr = node.api_addr;
+    for _ in 0..8 {
+        let route = route.clone();
+        let token = request_token.clone();
+        let body = run_body.clone();
+        handles.push(tokio::spawn(async move {
+            http_call(api_addr, "POST", &route, &token, Some(&body)).await
+        }));
+    }
+    let mut run_ids = HashSet::new();
+    for handle in handles {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let run = as_json(&body);
+        assert_eq!(run["citations"].as_array().unwrap().len(), 1, "{run}");
+        assert_eq!(run["citations"][0]["title"], "Public Fixture Advisory");
+        assert_eq!(run["errors"].as_array().unwrap().len(), 0, "{run}");
+        assert!(
+            run_ids.insert(run["id"].as_str().unwrap().to_string()),
+            "duplicate run id: {run}"
+        );
+    }
+    assert_eq!(run_ids.len(), 8);
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        8,
+        "each accepted run must fetch once"
+    );
     let source_request = requests.lock().unwrap().first().cloned().unwrap();
     assert!(source_request.starts_with("GET /advisory HTTP/1.1\r\n"));
     assert!(source_request.contains("User-Agent: Spidertron-Public-Research/1\r\n"));
@@ -212,12 +228,24 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
         "scoped token or ledger did not survive restart: {body}"
     );
     let runs = as_json(&body);
-    assert_eq!(runs["runs"].as_array().unwrap().len(), 1, "{runs}");
-    assert_eq!(runs["runs"][0]["id"], run_id);
+    let persisted = runs["runs"].as_array().unwrap();
+    assert_eq!(persisted.len(), 8, "concurrent append lost a run: {runs}");
+    let persisted_ids: HashSet<_> = persisted
+        .iter()
+        .map(|run| run["id"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        runs["runs"][0]["citations"][0]["title"],
-        "Public Fixture Advisory"
+        persisted_ids.len(),
+        8,
+        "durable ledger contains duplicate ids: {runs}"
     );
+    assert!(
+        run_ids.iter().all(|id| persisted_ids.contains(id.as_str())),
+        "a completed run was not persisted: {runs}"
+    );
+    assert!(persisted
+        .iter()
+        .all(|run| run["citations"][0]["title"] == "Public Fixture Advisory"));
     let (status, body) = http_call(restarted.api_addr, "GET", &history, &read_token, None).await;
     assert_eq!(status, 200, "{body}");
     assert!(
