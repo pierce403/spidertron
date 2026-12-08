@@ -304,7 +304,7 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
     let restarted = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(),
         proxy_addr: "127.0.0.1:0".into(),
-        db_path: Some(db),
+        db_path: Some(db.clone()),
         database_url: None,
         auth_token: Some(root.into()),
         upstream_proxy: None,
@@ -344,6 +344,72 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
         empty_exchanges(&as_json(&body)),
         "restart introduced target History: {body}"
     );
+
+    // A failed oversized source reserves its full allowance. A second source must not turn a
+    // 16-byte run budget into two 16-byte reads merely because the first produced no citation.
+    let request_count = requests.lock().unwrap().len();
+    let over_budget = json!({
+        "enabled": true,
+        "allowed_domains": ["127.0.0.1"],
+        "sources": [
+            format!("http://127.0.0.1:{source_port}/oversized-one"),
+            format!("http://127.0.0.1:{source_port}/oversized-two")
+        ],
+        "allow_private_networks": true,
+        "max_bytes_per_source": 16,
+        "max_total_bytes": 16,
+        "timeout_ms": 2000
+    })
+    .to_string();
+    let (status, body) = http_call(
+        restarted.api_addr,
+        "POST",
+        &route,
+        &request_token,
+        Some(&over_budget),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let over_budget_run = as_json(&body);
+    assert_eq!(over_budget_run["total_bytes"], 0, "{over_budget_run}");
+    assert_eq!(
+        over_budget_run["budget_charged_bytes"], 16,
+        "{over_budget_run}"
+    );
+    assert!(over_budget_run["citations"].as_array().unwrap().is_empty());
+    assert_eq!(requests.lock().unwrap().len(), request_count + 1);
+
+    // A malformed ledger must fail closed on both read and append. The POST may fetch its
+    // source, but it must never replace the pre-existing ledger with a fresh singleton list.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let ledger_key = format!("research_ledger:{pid}");
+    conn.execute(
+        "UPDATE node_meta SET value = ?1 WHERE key = ?2",
+        rusqlite::params!["{invalid-json", ledger_key],
+    )
+    .unwrap();
+    let (status, body) = http_call(restarted.api_addr, "GET", &route, &read_token, None).await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(as_json(&body)["error"], "research_ledger_failed");
+    let (status, body) = http_call(
+        restarted.api_addr,
+        "POST",
+        &route,
+        &request_token,
+        Some(&run_body),
+    )
+    .await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(as_json(&body)["error"], "research_ledger_failed");
+    let after: String = conn
+        .query_row(
+            "SELECT value FROM node_meta WHERE key = ?1",
+            [&ledger_key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, "{invalid-json");
+    drop(conn);
 
     restarted.shutdown();
     fixture_task.abort();

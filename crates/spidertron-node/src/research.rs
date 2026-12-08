@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spidertron_core::{
     attribution::{new_id, ActorKind, AttributionBasis},
-    http::parse_raw_response,
+    http::{decoded_body_view_bounded, parse_raw_response},
     routing::RoutingConfig,
 };
 use spidertron_proxy::{connect_target, TargetEndpoint, WireReadLimits};
@@ -23,13 +23,16 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const META_PREFIX: &str = "research_ledger:";
 const MAX_SOURCES: usize = 20;
+const MAX_DOMAIN_BYTES: usize = 253;
+const MAX_URL_BYTES: usize = 8192;
 const MAX_SOURCE_BYTES: usize = 1_048_576;
 const MAX_TOTAL_BYTES: usize = 4_194_304;
 const MAX_TIMEOUT_MS: u64 = 30_000;
+const MAX_METADATA_BYTES: usize = 64 * 1024;
 static LEDGER_APPEND_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn ledger_append_lock() -> &'static tokio::sync::Mutex<()> {
@@ -93,7 +96,11 @@ pub struct ResearchRun {
     pub allowed_domains: Vec<String>,
     pub citations: Vec<ResearchCitation>,
     pub errors: Vec<String>,
+    /// Wire body bytes in successful citations.
     pub total_bytes: usize,
+    /// Conservative run budget: failures reserve their full per-source allowance.
+    #[serde(default)]
+    pub budget_charged_bytes: usize,
 }
 
 fn default_research_actor_kind() -> ActorKind {
@@ -128,12 +135,15 @@ fn error(
 }
 
 fn normalize_domain(value: &str) -> Result<String, String> {
+    if value.len() > MAX_DOMAIN_BYTES {
+        return Err(format!("allowed domain exceeds {MAX_DOMAIN_BYTES} bytes"));
+    }
     let d = value.trim().trim_end_matches('.').to_ascii_lowercase();
     if d.is_empty()
         || d.contains('/')
         || d.contains('@')
         || d.contains(':')
-        || d.split('.').any(|p| p.is_empty())
+        || d.split('.').any(|p| p.is_empty() || p.len() > 63)
     {
         return Err(format!("invalid allowed domain '{value}'"));
     }
@@ -141,6 +151,9 @@ fn normalize_domain(value: &str) -> Result<String, String> {
 }
 
 fn parse_source_url(raw: &str) -> Result<SourceUrl, String> {
+    if raw.len() > MAX_URL_BYTES {
+        return Err(format!("source URL exceeds {MAX_URL_BYTES} bytes"));
+    }
     if raw
         .bytes()
         .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
@@ -208,11 +221,20 @@ fn is_private_host(host: &str) -> bool {
 fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
+            // These special-use ranges can lead to local/overlay services even when Rust's
+            // is_private() returns false (notably Tailscale's 100.64.0.0/10 and 198.18.0.0/15).
+            let [a, b, c, _] = ip.octets();
+            a == 0
+                || a == 10
+                || a == 127
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192
+                    && ((b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99) || b == 168))
+                || (a == 198 && ((b == 18 || b == 19) || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113)
         }
         IpAddr::V6(ip) => {
             ip.to_ipv4().is_some_and(|v4| is_private_ip(IpAddr::V4(v4)))
@@ -232,8 +254,10 @@ fn validate_request(req: &ResearchRequest) -> Result<(Vec<String>, Vec<SourceUrl
     if req.sources.is_empty() || req.sources.len() > MAX_SOURCES {
         return Err(format!("sources must contain 1..={MAX_SOURCES} URLs"));
     }
-    if req.allowed_domains.is_empty() {
-        return Err("allowed_domains must not be empty".into());
+    if req.allowed_domains.is_empty() || req.allowed_domains.len() > MAX_SOURCES {
+        return Err(format!(
+            "allowed_domains must contain 1..={MAX_SOURCES} domains"
+        ));
     }
     if req.max_bytes_per_source == 0 || req.max_bytes_per_source > MAX_SOURCE_BYTES {
         return Err(format!(
@@ -316,11 +340,7 @@ async fn fetch_source(
             format!("{}:{}", url.host, url.port)
         };
     let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Spidertron-Public-Research/1\r\nAccept: text/html,text/plain,application/json,image/*;q=0.8,*/*;q=0.1\r\nConnection: close\r\n\r\n", url.target, authority);
-    connected
-        .stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| format!("write failed: {e}"))?;
+    write_request_bounded(&mut connected.stream, request.as_bytes(), timeout_ms).await?;
     let detailed = tokio::time::timeout(
         Duration::from_millis(timeout_ms),
         spidertron_proxy::wire::read_raw_http_response_detailed(
@@ -363,14 +383,23 @@ async fn fetch_source(
             .trim()
             .to_ascii_lowercase()
     });
+    // The wire reader preserves transfer and content coding. Use a bounded decoded view only
+    // for page/image metadata; citation bytes and digest remain exact wire-body provenance.
+    let decoded = decoded_body_view_bounded(
+        &parsed.raw,
+        &parsed.headers,
+        parsed.body_offset,
+        MAX_METADATA_BYTES,
+    );
+    let metadata_body = (!decoded.decoding_failed).then_some(decoded.bytes.as_slice());
     let title = media_type
         .as_deref()
         .filter(|v| *v == "text/html")
-        .and_then(|_| extract_html_title(body));
+        .and_then(|_| metadata_body.and_then(extract_html_title));
     let image_dimensions = media_type
         .as_deref()
         .filter(|v| v.starts_with("image/"))
-        .and_then(|_| image_dimensions(body));
+        .and_then(|_| metadata_body.and_then(image_dimensions));
     Ok(ResearchCitation {
         url: url.canonical.clone(),
         domain: url.host.clone(),
@@ -382,6 +411,17 @@ async fn fetch_source(
         title,
         image_dimensions,
     })
+}
+
+async fn write_request_bounded<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request: &[u8],
+    timeout_ms: u64,
+) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_millis(timeout_ms), writer.write_all(request))
+        .await
+        .map_err(|_| "request write timed out".to_string())?
+        .map_err(|e| format!("write failed: {e}"))
 }
 
 fn extract_html_title(body: &[u8]) -> Option<String> {
@@ -424,20 +464,31 @@ fn now_ms() -> u64 {
 fn ledger_key(pid: &str) -> String {
     format!("{META_PREFIX}{pid}")
 }
-fn load_runs(rt: &NodeRuntime, pid: &str) -> Vec<ResearchRun> {
-    rt.store
+fn load_runs(rt: &NodeRuntime, pid: &str) -> Result<Vec<ResearchRun>, String> {
+    let stored = rt
+        .store
         .get_meta(&ledger_key(pid))
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default()
+        .map_err(|e| format!("research ledger read failed: {e}"))?;
+    match stored {
+        Some(value) => {
+            serde_json::from_str(&value).map_err(|e| format!("research ledger is invalid: {e}"))
+        }
+        None => Ok(Vec::new()),
+    }
 }
 
 async fn list_runs(
     Path(pid): Path<String>,
     State(rt): State<Arc<NodeRuntime>>,
-) -> Json<serde_json::Value> {
-    Json(serde_json::json!({"runs": load_runs(&rt, &pid)}))
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let runs = load_runs(&rt, &pid).map_err(|e| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "research_ledger_failed",
+            e,
+        )
+    })?;
+    Ok(Json(serde_json::json!({"runs": runs})))
 }
 
 async fn run_research(
@@ -456,32 +507,38 @@ async fn run_research(
     {
         attribution.task_id = None;
     }
-    let mut run = ResearchRun { id: format!("research-{}", new_id()), project_id: pid.clone(), actor_name: attribution.actor_name.clone(), actor_kind: attribution.actor_kind.clone(), attribution_basis: attribution.basis, task_id: attribution.task_id.clone(), separation: "research ledger; never target exchange history".into(), credential_policy: "fixed credential-free GET; no project sessions, cookies, authorization, mTLS, proxy credentials, or redirects".into(), allowed_domains: allowed, citations: Vec::new(), errors: Vec::new(), total_bytes: 0 };
+    let mut run = ResearchRun { id: format!("research-{}", new_id()), project_id: pid.clone(), actor_name: attribution.actor_name.clone(), actor_kind: attribution.actor_kind.clone(), attribution_basis: attribution.basis, task_id: attribution.task_id.clone(), separation: "research ledger; never target exchange history".into(), credential_policy: "fixed credential-free GET; no project sessions, cookies, authorization, mTLS, proxy credentials, or redirects".into(), allowed_domains: allowed, citations: Vec::new(), errors: Vec::new(), total_bytes: 0, budget_charged_bytes: 0 };
     for url in urls {
-        let remaining = req.max_total_bytes.saturating_sub(run.total_bytes);
+        let remaining = req.max_total_bytes.saturating_sub(run.budget_charged_bytes);
         if remaining == 0 {
             run.errors.push("total byte budget exhausted".into());
             break;
         }
-        match fetch_source(
-            &url,
-            req.max_bytes_per_source.min(remaining),
-            req.timeout_ms,
-            req.allow_private_networks,
-        )
-        .await
-        {
+        let allowance = req.max_bytes_per_source.min(remaining);
+        match fetch_source(&url, allowance, req.timeout_ms, req.allow_private_networks).await {
             Ok(citation) => {
                 run.total_bytes += citation.bytes;
+                run.budget_charged_bytes += citation.bytes;
                 run.citations.push(citation);
             }
-            Err(e) => run.errors.push(format!("{}: {e}", url.canonical)),
+            Err(e) => {
+                // Read failures and timeouts cannot reliably report bytes already consumed.
+                // Reserve the whole allowance so later sources cannot exceed the run cap.
+                run.budget_charged_bytes += allowance;
+                run.errors.push(format!("{}: {e}", url.canonical));
+            }
         }
     }
     // Fetches run concurrently, but this makes the ledger's read/append/write sequence atomic
     // within the node process so two completions cannot overwrite one another.
     let append_guard = ledger_append_lock().lock().await;
-    let mut runs = load_runs(&rt, &pid);
+    let mut runs = load_runs(&rt, &pid).map_err(|e| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "research_ledger_failed",
+            e,
+        )
+    })?;
     runs.push(run.clone());
     if runs.len() > 100 {
         runs.drain(..runs.len() - 100);
@@ -516,6 +573,7 @@ async fn run_research(
             "citation_count": run.citations.len(),
             "error_count": run.errors.len(),
             "total_bytes": run.total_bytes,
+            "budget_charged_bytes": run.budget_charged_bytes,
         }),
     );
     Ok(Json(run))
@@ -579,10 +637,57 @@ mod tests {
         assert!(validate_request(&local).is_ok());
         assert!(is_private_ip("::ffff:127.0.0.1".parse().unwrap()));
         assert!(is_private_ip("::ffff:10.0.0.1".parse().unwrap()));
+        for ip in [
+            "0.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "240.0.0.1",
+        ] {
+            assert!(
+                is_private_ip(ip.parse().unwrap()),
+                "{ip} must require opt-in"
+            );
+        }
+        assert!(!is_private_ip("8.8.8.8".parse().unwrap()));
+        let mut overlay = request("http://100.64.0.1/");
+        overlay.allowed_domains = vec!["100.64.0.1".into()];
+        assert!(validate_request(&overlay)
+            .unwrap_err()
+            .contains("allow_private_networks=true"));
         local.max_total_bytes = MAX_TOTAL_BYTES + 1;
         assert!(validate_request(&local)
             .unwrap_err()
             .contains("max_total_bytes"));
+    }
+
+    #[test]
+    fn research_scope_strings_are_bounded_before_persistence() {
+        let mut too_many_domains = request("https://example.com/");
+        too_many_domains.allowed_domains = (0..=MAX_SOURCES)
+            .map(|n| format!("source{n}.example.com"))
+            .collect();
+        assert!(validate_request(&too_many_domains)
+            .unwrap_err()
+            .contains("allowed_domains must contain"));
+
+        let mut long_domain = request("https://example.com/");
+        long_domain.allowed_domains = vec!["a".repeat(MAX_DOMAIN_BYTES + 1)];
+        assert!(validate_request(&long_domain)
+            .unwrap_err()
+            .contains("allowed domain exceeds"));
+
+        let long_url = request(&format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_URL_BYTES)
+        ));
+        assert!(validate_request(&long_url)
+            .unwrap_err()
+            .contains("source URL exceeds"));
     }
 
     #[test]
@@ -642,5 +747,61 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_request_write_is_bounded() {
+        let (mut writer, _unread_peer) = tokio::io::duplex(8);
+        let err = write_request_bounded(&mut writer, &[b'x'; 1024], 100)
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn chunked_html_and_image_metadata_are_decoded_but_cited_as_wire_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut png = vec![0; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[16..20].copy_from_slice(&640u32.to_be_bytes());
+        png[20..24].copy_from_slice(&480u32.to_be_bytes());
+        let html = b"<html><title>Chunked Advisory</title></html>".to_vec();
+        let samples = [("text/html", html), ("image/png", png)];
+        let expected_wire: Vec<Vec<u8>> = samples
+            .iter()
+            .map(|(_, body)| {
+                let mut wire = format!("{:X}\r\n", body.len()).into_bytes();
+                wire.extend_from_slice(body);
+                wire.extend_from_slice(b"\r\n0\r\n\r\n");
+                wire
+            })
+            .collect();
+        let served_wire = expected_wire.clone();
+        let server = tokio::spawn(async move {
+            for ((media_type, _), wire) in samples.into_iter().zip(served_wire) {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                socket.read(&mut request).await.unwrap();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&wire).await.unwrap();
+            }
+        });
+        let html_url = parse_source_url(&format!("http://127.0.0.1:{}/html", addr.port())).unwrap();
+        let image_url =
+            parse_source_url(&format!("http://127.0.0.1:{}/image", addr.port())).unwrap();
+        let html_citation = fetch_source(&html_url, 1024, 2_000, true).await.unwrap();
+        let image_citation = fetch_source(&image_url, 1024, 2_000, true).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(html_citation.title.as_deref(), Some("Chunked Advisory"));
+        assert_eq!(image_citation.image_dimensions.as_deref(), Some("640x480"));
+        for (citation, wire) in [html_citation, image_citation]
+            .into_iter()
+            .zip(expected_wire)
+        {
+            assert_eq!(citation.bytes, wire.len());
+            assert_eq!(citation.sha256, hex::encode(Sha256::digest(wire)));
+        }
     }
 }
