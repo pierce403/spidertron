@@ -168,6 +168,14 @@ fn allowed_chain(chain_id: u64, allow_testnet: bool) -> Result<()> {
     bail!("chain {chain_id} is not an allowed local chain or recognized testnet")
 }
 
+fn enforce_local_rpc_host(chain_id: u64, host: &str) -> Result<()> {
+    if !LOCAL_CHAINS.contains(&chain_id) { return Ok(()) }
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !loopback { bail!("local chain IDs require a loopback RPC host") }
+    Ok(())
+}
+
 fn require_disposable(confirmed: bool) -> Result<()> {
     if !confirmed {
         bail!("sending requires --disposable-wallet confirmation")
@@ -419,6 +427,7 @@ fn rpc_quantity(method: &str, value: Value) -> Result<Value> {
 pub(crate) async fn run_chain(cli: &Cli, args: ChainArgs) -> Result<()> {
     allowed_chain(args.chain_id, args.allow_testnet)?;
     let url = RpcUrl::parse(&args.rpc_url)?;
+    enforce_local_rpc_host(args.chain_id, &url.host)?;
     let actual = quantity(&rpc(&url, "eth_chainId", json!([])).await?)?;
     if actual != args.chain_id {
         bail!(
@@ -572,6 +581,8 @@ mod tests {
         assert!(allowed_chain(999999, true).is_err());
         assert!(require_disposable(false).is_err());
         assert!(require_disposable(true).is_ok());
+        assert!(enforce_local_rpc_host(31337, "example.com").is_err());
+        assert!(enforce_local_rpc_host(31337, "127.0.0.1").is_ok());
     }
     #[test]
     fn validates_exact_addresses_and_rpc_urls() {
