@@ -95,7 +95,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
-type ApiErr = (StatusCode, Json<serde_json::Value>);
+pub(crate) type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> ApiErr {
     let code = match status {
@@ -110,7 +110,7 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> ApiErr {
     typed_err(status, code, msg)
 }
 
-fn typed_err(status: StatusCode, code: &'static str, msg: impl Into<String>) -> ApiErr {
+pub(crate) fn typed_err(status: StatusCode, code: &'static str, msg: impl Into<String>) -> ApiErr {
     (
         status,
         Json(serde_json::json!({ "code": code, "error": msg.into() })),
@@ -448,6 +448,8 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             "/api/projects/{pid}/quickscan/{jid}/cancel",
             post(cancel_quickscan),
         )
+        // Interactive browser sessions and their virtual authenticators (R2, C2)
+        .merge(crate::browser_api::routes())
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&runtime),
             auth_middleware,
@@ -835,7 +837,7 @@ async fn auth_middleware(
     resp
 }
 
-fn attribution_from_headers(
+pub(crate) fn attribution_from_headers(
     headers: &HeaderMap,
     rt: &NodeRuntime,
     actor_override: Option<&str>,

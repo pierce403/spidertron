@@ -256,7 +256,9 @@ pub fn authorize_request(
                 || path.contains("/import/har")
                 || path.contains("/import/burp-xml")
                 || path.contains("/tasks")
-                || path.ends_with("/artifacts/inspect");
+                || path.ends_with("/artifacts/inspect")
+                // Interactive browser sessions send target traffic like Replay does.
+                || path.contains("/browser/sessions");
 
             if allowed_mutation {
                 Ok(())
@@ -285,6 +287,22 @@ mod tests {
             assert!(authorize_request(&ctx, "POST", "/api/projects/proj-a/artifacts/inspect").is_ok(), "{role:?}");
             assert_eq!(authorize_request(&ctx, "POST", "/api/projects/proj-b/artifacts/inspect").unwrap_err().1, "project_forbidden");
         }
+    }
+
+    #[test]
+    fn browser_sessions_are_driven_by_request_gen_and_read_by_everyone() {
+        let ctx = |role| AuthContext { principal: "p".into(), role, allowed_projects: vec!["proj-a".into()], token_id: Some("t".into()) };
+        for role in [ApiTokenRole::RequestGen, ApiTokenRole::Admin] {
+            assert!(authorize_request(&ctx(role.clone()), "POST", "/api/projects/proj-a/browser/sessions").is_ok());
+            assert!(authorize_request(&ctx(role.clone()), "POST", "/api/projects/proj-a/browser/sessions/s/click").is_ok());
+            assert!(authorize_request(&ctx(role), "DELETE", "/api/projects/proj-a/browser/sessions/s").is_ok());
+        }
+        let read_only = ctx(ApiTokenRole::ReadOnly);
+        assert!(authorize_request(&read_only, "GET", "/api/projects/proj-a/browser/sessions").is_ok());
+        assert!(authorize_request(&read_only, "GET", "/api/projects/proj-a/browser/sessions/s/network").is_ok());
+        assert_eq!(authorize_request(&read_only, "POST", "/api/projects/proj-a/browser/sessions").unwrap_err().1, "insufficient_role");
+        assert_eq!(authorize_request(&read_only, "POST", "/api/projects/proj-a/browser/sessions/s/snapshot").unwrap_err().1, "insufficient_role");
+        assert_eq!(authorize_request(&ctx(ApiTokenRole::RequestGen), "POST", "/api/projects/proj-b/browser/sessions").unwrap_err().1, "project_forbidden");
     }
 
     #[test]

@@ -89,21 +89,25 @@ pub enum BrowserEvent {
 }
 
 #[derive(Clone)]
-struct CdpClient {
+pub(crate) struct CdpClient {
     outgoing: mpsc::Sender<Message>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_id: Arc<AtomicU64>,
 }
 
 impl CdpClient {
-    async fn send_without_waiting(&self, session_id: &str, method: &str, params: Value) -> Result<(), String> {
+    pub(crate) async fn send_without_waiting(&self, session_id: &str, method: &str, params: Value) -> Result<(), String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let command = json!({"id":id,"sessionId":session_id,"method":method,"params":params});
         self.outgoing.send(Message::Text(command.to_string().into())).await
             .map_err(|_| format!("Chrome DevTools connection closed before {method}"))
     }
 
-    async fn call(&self, session_id: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) async fn call(&self, session_id: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+        self.call_timeout(session_id, method, params, Duration::from_secs(15)).await
+    }
+
+    pub(crate) async fn call_timeout(&self, session_id: Option<&str>, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -115,7 +119,7 @@ impl CdpClient {
             self.pending.lock().unwrap().remove(&id);
             return Err(format!("Chrome DevTools connection closed before {method}"));
         }
-        let response = match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        let response = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(value)) => value,
             _ => {
                 self.pending.lock().unwrap().remove(&id);
@@ -141,107 +145,157 @@ pub struct BrowserSession {
     reader: JoinHandle<()>,
 }
 
+/// How to start a disposable Chrome. Every launch uses a fresh temporary profile, a
+/// deny-all proxy gate and no extensions, sync, or background networking.
+pub(crate) struct ChromeLaunch {
+    pub(crate) profile_prefix: &'static str,
+    pub(crate) window: Option<(u32, u32)>,
+    /// Put Chrome and its helpers in their own process group so a close can end them all.
+    pub(crate) own_process_group: bool,
+    pub(crate) event_capacity: usize,
+    /// Which CDP event methods reach the event channel.
+    pub(crate) forward_event: fn(&str) -> bool,
+}
+
+/// A running Chrome with a connected DevTools client. The owner shuts it down.
+pub(crate) struct ChromeProcess {
+    pub(crate) client: CdpClient,
+    pub(crate) events: mpsc::Receiver<Value>,
+    pub(crate) overflow: Arc<AtomicBool>,
+    pub(crate) child: Child,
+    pub(crate) profile_dir: PathBuf,
+    pub(crate) gate: JoinHandle<()>,
+    pub(crate) writer: JoinHandle<()>,
+    pub(crate) reader: JoinHandle<()>,
+}
+
+pub(crate) async fn launch_chrome(options: &ChromeLaunch) -> Result<ChromeProcess, String> {
+    let chrome = chrome_executable().ok_or_else(||
+        "Chrome/Chromium not found; set SPIDERTRON_CHROME to its executable path".to_string()
+    )?;
+    let profile_dir = std::env::temp_dir().join(format!("{}{}", options.profile_prefix, new_id()));
+    std::fs::create_dir(&profile_dir).map_err(|e| format!("create browser profile: {e}"))?;
+
+    // Chrome can only reach this proxy if a request escapes CDP interception.
+    // It never forwards traffic, including CONNECT and WebSocket upgrades.
+    let gate_listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(listener) => listener,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            return Err(format!("start browser network gate: {e}"));
+        }
+    };
+    let gate_addr = gate_listener.local_addr().map_err(|e| e.to_string())?;
+    let gate = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = gate_listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = [0u8; 2048];
+                let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut head)).await;
+                let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            });
+        }
+    });
+
+    let mut command = Command::new(chrome);
+    command
+        .arg("--headless=new")
+        .arg("--remote-debugging-port=0")
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg(format!("--proxy-server=http://{gate_addr}"))
+        .arg("--proxy-bypass-list=<-loopback>")
+        .arg("--disable-background-networking")
+        .arg("--disable-default-apps")
+        .arg("--disable-extensions")
+        .arg("--disable-sync")
+        .arg("--disable-quic")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-gpu")
+        .arg("--disable-dev-shm-usage");
+    if let Some((width, height)) = options.window {
+        command.arg(format!("--window-size={width},{height}"));
+    }
+    #[cfg(unix)]
+    if options.own_process_group {
+        command.process_group(0);
+    }
+    let mut child = match command
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                gate.abort();
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                return Err(format!("launch Chrome: {error}"));
+            }
+        };
+
+    let socket_url = match devtools_socket_url(&mut child, &profile_dir).await {
+        Ok(url) => url,
+        Err(error) => {
+            let _ = child.kill().await;
+            gate.abort();
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            return Err(error);
+        }
+    };
+    let (websocket, _) = match connect_async(&socket_url).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            let _ = child.kill().await;
+            gate.abort();
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            return Err(format!("connect Chrome DevTools: {error}"));
+        }
+    };
+
+    let (mut sink, mut stream) = websocket.split();
+    let (outgoing, mut send_queue) = mpsc::channel::<Message>(256);
+    let (events_tx, events) = mpsc::channel::<Value>(options.event_capacity);
+    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let pending_reader = Arc::clone(&pending);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let overflow_reader = Arc::clone(&overflow);
+    let forward_event = options.forward_event;
+    let writer = tokio::spawn(async move {
+        while let Some(message) = send_queue.recv().await {
+            if sink.send(message).await.is_err() { break; }
+        }
+    });
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(message)) = stream.next().await {
+            let Message::Text(text) = message else { continue; };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else { continue; };
+            if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                if let Some(reply) = pending_reader.lock().unwrap().remove(&id) {
+                    let _ = reply.send(value);
+                }
+            } else if value.get("method").and_then(Value::as_str).is_some_and(forward_event)
+                && events_tx.try_send(value).is_err()
+            {
+                overflow_reader.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    });
+    let client = CdpClient { outgoing, pending, next_id: Arc::new(AtomicU64::new(1)) };
+    Ok(ChromeProcess { client, events, overflow, child, profile_dir, gate, writer, reader })
+}
+
 impl BrowserSession {
     pub async fn launch() -> Result<Self, String> {
-        let chrome = chrome_executable().ok_or_else(||
-            "Chrome/Chromium not found; set SPIDERTRON_CHROME to its executable path".to_string()
-        )?;
-        let profile_dir = std::env::temp_dir().join(format!("spidertron-browser-{}", new_id()));
-        std::fs::create_dir(&profile_dir).map_err(|e| format!("create browser profile: {e}"))?;
-
-        // Chrome can only reach this proxy if a request escapes CDP interception.
-        // It never forwards traffic, including CONNECT and WebSocket upgrades.
-        let gate_listener = TcpListener::bind("127.0.0.1:0").await
-            .map_err(|e| format!("start browser network gate: {e}"))?;
-        let gate_addr = gate_listener.local_addr().map_err(|e| e.to_string())?;
-        let gate = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = gate_listener.accept().await {
-                tokio::spawn(async move {
-                    let mut head = [0u8; 2048];
-                    let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut head)).await;
-                    let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                });
-            }
-        });
-
-        let mut child = match Command::new(chrome)
-            .arg("--headless=new")
-            .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg(format!("--proxy-server=http://{gate_addr}"))
-            .arg("--proxy-bypass-list=<-loopback>")
-            .arg("--disable-background-networking")
-            .arg("--disable-default-apps")
-            .arg("--disable-extensions")
-            .arg("--disable-sync")
-            .arg("--disable-quic")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-gpu")
-            .arg("--disable-dev-shm-usage")
-            .arg("about:blank")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn() {
-                Ok(child) => child,
-                Err(error) => {
-                    gate.abort();
-                    let _ = std::fs::remove_dir_all(&profile_dir);
-                    return Err(format!("launch Chrome: {error}"));
-                }
-            };
-
-        let socket_url = match devtools_socket_url(&mut child, &profile_dir).await {
-            Ok(url) => url,
-            Err(error) => {
-                let _ = child.kill().await;
-                gate.abort();
-                let _ = std::fs::remove_dir_all(&profile_dir);
-                return Err(error);
-            }
-        };
-        let (websocket, _) = match connect_async(&socket_url).await {
-            Ok(socket) => socket,
-            Err(error) => {
-                let _ = child.kill().await;
-                gate.abort();
-                let _ = std::fs::remove_dir_all(&profile_dir);
-                return Err(format!("connect Chrome DevTools: {error}"));
-            }
-        };
-
-        let (mut sink, mut stream) = websocket.split();
-        let (outgoing, mut send_queue) = mpsc::channel::<Message>(256);
-        let (events_tx, events) = mpsc::channel::<Value>(256);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let pending_reader = Arc::clone(&pending);
-        let overflow = Arc::new(AtomicBool::new(false));
-        let overflow_reader = Arc::clone(&overflow);
-        let writer = tokio::spawn(async move {
-            while let Some(message) = send_queue.recv().await {
-                if sink.send(message).await.is_err() { break; }
-            }
-        });
-        let reader = tokio::spawn(async move {
-            while let Some(Ok(message)) = stream.next().await {
-                let Message::Text(text) = message else { continue; };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else { continue; };
-                if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                    if let Some(reply) = pending_reader.lock().unwrap().remove(&id) {
-                        let _ = reply.send(value);
-                    }
-                } else if matches!(value.get("method").and_then(Value::as_str),
-                    Some("Fetch.requestPaused" | "Page.loadEventFired"))
-                    && events_tx.try_send(value).is_err()
-                {
-                    overflow_reader.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
-        });
-        let client = CdpClient { outgoing, pending, next_id: Arc::new(AtomicU64::new(1)) };
+        let ChromeProcess { client, events, overflow, child, profile_dir, gate, writer, reader } =
+            launch_chrome(&ChromeLaunch {
+                profile_prefix: "spidertron-browser-",
+                window: None,
+                own_process_group: false,
+                event_capacity: 256,
+                forward_event: |method| matches!(method, "Fetch.requestPaused" | "Page.loadEventFired"),
+            }).await?;
         let mut browser = Self {
             client, session_id: String::new(), events, overflow, child,
             profile_dir, gate, writer, reader,
@@ -316,32 +370,7 @@ impl BrowserSession {
     }
 
     pub async fn fulfill_raw(&self, request_id: &str, raw: &[u8], is_head: bool) -> Result<(), String> {
-        let response = parse_raw_response(raw).map_err(|e| format!("browser response parse: {e}"))?;
-        let body_offset = find_header_end(raw).map(|(_, offset, _)| offset)
-            .ok_or("browser response missing header boundary")?;
-        let decoded = decoded_body_view_bounded(raw, &response.headers, body_offset, MAX_BROWSER_BODY);
-        if decoded.truncated || decoded.error.is_some() {
-            return Err(format!("browser response could not be decoded within {} bytes", MAX_BROWSER_BODY));
-        }
-        let body = if is_head || response.status_code == 204 || response.status_code == 304 {
-            Vec::new()
-        } else {
-            decoded.bytes
-        };
-        let mut headers: Vec<Value> = response.headers.iter()
-            .filter(|header| !matches!(header.name.to_ascii_lowercase().as_str(),
-                "transfer-encoding" | "content-encoding" | "content-length" | "connection" |
-                "proxy-connection" | "keep-alive" | "upgrade" | "alt-svc"))
-            .map(|header| json!({"name":header.name,"value":header.value}))
-            .collect();
-        headers.push(json!({"name":"Content-Length","value":body.len().to_string()}));
-        self.call("Fetch.fulfillRequest", json!({
-            "requestId":request_id,
-            "responseCode":response.status_code,
-            "responseHeaders":headers,
-            "body":base64::engine::general_purpose::STANDARD.encode(body),
-        })).await?;
-        Ok(())
+        fulfill_raw_response(&self.client, &self.session_id, request_id, raw, is_head).await
     }
 
     pub async fn state_observation(&self) -> Result<BrowserStateObservation, String> {
@@ -636,6 +665,37 @@ impl Drop for BrowserSession {
     }
 }
 
+/// Answer a paused Fetch request with a recorded raw HTTP response. Hop-by-hop and framing
+/// headers are dropped because the decoded body is handed to Chrome directly.
+pub(crate) async fn fulfill_raw_response(client: &CdpClient, session_id: &str, request_id: &str, raw: &[u8], is_head: bool) -> Result<(), String> {
+    let response = parse_raw_response(raw).map_err(|e| format!("browser response parse: {e}"))?;
+    let body_offset = find_header_end(raw).map(|(_, offset, _)| offset)
+        .ok_or("browser response missing header boundary")?;
+    let decoded = decoded_body_view_bounded(raw, &response.headers, body_offset, MAX_BROWSER_BODY);
+    if decoded.truncated || decoded.error.is_some() {
+        return Err(format!("browser response could not be decoded within {} bytes", MAX_BROWSER_BODY));
+    }
+    let body = if is_head || response.status_code == 204 || response.status_code == 304 {
+        Vec::new()
+    } else {
+        decoded.bytes
+    };
+    let mut headers: Vec<Value> = response.headers.iter()
+        .filter(|header| !matches!(header.name.to_ascii_lowercase().as_str(),
+            "transfer-encoding" | "content-encoding" | "content-length" | "connection" |
+            "proxy-connection" | "keep-alive" | "upgrade" | "alt-svc"))
+        .map(|header| json!({"name":header.name,"value":header.value}))
+        .collect();
+    headers.push(json!({"name":"Content-Length","value":body.len().to_string()}));
+    client.call(Some(session_id), "Fetch.fulfillRequest", json!({
+        "requestId":request_id,
+        "responseCode":response.status_code,
+        "responseHeaders":headers,
+        "body":base64::engine::general_purpose::STANDARD.encode(body),
+    })).await?;
+    Ok(())
+}
+
 async fn devtools_socket_url(child: &mut Child, profile_dir: &Path) -> Result<String, String> {
     let port_file = profile_dir.join("DevToolsActivePort");
     // Shared CI runners can take substantially longer than an idle workstation
@@ -658,7 +718,7 @@ async fn devtools_socket_url(child: &mut Child, profile_dir: &Path) -> Result<St
     Err("Chrome did not open its DevTools socket within 45 seconds".into())
 }
 
-fn chrome_executable() -> Option<PathBuf> {
+pub(crate) fn chrome_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("SPIDERTRON_CHROME") {
         let path = PathBuf::from(path);
         return path.is_file().then_some(path);

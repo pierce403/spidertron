@@ -1,6 +1,7 @@
 pub mod artifact;
 pub mod attribution;
 pub mod auth;
+pub mod browser;
 pub mod build_info;
 pub mod builders;
 pub mod codec;
@@ -30,6 +31,7 @@ pub mod specs;
 pub mod sse;
 pub mod totp;
 pub mod updater;
+pub mod webauthn;
 pub mod wordlist;
 pub mod workflows;
 pub mod ws;

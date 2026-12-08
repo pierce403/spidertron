@@ -340,6 +340,8 @@ pub struct NodeRuntime {
     pub automate: Arc<AutomateRunner>,
     pub quickscan: Arc<QuickScanRunner>,
     pub oast: Arc<OastManager>,
+    /// Interactive project-bound browser sessions (R2).
+    pub browser: Arc<spidertron_proxy::browser_sessions::BrowserSessionManager>,
     pub identity: NodeIdentity,
     pub peer_status: PeerLayerStatus,
     pub auth_token: Option<String>,
@@ -1259,6 +1261,7 @@ pub struct RunningNode {
     api_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     updater_task: Option<AbortHandle>,
     event_sync_task: Option<AbortHandle>,
+    browser_reaper: Option<AbortHandle>,
 }
 
 impl RunningNode {
@@ -1344,6 +1347,13 @@ impl RunningNode {
         let automate = Arc::new(AutomateRunner::new());
         let oast = Arc::new(OastManager::new());
         let quickscan = Arc::new(QuickScanRunner::with_oast(Arc::clone(&oast)));
+        // Browser sessions left behind by a node that exited without closing them.
+        let stale_profiles = spidertron_proxy::browser_sessions::cleanup_stale_session_profiles();
+        if stale_profiles > 0 {
+            warn!("removed {stale_profiles} browser session profile(s) left by an earlier node");
+        }
+        let browser = spidertron_proxy::browser_sessions::BrowserSessionManager::new(Arc::clone(&store), proxy_ctx.events.clone());
+        let browser_reaper = Some(browser.spawn_reaper());
 
         // PAR-10 restart recovery: never label interrupted jobs as completed and never silently
         // re-dispatch state-changing work on startup.
@@ -1364,6 +1374,7 @@ impl RunningNode {
             automate,
             quickscan,
             oast,
+            browser,
             identity,
             peer_status: PeerLayerStatus::default(),
             auth_token: config.auth_token.clone(),
@@ -1429,6 +1440,7 @@ impl RunningNode {
             api_shutdown: Some(api_shutdown),
             updater_task,
             event_sync_task,
+            browser_reaper,
         })
     }
 
@@ -1437,6 +1449,10 @@ impl RunningNode {
         // Crawl progress newer than its last checkpoint would otherwise be lost to recovery.
         self.runtime.quickscan.checkpoint_pending_reports();
         self.runtime.oast.stop_listener();
+        if let Some(h) = self.browser_reaper.take() {
+            h.abort();
+        }
+        self.runtime.browser.shutdown_all();
         self.runtime.shutdown_extra_listeners();
         if let Some(h) = self.event_sync_task.take() {
             h.abort();

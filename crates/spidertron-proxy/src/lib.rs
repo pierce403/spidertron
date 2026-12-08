@@ -1,6 +1,7 @@
 pub mod authz_matrix;
 pub mod automate;
 mod browser_crawl;
+pub mod browser_sessions;
 mod browser_state;
 pub mod ca;
 pub mod discovery;

@@ -47,6 +47,8 @@ pub enum TrafficSource {
     Crawler,
     Cli,
     Api,
+    /// A Spidertron-owned interactive browser session driven through the Control API.
+    Browser,
 }
 
 impl TrafficSource {
@@ -60,6 +62,7 @@ impl TrafficSource {
             TrafficSource::Crawler => "crawler",
             TrafficSource::Cli => "cli",
             TrafficSource::Api => "api",
+            TrafficSource::Browser => "browser",
         }
     }
 
@@ -73,6 +76,7 @@ impl TrafficSource {
             "crawler" => TrafficSource::Crawler,
             "cli" => TrafficSource::Cli,
             "api" => TrafficSource::Api,
+            "browser" => TrafficSource::Browser,
             _ => TrafficSource::Proxy,
         }
     }

@@ -1,6 +1,7 @@
 pub mod agent_findings;
 pub mod agent_surface;
 pub mod api;
+pub mod browser_api;
 pub mod identity;
 pub mod runtime;
 
