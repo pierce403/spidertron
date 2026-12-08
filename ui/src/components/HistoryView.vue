@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
 import type { ArtifactSeed, ComparerSeed, ExchangeDetail, ExchangeSummary, SseReport, TaskRecord } from "../types";
 import MessageInspectorPanel from "./MessageInspectorPanel.vue";
+import JwtReplayEditor from "./JwtReplayEditor.vue";
 import { basisDescription, basisLabel, basisVerified } from "../attribution";
 
 const props = defineProps<{
@@ -20,6 +21,7 @@ const emit = defineEmits<{
   (e: "send-to-automate", detail: ExchangeDetail): void;
   (e: "send-to-comparer", slot: "left" | "right", seed: ComparerSeed): void;
   (e: "send-to-artifacts", seed: ArtifactSeed): void;
+  (e: "jwt-replayed", exchangeId: string): void;
   (e: "run-active-scan", exchangeId: string, allowStateChanging: boolean): void;
   (e: "notify", msg: string): void;
 }>();
@@ -75,6 +77,12 @@ const savedQueries = ref<{ id: string; name: string; query: string }[]>([]);
 const httpqlError = ref("");
 
 const detail = ref<ExchangeDetail | null>(null);
+const jwtEditorOpen = ref(false);
+const hasBearerJwt = computed(() => detail.value?.summary.http_version === "HTTP/1.1"
+  && !detail.value.summary.truncated
+  && !detail.value.summary.is_websocket
+  && detail.value.req_headers.filter(h => h.name.toLowerCase() === "authorization").length === 1
+  && /^Bearer[ \t]+[^ \t]+/i.test(detail.value.req_headers.find(h => h.name.toLowerCase() === "authorization")?.value ?? ""));
 const auditPostForms = ref(false);
 const reqTab = ref<"raw" | "original" | "inspector" | "headers" | "hex">("raw");
 const respTab = ref<"raw" | "original" | "interim" | "inspector" | "headers" | "hex" | "events">("raw");
@@ -186,18 +194,22 @@ async function applyFilters() {
 
 watch(() => props.projectId, loadSavedQueries, { immediate: true });
 
+let detailLoadVersion = 0;
 async function loadDetail(id: string | null) {
+  const version = ++detailLoadVersion;
+  const projectId = props.projectId;
+  detail.value = null;
   artifactPreview.value = "";
   sseReport.value = null;
   sseError.value = "";
-  if (!id || !props.projectId) {
-    detail.value = null;
+  if (!id || !projectId) {
     return;
   }
   try {
     const d = await props.client.get<ExchangeDetail>(
-      `/api/projects/${props.projectId}/exchanges/${id}`
+      `/api/projects/${projectId}/exchanges/${id}`
     );
+    if (version !== detailLoadVersion || props.selectedId !== id || props.projectId !== projectId) return;
     detail.value = d;
     if (respTab.value === "events") {
       if (isEventStream.value) void showEvents();
@@ -206,15 +218,25 @@ async function loadDetail(id: string | null) {
     notesDraft.value = d.summary.notes;
     tagsDraft.value = d.summary.tags.join(", ");
   } catch (err) {
-    emit("notify", `Failed to load exchange: ${String(err)}`);
+    if (version === detailLoadVersion && props.selectedId === id && props.projectId === projectId) {
+      emit("notify", `Failed to load exchange: ${String(err)}`);
+    }
   }
 }
 
 watch(
   () => [props.selectedId, props.projectId] as const,
-  ([id]) => loadDetail(id),
+  ([id]) => {
+    jwtEditorOpen.value = false;
+    void loadDetail(id);
+  },
   { immediate: true }
 );
+
+function onJwtReplayed(exchangeId: string) {
+  jwtEditorOpen.value = false;
+  emit("jwt-replayed", exchangeId);
+}
 
 async function saveAnnotation() {
   if (!detail.value) return;
@@ -415,6 +437,13 @@ async function exportArtifact() {
             <button type="button" class="tab-chip" :class="{ active: reqTab === 'headers' }" @click="reqTab = 'headers'">Headers</button>
             <button type="button" class="tab-chip" :class="{ active: reqTab === 'hex' }" @click="reqTab = 'hex'">Hex</button>
             <button type="button" class="btn btn-primary" @click="emit('send-to-replay', detail)">→ Replay</button>
+            <button
+              type="button"
+              class="btn"
+              :disabled="!hasBearerJwt"
+              title="Edit the captured Bearer JWT and replay the original request"
+              @click="jwtEditorOpen = true"
+            >JWT editor</button>
             <button type="button" class="btn" @click="emit('send-to-automate', detail)">→ Automate</button>
             <button
               type="button"
@@ -450,6 +479,15 @@ async function exportArtifact() {
             <button type="button" class="btn btn-mint" @click="emit('run-active-scan', detail.summary.id, auditPostForms && detail.summary.method === 'POST')">Active Scan</button>
           </div>
         </div>
+        <JwtReplayEditor
+          v-if="jwtEditorOpen"
+          :key="detail.summary.id"
+          :client="client"
+          :project-id="projectId"
+          :exchange="detail"
+          @close="jwtEditorOpen = false"
+          @replayed="onJwtReplayed"
+        />
         <div
           v-if="detail.summary.transforms.length || detail.summary.attempt_state !== 'completed'"
           class="toolbar mono"
@@ -464,6 +502,10 @@ async function exportArtifact() {
           </span>
           <span v-if="detail.summary.truncated" class="pill warn">TRUNCATED</span>
           <span v-for="(tr, idx) in detail.summary.transforms" :key="idx" class="pill">{{ tr }}</span>
+        </div>
+        <div v-if="detail.summary.parent_exchange_id" class="toolbar" style="border-radius: 0; border-inline: 0; border-top: 0">
+          <span class="muted">Derived from</span>
+          <button type="button" class="btn mono" @click="emit('select', detail.summary.parent_exchange_id)">Exchange {{ detail.summary.parent_exchange_id.slice(0, 8) }}</button>
         </div>
         <pre v-if="reqTab === 'raw'" class="code-view">{{ detail.req_text }}</pre>
         <pre v-else-if="reqTab === 'original'" class="code-view">{{ detail.req_original_text }}</pre>

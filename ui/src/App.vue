@@ -806,6 +806,15 @@ function openExchangeFromChild(eid: string) {
   activeView.value = "history";
 }
 
+async function openJwtReplayResult(eid: string) {
+  const projectId = activeProjectId.value;
+  await refreshHistory({});
+  if (projectId !== activeProjectId.value) return;
+  selectedExchangeId.value = eid;
+  activeView.value = "history";
+  notify("JWT replay recorded and opened in History");
+}
+
 function saveConnection() {
   saveConnectionSettings(settings);
   connDialog.value?.close();
@@ -1237,6 +1246,7 @@ onBeforeUnmount(() => {
           @send-to-automate="sendExchangeToAutomate"
           @send-to-comparer="sendToComparer"
           @send-to-artifacts="sendToArtifacts"
+          @jwt-replayed="openJwtReplayResult"
           @run-active-scan="runActiveScan"
           @notify="notify"
         />
