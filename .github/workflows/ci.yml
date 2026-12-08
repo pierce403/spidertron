@@ -142,7 +142,24 @@ jobs:
       - name: "Browser sessions: browser_session_virtual_authenticator_registers_and_asserts"
         if: matrix.target == 'linux-x86_64'
         timeout-minutes: 6
-        run: cargo +1.91.1 test --locked -p spidertron-node --target ${{ matrix.rust_target }} --test browser_sessions -- --exact browser_session_virtual_authenticator_registers_and_asserts --nocapture
+        shell: bash
+        # This test froze the runner (no step timeout, no log). Run it in a capped cgroup so a
+        # runaway is killed instead of the VM, and sample memory and process counts meanwhile.
+        run: |
+          ( for i in $(seq 1 30); do
+              sleep 10
+              echo "--- sample $i: $(ps -e --no-headers | wc -l) processes; $(free -m | awk '/Mem:/{print $3" MiB used"}')"
+              ps -eo pid,ppid,stat,etime,rss,comm --sort=-rss | head -8
+            done ) &
+          sampler=$!
+          status=0
+          sudo systemd-run --scope --quiet -p MemoryMax=6G -p TasksMax=1500 -p CPUQuota=300% -- \
+            sudo -E -u "$USER" env "PATH=$PATH" "HOME=$HOME" \
+            timeout -k 10 240 cargo +1.91.1 test --locked -p spidertron-node --target ${{ matrix.rust_target }} --test browser_sessions -- --exact browser_session_virtual_authenticator_registers_and_asserts --nocapture || status=$?
+          kill "$sampler" 2>/dev/null || true
+          echo "test exit status: $status"
+          ps -eo pid,ppid,stat,etime,rss,args --forest | cut -c1-200 | grep -iE "chrom|browser_sessions" || true
+          exit "$status"
 
       - name: "Browser sessions: browser_session_drives_synthetic_spa_through_project_gates"
         if: matrix.target == 'linux-x86_64'
