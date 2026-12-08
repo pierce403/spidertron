@@ -646,11 +646,19 @@ mod tests {
     #[test]
     fn captured_rsa_pem_extraction_is_bounded_and_unambiguous() {
         let pem = fixture("rfc7515_a2_private_pkcs8.pem");
+        // Git can check text fixtures out with CRLF on Windows. The extractor stops
+        // at the END marker, so the expected bytes omit either trailing newline.
+        let expected = pem
+            .strip_suffix(b"\r\n")
+            .or_else(|| pem.strip_suffix(b"\n"))
+            .unwrap();
         let wrapped = [b"resource \"key\" {\n".as_slice(), pem.as_slice(), b"\n}\n"].concat();
-        assert_eq!(extract_rsa_private_pem(&wrapped).unwrap(), pem.strip_suffix(b"\n").unwrap());
+        assert_eq!(extract_rsa_private_pem(&wrapped).unwrap(), expected);
         let escaped = String::from_utf8(pem.clone()).unwrap().replace('\n', "\\n");
         let wrapped = format!("private_key = \"{escaped}\"");
-        assert_eq!(extract_rsa_private_pem(wrapped.as_bytes()).unwrap(), pem.strip_suffix(b"\n").unwrap());
+        assert_eq!(extract_rsa_private_pem(wrapped.as_bytes()).unwrap(), expected);
+        let crlf = String::from_utf8(pem.clone()).unwrap().replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(extract_rsa_private_pem(crlf.as_bytes()).unwrap(), crlf.as_bytes().strip_suffix(b"\r\n").unwrap());
         assert!(extract_rsa_private_pem([pem.as_slice(), pem.as_slice()].concat().as_slice()).is_err());
         assert!(extract_rsa_private_pem(b"-----BEGIN PRIVATE KEY-----\\nnot-a-key\\n-----END PRIVATE KEY-----").is_err());
         assert!(extract_rsa_private_pem(&vec![b'a'; 64 * 1024 + 1]).is_err());
