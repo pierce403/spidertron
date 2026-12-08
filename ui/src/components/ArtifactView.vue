@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { SpidertronClient } from "../api";
 import type { ArtifactReport, ArtifactSeed } from "../types";
+import LocalImagePreview from "./LocalImagePreview.vue";
 
 // Offline analysis of a local file or a captured response body. The node does the parsing;
 // nothing here runs or renders the artifact except a preview of a recognised raster image.
@@ -49,6 +50,7 @@ async function loadFile(event: Event) {
   const file = input.files?.[0];
   input.value = "";
   if (!file) return;
+  clearPreview();
   const bytes = new Uint8Array(await file.arrayBuffer());
   fileBase64.value = toBase64(bytes);
   fileName.value = file.name;
@@ -136,6 +138,7 @@ watch(
     fileBase64.value = null;
     fileLabel.value = "";
     previewBlob = null;
+    clearPreview();
     void inspect();
   },
   { immediate: true }
@@ -283,7 +286,7 @@ const fmtBytes = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MiB
     <section class="panel">
       <div class="panel-head"><span>{{ previewUrl ? "Preview" : "Strings" }}</span></div>
       <div class="panel-body">
-        <img v-if="previewUrl" :src="previewUrl" alt="artifact preview" style="max-width: 100%; image-rendering: pixelated" />
+        <LocalImagePreview v-if="previewUrl" :key="previewUrl" :src="previewUrl" />
         <pre v-if="report?.strings" class="code-view">{{ report.strings.strings.map((s) => `${s.offset.toString(16).padStart(8, " ")}  ${s.text}`).join("\n") }}{{ report.strings.truncated ? "\n…" : "" }}</pre>
         <p v-else-if="!previewUrl" class="muted">Tick “Strings” to list printable strings.</p>
       </div>

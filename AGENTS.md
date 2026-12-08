@@ -477,6 +477,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Agent Tips
 
+- **Local image preview (2026-12-08):** `LocalImagePreview.vue` uses the browser's natural image dimensions for fixed zoom, rather than CSS transform scaling which would not change scroll bounds. Keep Fit as the default; remount by object URL on source changes. The preview is local-file-only. Its Vue renderer test covers display dimensions and reset; a neutral synthetic PNG smoke in headless Chrome verified actual scrolling at 200%.
+
 - Follow the `recurse.bot` etiquette loop: read `AGENTS.md`, `FEATURES.md`, `MEMORY.md`, and `SKILLS.md` at the start of substantial tasks.
 - Search `memory/` before making architectural decisions or repeating past investigations.
 - Check https://recurse.bot roughly once a week for etiquette updates worth adapting, and log the check in `memory/logs/`.
