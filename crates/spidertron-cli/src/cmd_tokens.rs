@@ -5,6 +5,8 @@
 
 use crate::input::{read_value, read_value_text};
 use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use spidertron_core::jwt_forge::{self, ForgeRequest, JwtEdit, JwtPart, SignMode};
 use spidertron_core::totp;
 
@@ -57,6 +59,9 @@ enum JwtCmd {
         #[arg(long, default_value_t = false)]
         keep_alg: bool,
     },
+    /// Forge the Bearer JWT in a captured request and send it to Replay in the same project.
+    /// Prints only source/replay exchange IDs and status; the token and key stay out of output.
+    ForgeReplay(Box<JwtForgeReplayArgs>),
     /// Check a token's signature with a secret or a public or private key
     Verify {
         #[arg(help = VALUE_HELP)]
@@ -64,6 +69,71 @@ enum JwtCmd {
         #[arg(long, help = VALUE_HELP)]
         key: String,
     },
+}
+
+#[derive(clap::Args, Debug, Clone)]
+struct JwtForgeReplayArgs {
+    /// ID of a complete captured HTTP/1.1 request with one Authorization: Bearer JWT header
+    source_exchange_id: String,
+    /// Signing mode: none, HS256/384/512, RS/PS 256/384/512, ES256/384, EdDSA, or keep
+    #[arg(long)]
+    alg: String,
+    /// Signing key value spec. file: keeps exact bytes; @ drops one final line ending.
+    #[arg(long, help = VALUE_HELP)]
+    key: Option<String>,
+    /// Set a payload value (path=value)
+    #[arg(long = "set", value_name = "PATH=VALUE")]
+    set: Vec<String>,
+    /// Remove a payload member
+    #[arg(long = "unset", value_name = "PATH")]
+    unset: Vec<String>,
+    /// Set a header value (path=value)
+    #[arg(long = "header-set", value_name = "PATH=VALUE")]
+    header_set: Vec<String>,
+    /// Replace the entire header with JSON from a value spec
+    #[arg(long)]
+    header_json: Option<String>,
+    /// Replace the entire payload with text from a value spec
+    #[arg(long)]
+    payload_json: Option<String>,
+    /// Preserve the captured alg header when selecting a signing mode
+    #[arg(long, default_value_t = false)]
+    keep_alg: bool,
+}
+
+async fn forge_replay(cli: &crate::Cli, args: JwtForgeReplayArgs) -> Result<()> {
+    if args.key.as_deref().is_some_and(crate::input::is_literal_value) {
+        eprintln!("note: the key was given literally and is visible in the process list; prefer env:NAME or file:PATH");
+    }
+    let key_base64 = args.key.as_deref().map(read_value).transpose()?.map(|key| STANDARD.encode(key));
+    let client = crate::ApiClient::new(cli)?;
+    let pid = client.resolve_project_id(&cli.project).await?;
+    let result = client.request_json(
+        "POST",
+        &format!("/api/projects/{pid}/replay/jwt"),
+        Some(serde_json::json!({
+            "source_exchange_id": args.source_exchange_id,
+            "alg": args.alg,
+            "key_base64": key_base64,
+            "set": args.set,
+            "unset": args.unset,
+            "header_set": args.header_set,
+            "header_json": args.header_json.as_deref().map(read_value_text).transpose()?,
+            "payload_json": args.payload_json.as_deref().map(read_value_text).transpose()?,
+            "keep_alg": args.keep_alg,
+        })),
+    ).await?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!(
+            "source {} -> replay {} (status {})",
+            result["source_exchange_id"].as_str().unwrap_or("?"),
+            result["replay_exchange_id"].as_str().unwrap_or("?"),
+            result["status_code"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "no response".into()),
+        );
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_jwt(cli: &crate::Cli, args: JwtArgs) -> Result<()> {
@@ -108,6 +178,7 @@ pub(crate) async fn run_jwt(cli: &crate::Cli, args: JwtArgs) -> Result<()> {
                 println!("{}", result.token);
             }
         }
+        JwtCmd::ForgeReplay(args) => forge_replay(cli, *args).await?,
         JwtCmd::Verify { token, key } => {
             let result = jwt_forge::verify(read_value_text(&token)?.trim(), &read_value(&key)?).map_err(|e| anyhow!(e))?;
             if cli.json {

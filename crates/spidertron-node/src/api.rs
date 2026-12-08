@@ -36,6 +36,7 @@ use spidertron_core::httpql::{
 use spidertron_core::inspector::{
     apply_span_edit, inspect_http_message, InspectedMessage, SpanEditRequest,
 };
+use spidertron_core::jwt_forge::{self, ForgeRequest, JwtEdit, JwtPart, SignMode};
 use spidertron_core::interchange::{
     export_burp_xml, export_har_1_2, import_burp_xml, import_har_1_2, parsed_headers_or_empty,
     redact_raw_http_bytes, ArchiveExchangeItem, ArchiveFindingItem, ArchivePayload,
@@ -239,6 +240,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             get(list_replay_sessions).post(create_replay_session),
         )
         .route("/api/projects/{pid}/replay/oneshot", post(replay_oneshot))
+        .route("/api/projects/{pid}/replay/jwt", post(replay_captured_jwt))
         .route(
             "/api/projects/{pid}/replay/{sid}",
             put(update_replay_session).delete(delete_replay_session),
@@ -2933,6 +2935,151 @@ async fn replay_oneshot(
         "raw_response_text": String::from_utf8_lossy(&outcome.raw_response),
         "raw_response_base64": STANDARD.encode(&outcome.raw_response),
         "error_text": outcome.error_text
+    })))
+}
+
+/// Forge the Bearer JWT in one captured HTTP/1 request, then replay it to the original target.
+/// The API response and audit row contain only source/result IDs and metadata, never key or JWT.
+const JWT_REPLAY_MAX_KEY_BYTES: usize = 64 * 1024;
+const JWT_REPLAY_MAX_KEY_B64: usize = ((JWT_REPLAY_MAX_KEY_BYTES + 2) / 3) * 4;
+const JWT_REPLAY_MAX_TOKEN_BYTES: usize = 256 * 1024;
+const JWT_REPLAY_MAX_EDIT_ITEMS: usize = 64;
+const JWT_REPLAY_MAX_EDIT_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+struct CapturedJwtReplayReq {
+    source_exchange_id: String,
+    alg: String,
+    key_base64: Option<String>,
+    #[serde(default)]
+    set: Vec<String>,
+    #[serde(default)]
+    unset: Vec<String>,
+    #[serde(default)]
+    header_set: Vec<String>,
+    header_json: Option<String>,
+    payload_json: Option<String>,
+    #[serde(default)]
+    keep_alg: bool,
+}
+
+async fn replay_captured_jwt(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CapturedJwtReplayReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let edits = body.set.iter().chain(&body.unset).chain(&body.header_set);
+    if body.source_exchange_id.len() > 128
+        || body.alg.len() > 32
+        || body.key_base64.as_ref().is_some_and(|key| key.len() > JWT_REPLAY_MAX_KEY_B64)
+        || body.set.len() + body.unset.len() + body.header_set.len() > JWT_REPLAY_MAX_EDIT_ITEMS
+        || edits.map(|part| part.len()).sum::<usize>() > JWT_REPLAY_MAX_EDIT_BYTES
+        || body.header_json.as_ref().is_some_and(|text| text.len() > JWT_REPLAY_MAX_EDIT_BYTES)
+        || body.payload_json.as_ref().is_some_and(|text| text.len() > JWT_REPLAY_MAX_EDIT_BYTES)
+    {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "JWT replay input exceeds its size limit"));
+    }
+    let detail = rt
+        .store
+        .get_exchange(&pid, &body.source_exchange_id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "source exchange not found in this project"))?;
+    if detail.summary.truncated || detail.summary.is_websocket || detail.summary.http_version != "HTTP/1.1" {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "source must be a complete HTTP/1.1 request"));
+    }
+    let use_tls = match detail.summary.scheme.as_str() {
+        "https" => true,
+        "http" => false,
+        _ => return Err(err_resp(StatusCode::BAD_REQUEST, "source scheme must be HTTP or HTTPS")),
+    };
+    let range = jwt_forge::bearer_token_range(&detail.req_raw)
+        .map_err(|reason| err_resp(StatusCode::BAD_REQUEST, reason))?;
+    if range.len() > JWT_REPLAY_MAX_TOKEN_BYTES {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "captured Bearer token exceeds the size limit"));
+    }
+    let token = std::str::from_utf8(&detail.req_raw[range.clone()])
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "the captured Bearer token is malformed"))?;
+    let key = body
+        .key_base64
+        .as_deref()
+        .map(|encoded| STANDARD.decode(encoded).map_err(|_| err_resp(StatusCode::BAD_REQUEST, "key_base64 is invalid")))
+        .transpose()?;
+    if key.as_ref().is_some_and(|bytes| bytes.len() > JWT_REPLAY_MAX_KEY_BYTES) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "JWT replay key exceeds the size limit"));
+    }
+    let mode = SignMode::from_alg(&body.alg, key)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid signing mode or missing key"))?;
+    let mut edits = Vec::new();
+    for spec in &body.header_set {
+        edits.push(JwtEdit::parse_set(JwtPart::Header, spec)
+            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid header_set path=value edit"))?);
+    }
+    for spec in &body.set {
+        edits.push(JwtEdit::parse_set(JwtPart::Payload, spec)
+            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid set path=value edit"))?);
+    }
+    for path in &body.unset {
+        edits.push(JwtEdit::Delete { part: JwtPart::Payload, path: path.clone() });
+    }
+    let result = jwt_forge::forge(
+        &ForgeRequest {
+            token: token.to_string(),
+            header_json: body.header_json,
+            payload_json: body.payload_json,
+            edits,
+            keep_alg: body.keep_alg,
+        },
+        &mode,
+    )
+    .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "JWT edit or signing failed"))?;
+    let raw_request = jwt_forge::replace_bearer_token(&detail.req_raw, range, &result.token);
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let outcome = send_raw_request(
+        Arc::clone(&rt.store),
+        rt.proxy_ctx.events.clone(),
+        ReplayRequestParams {
+            project_id: pid.clone(),
+            target_host: detail.summary.host.clone(),
+            target_port: detail.summary.port,
+            use_tls,
+            raw_request,
+            auto_content_length: false,
+            source: TrafficSource::Replay,
+            attribution: attr.clone(),
+            parent_exchange_id: Some(body.source_exchange_id.clone()),
+            run_passive: true,
+            connect_ip: None,
+            sni_override: None,
+            protocol: ProtocolOverride::Http1,
+            raw_h2_headers: None,
+            session_id: None,
+            protected_fields: Vec::new(),
+        },
+    )
+    .await;
+    rt.record_action(
+        &pid,
+        &attr,
+        "replay.jwt_forge",
+        "exchange",
+        &outcome.exchange.id,
+        format!("Forged captured JWT and replayed exchange {}", body.source_exchange_id),
+        serde_json::json!({
+            "source_exchange_id": body.source_exchange_id,
+            "alg": result.alg.clone(),
+            "header_changed": result.header_changed,
+            "payload_changed": result.payload_changed,
+        }),
+    );
+    Ok(Json(serde_json::json!({
+        "source_exchange_id": detail.summary.id,
+        "replay_exchange_id": outcome.exchange.id,
+        "status_code": outcome.exchange.status_code,
+        "attempt_state": outcome.exchange.attempt_state,
+        "alg": result.alg,
+        "header_changed": result.header_changed,
+        "payload_changed": result.payload_changed,
     })))
 }
 

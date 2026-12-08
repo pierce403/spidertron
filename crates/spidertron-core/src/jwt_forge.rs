@@ -13,6 +13,77 @@ use hmac::{Hmac, Mac};
 use ring::signature::{self, KeyPair};
 use serde::Serialize;
 use serde_json::Value;
+use std::ops::Range;
+
+/// Locate one compact Bearer token in the raw Authorization header. Header and body bytes are
+/// never decoded or normalized; duplicate and folded Authorization headers are refused.
+pub fn bearer_token_range(raw_request: &[u8]) -> Result<Range<usize>, String> {
+    let (headers_end, _, _) = crate::http::find_header_end(raw_request)
+        .ok_or("the captured request has no complete header block")?;
+    let mut start = 0;
+    let mut first = true;
+    let mut found = None;
+    while start < headers_end {
+        let newline = raw_request[start..headers_end]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|offset| start + offset);
+        let end = newline.unwrap_or(headers_end);
+        let line_end = if end > start && raw_request[end - 1] == b'\r' { end - 1 } else { end };
+        let line = &raw_request[start..line_end];
+        if first {
+            first = false;
+        } else if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            return Err("folded request headers are unsupported for JWT Replay".into());
+        } else if let Some(colon) = line.iter().position(|b| *b == b':') {
+            if line[..colon].eq_ignore_ascii_case(b"Authorization") {
+                if found.is_some() {
+                    return Err("the captured request has multiple Authorization headers".into());
+                }
+                let mut value_start = start + colon + 1;
+                while value_start < line_end && matches!(raw_request[value_start], b' ' | b'\t') {
+                    value_start += 1;
+                }
+                if line_end < value_start + 7
+                    || !raw_request[value_start..value_start + 6].eq_ignore_ascii_case(b"Bearer")
+                    || !matches!(raw_request[value_start + 6], b' ' | b'\t')
+                {
+                    return Err("the captured Authorization header is not Bearer".into());
+                }
+                let mut token_start = value_start + 7;
+                while token_start < line_end && matches!(raw_request[token_start], b' ' | b'\t') {
+                    token_start += 1;
+                }
+                let mut token_end = token_start;
+                while token_end < line_end && !matches!(raw_request[token_end], b' ' | b'\t') {
+                    token_end += 1;
+                }
+                if token_start == token_end
+                    || raw_request[token_start..token_end]
+                        .iter()
+                        .any(|b| !b.is_ascii() || b.is_ascii_control())
+                    || raw_request[token_end..line_end]
+                        .iter()
+                        .any(|b| !matches!(*b, b' ' | b'\t'))
+                {
+                    return Err("the captured Bearer token is malformed".into());
+                }
+                found = Some(token_start..token_end);
+            }
+        }
+        start = newline.map_or(headers_end, |offset| offset + 1);
+    }
+    found.ok_or_else(|| "the captured request has no Authorization header".into())
+}
+
+/// Replace only the token bytes; all other request bytes, including binary bodies, are retained.
+pub fn replace_bearer_token(raw_request: &[u8], range: Range<usize>, token: &str) -> Vec<u8> {
+    let mut result = Vec::with_capacity(raw_request.len() - range.len() + token.len());
+    result.extend_from_slice(&raw_request[..range.start]);
+    result.extend_from_slice(token.as_bytes());
+    result.extend_from_slice(&raw_request[range.end..]);
+    result
+}
 
 /// How the rebuilt token is signed.
 #[derive(Clone)]
@@ -495,6 +566,34 @@ pub fn verify(token: &str, key: &[u8]) -> Result<VerifyResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_bearer_replacement_preserves_every_other_wire_byte() {
+        let raw = b"POST /login HTTP/1.1\r\nHoST: x\r\naUtHoRiZaTiOn:\tBeArEr  aaa.bbb.ccc \t\r\nX-Duplicate: one\r\nX-Duplicate: two\r\nContent-Length: 3\r\n\r\n\x00\xff\x7f";
+        let range = bearer_token_range(raw).unwrap();
+        assert_eq!(&raw[range.clone()], b"aaa.bbb.ccc");
+        let edited = replace_bearer_token(raw, range, "xxx.yyy.");
+        assert_eq!(edited, raw.windows(11).position(|w| w == b"aaa.bbb.ccc").map(|at| {
+            let mut expected = raw[..at].to_vec();
+            expected.extend_from_slice(b"xxx.yyy.");
+            expected.extend_from_slice(&raw[at + 11..]);
+            expected
+        }).unwrap());
+        assert!(edited.ends_with(b"\r\n\r\n\x00\xff\x7f"));
+    }
+
+    #[test]
+    fn captured_bearer_rejects_ambiguous_or_malformed_headers() {
+        for raw in [
+            &b"GET / HTTP/1.1\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nAuthorization: Basic a\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nAuthorization: Bearer a.b.c\r\nAuthorization: Bearer d.e.f\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nAuthorization: Bearer a.b.c\r\n more\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nAuthorization: Bearer a.b.c junk\r\n\r\n"[..],
+        ] {
+            assert!(bearer_token_range(raw).is_err(), "{raw:?}");
+        }
+    }
 
     const A1: &str = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const A1_KEY: &str = "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow";
