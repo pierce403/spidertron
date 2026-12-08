@@ -162,7 +162,10 @@ jobs:
     needs: [prepare]
     if: needs.prepare.outputs.should_run == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Intel macOS runners vary: successful jobs took 21-31 minutes, and a slow one on
+    # 2026-12-08 passed 45 (tests 15 minutes, release build still running at 29).
+    # GitHub allows 6 hours; this cap only stops a stuck job.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
