@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 mod cmd_artifact;
 mod cmd_browser;
 mod cmd_build;
+mod cmd_chain;
 mod cmd_sse;
 mod cmd_tokens;
 mod cmd_webauthn;
@@ -77,6 +78,8 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 enum Commands {
+    /// Inspect a deliberately scoped local/test chain, or submit an already-signed test transaction
+    Chain(cmd_chain::ChainArgs),
     /// Inspect local node daemon status
     Status,
     /// Export Spidertron's local Root CA certificate (PEM or DER)
@@ -1879,6 +1882,7 @@ async fn async_main() -> Result<()> {
         Commands::Build(args) => return Box::pin(cmd_build::run_build(&cli, args.clone())).await,
         Commands::Sse(args) => return Box::pin(cmd_sse::run_sse(&cli, args.clone())).await,
         Commands::Browser(args) => return Box::pin(cmd_browser::run_browser(&cli, args.clone())).await,
+        Commands::Chain(args) => return Box::pin(cmd_chain::run_chain(&cli, args.clone())).await,
         Commands::Webauthn(args) => return Box::pin(cmd_webauthn::run_webauthn(&cli, args.clone())).await,
         Commands::Totp(args) => return Box::pin(cmd_tokens::run_totp(&cli, args.clone())).await,
         _ => {}
@@ -3906,6 +3910,7 @@ async fn async_main() -> Result<()> {
         | Commands::Build(_)
         | Commands::Sse(_)
         | Commands::Browser(_)
+        | Commands::Chain(_)
         | Commands::Webauthn(_)
         | Commands::Nodes
         | Commands::Totp(_) => unreachable!(),
