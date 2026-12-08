@@ -1425,10 +1425,12 @@ where
         return Ok(true);
     }
 
+    let io_timeout = std::time::Duration::from_millis(routing_cfg.io_timeout_ms.max(100));
     finish_upstream_roundtrip(
         client,
         client_leftover,
         &mut connected.stream,
+        io_timeout,
         exchange_id,
         scheme,
         host,
@@ -1455,6 +1457,7 @@ async fn finish_upstream_roundtrip<C, U>(
     client: &mut C,
     client_leftover: &mut Vec<u8>,
     upstream: &mut U,
+    io_timeout: std::time::Duration,
     exchange_id: String,
     scheme: &str,
     host: &str,
@@ -1567,6 +1570,7 @@ where
             .intercept
             .should_intercept(InterceptKind::HttpResponse, in_scope);
 
+    let mut header_timed_out = false;
     if can_live_stream {
         let mut hdr_chunk = [0u8; 4096];
         let mut header_end_pos = None;
@@ -1575,10 +1579,14 @@ where
                 header_end_pos = Some(body_off);
                 break;
             }
-            match upstream.read(&mut hdr_chunk).await {
-                Ok(0) => break,
-                Ok(n) => upstream_leftover.extend_from_slice(&hdr_chunk[..n]),
-                Err(_) => break,
+            match tokio::time::timeout(io_timeout, upstream.read(&mut hdr_chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => upstream_leftover.extend_from_slice(&hdr_chunk[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    header_timed_out = true;
+                    break;
+                }
             }
         }
         if let Some(body_off) = header_end_pos {
@@ -1741,15 +1749,69 @@ where
         }
     }
 
-    let wire_resp = match read_raw_http_response_detailed(
-        upstream,
-        &mut upstream_leftover,
-        method,
-        limits,
-    )
-    .await
-    {
+    // The routing `io_timeout_ms` bounds upstream inactivity (time without a new byte), not
+    // the whole transfer, so slow-but-steady downloads still complete.
+    let read_result = if header_timed_out {
+        Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+    } else {
+        read_raw_http_response_detailed(
+            &mut IdleDeadlineReader::new(&mut *upstream, io_timeout),
+            &mut upstream_leftover,
+            method,
+            limits,
+        )
+        .await
+    };
+    let wire_resp = match read_result {
         Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            let err = format!(
+                "upstream idle timeout: no response bytes for {} ms ({} bytes received before the stall)",
+                io_timeout.as_millis(),
+                upstream_leftover.len()
+            );
+            // Once a response head has arrived, mirror exactly what the origin sent and close,
+            // as a direct client would see it; otherwise answer with a labelled 504.
+            let mirrored = find_header_end(&upstream_leftover).is_some();
+            let client_bytes = if mirrored {
+                upstream_leftover.clone()
+            } else {
+                format!(
+                    "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                    err.len()
+                )
+                .into_bytes()
+            };
+            let _ = client.write_all(&client_bytes).await;
+            let _ = client.flush().await;
+            record_exchange_and_scan(
+                ctx,
+                ExchangeCaptureMeta {
+                    exchange_id,
+                    project_id,
+                    scheme,
+                    host,
+                    port,
+                    req_bytes,
+                    resp_bytes: &upstream_leftover,
+                    req_original_raw,
+                    resp_original_raw: Vec::new(),
+                    interim_responses_raw: Vec::new(),
+                    duration_ms: start.elapsed().as_millis() as i64,
+                    attribution,
+                    in_scope,
+                    intercepted,
+                    modified,
+                    is_websocket: false,
+                    error_text: err.clone(),
+                    attempt_state: if mirrored { "incomplete" } else { "failed" }.into(),
+                    failure_stage: "timeout".into(),
+                    transforms,
+                    truncated: false,
+                },
+            );
+            return Err(err);
+        }
         Err(e) => {
             let err = format!("upstream read error: {e}");
             let err_resp = format!(
@@ -1868,6 +1930,10 @@ where
             .map(|r| r.status_code == 101)
             .unwrap_or(false);
 
+    // A client that gave up while the origin was slow has usually closed its socket. The first
+    // write to such a socket still succeeds locally, so check before writing.
+    let client_closed = client_input_closed(client, client_leftover);
+
     // 5. Deliver interim 1xx responses + final response bytes to client.
     // Even if the client disconnects mid-write, ALWAYS record the upstream exchange!
     let mut client_write_err: Option<String> = None;
@@ -1895,6 +1961,16 @@ where
         } else {
             error_text = format!("{error_text}; {cw_err}");
         }
+    } else if let Some(reason) = client_closed {
+        let note = format!(
+            "client closed its side of the connection ({reason}) before the response was written; \
+             delivery is unconfirmed (a client that only half-closed still receives it)"
+        );
+        if attempt_state == "completed" {
+            attempt_state = "incomplete".into();
+            failure_stage = "client_disconnect".into();
+        }
+        error_text = if error_text.is_empty() { note } else { format!("{error_text}; {note}") };
     }
 
     // 6. Log EVERY outbound + inbound exchange (including partial/truncated/failed/client-disconnect)
@@ -1951,6 +2027,67 @@ where
 
     let close_due_to_wire = !wire_resp.completeness.is_complete();
     Ok(close_due_to_wire || should_close_connection(req_bytes, &resp_bytes))
+}
+
+/// Upstream reader that fails with `ErrorKind::TimedOut` once no byte has arrived for `idle`.
+/// The deadline restarts after every successful read, so it limits a stall, not a transfer.
+struct IdleDeadlineReader<'a, R> {
+    inner: &'a mut R,
+    idle: std::time::Duration,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<'a, R> IdleDeadlineReader<'a, R> {
+    fn new(inner: &'a mut R, idle: std::time::Duration) -> Self {
+        Self {
+            inner,
+            idle,
+            deadline: Box::pin(tokio::time::sleep(idle)),
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for IdleDeadlineReader<'_, R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut *this.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(res) => {
+                let next = tokio::time::Instant::now() + this.idle;
+                this.deadline.as_mut().reset(next);
+                std::task::Poll::Ready(res)
+            }
+            std::task::Poll::Pending => match std::future::Future::poll(this.deadline.as_mut(), cx) {
+                std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(
+                    std::io::Error::from(std::io::ErrorKind::TimedOut),
+                )),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
+        }
+    }
+}
+
+/// Non-blocking look at the client side just before a response is written. End-of-stream or an
+/// error means the client closed (or half-closed) while the request was outstanding. Readable
+/// bytes are pipelined requests and are kept in `leftover` for the next read.
+fn client_input_closed<C: AsyncRead + Unpin>(client: &mut C, leftover: &mut Vec<u8>) -> Option<String> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut tmp = [0u8; 8192];
+    for _ in 0..64 {
+        let mut buf = tokio::io::ReadBuf::new(&mut tmp);
+        match std::pin::Pin::new(&mut *client).poll_read(&mut cx, &mut buf) {
+            std::task::Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                return Some("end of stream".to_string())
+            }
+            std::task::Poll::Ready(Ok(())) => leftover.extend_from_slice(buf.filled()),
+            std::task::Poll::Ready(Err(e)) => return Some(e.to_string()),
+            std::task::Poll::Pending => return None,
+        }
+    }
+    None
 }
 
 fn should_close_connection(req_bytes: &[u8], resp_bytes: &[u8]) -> bool {

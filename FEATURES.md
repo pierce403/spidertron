@@ -558,6 +558,7 @@ These requirements extend the implemented baselines above. Their market evidence
   - [x] Invalid UTF-8, NUL, duplicate headers, unusual casing/line endings, and binary bodies survive untouched Proxy/Intercept/Replay roundtrips; allowed hop changes are asserted byte-for-byte (`spidertron-core::http`, `spidertron-core::rewrite`, `spidertron-proxy::integration::par01_*`, lossless `InterceptView`/`ReplayView`).
   - [x] Fault injection at each I/O/storage stage yields a visible failed or incomplete attempt, retains available evidence, and neither panics nor claims complete capture (`spidertron-proxy::integration::par01_*`).
   - [x] Large bodies, compressed expansion, 100/103 then final responses, trailers, malformed framing, and midstream disconnect fixtures obey documented limits (`spidertron-core::http::tests`, `spidertron-proxy::wire::tests`, `spidertron-proxy::integration::par01_*`).
+  - [x] HTTP/1 proxy responses equal a direct fetch from the same scripted origin and the stored `resp_raw` across 4/8/16 KiB read-boundary sizes, multibyte and invalid UTF-8, gzip without client `Accept-Encoding`, chunked with trailers, close-delimited, and split/slow writes; HEAD and 304 on a keep-alive client connection do not desynchronise later responses; an origin `Content-Length` longer than its body is mirrored byte-for-byte and recorded `incomplete`/`eof` with received and expected counts; a response produced after the client closed is `incomplete`/`client_disconnect` rather than `completed` (`spidertron-proxy::transport_regressions`).
 
 <a id="par-02"></a>
 ### PAR-02 — Listeners, Routing, DNS, and TLS Profiles
@@ -573,6 +574,7 @@ These requirements extend the implemented baselines above. Their market evidence
   - [x] Every request-generating tool follows the same selected route in direct, chained, authenticated, DNS-override, and TLS-proxy loopback fixtures (`spidertron-proxy::integration::par02_*`).
   - [x] Distinct connect IP, Host, and SNI values are observable at the receiver; mTLS selection and trust rejection work without cross-target credential reuse (`spidertron-proxy::integration::par02_*`, `spidertron-core::routing`).
   - [x] Listener binding, pass-through, deadlines, and unsupported-mode errors are tested; pass-through is labeled as opaque traffic, not captured HTTP content (`spidertron-proxy::integration::par02_*`, `spidertron-node::api_integration::par02_*`).
+  - [x] The routing `io_timeout_ms` bounds upstream inactivity on the HTTP/1 proxy path (it was previously applied only to Replay and the HTTP/2 upstream leg): a silent origin gets a proxy `504` recorded `failed`/`timeout`, a stall after the response head is mirrored and recorded `incomplete`/`timeout`, and a steady transfer longer than the limit completes. A slow origin request does not delay other proxied requests to the same or another origin (`spidertron-proxy::transport_regressions`). Live SSE bodies and upstream request writes have no idle limit; a client disconnect is noticed only when the response is ready, not while the origin is still working.
 
 <a id="par-03"></a>
 ### PAR-03 — HTTP/2 and Streaming Transport
