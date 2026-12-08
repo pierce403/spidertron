@@ -14,9 +14,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 mod cmd_artifact;
+mod cmd_browser;
 mod cmd_build;
 mod cmd_sse;
 mod cmd_tokens;
+mod cmd_webauthn;
 mod input;
 mod nodes;
 
@@ -488,6 +490,13 @@ enum Commands {
     Build(cmd_build::BuildArgs),
     /// List the server-sent events in a captured text/event-stream response
     Sse(cmd_sse::SseArgs),
+    /// Drive a project-bound headless browser session: navigate, snapshot with element refs,
+    /// click, fill, type, screenshots, console, dialogs, cookies, storage and WebAuthn
+    /// virtual authenticators; every request goes through the project and is recorded
+    Browser(cmd_browser::BrowserArgs),
+    /// Build or decode WebAuthn registration and assertion responses offline (P-256,
+    /// "none" attestation), including a deliberately invalid DER signature for RP testing
+    Webauthn(cmd_webauthn::WebauthnArgs),
     /// Compute a time-based one-time password (RFC 6238) from a Base32 seed or otpauth:// URI
     Totp(cmd_tokens::TotpArgs),
     /// Check for or apply a checksum-verified self-update from GitHub Releases
@@ -1837,6 +1846,8 @@ async fn async_main() -> Result<()> {
         Commands::Artifact(args) => return Box::pin(cmd_artifact::run_artifact(&cli, args.clone())).await,
         Commands::Build(args) => return Box::pin(cmd_build::run_build(&cli, args.clone())).await,
         Commands::Sse(args) => return Box::pin(cmd_sse::run_sse(&cli, args.clone())).await,
+        Commands::Browser(args) => return Box::pin(cmd_browser::run_browser(&cli, args.clone())).await,
+        Commands::Webauthn(args) => return Box::pin(cmd_webauthn::run_webauthn(&cli, args.clone())).await,
         Commands::Totp(args) => return Box::pin(cmd_tokens::run_totp(&cli, args.clone())).await,
         _ => {}
     }
@@ -3844,6 +3855,8 @@ async fn async_main() -> Result<()> {
         | Commands::Artifact(_)
         | Commands::Build(_)
         | Commands::Sse(_)
+        | Commands::Browser(_)
+        | Commands::Webauthn(_)
         | Commands::Nodes
         | Commands::Totp(_) => unreachable!(),
     }
