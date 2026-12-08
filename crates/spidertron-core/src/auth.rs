@@ -205,7 +205,9 @@ pub fn authorize_request(
                 || path.starts_with("/api/tools/saml/")
                 // Offline analysis of uploaded bytes or a captured exchange; writes nothing
                 // but an audit row.
-                || path.ends_with("/artifacts/inspect");
+                || path.ends_with("/artifacts/inspect")
+                // Byte-exact payload building: no network, no stored state.
+                || path.starts_with("/api/tools/build/");
             if is_read || is_stateless_query {
                 Ok(())
             } else {
@@ -282,6 +284,17 @@ mod tests {
             let ctx = AuthContext { principal: "p".into(), role, allowed_projects: vec!["proj-a".into()], token_id: Some("t".into()) };
             assert!(authorize_request(&ctx, "POST", "/api/projects/proj-a/artifacts/inspect").is_ok(), "{role:?}");
             assert_eq!(authorize_request(&ctx, "POST", "/api/projects/proj-b/artifacts/inspect").unwrap_err().1, "project_forbidden");
+        }
+    }
+
+    #[test]
+    fn payload_builders_and_sse_reads_are_open_to_every_role() {
+        for role in [ApiTokenRole::ReadOnly, ApiTokenRole::RequestGen, ApiTokenRole::Admin] {
+            let ctx = AuthContext { principal: "p".into(), role, allowed_projects: vec!["proj-a".into()], token_id: Some("t".into()) };
+            assert!(authorize_request(&ctx, "POST", "/api/tools/build/multipart").is_ok(), "{role:?}");
+            assert!(authorize_request(&ctx, "POST", "/api/tools/build/archive").is_ok(), "{role:?}");
+            assert!(authorize_request(&ctx, "GET", "/api/projects/proj-a/exchanges/e/sse").is_ok(), "{role:?}");
+            assert_eq!(authorize_request(&ctx, "GET", "/api/projects/proj-b/exchanges/e/sse").unwrap_err().1, "project_forbidden");
         }
     }
 

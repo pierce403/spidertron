@@ -191,6 +191,8 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
             "/api/projects/{pid}/exchanges/{eid}/artifact",
             get(export_exchange_artifact),
         )
+        // Server-sent events in a captured response (C5)
+        .route("/api/projects/{pid}/exchanges/{eid}/sse", get(exchange_sse_handler))
         // WebSockets (PAR-19)
         .route(
             "/api/projects/{pid}/exchanges/{eid}/ws-frames",
@@ -320,6 +322,19 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route(
             "/api/projects/{pid}/artifacts/inspect",
             post(artifact_inspect_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(ARTIFACT_MAX_REQUEST_BYTES))
+                .layer(middleware::from_fn(reject_oversized_artifact_request)),
+        )
+        // Byte-exact upload payload builders (C4); no network, no project state
+        .route(
+            "/api/tools/build/multipart",
+            post(build_multipart_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(ARTIFACT_MAX_REQUEST_BYTES))
+                .layer(middleware::from_fn(reject_oversized_artifact_request)),
+        )
+        .route(
+            "/api/tools/build/archive",
+            post(build_archive_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(ARTIFACT_MAX_REQUEST_BYTES))
                 .layer(middleware::from_fn(reject_oversized_artifact_request)),
         )
@@ -4827,6 +4842,97 @@ async fn artifact_inspect_handler(
             "extract_entry": body.extract_entry,
         }),
     );
+    Ok(Json(value))
+}
+
+// --- Upload payload builders (C4) ---
+
+/// Largest payload the builder routes produce.
+const BUILD_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn build_err(e: spidertron_core::builders::BuildError) -> ApiErr {
+    match e {
+        spidertron_core::builders::BuildError::TooLarge(_) => err_resp(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+        spidertron_core::builders::BuildError::Invalid(_) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// Builds a multipart/form-data body (and, with `request`, a raw HTTP request around it).
+/// Pure byte building: nothing is sent and nothing is stored.
+async fn build_multipart_handler(
+    Json(spec): Json<spidertron_core::builders::MultipartSpec>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    use spidertron_core::builders::{build_multipart, build_raw_request};
+    let built = tokio::task::spawn_blocking(move || -> Result<_, spidertron_core::builders::BuildError> {
+        let (parts, options) = spec.resolve(BUILD_MAX_BYTES)?;
+        let built = build_multipart(&parts, &options)?;
+        let request = spec.request.as_ref().map(|r| build_raw_request(r, Some(&built.content_type), &built.body)).transpose()?;
+        Ok((built, request))
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(build_err)?;
+    let (built, request) = built;
+    let mut value = serde_json::to_value(&built).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    value["body_base64"] = serde_json::json!(STANDARD.encode(&built.body));
+    if let Some(r) = request {
+        value["request"] = serde_json::to_value(&r).unwrap_or_default();
+        value["raw_request_base64"] = serde_json::json!(STANDARD.encode(&r.raw));
+    }
+    Ok(Json(value))
+}
+
+/// Builds a ZIP, tar, tar.gz or gzip file. Pure byte building.
+async fn build_archive_handler(
+    Json(spec): Json<spidertron_core::builders::ArchiveSpec>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let built = tokio::task::spawn_blocking(move || -> Result<_, spidertron_core::builders::BuildError> {
+        let (entries, options) = spec.resolve(BUILD_MAX_BYTES)?;
+        spidertron_core::builders::build_archive(&entries, &options)
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(build_err)?;
+    let mut value = serde_json::to_value(&built).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    value["data_base64"] = serde_json::json!(STANDARD.encode(&built.data));
+    Ok(Json(value))
+}
+
+// --- Server-sent events in captured responses (C5) ---
+
+#[derive(Deserialize)]
+struct SseQuery {
+    #[serde(default)]
+    max_events: Option<usize>,
+}
+
+/// The events of a captured `text/event-stream` response, interpreted as a browser would.
+async fn exchange_sse_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path((pid, eid)): Path<(String, String)>,
+    Query(q): Query<SseQuery>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    use spidertron_core::sse::{parse_response_event_stream, SseLimits};
+    let detail = rt
+        .store
+        .get_exchange(&pid, &eid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "exchange not found"))?;
+    let limits = SseLimits { max_events: q.max_events.unwrap_or(10_000).clamp(1, 100_000), ..SseLimits::default() };
+    let raw = detail.resp_raw;
+    let report = tokio::task::spawn_blocking(move || parse_response_event_stream(&raw, &limits))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut value = serde_json::to_value(&report).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    value["exchange_id"] = serde_json::json!(eid);
+    // The proxy stops storing a long stream at its body limit and records that here.
+    value["capture_truncated"] = serde_json::json!(detail.summary.truncated);
+    value["attempt_state"] = serde_json::json!(detail.summary.attempt_state);
+    if detail.summary.truncated {
+        if let Some(w) = value["warnings"].as_array_mut() {
+            w.push(serde_json::json!("the capture was truncated at the body storage limit; later events are missing"));
+        }
+    }
     Ok(Json(value))
 }
 
