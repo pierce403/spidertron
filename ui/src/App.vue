@@ -13,6 +13,7 @@ import {
 import AutomateView from "./components/AutomateView.vue";
 import ComparerView from "./components/ComparerView.vue";
 import DecoderView from "./components/DecoderView.vue";
+import ArtifactView from "./components/ArtifactView.vue";
 import HistoryView from "./components/HistoryView.vue";
 import InterceptView from "./components/InterceptView.vue";
 import ReplayView from "./components/ReplayView.vue";
@@ -25,6 +26,7 @@ import WebSocketsView from "./components/WebSocketsView.vue";
 import { createCoalescedRefresh } from "./coalescedRefresh";
 import type {
   ComparerSeed,
+  ArtifactSeed,
   ExchangeDetail,
   ExchangeSummary,
   FindingRecord,
@@ -50,6 +52,7 @@ type NavView =
   | "scanner"
   | "scope"
   | "decoder"
+  | "artifacts"
   | "comparer"
   | "tasks"
   | "agents";
@@ -68,6 +71,7 @@ const VALID_VIEWS: NavView[] = [
   "scanner",
   "scope",
   "decoder",
+  "artifacts",
   "comparer",
   "tasks",
   "agents",
@@ -200,6 +204,7 @@ let projectRefreshVersion = 0;
 const sitemapRefreshTick = ref(0);
 const automateDraft = ref<{ host: string; port: number; useTls: boolean; raw: string } | null>(null);
 const comparerLeftSeed = ref<ComparerSeed | null>(null);
+const artifactSeed = ref<ArtifactSeed | null>(null);
 const comparerRightSeed = ref<ComparerSeed | null>(null);
 
 const toastMsg = ref("");
@@ -736,6 +741,11 @@ function sendExchangeToAutomate(detail: ExchangeDetail) {
   notify("Loaded exchange into Automate — wrap payload targets in §markers§");
 }
 
+function sendToArtifacts(seed: ArtifactSeed) {
+  artifactSeed.value = { ...seed };
+  activeView.value = "artifacts";
+}
+
 function sendToComparer(slot: "left" | "right", seed: ComparerSeed) {
   if (slot === "left") {
     comparerLeftSeed.value = seed;
@@ -826,6 +836,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => [
   { id: "nav-scanner", category: "View", label: "Go to Findings & Reports", shortcut: "Alt+6", run: openProjectFindings },
   { id: "nav-scope", category: "View", label: "Go to Scope, Rewrite & Routing", shortcut: "Alt+7", run: () => (activeView.value = "scope") },
   { id: "nav-decoder", category: "View", label: "Go to Decoder & Inspector", shortcut: "Alt+8", run: () => (activeView.value = "decoder") },
+  { id: "nav-artifacts", category: "View", label: "Go to Artifact Analysis (files, images, archives, KeePass)", shortcut: "Alt+F", run: () => (activeView.value = "artifacts") },
   { id: "nav-comparer", category: "View", label: "Go to Comparer", shortcut: "Alt+C", run: () => (activeView.value = "comparer") },
   { id: "nav-tasks", category: "View", label: "Go to Tasks & Audit Ledger", shortcut: "Alt+9", run: () => (activeView.value = "tasks") },
   { id: "nav-agents", category: "View", label: "Go to Agents & Pairing", shortcut: "Alt+A", run: () => (activeView.value = "agents") },
@@ -932,6 +943,8 @@ function onGlobalKeydown(e: KeyboardEvent) {
     "6": "scanner",
     "7": "scope",
     "8": "decoder",
+    "f": "artifacts",
+    "F": "artifacts",
     "c": "comparer",
     "C": "comparer",
     "9": "tasks",
@@ -1078,6 +1091,9 @@ onBeforeUnmount(() => {
         <button type="button" class="nav-btn" :class="{ active: activeView === 'decoder' }" :aria-current="activeView === 'decoder' ? 'page' : undefined" title="8. Decoder (Alt+8)" @click="activeView = 'decoder'">
           <span>8<span class="nav-label">. Decoder</span></span>
         </button>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'artifacts' }" :aria-current="activeView === 'artifacts' ? 'page' : undefined" title="F. Artifact analysis (Alt+F)" @click="activeView = 'artifacts'">
+          <span>F<span class="nav-label">. Artifacts</span></span>
+        </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'comparer' }" :aria-current="activeView === 'comparer' ? 'page' : undefined" title="C. Comparer (Alt+C)" @click="activeView = 'comparer'">
           <span>C<span class="nav-label">. Comparer</span></span>
         </button>
@@ -1181,6 +1197,7 @@ onBeforeUnmount(() => {
           @send-to-replay="sendExchangeToReplay"
           @send-to-automate="sendExchangeToAutomate"
           @send-to-comparer="sendToComparer"
+          @send-to-artifacts="sendToArtifacts"
           @run-active-scan="runActiveScan"
           @notify="notify"
         />
@@ -1249,6 +1266,14 @@ onBeforeUnmount(() => {
         <DecoderView
           v-else-if="activeView === 'decoder'"
           :client="client"
+          @notify="notify"
+        />
+
+        <ArtifactView
+          v-else-if="activeView === 'artifacts'"
+          :client="client"
+          :project-id="activeProjectId"
+          :seed="artifactSeed"
           @notify="notify"
         />
 

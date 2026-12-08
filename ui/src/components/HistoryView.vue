@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
-import type { ComparerSeed, ExchangeDetail, ExchangeSummary, TaskRecord } from "../types";
+import type { ArtifactSeed, ComparerSeed, ExchangeDetail, ExchangeSummary, TaskRecord } from "../types";
 import MessageInspectorPanel from "./MessageInspectorPanel.vue";
 import { basisDescription, basisLabel, basisVerified } from "../attribution";
 
@@ -19,6 +19,7 @@ const emit = defineEmits<{
   (e: "send-to-replay", detail: ExchangeDetail): void;
   (e: "send-to-automate", detail: ExchangeDetail): void;
   (e: "send-to-comparer", slot: "left" | "right", seed: ComparerSeed): void;
+  (e: "send-to-artifacts", seed: ArtifactSeed): void;
   (e: "run-active-scan", exchangeId: string, allowStateChanging: boolean): void;
   (e: "notify", msg: string): void;
 }>();
@@ -518,6 +519,14 @@ async function exportArtifact() {
               "
             >
               → Cmp B
+            </button>
+            <button
+              type="button"
+              class="btn"
+              title="Analyse the decoded response body: image metadata, archives, KeePass, strings (Alt+F view)"
+              @click="emit('send-to-artifacts', { exchangeId: detail.summary.id, label: `#${detail.summary.sequence_num} ${detail.summary.path}` })"
+            >
+              Analyse body
             </button>
             <button type="button" class="btn" @click="exportArtifact">Artifact JSON</button>
           </div>

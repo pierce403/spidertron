@@ -122,7 +122,13 @@ spidertron decode --input-file ct.bin "aes_cbc_decrypt:key=env:AES_KEY,iv=hex:00
 spidertron jwt forge env:TOKEN --alg HS256 --key file:public.pem --set role=admin
 spidertron jwt verify env:TOKEN --key file:public.pem
 spidertron totp env:MFA_SEED                                         # Base32 seed or otpauth:// URI
+spidertron artifact inspect --input-exchange <id>                    # image Exif/GPS/text/trailing data, archive listing, hashes
+spidertron artifact inspect --input-file vault.kdbx --kdbx-password env:VAULT_PW   # KeePass entries; passwords masked
+spidertron artifact extract --input-file photo.png --entry @trailing --output tail.bin
+spidertron artifact strings --input-file firmware.bin --min-len 8
 ```
+
+`artifact` never runs or renders a file. KeePass passwords and other protected values stay masked unless you add `--reveal-secrets`. `extract` writes only where `--output` or `--output-dir` says, refuses entry names that are absolute or contain `..`, and caps how much an entry may expand. The same analysis is available as `POST /api/projects/{pid}/artifacts/inspect` with `data_base64` or `exchange_id`.
 
 Give secrets as `env:NAME` or `file:PATH` rather than literally, so they stay out of the process list. In a session login macro, `{{totp:NAME}}` sends the current code for the seed stored in the session variable `NAME`.
 

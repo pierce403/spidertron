@@ -316,6 +316,13 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         )
         .route("/api/tools/jwt/inspect", post(jwt_inspect_handler))
         .route("/api/tools/saml/inspect", post(saml_inspect_handler))
+        // Offline binary artifact analysis (R4)
+        .route(
+            "/api/projects/{pid}/artifacts/inspect",
+            post(artifact_inspect_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(ARTIFACT_MAX_REQUEST_BYTES))
+                .layer(middleware::from_fn(reject_oversized_artifact_request)),
+        )
         // Automate / Fuzzer
         .route("/api/fuzz/preview", post(fuzz_preview_handler))
         .route("/api/projects/{pid}/fuzz", get(list_fuzz_jobs).post(start_fuzz_job))
@@ -4609,6 +4616,218 @@ struct SamlInspectReq {
 
 async fn saml_inspect_handler(Json(body): Json<SamlInspectReq>) -> Json<SamlInspection> {
     Json(inspect_saml(&body.input))
+}
+
+// --- Offline binary artifact analysis (R4) ---
+
+/// Largest uploaded artifact, before base64.
+const ARTIFACT_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Request body limit for the artifact route: the base64 upload plus the other fields.
+const ARTIFACT_MAX_REQUEST_BYTES: usize = ARTIFACT_MAX_BYTES / 3 * 4 + 64 * 1024;
+/// Largest decoded exchange body analysed.
+const ARTIFACT_MAX_EXCHANGE_BODY: usize = 64 * 1024 * 1024;
+
+/// Analyses running at once. A KeePass unlock may use 256 MiB for Argon2, so this keeps the
+/// worst case bounded.
+fn artifact_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ArtifactInspectReq {
+    /// The artifact bytes, base64.
+    #[serde(default)]
+    data_base64: Option<String>,
+    /// Or a captured exchange of this project.
+    #[serde(default)]
+    exchange_id: Option<String>,
+    /// With `exchange_id`: response-body (default), request-body, response or request.
+    #[serde(default)]
+    part: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    kdbx_password: Option<String>,
+    #[serde(default)]
+    kdbx_key_file_base64: Option<String>,
+    /// Include KeePass password values, notes and protected fields.
+    #[serde(default)]
+    reveal_secrets: bool,
+    /// Also return printable strings.
+    #[serde(default)]
+    strings: Option<spidertron_core::artifact::StringsOptions>,
+    /// Also return one archive entry (or `@trailing` / `@thumbnail`) as base64.
+    #[serde(default)]
+    extract_entry: Option<String>,
+}
+
+impl std::fmt::Debug for ArtifactInspectReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactInspectReq")
+            .field("exchange_id", &self.exchange_id)
+            .field("kdbx_password", &self.kdbx_password.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Refuses a declared body over the artifact limit before reading any of it. The body limit
+/// alone trips only while reading, so a client that declares a huge body and stalls would
+/// otherwise hold the connection open.
+async fn reject_oversized_artifact_request(req: Request, next: Next) -> Response {
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > ARTIFACT_MAX_REQUEST_BYTES as u64) {
+        return err_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the request is larger than {ARTIFACT_MAX_REQUEST_BYTES} bytes; artifacts are limited to {ARTIFACT_MAX_BYTES} bytes"),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+/// Standard base64, padded or not, with whitespace ignored.
+fn decode_base64_lenient(text: &str) -> Option<Vec<u8>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    let engine = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    engine.decode(compact).ok()
+}
+
+/// One part of a captured exchange: a decoded body or a raw message.
+fn exchange_part(detail: &spidertron_store::ExchangeDetail, part: &str) -> Result<Vec<u8>, ApiErr> {
+    let (raw, headers) = match part {
+        "response-body" | "response" => (&detail.resp_raw, &detail.resp_headers),
+        "request-body" | "request" => (&detail.req_raw, &detail.req_headers),
+        other => {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("unknown part '{other}'; expected response-body, request-body, response or request"),
+            ))
+        }
+    };
+    if part == "response" || part == "request" {
+        return Ok(raw.clone());
+    }
+    let offset = spidertron_core::http::find_header_end(raw).map(|(_, o, _)| o).unwrap_or(raw.len());
+    let view = spidertron_core::http::decoded_body_view_bounded(raw, headers, offset, ARTIFACT_MAX_EXCHANGE_BODY);
+    Ok(view.bytes)
+}
+
+async fn artifact_inspect_handler(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ArtifactInspectReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    use spidertron_core::artifact::{self, ArtifactLimits, InspectOptions, KdbxCredentials};
+    rt.store
+        .get_project(&pid)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("project '{pid}' not found")))?;
+    let part = body.part.as_deref().unwrap_or("response-body").trim().to_ascii_lowercase().replace('_', "-");
+    let (bytes, source, hint_name, hint_type) = match (&body.data_base64, &body.exchange_id) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "give exactly one of data_base64 and exchange_id"));
+        }
+        (Some(data), None) => {
+            if data.len() > ARTIFACT_MAX_BYTES / 3 * 4 + 4 {
+                return Err(err_resp(StatusCode::PAYLOAD_TOO_LARGE, format!("the artifact is larger than {ARTIFACT_MAX_BYTES} bytes")));
+            }
+            let bytes = decode_base64_lenient(data).ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "data_base64 is not valid base64"))?;
+            (bytes, serde_json::json!({ "kind": "upload" }), None, None)
+        }
+        (None, Some(eid)) => {
+            let detail = rt
+                .store
+                .get_exchange(&pid, eid)
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "exchange not found"))?;
+            let bytes = exchange_part(&detail, &part)?;
+            let response = part.starts_with("response");
+            let name = response
+                .then(|| detail.summary.path.rsplit('/').next().unwrap_or("").to_string())
+                .filter(|n| !n.is_empty());
+            let ctype = (part == "response-body" && !detail.summary.content_type.is_empty()).then(|| detail.summary.content_type.clone());
+            (bytes, serde_json::json!({ "kind": "exchange", "exchange_id": eid, "part": part }), name, ctype)
+        }
+    };
+    let key_file = body
+        .kdbx_key_file_base64
+        .as_deref()
+        .map(|k| decode_base64_lenient(k).ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "kdbx_key_file_base64 is not valid base64")))
+        .transpose()?;
+    let password = body.kdbx_password.as_ref().map(|p| p.as_bytes().to_vec());
+    let unlock_requested = password.is_some() || key_file.is_some();
+    let options = InspectOptions {
+        filename: body.filename.clone().or(hint_name),
+        content_type: body.content_type.clone().or(hint_type),
+        kdbx: unlock_requested.then_some(KdbxCredentials { password, key_file }),
+        reveal_secrets: body.reveal_secrets,
+        limits: ArtifactLimits::default(),
+    };
+    let strings = body.strings.clone();
+    let extract = body.extract_entry.clone();
+    let _slot = artifact_slots()
+        .acquire()
+        .await
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "artifact analysis is unavailable"))?;
+    let analysed = tokio::task::spawn_blocking(move || {
+        let report = artifact::inspect(&bytes, &options);
+        let strings = strings.map(|o| artifact::extract_strings(&bytes, &o));
+        let extracted = extract.map(|name| artifact::extract_entry(&bytes, &name, &options.limits));
+        (report, strings, extracted)
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (report, strings, extracted) = analysed;
+
+    let mut value = serde_json::to_value(&report).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    value["source"] = source.clone();
+    if let Some(s) = strings {
+        value["strings"] = serde_json::to_value(&s).unwrap_or_default();
+    }
+    if let Some(result) = extracted {
+        value["extracted"] = match result {
+            Ok(entry) => serde_json::json!({
+                "name": entry.name,
+                "size": entry.size,
+                "detected": entry.detected,
+                "crc_ok": entry.crc_ok,
+                "data_base64": STANDARD.encode(&entry.bytes),
+            }),
+            Err(e) => serde_json::json!({ "error": e.to_string() }),
+        };
+    }
+    // The ledger records what was analysed, never a password or a revealed value.
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let kdbx = report.kdbx.as_ref();
+    rt.record_action(
+        &pid,
+        &attr,
+        "artifact.inspect",
+        if body.exchange_id.is_some() { "exchange" } else { "artifact" },
+        body.exchange_id.as_deref().unwrap_or(&report.hashes.sha256),
+        format!("Inspected a {}-byte {} artifact", report.size, report.detected.kind),
+        serde_json::json!({
+            "source": source,
+            "size": report.size,
+            "sha256": report.hashes.sha256,
+            "detected": report.detected.kind,
+            "kdbx_unlock_attempted": kdbx.is_some_and(|k| k.unlock_attempted),
+            "kdbx_unlocked": kdbx.is_some_and(|k| k.unlocked),
+            "secrets_revealed": body.reveal_secrets && kdbx.is_some_and(|k| k.unlocked),
+            "extract_entry": body.extract_entry,
+        }),
+    );
+    Ok(Json(value))
 }
 
 // --- PAR-22: Manual Findings, Evidence Collections & Multi-Format Reports ---

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+mod cmd_artifact;
 mod cmd_tokens;
 mod input;
 mod nodes;
@@ -477,6 +478,9 @@ enum Commands {
     },
     /// Read, edit and sign JSON Web Tokens
     Jwt(cmd_tokens::JwtArgs),
+    /// Analyze a binary file or captured body offline: images (Exif, GPS, text, trailing
+    /// data), archives (listing, bounded extraction), KeePass databases, strings and hashes
+    Artifact(cmd_artifact::ArtifactArgs),
     /// Compute a time-based one-time password (RFC 6238) from a Base32 seed or otpauth:// URI
     Totp(cmd_tokens::TotpArgs),
     /// Check for or apply a checksum-verified self-update from GitHub Releases
@@ -1813,6 +1817,7 @@ async fn async_main() -> Result<()> {
     // local tools such as `jwt` and `totp` work without one.
     match &command {
         Commands::Jwt(args) => return Box::pin(cmd_tokens::run_jwt(&cli, args.clone())).await,
+        Commands::Artifact(args) => return Box::pin(cmd_artifact::run_artifact(&cli, args.clone())).await,
         Commands::Totp(args) => return Box::pin(cmd_tokens::run_totp(&cli, args.clone())).await,
         _ => {}
     }
@@ -3817,6 +3822,7 @@ async fn async_main() -> Result<()> {
         Commands::Decode { .. }
         | Commands::Update { .. }
         | Commands::Jwt(_)
+        | Commands::Artifact(_)
         | Commands::Nodes
         | Commands::Totp(_) => unreachable!(),
     }

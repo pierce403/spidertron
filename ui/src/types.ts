@@ -871,3 +871,124 @@ export interface UpdateStatusSnapshot {
   message: string;
   last_checked_ms: number | null;
 }
+
+// --- Offline artifact analysis (POST /api/projects/{pid}/artifacts/inspect) ---
+
+export interface ArtifactSeed {
+  exchangeId: string;
+  label: string;
+}
+
+export interface ArtifactDetection {
+  kind: string;
+  mime: string;
+  family: string;
+  description: string;
+}
+
+export interface ArtifactTrailingData {
+  offset: number;
+  length: number;
+  detected: ArtifactDetection;
+  preview_hex: string;
+  preview_text: string;
+}
+
+export interface ArtifactExif {
+  source: string;
+  summary: Record<string, string>;
+  gps?: { latitude?: number; longitude?: number; altitude_m?: number; coordinates?: string; timestamp_utc?: string };
+  tags: { ifd: string; tag: string; name: string; value: string }[];
+  warnings: string[];
+}
+
+export interface ArtifactImage {
+  format: string;
+  width?: number;
+  height?: number;
+  color?: string;
+  modified?: string;
+  text: { source: string; key?: string; value: string }[];
+  exif: ArtifactExif[];
+  xmp?: { source: string; length: number; properties: [string, string][] };
+  thumbnails: { source: string; offset?: number; length: number }[];
+  trailing_data?: ArtifactTrailingData;
+  warnings: string[];
+}
+
+export interface ArtifactArchiveEntry {
+  name: string;
+  size: number;
+  compressed_size?: number;
+  method?: string;
+  encrypted: boolean;
+  is_dir: boolean;
+  link_target?: string;
+  modified?: string;
+  unsafe_name?: string;
+  detected?: string;
+  nested_archive: boolean;
+}
+
+export interface ArtifactArchive {
+  format: string;
+  subtype?: string;
+  entry_count: number;
+  entries: ArtifactArchiveEntry[];
+  entries_truncated: boolean;
+  total_uncompressed: number;
+  compression_ratio?: number;
+  comment?: string;
+  trailing_data?: ArtifactTrailingData;
+  bomb_suspected: boolean;
+  warnings: string[];
+}
+
+export interface ArtifactKdbxEntry {
+  group: string;
+  title: string;
+  username: string;
+  url: string;
+  password_present: boolean;
+  password?: string;
+  notes_present: boolean;
+  notes?: string;
+  custom_fields: { name: string; protected: boolean; value?: string }[];
+  attachments: string[];
+}
+
+export interface ArtifactKdbx {
+  format: string;
+  cipher?: string;
+  compression?: string;
+  kdf?: { name: string; rounds?: number; memory_kib?: number; iterations?: number; parallelism?: number };
+  unlock_attempted: boolean;
+  unlocked: boolean;
+  error?: string;
+  database?: {
+    name?: string;
+    groups: { path: string; entries: number }[];
+    entries: ArtifactKdbxEntry[];
+    entries_truncated: boolean;
+    secrets_revealed: boolean;
+  };
+  warnings: string[];
+}
+
+export interface ArtifactReport {
+  size: number;
+  filename?: string;
+  declared_content_type?: string;
+  detected: ArtifactDetection;
+  hashes: { md5: string; sha1: string; sha256: string };
+  entropy_bits_per_byte: number;
+  embedded_signatures: { offset: number; kind: string; description: string }[];
+  image?: ArtifactImage;
+  archive?: ArtifactArchive;
+  kdbx?: ArtifactKdbx;
+  extractable: string[];
+  warnings: string[];
+  source: { kind: string; exchange_id?: string; part?: string };
+  strings?: { strings: { offset: number; encoding: string; text: string }[]; truncated: boolean };
+  extracted?: { name: string; size: number; crc_ok?: boolean; data_base64?: string; error?: string };
+}

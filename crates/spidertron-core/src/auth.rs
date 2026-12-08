@@ -202,7 +202,10 @@ pub fn authorize_request(
                 || path.starts_with("/api/rewrite-presets/preview")
                 || path.starts_with("/api/tools/sequencer/analyze")
                 || path.starts_with("/api/tools/jwt/")
-                || path.starts_with("/api/tools/saml/");
+                || path.starts_with("/api/tools/saml/")
+                // Offline analysis of uploaded bytes or a captured exchange; writes nothing
+                // but an audit row.
+                || path.ends_with("/artifacts/inspect");
             if is_read || is_stateless_query {
                 Ok(())
             } else {
@@ -250,7 +253,8 @@ pub fn authorize_request(
                 || path.ends_with("/archive/export")
                 || path.contains("/import/har")
                 || path.contains("/import/burp-xml")
-                || path.contains("/tasks");
+                || path.contains("/tasks")
+                || path.ends_with("/artifacts/inspect");
 
             if allowed_mutation {
                 Ok(())
@@ -271,6 +275,15 @@ pub fn authorize_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_inspection_is_open_to_every_role_within_its_projects() {
+        for role in [ApiTokenRole::ReadOnly, ApiTokenRole::RequestGen, ApiTokenRole::Admin] {
+            let ctx = AuthContext { principal: "p".into(), role, allowed_projects: vec!["proj-a".into()], token_id: Some("t".into()) };
+            assert!(authorize_request(&ctx, "POST", "/api/projects/proj-a/artifacts/inspect").is_ok(), "{role:?}");
+            assert_eq!(authorize_request(&ctx, "POST", "/api/projects/proj-b/artifacts/inspect").unwrap_err().1, "project_forbidden");
+        }
+    }
 
     #[test]
     fn role_and_project_authorization_matrix_enforces_least_privilege() {

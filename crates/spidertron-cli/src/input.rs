@@ -38,7 +38,9 @@ pub(crate) enum InputOrigin {
     Argument,
     File(PathBuf),
     Stdin,
-    Exchange { project_id: String, exchange_id: String, part: String },
+    /// `path` and `content_type` come from the exchange summary (the request path and the
+    /// response media type).
+    Exchange { project_id: String, exchange_id: String, part: String, path: String, content_type: String },
 }
 
 #[derive(Debug, Clone)]
@@ -91,9 +93,18 @@ impl InputArgs {
             )
             .await?;
         let bytes = exchange_part_bytes(&detail, part)?;
+        let summary_text = |key: &str| {
+            detail.pointer(&format!("/summary/{key}")).and_then(|v| v.as_str()).unwrap_or_default().to_string()
+        };
         Ok(LoadedInput {
             bytes,
-            origin: InputOrigin::Exchange { project_id, exchange_id, part: part.to_string() },
+            origin: InputOrigin::Exchange {
+                project_id,
+                exchange_id,
+                part: part.to_string(),
+                path: summary_text("path"),
+                content_type: summary_text("content_type"),
+            },
         })
     }
 }
@@ -135,7 +146,7 @@ pub(crate) fn exchange_part_bytes(detail: &serde_json::Value, part: &str) -> Res
     })
 }
 
-fn read_file_bounded(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_file_bounded(path: &Path) -> Result<Vec<u8>> {
     let size = std::fs::metadata(path)
         .with_context(|| format!("cannot read {}", path.display()))?
         .len();
