@@ -26,7 +26,15 @@ fn run<F: std::future::Future<Output = ()> + Send + 'static>(body: F) {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(async move { tokio::spawn(body).await.unwrap() });
+    let outcome = rt.block_on(async move { tokio::time::timeout(Duration::from_secs(240), tokio::spawn(body)).await });
+    match outcome {
+        Ok(joined) => joined.unwrap(),
+        Err(_) => {
+            // Do not wait for a stuck task while dropping the runtime.
+            rt.shutdown_background();
+            panic!("browser session test did not finish within 240 s");
+        }
+    }
 }
 
 fn chrome_available() -> bool {

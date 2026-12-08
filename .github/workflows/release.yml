@@ -239,6 +239,8 @@ jobs:
             xauth
 
       - name: Run locked Rust workspace tests
+        # A hung test fails the step with its log kept; a job-level timeout cancels it and loses the log.
+        timeout-minutes: 20
         run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
 
       - name: Verify PostgreSQL store and node on a live database
