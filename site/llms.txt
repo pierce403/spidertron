@@ -139,6 +139,29 @@ Give secrets as `env:NAME` or `file:PATH` rather than literally, so they stay ou
 
 `spidertron replay` sends the bytes of the file exactly as written, so malformed requests, duplicate headers and unusual casing are preserved. Every command has `--help`, and `spidertron --help` lists all of them (fuzzing, sessions and login macros, authorization matrices, WebSocket replay, discovery, API definition import, out-of-band callbacks, decoding and comparison).
 
+## Drive a browser
+
+For a client-rendered application, ask the node for a headless browser instead of starting your own. It runs on the operator's machine in a throwaway profile; every request the page makes goes through the project's scope, a request budget and rate, and is recorded under your name with the action that caused it. Requests outside the Include scope are refused, not sent, and listed with the reason.
+
+```
+SID=$(spidertron --json browser create --url https://target.example/ | jq -r .session.id)
+spidertron browser snapshot $SID                       # role tree: - button "Sign in" [ref=e6]
+spidertron browser fill $SID --ref e4 --value-stdin < username.txt
+spidertron browser click $SID --ref e6                 # prints the requests it caused, with exchange ids
+spidertron browser wait $SID --selector '#account' --network-idle
+spidertron browser network $SID                        # sent / blocked (with reason) / failed
+spidertron browser screenshot $SID --output-file page.png
+spidertron browser dialog $SID dismiss                 # an alert blocks the page until handled
+spidertron browser storage $SID get --kind local
+spidertron browser close $SID
+```
+
+Refs come from the latest snapshot; take a new one after the page changes. `--selector` takes a CSS selector instead of `--ref`. `browser eval` works only in a session created with `--allow-script`. A node runs at most four sessions, and an idle session closes after 15 minutes (`--idle-timeout-secs`); `--max-requests` caps what the page may send (2,000 by default). Only the credential that created a session can drive it.
+
+To test a passkey login, add a virtual authenticator to the session before the page asks for one: `spidertron browser authenticator $SID add`, then `browser authenticator $SID credentials --id <authenticator-id>` lists what it registered. Offline, `spidertron webauthn register --rp-id target.example --origin https://target.example --challenge <b64url> --key-out key.pem` builds a registration for a new credential, `spidertron webauthn assert ... --key-file key.pem --credential-id <id>` signs an assertion with that key, and `--malformed-signature` checks that the server rejects a bad signature.
+
+## Send other tools through the proxy
+
 To send a browser or another tool through the proxy, point it at the node's proxy address (`127.0.0.1:8080` by default; `spidertron nodes` shows the actual one) and trust the node's CA certificate (`spidertron ca-export`). Traffic through the proxy port is recorded in the node's active project.
 
 The HTTP/1 proxy passes the origin's response bytes through unchanged unless a response match-and-replace rule or an Intercept edit changes them (both are listed in the exchange's `transforms`). If a response is shorter than its `Content-Length` (curl exit 18), `spidertron show <exchange-id>` tells you whose bytes they were: `attempt_state: incomplete`, `failure_stage: eof` and `premature EOF: received N of M expected bytes` mean the origin sent the short body. An origin that sends nothing for the project's routing `io_timeout_ms` (30 s by default) gets a 504 from the proxy (`failure_stage: timeout`); a request whose client had already closed when the answer came is recorded with `failure_stage: client_disconnect`.
