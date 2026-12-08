@@ -402,6 +402,8 @@ fn browser_session_drives_synthetic_spa_through_project_gates() {
         let clicked = ok(api, "POST", &format!("{s}/click"), &agent, Some(json!({"ref": send}))).await;
         let click_action = clicked["action_id"].as_str().unwrap().to_string();
         assert_eq!(clicked["method"], "mouse", "{clicked}");
+        // The click's result lists the request its handler sent.
+        assert!(clicked["requests"].as_array().unwrap().iter().any(|r| r["url"].as_str().unwrap().ends_with("/api/echo") && r["status"] == "sent"), "{clicked}");
         ok(api, "POST", &format!("{s}/wait"), &agent, Some(json!({"selector": "#result", "state": "visible", "network_idle": true}))).await;
         wait_for_text(api, &s, &agent, "Echo: hello-browser").await;
         let echo = hits.lock().unwrap().iter().find(|(m, t, _)| m == "POST" && t == "/api/echo").cloned().expect("echo POST reached target");

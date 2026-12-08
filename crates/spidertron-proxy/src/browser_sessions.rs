@@ -544,11 +544,15 @@ impl InteractiveSession {
         Err(BrowserError::internal("the page kept navigating; try again"))
     }
 
-    /// Wait until no request is in flight for `quiet`, a dialog opens, or `max` passes.
+    /// Wait until no request is in flight for `quiet`, a dialog opens, or `max` passes. The
+    /// quiet period counts from the call at the earliest, so requests a page starts just after
+    /// an input event (a click handler's fetch) are seen and attributed to that action.
     async fn settle(&self, quiet: Duration, max: Duration) {
-        let deadline = Instant::now() + max;
+        let start = Instant::now();
+        let deadline = start + max;
         loop {
-            let idle = self.in_flight.load(Ordering::SeqCst) == 0 && self.st().last_network_activity.elapsed() >= quiet;
+            let last = self.st().last_network_activity.max(start);
+            let idle = self.in_flight.load(Ordering::SeqCst) == 0 && last.elapsed() >= quiet;
             if idle || Instant::now() >= deadline || self.st().pending_dialog.is_some() {
                 return;
             }
@@ -1629,16 +1633,17 @@ impl BrowserSessionManager {
     }
 
     pub async fn close(&self, project_id: &str, session_id: &str, reason: &str) -> Option<Value> {
-        let session = {
-            let mut map = self.sessions.lock().unwrap();
-            match map.get(session_id) {
-                Some(s) if s.project_id == project_id => map.remove(session_id),
-                _ => None,
-            }
-        }?;
+        // Stop Chrome while the session is still listed (callers see it as closing, 410), then
+        // move it to the closed list in one step so a reader never finds it in neither list.
+        let session = self.get(project_id, session_id)?;
         session.shutdown(reason).await;
         let summary = session.summary();
         let mut closed = self.closed.lock().unwrap();
+        let removed = self.sessions.lock().unwrap().remove(session_id);
+        if removed.is_none() {
+            // A concurrent close already recorded it.
+            return Some(summary);
+        }
         if closed.len() >= MAX_CLOSED_SUMMARIES {
             closed.pop_front();
         }
