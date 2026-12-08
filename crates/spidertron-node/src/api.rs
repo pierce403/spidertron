@@ -75,7 +75,7 @@ use spidertron_core::ws::{
     DEFAULT_MAX_WS_MESSAGE_BYTES,
 };
 use spidertron_proxy::automate::load_fuzz_checkpoint;
-use spidertron_proxy::chain::{execute_chain, ChainCommand, ChainRequest};
+use spidertron_proxy::chain::{execute_chain, validate_approved_rpc_url, ChainCommand, ChainRequest};
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
     execute_replay_group, global_pool_manager, load_authz_matrices, load_project_pools,
@@ -1299,7 +1299,7 @@ async fn put_session_workspace(
 // --- Bounded local/testnet chain inspection (CHAIN-01) ---
 
 #[derive(Deserialize)]
-struct ChainReadReq { rpc_url: String, chain_id: u64, #[serde(default)] allow_testnet: bool, #[serde(flatten)] operation: ChainReadOperation }
+struct ChainReadReq { rpc_url: String, approved_rpc_url: String, chain_id: u64, #[serde(default)] allow_testnet: bool, #[serde(flatten)] operation: ChainReadOperation }
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -1311,9 +1311,10 @@ enum ChainReadOperation {
 fn latest_block() -> String { "latest".into() }
 
 #[derive(Deserialize)]
-struct ChainSendReq { rpc_url: String, chain_id: u64, #[serde(default)] allow_testnet: bool, signed_tx: String, #[serde(default)] disposable_wallet: bool }
+struct ChainSendReq { rpc_url: String, approved_rpc_url: String, chain_id: u64, #[serde(default)] allow_testnet: bool, signed_tx: String, #[serde(default)] disposable_wallet: bool }
 
 async fn chain_read(State(rt): State<Arc<NodeRuntime>>, Path(pid): Path<String>, Extension(auth): Extension<AuthContext>, headers: HeaderMap, Json(body): Json<ChainReadReq>) -> Result<Json<serde_json::Value>, ApiErr> {
+    validate_approved_rpc_url(&body.rpc_url, &body.approved_rpc_url).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let (operation_name, command) = match body.operation {
         ChainReadOperation::State { address, block } => ("state", ChainCommand::State { address, block }),
         ChainReadOperation::Contract { address, storage_slot, block } => ("contract", ChainCommand::Contract { address, storage_slot, block }),
@@ -1326,6 +1327,7 @@ async fn chain_read(State(rt): State<Arc<NodeRuntime>>, Path(pid): Path<String>,
 }
 
 async fn chain_send(State(rt): State<Arc<NodeRuntime>>, Path(pid): Path<String>, Extension(auth): Extension<AuthContext>, headers: HeaderMap, Json(body): Json<ChainSendReq>) -> Result<Json<serde_json::Value>, ApiErr> {
+    validate_approved_rpc_url(&body.rpc_url, &body.approved_rpc_url).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let output = execute_chain(ChainRequest { rpc_url: body.rpc_url, chain_id: body.chain_id, allow_testnet: body.allow_testnet, command: ChainCommand::SendRaw { signed_tx: body.signed_tx, disposable_wallet: body.disposable_wallet } }).await.map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let attr = chain_api_attribution(&headers, &rt, &auth);
     rt.record_action(&pid, &attr, "chain.send_raw", "chain", &body.chain_id.to_string(), "Broadcast a pre-signed disposable-wallet transaction", serde_json::json!({ "chain_id": body.chain_id, "allow_testnet": body.allow_testnet, "disposable_wallet": body.disposable_wallet, "transaction_hash": output.get("transaction_hash").cloned().unwrap_or(serde_json::Value::Null) }));

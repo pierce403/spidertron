@@ -7,15 +7,27 @@ use sha3::{Digest, Keccak256};
 use spidertron_core::http::{
     decoded_body_view, find_header_end, parse_raw_response, split_host_port,
 };
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{lookup_host, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 const LOCAL_CHAINS: &[u64] = &[1337, 31337];
 const RECOGNIZED_TESTNETS: &[u64] = &[11155111, 560048]; // Sepolia, Hoodi
 const MAX_RPC_WIRE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TRANSACTION_BYTES: usize = 128 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(test))]
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const IO_TIMEOUT: Duration = Duration::from_millis(250);
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_CHAIN_OPERATIONS: usize = 8;
+static CHAIN_OPERATION_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct ChainRequest {
@@ -72,12 +84,18 @@ pub enum ChainCommand {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RpcUrl {
     tls: bool,
     host: String,
     port: u16,
     path: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedRpc {
+    url: RpcUrl,
+    address: SocketAddr,
 }
 
 impl RpcUrl {
@@ -152,6 +170,66 @@ fn enforce_local_rpc_host(chain_id: u64, host: &str) -> Result<()> {
     if !loopback {
         bail!("local chain IDs require a loopback RPC host")
     }
+    Ok(())
+}
+
+fn is_forbidden_public_rpc_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_unspecified()
+                || o[0] == 0
+                || o[0] >= 224
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 198 && (18..=19).contains(&o[1]))
+                || ip == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(ip) => {
+            ip.to_ipv4_mapped()
+                .is_some_and(|v4| is_forbidden_public_rpc_ip(IpAddr::V4(v4)))
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_multicast()
+                || ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8
+        }
+    }
+}
+
+async fn resolve_rpc(url: RpcUrl, chain_id: u64) -> Result<ResolvedRpc> {
+    let answers: Vec<SocketAddr> =
+        timeout(CONNECT_TIMEOUT, lookup_host((url.host.as_str(), url.port)))
+            .await
+            .map_err(|_| anyhow!("RPC DNS resolution timed out"))?
+            .with_context(|| format!("resolve approved RPC host {}", url.host))?
+            .collect();
+    if answers.is_empty() {
+        bail!("approved RPC host resolved to no addresses")
+    }
+    if LOCAL_CHAINS.contains(&chain_id) {
+        if answers.iter().any(|a| !a.ip().is_loopback()) {
+            bail!("local chain RPC host must resolve only to loopback addresses")
+        }
+    } else if answers.iter().any(|a| is_forbidden_public_rpc_ip(a.ip())) {
+        bail!("public testnet RPC host resolved to a private, loopback, link-local, reserved, or metadata address")
+    }
+    Ok(ResolvedRpc {
+        url,
+        address: answers[0],
+    })
+}
+
+pub fn validate_approved_rpc_url(rpc_url: &str, approved_rpc_url: &str) -> Result<()> {
+    if rpc_url != approved_rpc_url {
+        bail!("rpc_url must exactly match approved_rpc_url")
+    }
+    RpcUrl::parse(rpc_url)?;
     Ok(())
 }
 
@@ -304,18 +382,23 @@ where
 {
     let body =
         serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))?;
-    let host_header = if (url.tls && url.port == 443) || (!url.tls && url.port == 80) {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
+    let host_header = rpc_host_header(url);
     let mut req = format!("POST {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", url.path, body.len()).into_bytes();
     req.extend_from_slice(&body);
-    stream.write_all(&req).await?;
-    stream.flush().await?;
+    timeout(IO_TIMEOUT, stream.write_all(&req))
+        .await
+        .map_err(|_| anyhow!("RPC write timed out"))??;
+    timeout(IO_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| anyhow!("RPC flush timed out"))??;
     let mut leftover = Vec::new();
     let mut bounded = (&mut *stream).take(MAX_RPC_WIRE_BYTES);
-    let raw = read_raw_http_response(&mut bounded, &mut leftover, "POST").await?;
+    let raw = timeout(
+        IO_TIMEOUT,
+        read_raw_http_response(&mut bounded, &mut leftover, "POST"),
+    )
+    .await
+    .map_err(|_| anyhow!("RPC response read timed out"))??;
     if raw.len() as u64 >= MAX_RPC_WIRE_BYTES {
         bail!("RPC response exceeds the 2 MiB wire bound")
     }
@@ -346,25 +429,42 @@ where
         .ok_or_else(|| anyhow!("RPC {method} response has no result"))
 }
 
-async fn rpc(url: &RpcUrl, method: &str, params: Value) -> Result<Value> {
-    let tcp = TcpStream::connect((url.host.as_str(), url.port))
+fn rpc_host_header(url: &RpcUrl) -> String {
+    let host = if url.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+        format!("[{}]", url.host)
+    } else {
+        url.host.clone()
+    };
+    if (url.tls && url.port == 443) || (!url.tls && url.port == 80) {
+        host
+    } else {
+        format!("{host}:{}", url.port)
+    }
+}
+
+async fn rpc(target: &ResolvedRpc, method: &str, params: Value) -> Result<Value> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(target.address))
         .await
-        .with_context(|| format!("connect to scoped RPC host {}:{}", url.host, url.port))?;
-    if !url.tls {
+        .map_err(|_| anyhow!("RPC connect timed out"))?
+        .with_context(|| format!("connect to pinned RPC address {}", target.address))?;
+    if !target.url.tls {
         let mut tcp = tcp;
-        return rpc_on(&mut tcp, url, method, params).await;
+        return rpc_on(&mut tcp, &target.url, method, params).await;
     }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from(url.host.clone())
+    let name = rustls::pki_types::ServerName::try_from(target.url.host.clone())
         .map_err(|_| anyhow!("invalid TLS RPC host"))?;
-    let mut tls = TlsConnector::from(Arc::new(config))
-        .connect(name, tcp)
-        .await?;
-    rpc_on(&mut tls, url, method, params).await
+    let mut tls = timeout(
+        CONNECT_TIMEOUT,
+        TlsConnector::from(Arc::new(config)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| anyhow!("RPC TLS handshake timed out"))??;
+    rpc_on(&mut tls, &target.url, method, params).await
 }
 
 fn quantity(value: &Value) -> Result<u64> {
@@ -404,10 +504,26 @@ fn rpc_quantity(method: &str, value: Value) -> Result<Value> {
 }
 
 pub async fn execute_chain(args: ChainRequest) -> Result<Value> {
+    let slots = CHAIN_OPERATION_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_CHAIN_OPERATIONS)))
+        .clone();
+    timeout(OPERATION_TIMEOUT, async move {
+        let _permit = slots
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("chain operation limiter closed"))?;
+        execute_chain_inner(args).await
+    })
+    .await
+    .map_err(|_| anyhow!("chain operation exceeded the 30 second bound"))?
+}
+
+async fn execute_chain_inner(args: ChainRequest) -> Result<Value> {
     allowed_chain(args.chain_id, args.allow_testnet)?;
     let url = RpcUrl::parse(&args.rpc_url)?;
     enforce_local_rpc_host(args.chain_id, &url.host)?;
-    let actual = quantity(&rpc(&url, "eth_chainId", json!([])).await?)?;
+    let target = resolve_rpc(url, args.chain_id).await?;
+    let actual = quantity(&rpc(&target, "eth_chainId", json!([])).await?)?;
     if actual != args.chain_id {
         bail!(
             "RPC chain ID {actual} does not match approved --chain-id {}",
@@ -419,15 +535,15 @@ pub async fn execute_chain(args: ChainRequest) -> Result<Value> {
             validate_hex("address", &address, Some(20))?;
             let balance = rpc_quantity(
                 "eth_getBalance",
-                rpc(&url, "eth_getBalance", json!([address, block])).await?,
+                rpc(&target, "eth_getBalance", json!([address, block])).await?,
             )?;
             let transaction_count = rpc_quantity(
                 "eth_getTransactionCount",
-                rpc(&url, "eth_getTransactionCount", json!([address, block])).await?,
+                rpc(&target, "eth_getTransactionCount", json!([address, block])).await?,
             )?;
             let code = rpc_hex_data(
                 "eth_getCode",
-                rpc(&url, "eth_getCode", json!([address, block])).await?,
+                rpc(&target, "eth_getCode", json!([address, block])).await?,
                 None,
             )?;
             json!({"chain_id":actual,"address":address,"block":block,"balance":balance,"transaction_count":transaction_count,"code":code})
@@ -440,14 +556,14 @@ pub async fn execute_chain(args: ChainRequest) -> Result<Value> {
             validate_hex("address", &address, Some(20))?;
             let code = rpc_hex_data(
                 "eth_getCode",
-                rpc(&url, "eth_getCode", json!([address, block])).await?,
+                rpc(&target, "eth_getCode", json!([address, block])).await?,
                 None,
             )?;
             let storage = if let Some(slot) = storage_slot {
                 validate_hex("storage slot", &slot, None)?;
                 Some(rpc_hex_data(
                     "eth_getStorageAt",
-                    rpc(&url, "eth_getStorageAt", json!([address, slot, block])).await?,
+                    rpc(&target, "eth_getStorageAt", json!([address, slot, block])).await?,
                     Some(32),
                 )?)
             } else {
@@ -472,7 +588,7 @@ pub async fn execute_chain(args: ChainRequest) -> Result<Value> {
             }
             let result = rpc_hex_data(
                 "eth_call",
-                rpc(&url, "eth_call", json!([call, block])).await?,
+                rpc(&target, "eth_call", json!([call, block])).await?,
                 None,
             )?;
             json!({"chain_id":actual,"to":to,"block":block,"result":result})
@@ -486,9 +602,13 @@ pub async fn execute_chain(args: ChainRequest) -> Result<Value> {
             if signed_tx.len() <= 4 {
                 bail!("signed transaction is empty")
             }
+            let before_send = quantity(&rpc(&target, "eth_chainId", json!([])).await?)?;
+            if before_send != args.chain_id {
+                bail!("RPC chain ID changed before broadcast")
+            }
             let transaction_hash = rpc_hex_data(
                 "eth_sendRawTransaction",
-                rpc(&url, "eth_sendRawTransaction", json!([signed_tx])).await?,
+                rpc(&target, "eth_sendRawTransaction", json!([signed_tx])).await?,
                 Some(32),
             )?;
             json!({"chain_id":actual,"transaction_hash":transaction_hash})
@@ -527,9 +647,13 @@ pub async fn execute_chain(args: ChainRequest) -> Result<Value> {
                 )?)
             );
             let transaction_hash = if broadcast {
+                let before_send = quantity(&rpc(&target, "eth_chainId", json!([])).await?)?;
+                if before_send != args.chain_id {
+                    bail!("RPC chain ID changed before broadcast")
+                }
                 Some(rpc_hex_data(
                     "eth_sendRawTransaction",
-                    rpc(&url, "eth_sendRawTransaction", json!([signed])).await?,
+                    rpc(&target, "eth_sendRawTransaction", json!([signed])).await?,
                     Some(32),
                 )?)
             } else {
@@ -574,6 +698,18 @@ mod tests {
         assert!(RpcUrl::parse("http://127.0.0.1:8545/a b").is_err());
         let too_large = format!("0x{}", "00".repeat(MAX_TRANSACTION_BYTES + 1));
         assert!(validate_transaction_hex("transaction", &too_large).is_err());
+        assert!(
+            validate_approved_rpc_url("http://localhost:8545", "http://localhost:8546").is_err()
+        );
+        assert!(is_forbidden_public_rpc_ip(
+            "169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_forbidden_public_rpc_ip(
+            "100.100.100.200".parse().unwrap()
+        ));
+        assert!(!is_forbidden_public_rpc_ip("8.8.8.8".parse().unwrap()));
+        let ipv6 = RpcUrl::parse("http://[::1]:8545/rpc").unwrap();
+        assert_eq!(rpc_host_header(&ipv6), "[::1]:8545");
     }
 
     #[test]
@@ -644,7 +780,12 @@ mod tests {
                 stream.write_all(&body).await.unwrap();
             }
         });
-        let url = RpcUrl::parse(&format!("http://{address}/rpc")).unwrap();
+        let url = resolve_rpc(
+            RpcUrl::parse(&format!("http://{address}/rpc")).unwrap(),
+            31337,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             quantity(&rpc(&url, "eth_chainId", json!([])).await.unwrap()).unwrap(),
             31337
@@ -680,5 +821,33 @@ mod tests {
             "0x6000"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_rpc_response_is_bounded() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let err = execute_chain(ChainRequest {
+            rpc_url: format!("http://{address}/rpc"),
+            chain_id: 31337,
+            allow_testnet: false,
+            command: ChainCommand::Call {
+                to: "0x0000000000000000000000000000000000000000".into(),
+                data: "0x".into(),
+                from: None,
+                block: "latest".into(),
+            },
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        server.abort();
     }
 }
