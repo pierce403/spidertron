@@ -82,11 +82,6 @@ pub(crate) fn ambiguous_message(list: &[NodeRecord]) -> String {
     )
 }
 
-/// The discovery record for `url`, when a live node has one.
-pub(crate) fn record_for_url(url: &str) -> Option<NodeRecord> {
-    scan().live.into_iter().find(|r| same_api_address(&r.api_url, url))
-}
-
 fn record_json(record: &NodeRecord, selected: Option<&str>) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
     value["default_address"] = json!(record.on_default_address());

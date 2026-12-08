@@ -360,6 +360,11 @@ async fn cli_pairing_prints_a_code_the_operator_approves_and_collects_the_token(
     assert!(ok, "{err}");
     let token = field(&out, "Token:").expect("token");
     assert!(token.starts_with("spdr_") && out.contains("Approved as read_only."), "{out}");
+    // With an explicit --api-url the node is described from its own status, and no other
+    // node is looked for.
+    assert!(out.contains(&format!("Paired with: node {} v", node.runtime.identity.node_id)), "{out}");
+    assert!(out.contains(&format!("Control API: {api_url} (pass --api-url {api_url}")) && out.contains(&format!("Proxy: {}", node.proxy_addr)), "{out}");
+    assert_eq!(out.matches(&token).count(), 1, "{out}");
     let (ok, _, err) = run_cli_plain(&api_url, None, &["pair", "--request-id", &id, "--secret", &secret]).await;
     assert!(!ok && err.contains("already been collected"), "{err}");
     let (ok, _, err) = run_cli(&api_url, &token, &["status"]).await;

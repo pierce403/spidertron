@@ -1204,17 +1204,20 @@ impl ApiClient {
 }
 
 /// Which node an agent just paired with and the addresses it should use from now on.
-/// Never carries a token.
+/// Never carries a token. With an explicit `--api-url` no other node is contacted: what is
+/// known comes from that node's `/api/status`, read with the agent's new token.
 async fn paired_node_summary(cli: &Cli, token: Option<&str>) -> Value {
     let Ok(resolved) = nodes::resolve_api(cli) else { return Value::Null };
-    let record = resolved.record.clone().or_else(|| nodes::record_for_url(&resolved.url));
+    let record = resolved.record.clone();
     let mut proxy = record.as_ref().and_then(|r| r.primary_proxy().map(str::to_string));
-    if proxy.is_none() {
+    let mut node = record.as_ref().map(|r| json!({ "kind": r.kind, "version": r.version, "instance_id": r.instance_id, "pid": r.pid }));
+    if proxy.is_none() || node.is_none() {
         if let (Some(token), Ok(mut probe)) = (token, ApiClient::new(cli)) {
             probe.token = Some(token.to_string());
             probe.pairing_secret = None;
             if let Ok(status) = probe.request_json("GET", "/api/status", None).await {
-                proxy = status["proxy_addr"].as_str().map(str::to_string);
+                proxy = proxy.or_else(|| status["proxy_addr"].as_str().map(str::to_string));
+                node = node.or_else(|| status["version"].as_str().map(|version| json!({ "version": version, "node_id": status["node_id"] })));
             }
         }
     }
@@ -1223,7 +1226,7 @@ async fn paired_node_summary(cli: &Cli, token: Option<&str>) -> Value {
         "api_url_is_default": spidertron_core::node_discovery::same_api_address(&resolved.url, spidertron_core::node_discovery::DEFAULT_API_URL),
         "api_url_chosen_by": if resolved.explicit { "api_url_option" } else if resolved.record.is_some() { "discovery" } else { "default" },
         "proxy_addr": proxy,
-        "node": record.map(|r| json!({ "kind": r.kind, "version": r.version, "instance_id": r.instance_id, "pid": r.pid })),
+        "node": node,
     })
 }
 
@@ -1237,10 +1240,11 @@ fn merge_node_summary(out: &mut Value, node: &Value) {
 
 fn print_node_summary(node: &Value) {
     let api_url = node["api_url"].as_str().unwrap_or_default();
+    let text = |n: &serde_json::Map<String, Value>, key: &str| n.get(key).and_then(Value::as_str).unwrap_or("?").to_string();
     match node["node"].as_object() {
-        Some(n) => println!("Paired with: {} node v{} (instance {}) at {api_url}",
-            n.get("kind").and_then(Value::as_str).unwrap_or("?"), n.get("version").and_then(Value::as_str).unwrap_or("?"),
-            n.get("instance_id").and_then(Value::as_str).unwrap_or("?")),
+        Some(n) if n.contains_key("instance_id") => println!("Paired with: {} node v{} (instance {}) at {api_url}",
+            text(n, "kind"), text(n, "version"), text(n, "instance_id")),
+        Some(n) => println!("Paired with: node {} v{} at {api_url}", text(n, "node_id"), text(n, "version")),
         None => println!("Paired with: the node at {api_url}"),
     }
     if node["api_url_is_default"] != true {
