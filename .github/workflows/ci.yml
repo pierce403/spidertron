@@ -127,25 +127,43 @@ jobs:
             xvfb \
             xauth
 
+      # Diagnosis (2026-12-08): linux-x86_64 jobs lose the runner and every log during the test
+      # step. GitHub still shows which step was in progress, so the Chrome-backed browser session
+      # tests run one per step first; the step left in progress names the test.
+      - name: Compile workspace tests
+        if: matrix.target == 'linux-x86_64'
+        run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }} --no-run
+
+      - name: "Browser sessions: browser_session_routes_check_roles_without_chrome"
+        if: matrix.target == 'linux-x86_64'
+        timeout-minutes: 6
+        run: cargo +1.91.1 test --locked -p spidertron-node --target ${{ matrix.rust_target }} --test browser_sessions -- --exact browser_session_routes_check_roles_without_chrome --nocapture
+
+      - name: "Browser sessions: browser_session_virtual_authenticator_registers_and_asserts"
+        if: matrix.target == 'linux-x86_64'
+        timeout-minutes: 6
+        run: cargo +1.91.1 test --locked -p spidertron-node --target ${{ matrix.rust_target }} --test browser_sessions -- --exact browser_session_virtual_authenticator_registers_and_asserts --nocapture
+
+      - name: "Browser sessions: browser_session_drives_synthetic_spa_through_project_gates"
+        if: matrix.target == 'linux-x86_64'
+        timeout-minutes: 6
+        run: cargo +1.91.1 test --locked -p spidertron-node --target ${{ matrix.rust_target }} --test browser_sessions -- --exact browser_session_drives_synthetic_spa_through_project_gates --nocapture
+
+      - name: "Browser sessions: browser_session_budget_expiry_and_node_shutdown_stop_chrome"
+        if: matrix.target == 'linux-x86_64'
+        timeout-minutes: 6
+        run: cargo +1.91.1 test --locked -p spidertron-node --target ${{ matrix.rust_target }} --test browser_sessions -- --exact browser_session_budget_expiry_and_node_shutdown_stop_chrome --nocapture
+
+      - name: List processes left by the browser session tests
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          ps -eo pid,ppid,pgid,stat,etime,rss,args --forest | cut -c1-200 | grep -iE "chrom|spidertron" || echo "none"
+          free -m; df -h / /tmp
+
       - name: Run full workspace unit & loopback integration tests
         # A hung test fails the step with its log kept; a job-level timeout cancels it and loses the log.
-        timeout-minutes: 30
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" != Linux ]; then
-            exec cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
-          fi
-          # Linux: compile first, then bound the test run itself and print the process tree if it hangs.
-          cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }} --no-run
-          ( sleep 720 </dev/null >/dev/null 2>&1
-            echo "::warning::workspace tests still running after 12 minutes"
-            ps -eo pid,ppid,pgid,stat,etime,rss,args --forest | cut -c1-220 | head -150
-            free -m ) &
-          watchdog=$!
-          status=0
-          timeout -k 30 900 cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }} || status=$?
-          kill "$watchdog" 2>/dev/null || true
-          exit "$status"
+        timeout-minutes: 25
+        run: cargo +1.91.1 test --locked --workspace --target ${{ matrix.rust_target }}
 
       - name: Verify PostgreSQL store and node on a live database
         if: matrix.target == 'linux-x86_64'
