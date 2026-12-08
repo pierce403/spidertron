@@ -1,0 +1,231 @@
+//! C1 public-source research: scoped API roles, durable citations, and target-history isolation.
+
+use serde_json::{json, Value};
+use spidertron_core::http::{decoded_body_view, find_header_end, parse_raw_response};
+use spidertron_node::{NodeConfig, RunningNode};
+use spidertron_proxy::wire::read_raw_http_response;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn http_call(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n"
+    );
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+    } else {
+        request.push_str("\r\n");
+    }
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let raw = read_raw_http_response(&mut stream, &mut Vec::new(), method)
+        .await
+        .unwrap();
+    let parsed = parse_raw_response(&raw).unwrap();
+    let offset = find_header_end(&raw)
+        .map(|(_, o, _)| o)
+        .unwrap_or(raw.len());
+    (
+        parsed.status_code,
+        String::from_utf8_lossy(&decoded_body_view(&raw, &parsed.headers, offset)).into_owned(),
+    )
+}
+
+fn as_json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
+}
+
+async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8(request).unwrap());
+                let body = b"<html><title>Public Fixture Advisory</title></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            });
+        }
+    });
+    (port, requests, task)
+}
+
+fn empty_exchanges(value: &Value) -> bool {
+    value.as_array().is_some_and(Vec::is_empty)
+        || value["exchanges"].as_array().is_some_and(Vec::is_empty)
+}
+
+#[tokio::test]
+async fn research_is_scoped_durable_and_never_enters_target_history() {
+    let (source_port, requests, fixture_task) = fixture().await;
+    let temp = std::env::temp_dir().join(format!(
+        "spidertron-c1-research-{}",
+        spidertron_core::attribution::new_id()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let db = temp.join("research.db");
+    let root = "c1-root-token";
+
+    let node = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: Some(db.clone()),
+        database_url: None,
+        auth_token: Some(root.into()),
+        upstream_proxy: None,
+        default_project_name: "research-target".into(),
+        no_auto_update: true,
+        discovery: None,
+    })
+    .await
+    .unwrap();
+    let (status, body) = http_call(node.api_addr, "GET", "/api/status", root, None).await;
+    assert_eq!(status, 200, "{body}");
+    let pid = as_json(&body)["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mint = |role: &str, principal: &str| {
+        json!({"name": principal, "principal": principal, "role": role, "project_ids": [&pid]})
+            .to_string()
+    };
+    let (status, body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/tokens",
+        root,
+        Some(&mint("request_gen", "c1-researcher")),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let request_token = as_json(&body)["token"].as_str().unwrap().to_string();
+    let (status, body) = http_call(
+        node.api_addr,
+        "POST",
+        "/api/tokens",
+        root,
+        Some(&mint("read_only", "c1-auditor")),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let read_token = as_json(&body)["token"].as_str().unwrap().to_string();
+
+    let run_body = json!({
+        "enabled": true,
+        "allowed_domains": ["127.0.0.1"],
+        "sources": [format!("http://127.0.0.1:{source_port}/advisory")],
+        "allow_private_networks": true,
+        "max_bytes_per_source": 4096,
+        "max_total_bytes": 4096,
+        "timeout_ms": 2000
+    })
+    .to_string();
+    let route = format!("/api/projects/{pid}/research/runs");
+    let (status, denied) =
+        http_call(node.api_addr, "POST", &route, &read_token, Some(&run_body)).await;
+    assert_eq!(
+        status, 403,
+        "read-only unexpectedly started research: {denied}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "denied call reached source"
+    );
+
+    let (status, body) = http_call(
+        node.api_addr,
+        "POST",
+        &route,
+        &request_token,
+        Some(&run_body),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let run = as_json(&body);
+    assert_eq!(run["citations"].as_array().unwrap().len(), 1, "{run}");
+    assert_eq!(run["citations"][0]["title"], "Public Fixture Advisory");
+    assert_eq!(run["errors"].as_array().unwrap().len(), 0, "{run}");
+    let run_id = run["id"].as_str().unwrap().to_string();
+    let source_request = requests.lock().unwrap().first().cloned().unwrap();
+    assert!(source_request.starts_with("GET /advisory HTTP/1.1\r\n"));
+    assert!(source_request.contains("User-Agent: Spidertron-Public-Research/1\r\n"));
+    assert!(!source_request
+        .to_ascii_lowercase()
+        .contains("authorization:"));
+    assert!(!source_request.to_ascii_lowercase().contains("cookie:"));
+
+    let history = format!("/api/projects/{pid}/exchanges?limit=50");
+    let (status, body) = http_call(node.api_addr, "GET", &history, &read_token, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        empty_exchanges(&as_json(&body)),
+        "research leaked into target History: {body}"
+    );
+    node.shutdown();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let restarted = RunningNode::start(NodeConfig {
+        api_addr: "127.0.0.1:0".into(),
+        proxy_addr: "127.0.0.1:0".into(),
+        db_path: Some(db),
+        database_url: None,
+        auth_token: Some(root.into()),
+        upstream_proxy: None,
+        default_project_name: "research-target".into(),
+        no_auto_update: true,
+        discovery: None,
+    })
+    .await
+    .unwrap();
+    let (status, body) = http_call(restarted.api_addr, "GET", &route, &read_token, None).await;
+    assert_eq!(
+        status, 200,
+        "scoped token or ledger did not survive restart: {body}"
+    );
+    let runs = as_json(&body);
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1, "{runs}");
+    assert_eq!(runs["runs"][0]["id"], run_id);
+    assert_eq!(
+        runs["runs"][0]["citations"][0]["title"],
+        "Public Fixture Advisory"
+    );
+    let (status, body) = http_call(restarted.api_addr, "GET", &history, &read_token, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        empty_exchanges(&as_json(&body)),
+        "restart introduced target History: {body}"
+    );
+
+    restarted.shutdown();
+    fixture_task.abort();
+    let _ = std::fs::remove_dir_all(temp);
+}

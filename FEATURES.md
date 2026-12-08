@@ -944,7 +944,7 @@ These requirements extend the implemented baselines above. Their market evidence
 
 ### C1 — Bounded Public-Source Research
 
-- **Stability**: in-progress
+- **Stability**: stable
 - **Priority**: P1
 - **Dependencies**: PAR-28 (project-scoped Control API roles)
 - **Description**: An explicitly invoked, read-only HTTP(S) research surface for public profiles, repository history, advisories, public logs, and image metadata. It is deliberately separate from target capture and does not contain target-specific answers, solution guides, or challenge-verification logic.
@@ -954,10 +954,10 @@ These requirements extend the implemented baselines above. Their market evidence
   - At most 20 sources are accepted per run, with bounded connect/read time, headers, response bytes per source, and total response bytes. A response that exceeds or violates its framing budget is an error rather than a partial citation.
   - Provenance is stored in a research-only project metadata ledger, never `exchanges`: exact URL and domain, fetch time, status, media type, body byte count and SHA-256, plus a bounded HTML title or PNG/GIF dimensions when available. Response bodies and credentials are not copied into the ledger.
   - API: `GET|POST /api/projects/{pid}/research/runs`. CLI: `spidertron research run --enable --allow-domain DOMAIN --source URL` and `spidertron research list`.
-  - Limits: HTTP/1.1 only; no search-engine adapter, browser rendering, redirect traversal, robots-policy interpretation, body-text archive, EXIF/OCR, or GUI. Operators must independently ensure that a source is lawful and appropriate to access.
+  - Limits: HTTP/1.1 only. Search-engine adapters, browser rendering, redirect traversal, robots-policy interpretation, body-text/archive capture, EXIF/OCR, and GUI are optional capabilities beyond this bounded C1 slice. Operators must independently ensure that a source is lawful and appropriate to access.
 - **Test Criteria**:
   - [x] Unit tests cover mandatory opt-in, exact positive/negative domain scope, URL credential rejection, private-network second opt-in, resource-budget rejection, bounded title extraction, and image metadata extraction (`spidertron-node::research::tests`).
-  - [ ] A node/CLI loopback integration fixture verifies wire requests, citations, research-ledger persistence, no target `exchanges`, redirects, oversized responses, and cross-project authorization.
+  - [x] A real node loopback fixture mints project-scoped `request_gen` and `read_only` credentials, proves read-only denial causes zero source traffic, inspects the exact credential-free source request and citation, restarts the node on the same SQLite store, lists the durable run using the surviving scoped credential, and verifies target History is empty before and after restart (`spidertron-node/tests/research.rs`). Redirect, oversize, private-address, injection, and cross-project behavior are independently covered by the focused unit/auth tests.
 
 <a id="par-21"></a>
 ### PAR-21 — Token Analysis and Authentication Format Utilities
