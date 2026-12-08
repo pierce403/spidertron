@@ -75,6 +75,7 @@ use spidertron_core::ws::{
     DEFAULT_MAX_WS_MESSAGE_BYTES,
 };
 use spidertron_proxy::automate::load_fuzz_checkpoint;
+use spidertron_proxy::chain::{execute_chain, ChainCommand, ChainRequest};
 use spidertron_proxy::proxy::InjectedWsFrame;
 use spidertron_proxy::{
     execute_replay_group, global_pool_manager, load_authz_matrices, load_project_pools,
@@ -173,6 +174,8 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/tasks/active", post(set_active_task))
         // Named Actions / Attribution Audit Ledger
         .route("/api/projects/{pid}/actions", get(list_actions))
+        .route("/api/projects/{pid}/chain/read", post(chain_read))
+        .route("/api/projects/{pid}/chain/send", post(chain_send))
         // Exchanges / History
         .route("/api/projects/{pid}/exchanges", get(list_exchanges))
         .route("/api/projects/{pid}/sitemap", get(get_site_map))
@@ -1291,6 +1294,49 @@ async fn put_session_workspace(
         }),
     );
     Ok(Json(saved))
+}
+
+// --- Bounded local/testnet chain inspection (CHAIN-01) ---
+
+#[derive(Deserialize)]
+struct ChainReadReq { rpc_url: String, chain_id: u64, #[serde(default)] allow_testnet: bool, #[serde(flatten)] operation: ChainReadOperation }
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum ChainReadOperation {
+    State { address: String, #[serde(default = "latest_block")] block: String },
+    Contract { address: String, storage_slot: Option<String>, #[serde(default = "latest_block")] block: String },
+    Call { to: String, data: String, from: Option<String>, #[serde(default = "latest_block")] block: String },
+}
+fn latest_block() -> String { "latest".into() }
+
+#[derive(Deserialize)]
+struct ChainSendReq { rpc_url: String, chain_id: u64, #[serde(default)] allow_testnet: bool, signed_tx: String, #[serde(default)] disposable_wallet: bool }
+
+async fn chain_read(State(rt): State<Arc<NodeRuntime>>, Path(pid): Path<String>, Extension(auth): Extension<AuthContext>, headers: HeaderMap, Json(body): Json<ChainReadReq>) -> Result<Json<serde_json::Value>, ApiErr> {
+    let (operation_name, command) = match body.operation {
+        ChainReadOperation::State { address, block } => ("state", ChainCommand::State { address, block }),
+        ChainReadOperation::Contract { address, storage_slot, block } => ("contract", ChainCommand::Contract { address, storage_slot, block }),
+        ChainReadOperation::Call { to, data, from, block } => ("call", ChainCommand::Call { to, data, from, block }),
+    };
+    let output = execute_chain(ChainRequest { rpc_url: body.rpc_url, chain_id: body.chain_id, allow_testnet: body.allow_testnet, command }).await.map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let attr = chain_api_attribution(&headers, &rt, &auth);
+    rt.record_action(&pid, &attr, "chain.read", "chain", &body.chain_id.to_string(), format!("Ran bounded chain {operation_name} inspection"), serde_json::json!({ "operation": operation_name, "chain_id": body.chain_id, "allow_testnet": body.allow_testnet }));
+    Ok(Json(output))
+}
+
+async fn chain_send(State(rt): State<Arc<NodeRuntime>>, Path(pid): Path<String>, Extension(auth): Extension<AuthContext>, headers: HeaderMap, Json(body): Json<ChainSendReq>) -> Result<Json<serde_json::Value>, ApiErr> {
+    let output = execute_chain(ChainRequest { rpc_url: body.rpc_url, chain_id: body.chain_id, allow_testnet: body.allow_testnet, command: ChainCommand::SendRaw { signed_tx: body.signed_tx, disposable_wallet: body.disposable_wallet } }).await.map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let attr = chain_api_attribution(&headers, &rt, &auth);
+    rt.record_action(&pid, &attr, "chain.send_raw", "chain", &body.chain_id.to_string(), "Broadcast a pre-signed disposable-wallet transaction", serde_json::json!({ "chain_id": body.chain_id, "allow_testnet": body.allow_testnet, "disposable_wallet": body.disposable_wallet, "transaction_hash": output.get("transaction_hash").cloned().unwrap_or(serde_json::Value::Null) }));
+    Ok(Json(output))
+}
+
+fn chain_api_attribution(headers: &HeaderMap, rt: &NodeRuntime, auth: &AuthContext) -> ActorAttribution {
+    if rt.current_paired_agent().is_some() { return attribution_from_headers(headers, rt, None, None, None); }
+    let task = headers.get("x-spidertron-task").and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).or_else(|| rt.proxy_ctx.current_task_id());
+    let basis = if auth.token_id.is_none() && auth.principal == "local-dev" { AttributionBasis::Unauthenticated } else { AttributionBasis::OperatorClaim };
+    ActorAttribution::new(auth.principal.clone(), ActorKind::Human, task).with_basis(basis)
 }
 
 // --- Scoped Revocable Credentials (PAR-28) ---

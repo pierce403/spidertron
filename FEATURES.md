@@ -774,11 +774,13 @@ These requirements extend the implemented baselines above. Their market evidence
   - `state` reads native balance, transaction count and deployed bytecode; `contract` reads bytecode and an optional storage slot; `call` performs a read-only `eth_call` with exact hexadecimal calldata.
   - `sign-legacy` constructs bounded legacy EIP-155 transfers, calls or contract-creation transactions and signs them offline from either a permission-restricted key file or a named environment variable. A raw private key is never accepted as a command argument, printed, logged or stored; signing and optional broadcast require `--disposable-wallet`. `send-raw` submits an already-signed transaction under the same gate. EIP-1559 typed transactions are not yet supported.
   - RPC wire responses are capped at 2 MiB and transaction/calldata inputs at 128 KiB. Responses must match JSON-RPC 2.0 and request ID 1 before a result is accepted.
-  - The verified slice is a direct headless CLI workflow. Chain RPC calls are not project-scoped exchanges and do not currently enter the Spidertron action ledger or desktop UI.
+  - The same implementation backs project-scoped Control API routes: `POST /api/projects/{pid}/chain/read` accepts `state`, `contract`, or `call` for `read_only`, `request_gen`, and admin credentials; `POST /api/projects/{pid}/chain/send` accepts only a pre-signed transaction and requires `request_gen` or admin. Both apply the same chain-ID/testnet gates. The send route requires `disposable_wallet: true`; neither route accepts a private key, and successful calls enter the project action ledger with authenticated caller/task attribution without storing the RPC URL or signed transaction.
+  - Chain RPC calls are not stored as project exchanges and there is no desktop UI.
   - This capability does not implement Ethereum identity binding, reputation, `scantoken`, contract deployment, wallet recovery, or Phase 2 networking.
 - **Test Criteria**:
   - [x] Unit tests reject mainnet, unknown chains, malformed addresses/data, unconfirmed testnets, credential-bearing RPC URLs and unconfirmed signing/sends; the official EIP-155 signing vector verifies deterministic secp256k1/Keccak/RLP output.
-  - [x] A synthetic loopback JSON-RPC fixture verifies chain-ID pinning and wallet/contract state calls without external traffic (`spidertron-cli::cmd_chain::tests`).
+  - [x] A synthetic loopback JSON-RPC fixture verifies chain-ID pinning and wallet/contract state calls without external traffic (`spidertron-proxy::chain::tests`).
+  - [x] A node fixture verifies project-confined read and pre-signed broadcast routes, authenticated action attribution, wrong-chain refusal, cross-project refusal, and read-only mutation denial against synthetic loopback RPC only (`spidertron-node::api_integration::chain_control_api_is_project_scoped_role_gated_pinned_and_audited`).
 
 <a id="par-12"></a>
 ### PAR-12 — API Definitions and Structured Protocol Testing

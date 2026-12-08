@@ -4,6 +4,7 @@ mod browser_crawl;
 pub mod browser_sessions;
 mod browser_state;
 pub mod ca;
+pub mod chain;
 pub mod discovery;
 pub mod events;
 pub mod h2_transport;

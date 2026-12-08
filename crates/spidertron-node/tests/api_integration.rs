@@ -4,6 +4,40 @@ use spidertron_proxy::wire::read_raw_http_response;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+async fn chain_rpc_fixture(expected: Vec<(&'static str, serde_json::Value)>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { for (method, response) in expected {
+        let (mut stream, _) = listener.accept().await.unwrap(); let mut wire = Vec::new();
+        loop { let mut buf = [0u8; 2048]; let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap(); assert!(n > 0); wire.extend_from_slice(&buf[..n]);
+            let Some((_, head, _)) = find_header_end(&wire) else { continue }; let header = String::from_utf8_lossy(&wire[..head]);
+            let length = header.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap(); if wire.len() >= head + length { break; } }
+        let request: serde_json::Value = serde_json::from_slice(&wire[find_header_end(&wire).unwrap().1..]).unwrap(); assert_eq!(request["method"], method);
+        let body = serde_json::to_vec(&response).unwrap(); stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap(); stream.write_all(&body).await.unwrap();
+    }}); (addr, task)
+}
+
+#[tokio::test]
+async fn chain_control_api_is_project_scoped_role_gated_pinned_and_audited() {
+    use spidertron_core::auth::ApiTokenRole;
+    let node = RunningNode::start(NodeConfig { api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(), db_path: None, database_url: None, auth_token: Some("chain-admin-token".into()), upstream_proxy: None, default_project_name: "chain-a".into(), no_auto_update: true, discovery: None }).await.unwrap();
+    let project_a = node.runtime.store.list_projects().unwrap()[0].id.clone(); let project_b = node.runtime.store.create_project("chain-b", "isolation", "fabian").unwrap().id;
+    for task_id in ["task-chain", "task-send"] { let now = spidertron_core::attribution::now_ms(); node.runtime.store.create_task(&spidertron_store::TaskRecord { id: task_id.into(), project_id: project_a.clone(), title: task_id.into(), description: String::new(), status: "open".into(), assignee: String::new(), external_ref: String::new(), created_by: "fabian".into(), created_at_ms: now, updated_at_ms: now }).unwrap(); }
+    let (_, read_token) = node.runtime.create_api_token("reader".into(), "reader".into(), ApiTokenRole::ReadOnly, vec![project_a.clone()], None).unwrap();
+    let (_, send_token) = node.runtime.create_api_token("sender".into(), "sender".into(), ApiTokenRole::RequestGen, vec![project_a.clone()], None).unwrap();
+    let rpc_body = |addr: std::net::SocketAddr, operation: serde_json::Value| { let mut body = serde_json::json!({"rpc_url":format!("http://{addr}/rpc"),"chain_id":31337}); body.as_object_mut().unwrap().extend(operation.as_object().unwrap().clone()); body.to_string() };
+    let id = serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x7a69"});
+    let (read_rpc, read_task) = chain_rpc_fixture(vec![("eth_chainId", id.clone()), ("eth_getBalance", serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x2a"})), ("eth_getTransactionCount", serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x3"})), ("eth_getCode", serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x6000"}))]).await;
+    let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{project_a}/chain/read"), Some(&read_token), Some("spoofed"), Some("task-chain"), Some(&rpc_body(read_rpc, serde_json::json!({"operation":"state","address":"0x0000000000000000000000000000000000000000"})))).await; assert_eq!(code, 200, "{body}"); read_task.await.unwrap();
+    let (cross, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{project_b}/chain/read"), Some(&read_token), None, None, Some(&rpc_body(read_rpc, serde_json::json!({"operation":"state","address":"0x0000000000000000000000000000000000000000"})))).await; assert_eq!(cross, 403);
+    let (denied, _) = http_call(node.api_addr, "POST", &format!("/api/projects/{project_a}/chain/send"), Some(&read_token), None, None, Some(&serde_json::json!({"rpc_url":"http://127.0.0.1:1","chain_id":31337,"signed_tx":"0xc001","disposable_wallet":true}).to_string())).await; assert_eq!(denied, 403);
+    let (wrong_rpc, wrong_task) = chain_rpc_fixture(vec![("eth_chainId", serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x539"}))]).await;
+    let (wrong, wrong_body) = http_call(node.api_addr, "POST", &format!("/api/projects/{project_a}/chain/read"), Some(&read_token), None, None, Some(&rpc_body(wrong_rpc, serde_json::json!({"operation":"call","to":"0x0000000000000000000000000000000000000000","data":"0x"})))).await; assert_eq!(wrong, 400, "{wrong_body}"); wrong_task.await.unwrap();
+    let (send_rpc, send_task) = chain_rpc_fixture(vec![("eth_chainId", id), ("eth_sendRawTransaction", serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000000042"}))]).await;
+    let (sent, sent_body) = http_call(node.api_addr, "POST", &format!("/api/projects/{project_a}/chain/send"), Some(&send_token), None, Some("task-send"), Some(&serde_json::json!({"rpc_url":format!("http://{send_rpc}/rpc"),"chain_id":31337,"signed_tx":"0xc001","disposable_wallet":true}).to_string())).await; assert_eq!(sent, 200, "{sent_body}"); send_task.await.unwrap();
+    let actions = node.runtime.store.list_actions(&project_a, &spidertron_store::ActionFilter { limit: 100, ..Default::default() }).unwrap(); let read = actions.iter().find(|a| a.action_type == "chain.read").unwrap(); assert_eq!(read.actor_name, "reader"); assert_eq!(read.task_id.as_deref(), Some("task-chain")); let send = actions.iter().find(|a| a.action_type == "chain.send_raw").unwrap(); assert_eq!(send.actor_name, "sender"); assert_eq!(send.task_id.as_deref(), Some("task-send")); assert!(!serde_json::to_string(&actions).unwrap().contains("signed_tx")); node.shutdown();
+}
+
 async fn http_call(
     addr: std::net::SocketAddr,
     method: &str,

@@ -206,6 +206,7 @@ pub fn authorize_request(
                 // Offline analysis of uploaded bytes or a captured exchange; writes nothing
                 // but an audit row.
                 || path.ends_with("/artifacts/inspect")
+                || path.ends_with("/chain/read")
                 // Byte-exact payload building: no network, no stored state.
                 || path.starts_with("/api/tools/build/");
             if is_read || is_stateless_query {
@@ -260,7 +261,8 @@ pub fn authorize_request(
                 // Interactive browser sessions send target traffic like Replay does.
                 || path.contains("/browser/sessions")
                 // Public-source research sends bounded credential-free requests.
-                || path.ends_with("/research/runs");
+                || path.ends_with("/research/runs")
+                || path.ends_with("/chain/send");
 
             if allowed_mutation {
                 Ok(())
@@ -305,6 +307,15 @@ mod tests {
         assert_eq!(authorize_request(&read_only, "POST", "/api/projects/proj-a/browser/sessions").unwrap_err().1, "insufficient_role");
         assert_eq!(authorize_request(&read_only, "POST", "/api/projects/proj-a/browser/sessions/s/snapshot").unwrap_err().1, "insufficient_role");
         assert_eq!(authorize_request(&ctx(ApiTokenRole::RequestGen), "POST", "/api/projects/proj-b/browser/sessions").unwrap_err().1, "project_forbidden");
+    }
+
+    #[test]
+    fn chain_reads_are_read_only_but_broadcast_requires_request_generation() {
+        let ctx = |role| AuthContext { principal: "p".into(), role, allowed_projects: vec!["proj-a".into()], token_id: Some("t".into()) };
+        assert!(authorize_request(&ctx(ApiTokenRole::ReadOnly), "POST", "/api/projects/proj-a/chain/read").is_ok());
+        assert_eq!(authorize_request(&ctx(ApiTokenRole::ReadOnly), "POST", "/api/projects/proj-a/chain/send").unwrap_err().1, "insufficient_role");
+        assert!(authorize_request(&ctx(ApiTokenRole::RequestGen), "POST", "/api/projects/proj-a/chain/send").is_ok());
+        assert_eq!(authorize_request(&ctx(ApiTokenRole::RequestGen), "POST", "/api/projects/proj-b/chain/send").unwrap_err().1, "project_forbidden");
     }
 
     #[test]

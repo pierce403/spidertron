@@ -2238,11 +2238,9 @@ dependencies = [
  "base64",
  "clap",
  "hex",
- "k256",
  "rustls",
  "serde",
  "serde_json",
- "sha3",
  "spidertron-core",
  "spidertron-node",
  "spidertron-proxy",
@@ -2311,6 +2309,7 @@ dependencies = [
 name = "spidertron-proxy"
 version = "0.1.173"
 dependencies = [
+ "anyhow",
  "base64",
  "bytes",
  "dom_query",
@@ -2320,6 +2319,7 @@ dependencies = [
  "hex",
  "html5ever",
  "http",
+ "k256",
  "libc",
  "mime",
  "rcgen",
@@ -2331,6 +2331,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "sha3",
  "spidertron-core",
  "spidertron-store",
  "thiserror 2.0.21",
