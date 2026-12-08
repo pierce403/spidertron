@@ -14,7 +14,9 @@ use crate::wire::{
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
+use spidertron_core::attribution::{
+    new_id, now_ms, ActorAttribution, ActorKind, AttributionBasis, TrafficSource, SCOPED_TOKEN_PREFIX,
+};
 use spidertron_core::http::{
     find_header_end, header_value, is_websocket_upgrade, parse_raw_request, parse_raw_response,
     rewrite_proxy_request_for_origin_with_trace, split_host_port,
@@ -87,6 +89,19 @@ impl WsActiveRegistry {
     }
 }
 
+/// The identity bound to a verified proxy credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyCredentialIdentity {
+    pub actor_name: String,
+    pub actor_kind: ActorKind,
+}
+
+/// Verifies a credential-shaped proxy password (`spdr_...`) for a project and returns the
+/// identity bound to it, or `None` when it does not verify there. Installed by the node, which
+/// owns the credential store; a context without one rejects every proxy credential.
+pub type ProxyCredentialResolver =
+    Arc<dyn Fn(&str, &str) -> Option<ProxyCredentialIdentity> + Send + Sync>;
+
 pub struct ProxyContext {
     pub store: Arc<dyn ProjectStore>,
     pub ca: Arc<CertificateAuthority>,
@@ -98,6 +113,8 @@ pub struct ProxyContext {
     pub default_actor_name: RwLock<String>,
     pub upstream_proxy: RwLock<Option<String>>,
     pub wire_limits: RwLock<WireReadLimits>,
+    /// Verifies paired-agent credentials presented as the proxy password.
+    pub credential_resolver: RwLock<Option<ProxyCredentialResolver>>,
 }
 
 impl ProxyContext {
@@ -117,6 +134,19 @@ impl ProxyContext {
         *self.active_task_id.write().unwrap() = task_id;
     }
 
+    pub fn set_credential_resolver(&self, resolver: Option<ProxyCredentialResolver>) {
+        *self.credential_resolver.write().unwrap() = resolver;
+    }
+
+    /// The identity bound to `secret` in `project_id`, when it verifies.
+    pub fn verify_proxy_credential(&self, secret: &str, project_id: &str) -> Option<ProxyCredentialIdentity> {
+        let resolver = self.credential_resolver.read().unwrap().clone()?;
+        resolver(secret, project_id)
+    }
+
+    /// The legacy "default actor" setting. It is still accepted and reported by the Control
+    /// API, but it no longer labels proxy traffic: traffic without a credential is recorded as
+    /// `unattributed`, never under an operator-chosen name.
     pub fn current_default_actor(&self) -> String {
         self.default_actor_name.read().unwrap().clone()
     }
@@ -227,39 +257,106 @@ impl ProxyServer {
     }
 }
 
-/// Parse optional `Proxy-Authorization: Basic base64(actor:task_id)` attribution so autonomous
-/// agents routing through Spidertron get automatic named attribution and task linkage.
+/// Proxy traffic whose sender presented no usable credential. It is never labelled as the
+/// operator or as an agent, whatever the legacy default-actor setting says.
+fn unattributed_proxy_attribution(ctx: &ProxyContext) -> ActorAttribution {
+    ActorAttribution::proxy_default(ctx.current_task_id())
+}
+
+/// The `user` and `password` of a `Proxy-Authorization: Basic` header, trimmed.
+fn proxy_basic_credentials(headers: &[spidertron_core::http::RawHeader]) -> Option<(String, String)> {
+    let auth = header_value(headers, "proxy-authorization")?.trim();
+    let (scheme, b64) = auth.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = STANDARD.decode(b64.trim()).ok()?;
+    let text = String::from_utf8_lossy(&decoded);
+    let (user, pass) = text.split_once(':')?;
+    Some((user.trim().to_string(), pass.trim().to_string()))
+}
+
+/// Attribution of a proxied request, with how it was established:
+///
+/// * `Basic <task>:<spdr_ token>` — a credential. When it is a paired agent's token granted
+///   the active project, the request is that agent's (`proxy_credential`); the user part is
+///   an optional task ID. Otherwise the request is `unattributed` (`rejected_credential`).
+/// * `Basic <actor>:<task>` — an unverified claim (`proxy_claim`), kept for compatibility.
+/// * nothing — `unattributed` (`unauthenticated`).
 fn extract_proxy_attribution(
     headers: &[spidertron_core::http::RawHeader],
     ctx: &ProxyContext,
 ) -> ActorAttribution {
-    if let Some(auth) = header_value(headers, "proxy-authorization") {
-        if let Some(b64) = auth
-            .strip_prefix("Basic ")
-            .or_else(|| auth.strip_prefix("basic "))
-        {
-            if let Ok(decoded) = STANDARD.decode(b64.trim()) {
-                let text = String::from_utf8_lossy(&decoded);
-                if let Some((user, pass)) = text.split_once(':') {
-                    let user = user.trim();
-                    let pass = pass.trim();
-                    if !user.is_empty() {
-                        let task = if pass.is_empty() {
-                            ctx.current_task_id()
-                        } else {
-                            Some(pass.to_string())
-                        };
-                        return ActorAttribution::new(user, ActorKind::Agent, task);
-                    }
-                }
+    let Some((user, pass)) = proxy_basic_credentials(headers) else {
+        return unattributed_proxy_attribution(ctx);
+    };
+    if pass.starts_with(SCOPED_TOKEN_PREFIX) {
+        return match ctx.verify_proxy_credential(&pass, &ctx.current_project_id()) {
+            Some(identity) => {
+                let task = if user.is_empty() || user == identity.actor_name {
+                    ctx.current_task_id()
+                } else {
+                    Some(user)
+                };
+                ActorAttribution::new(identity.actor_name, identity.actor_kind, task)
+                    .with_basis(AttributionBasis::ProxyCredential)
             }
-        }
+            None => ActorAttribution::unattributed(ctx.current_task_id(), AttributionBasis::RejectedCredential),
+        };
     }
-    ActorAttribution::new(
-        ctx.current_default_actor(),
-        ActorKind::Browser,
-        ctx.current_task_id(),
-    )
+    if user.is_empty() {
+        return unattributed_proxy_attribution(ctx);
+    }
+    let task = if pass.is_empty() { ctx.current_task_id() } else { Some(pass) };
+    ActorAttribution::new(user, ActorKind::Agent, task).with_basis(AttributionBasis::ProxyClaim)
+}
+
+/// Replaces the value of every `Proxy-Authorization` header that carries a Spidertron
+/// credential (`spdr_...`) so the secret never reaches History, exports or the event feed.
+/// Other bytes, including other proxy-auth headers, are kept as sent. Returns `None` when
+/// nothing needed redacting.
+pub fn redact_proxy_credentials(raw: &[u8]) -> Option<Vec<u8>> {
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))
+        .unwrap_or(raw.len());
+    let head = &raw[..head_end];
+    let mut out = Vec::with_capacity(raw.len());
+    let mut changed = false;
+    let mut start = 0;
+    while start < head.len() {
+        let end = head[start..].iter().position(|b| *b == b'\n').map(|p| start + p + 1).unwrap_or(head.len());
+        let line = &head[start..end];
+        let redact = line.iter().position(|b| *b == b':').filter(|colon| {
+            line[..*colon].eq_ignore_ascii_case(b"proxy-authorization")
+        }).and_then(|colon| {
+            let value = String::from_utf8_lossy(&line[colon + 1..]);
+            let (scheme, b64) = value.trim().split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("basic") {
+                return None;
+            }
+            let decoded = STANDARD.decode(b64.trim()).ok()?;
+            let carries = String::from_utf8_lossy(&decoded)
+                .split_once(':')
+                .is_some_and(|(_, pass)| pass.trim().starts_with(SCOPED_TOKEN_PREFIX));
+            carries.then_some(colon)
+        });
+        match redact {
+            Some(colon) => {
+                changed = true;
+                out.extend_from_slice(&line[..=colon]);
+                out.extend_from_slice(b" Basic [redacted spidertron credential]");
+                let eol = if line.ends_with(b"\r\n") { &b"\r\n"[..] } else if line.ends_with(b"\n") { &b"\n"[..] } else { &b""[..] };
+                out.extend_from_slice(eol);
+            }
+            None => out.extend_from_slice(line),
+        }
+        start = end;
+    }
+    if !changed {
+        return None;
+    }
+    out.extend_from_slice(&raw[head_end..]);
+    Some(out)
 }
 
 struct ExchangeCaptureMeta<'a> {
@@ -298,11 +395,7 @@ async fn handle_client_connection(
             .clone()
             .ok_or_else(|| "invisible TLS listener requires redirect_host".to_string())?;
         let target_port = spec.redirect_port.unwrap_or(443);
-        let conn_attr = ActorAttribution::new(
-            ctx.current_default_actor(),
-            ActorKind::Browser,
-            ctx.current_task_id(),
-        );
+        let conn_attr = unattributed_proxy_attribution(&ctx);
         let server_cfg = ctx
             .ca
             .server_config_for_host(&target_host)
@@ -332,11 +425,7 @@ async fn handle_client_connection(
         Err(e) => {
             if !client_buf.is_empty() {
                 let pid = ctx.current_project_id();
-                let attr = ActorAttribution::new(
-                    ctx.current_default_actor(),
-                    ActorKind::Browser,
-                    ctx.current_task_id(),
-                );
+                let attr = unattributed_proxy_attribution(&ctx);
                 record_exchange_and_scan(
                     &ctx,
                     ExchangeCaptureMeta {
@@ -370,11 +459,7 @@ async fn handle_client_connection(
 
     if !first_read.completeness.is_complete() {
         let pid = ctx.current_project_id();
-        let attr = ActorAttribution::new(
-            ctx.current_default_actor(),
-            ActorKind::Browser,
-            ctx.current_task_id(),
-        );
+        let attr = unattributed_proxy_attribution(&ctx);
         let parsed_opt = parse_raw_request(&first_read.raw).ok();
         let (host, port) = parsed_opt
             .as_ref()
@@ -420,11 +505,7 @@ async fn handle_client_connection(
         Ok(p) => p,
         Err(e) => {
             let pid = ctx.current_project_id();
-            let attr = ActorAttribution::new(
-                ctx.current_default_actor(),
-                ActorKind::Browser,
-                ctx.current_task_id(),
-            );
+            let attr = unattributed_proxy_attribution(&ctx);
             record_exchange_and_scan(
                 &ctx,
                 ExchangeCaptureMeta {
@@ -695,11 +776,7 @@ async fn handle_client_connection(
             };
             if !next_read.completeness.is_complete() {
                 let pid = ctx.current_project_id();
-                let attr = ActorAttribution::new(
-                    ctx.current_default_actor(),
-                    ActorKind::Browser,
-                    ctx.current_task_id(),
-                );
+                let attr = unattributed_proxy_attribution(&ctx);
                 let (host, port) = parse_raw_request(&next_read.raw)
                     .map(|p| extract_plain_target(&p))
                     .unwrap_or_else(|_| ("client".into(), 0));
@@ -766,7 +843,15 @@ async fn process_single_plain_exchange(
     let parsed = parse_raw_request(&raw_req).map_err(|e| e.to_string())?;
     let (mut host, mut port) = extract_plain_target(&parsed);
     let mut use_tls = false;
+    // The client's own copy is stored as the original request. Keep a credential out of it.
+    let (raw_req, redacted) = match redact_proxy_credentials(&raw_req) {
+        Some(clean) => (clean, true),
+        None => (raw_req, false),
+    };
     let (origin_req, mut hop_transforms) = rewrite_proxy_request_for_origin_with_trace(&raw_req);
+    if redacted {
+        hop_transforms.push("proxy.redact_proxy_credential".to_string());
+    }
     if let Some(ref rh) = spec.redirect_host {
         if !rh.trim().is_empty() {
             host = rh.trim().to_string();
@@ -1006,6 +1091,7 @@ where
             source: "proxy",
             actor_name: &attribution.actor_name,
             actor_kind: attribution.actor_kind.as_str(),
+            actor_basis: attribution.basis.as_str(),
             task_id: attribution.task_id.as_deref(),
             tags: &[],
             note: "",
@@ -1894,7 +1980,12 @@ fn should_close_connection(req_bytes: &[u8], resp_bytes: &[u8]) -> bool {
 }
 
 fn record_exchange_and_scan(ctx: &Arc<ProxyContext>, meta: ExchangeCaptureMeta<'_>) -> String {
-    let parsed_req = parse_raw_request(meta.req_bytes).ok();
+    // Backstop for paths that store client bytes directly (incomplete or malformed reads):
+    // a Spidertron credential presented to the proxy never lands in History.
+    let redacted_req = redact_proxy_credentials(meta.req_bytes);
+    let req_bytes: &[u8] = redacted_req.as_deref().unwrap_or(meta.req_bytes);
+    let req_original_raw = redact_proxy_credentials(&meta.req_original_raw).unwrap_or(meta.req_original_raw);
+    let parsed_req = parse_raw_request(req_bytes).ok();
     let parsed_resp = parse_raw_response(meta.resp_bytes).ok();
 
     let method = parsed_req
@@ -1940,9 +2031,9 @@ fn record_exchange_and_scan(ctx: &Arc<ProxyContext>, meta: ExchangeCaptureMeta<'
         status_code,
         content_type,
         duration_ms: meta.duration_ms,
-        req_raw: meta.req_bytes.to_vec(),
+        req_raw: req_bytes.to_vec(),
         resp_raw: meta.resp_bytes.to_vec(),
-        req_original_raw: meta.req_original_raw,
+        req_original_raw,
         resp_original_raw: meta.resp_original_raw,
         interim_responses_raw: meta.interim_responses_raw,
         req_headers,
@@ -2010,6 +2101,7 @@ fn record_exchange_and_scan(ctx: &Arc<ProxyContext>, meta: ExchangeCaptureMeta<'
                         source: new_ex.source.as_str(),
                         actor_name: &new_ex.attribution.actor_name,
                         actor_kind: new_ex.attribution.actor_kind.as_str(),
+                        actor_basis: new_ex.attribution.basis.as_str(),
                         task_id: new_ex.attribution.task_id.as_deref(),
                         tags: &new_ex.tags,
                         note: &new_ex.notes,
@@ -2275,5 +2367,47 @@ async fn process_ws_buffer<W: AsyncWrite + Unpin>(
             Err(WsError::Incomplete) => return Ok(false),
             Err(WsError::Invalid(e)) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    fn basic(user_pass: &str) -> String {
+        format!("Basic {}", STANDARD.encode(user_pass))
+    }
+
+    #[test]
+    fn a_spidertron_credential_is_redacted_and_everything_else_kept() {
+        let token = "spdr_00112233445566778899aabbccddeeff";
+        let raw = format!(
+            "GET http://t.invalid/x HTTP/1.1\r\nHost: t.invalid\r\nproxy-AUTHORIZATION: {}\r\nX-Bin: keep\r\n\r\nbody:{token}",
+            basic(&format!("task-1:{token}"))
+        );
+        let clean = redact_proxy_credentials(raw.as_bytes()).expect("redacted");
+        let text = String::from_utf8(clean).unwrap();
+        assert!(!text.contains(&STANDARD.encode(format!("task-1:{token}"))));
+        assert!(text.contains("proxy-AUTHORIZATION: Basic [redacted spidertron credential]\r\nX-Bin: keep\r\n\r\n"));
+        // The body is not a header: it is kept byte for byte.
+        assert!(text.ends_with(&format!("body:{token}")));
+
+        // A plain `actor:task` claim carries no secret and stays as sent.
+        let claim = format!("GET / HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic("fabian:task-1"));
+        assert!(redact_proxy_credentials(claim.as_bytes()).is_none());
+        assert!(redact_proxy_credentials(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").is_none());
+        // A malformed header is left alone rather than guessed at.
+        assert!(redact_proxy_credentials(b"GET / HTTP/1.1\r\nProxy-Authorization: Basic !!!\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn proxy_basic_credentials_accept_any_scheme_case() {
+        let headers = vec![spidertron_core::http::RawHeader {
+            name: "Proxy-Authorization".into(),
+            value: format!("bAsIc {}", STANDARD.encode(" daybreak : t-1 ")),
+        }];
+        assert_eq!(proxy_basic_credentials(&headers), Some(("daybreak".into(), "t-1".into())));
+        let bearer = vec![spidertron_core::http::RawHeader { name: "Proxy-Authorization".into(), value: "Bearer x".into() }];
+        assert_eq!(proxy_basic_credentials(&bearer), None);
     }
 }

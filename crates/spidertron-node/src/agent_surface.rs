@@ -247,7 +247,7 @@ mod tests {
             id: id.into(), project_id: "p".into(), sequence_num: 0, scheme: "http".into(), host: "t".into(), port: 80,
             method: method.into(), path: path.into(), query: query.into(), http_version: "HTTP/1.1".into(),
             status_code: Some(status), content_type: ctype.into(), req_len: 0, resp_len: len, duration_ms: 1, source,
-            actor_name: "a".into(), actor_kind: ActorKind::Engine, task_id: None, parent_exchange_id: None, in_scope: true,
+            actor_name: "a".into(), actor_kind: ActorKind::Engine, attribution_basis: Default::default(), task_id: None, parent_exchange_id: None, in_scope: true,
             intercepted: false, modified: false, is_websocket: false, tags: Vec::new(), notes: String::new(),
             error_text: String::new(), attempt_state: "completed".into(), failure_stage: String::new(),
             transforms: Vec::new(), truncated: false, created_at_ms: 0,

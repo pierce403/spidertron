@@ -1,7 +1,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use spidertron_core::attribution::{ActorAttribution, ActorKind, TrafficSource};
+use spidertron_core::attribution::{ActorAttribution, ActorKind, AttributionBasis, TrafficSource};
 use spidertron_core::fuzzer::AttackMode;
 use spidertron_core::http::RawHeader;
 use spidertron_core::ws::WsDirection;
@@ -112,6 +112,10 @@ pub struct ExchangeSummary {
     pub source: TrafficSource,
     pub actor_name: String,
     pub actor_kind: ActorKind,
+    /// How `actor_name`/`actor_kind` were established. `unknown` for rows written before the
+    /// basis was recorded.
+    #[serde(default)]
+    pub attribution_basis: AttributionBasis,
     pub task_id: Option<String>,
     pub parent_exchange_id: Option<String>,
     pub in_scope: bool,
@@ -126,6 +130,14 @@ pub struct ExchangeSummary {
     pub transforms: Vec<String>,
     pub truncated: bool,
     pub created_at_ms: i64,
+}
+
+impl ExchangeSummary {
+    /// The attribution the exchange was recorded with, basis included.
+    pub fn attribution(&self) -> ActorAttribution {
+        ActorAttribution::new(self.actor_name.clone(), self.actor_kind.clone(), self.task_id.clone())
+            .with_basis(self.attribution_basis)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +227,9 @@ pub struct ExchangeFilter {
     pub content_type: Option<String>,
     pub source: Option<String>,
     pub actor_name: Option<String>,
+    /// Exact `AttributionBasis::as_str()` value (for example `unauthenticated`).
+    #[serde(default)]
+    pub attribution_basis: Option<String>,
     pub task_id: Option<String>,
     pub in_scope_only: bool,
     pub websockets_only: bool,

@@ -42,6 +42,10 @@ pub struct ArchiveExchangeItem {
     pub source: String,
     pub actor_name: String,
     pub actor_kind: String,
+    /// How the actor was established. Archives written before it was kept omit it, and the
+    /// exchange imports as `unknown`.
+    #[serde(default)]
+    pub attribution_basis: String,
     pub task_id: Option<String>,
     pub parent_exchange_id: Option<String>,
     pub in_scope: bool,
@@ -949,6 +953,7 @@ mod tests {
                 source: "proxy".into(),
                 actor_name: "fabian".into(),
                 actor_kind: "agent".into(),
+                attribution_basis: "agent_token".into(),
                 task_id: None,
                 parent_exchange_id: None,
                 in_scope: true,

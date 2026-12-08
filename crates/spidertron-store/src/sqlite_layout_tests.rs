@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::schema::{EARLIER_EXCHANGES_TABLE, EXCHANGE_WIRE_COLUMNS, FIRST_EXCHANGES_TABLE};
-use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
+use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, AttributionBasis, TrafficSource};
 use spidertron_core::ws::WsDirection;
 
 /// A project file in its own temporary directory, removed with the value.
@@ -273,14 +273,14 @@ fn add_first_project(store: &SqliteStore) {
 
 #[test]
 fn a_project_file_from_the_first_release_gains_its_columns_and_is_rebuilt() {
-    // Opened by a release between the first and this one, the file gained its seven columns
-    // and kept its layout.
+    // Opened without the rebuild, as the releases between the first and the layout change
+    // did, the file gains its columns after `created_at_ms` and keeps its layout.
     let through_a_release = TempProject::new();
     let before = {
         let store = earlier_layout(first_release_file(&through_a_release));
         add_first_project(&store);
         let columns = table_columns(&store.lock().unwrap(), "exchanges").unwrap();
-        assert_eq!(columns[columns.len() - 8..], ["created_at_ms", "req_original_raw", "resp_original_raw", "interim_resp_json", "attempt_state", "failure_stage", "transforms_json", "truncated"]);
+        assert_eq!(columns[columns.len() - 9..], ["created_at_ms", "req_original_raw", "resp_original_raw", "interim_resp_json", "attempt_state", "failure_stage", "transforms_json", "truncated", "attribution_basis"]);
         assert!(!wire_columns_are_last(&store));
         dump(&store)
     };
@@ -304,8 +304,82 @@ fn a_project_file_from_the_first_release_gains_its_columns_and_is_rebuilt() {
     assert_eq!((detail.resp_raw.len(), detail.req_raw.as_slice()), (140_000, &b"\x00\xff\x01\x02"[..]));
     assert_eq!((detail.summary.attempt_state.as_str(), detail.summary.notes.as_str(), detail.summary.truncated), ("completed", "kept", false));
     assert!(detail.req_original_raw.is_empty() && detail.interim_responses_raw.is_empty());
+    assert_eq!(detail.summary.attribution_basis, AttributionBasis::Unknown);
     let next = store.insert_exchange(&exchange("first-project", "/after", Vec::new())).unwrap();
     assert_eq!(next.sequence_num, 4);
+}
+
+/// A file as the last release before the attribution basis wrote it: the message columns are
+/// already last and the basis column is not there.
+#[test]
+fn a_project_file_from_before_the_attribution_basis_gains_it_without_changing_a_row() {
+    let file = TempProject::new();
+    let released: String = crate::schema::exchanges_table(SqlDialect::Sqlite, "exchanges")
+        .lines()
+        .filter(|line| !line.contains("attribution_basis"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let row_sql = "SELECT rowid || ' ' || quote(id) || quote(actor_name) || quote(actor_kind) || quote(source) || quote(req_raw) || quote(resp_raw) || quote(notes) FROM exchanges ORDER BY rowid";
+    let rows_before = {
+        let conn = Connection::open(file.path()).unwrap();
+        conn.execute(&released, []).unwrap();
+        // Everything else as it is now. The exchanges table exists, so it is left alone.
+        for statement in migration_statements(SqlDialect::Sqlite) {
+            conn.execute(&statement, []).unwrap();
+        }
+        let columns = table_columns(&conn, "exchanges").unwrap();
+        assert!(!columns.contains(&"attribution_basis".to_string()) && super::wire_columns_are_last(&columns));
+        conn.execute("INSERT INTO projects (id, name, created_at_ms, updated_at_ms) VALUES ('released-project', 'released', 1, 1)", []).unwrap();
+        for seq in 1..=3i64 {
+            conn.execute(
+                "INSERT INTO exchanges (id, project_id, sequence_num, scheme, host, port, method, path,
+                    status_code, req_len, resp_len, source, actor_name, actor_kind, req_raw, resp_raw, notes, created_at_ms)
+                 VALUES (?1, 'released-project', ?2, 'https', 'fixture.invalid', 443, 'GET', '/released',
+                    200, 4, ?3, 'proxy', 'browser', 'browser', X'00FF0102', zeroblob(?3), 'kept', ?2)",
+                params![format!("released-{seq}"), seq, 70_000 * seq],
+            ).unwrap();
+        }
+        let mut statement = conn.prepare(row_sql).unwrap();
+        let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rows.len(), 3);
+        rows
+    };
+
+    // Opening it adds the column, which lands after the message columns, and the one-time
+    // rebuild moves it in front of them again.
+    let store = SqliteStore::open(file.path()).unwrap();
+    assert!(wire_columns_are_last(&store));
+    let fresh = SqliteStore::open_in_memory().unwrap();
+    assert_eq!(
+        table_columns(&store.lock().unwrap(), "exchanges").unwrap(),
+        table_columns(&fresh.lock().unwrap(), "exchanges").unwrap(),
+    );
+    assert_eq!(strings(&store, row_sql), rows_before);
+    assert_eq!(number(&store, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    assert_eq!(strings(&store, "PRAGMA integrity_check"), ["ok"]);
+
+    // History is not rewritten: the old rows keep their actor and read as `unknown`.
+    assert_eq!(number(&store, "SELECT COUNT(*) FROM exchanges WHERE attribution_basis = 'unknown'"), 3);
+    let old = store.get_exchange("released-project", "released-2").unwrap().unwrap();
+    assert_eq!((old.summary.actor_name.as_str(), old.summary.actor_kind.clone()), ("browser", ActorKind::Browser));
+    assert_eq!(old.summary.attribution_basis, AttributionBasis::Unknown);
+    assert_eq!(old.resp_raw.len(), 140_000);
+    let listed = store.list_project_exchange_summaries_page("released-project", None, 10).unwrap();
+    assert!(listed.len() == 3 && listed.iter().all(|row| row.attribution_basis == AttributionBasis::Unknown));
+
+    // A row written now carries its basis next to them.
+    let mut new = exchange("released-project", "/after", Vec::new());
+    new.attribution = ActorAttribution::proxy_default(None);
+    let new = store.insert_exchange(&new).unwrap();
+    assert_eq!((new.sequence_num, new.attribution_basis), (4, AttributionBasis::Unauthenticated));
+    assert_eq!(store.get_exchange("released-project", &new.id).unwrap().unwrap().summary.attribution_basis, AttributionBasis::Unauthenticated);
+
+    // Opening the file again finds nothing to do.
+    let version = number(&store, "PRAGMA schema_version");
+    drop(store);
+    let store = SqliteStore::open(file.path()).unwrap();
+    assert_eq!(number(&store, "PRAGMA schema_version"), version);
+    assert_eq!(number(&store, "SELECT COUNT(*) FROM exchanges"), 4);
 }
 
 #[test]

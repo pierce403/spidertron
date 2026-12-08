@@ -130,6 +130,8 @@ Give secrets as `env:NAME` or `file:PATH` rather than literally, so they stay ou
 
 To send a browser or another tool through the proxy, point it at the node's proxy address (`127.0.0.1:8080` by default; `spidertron nodes` shows the actual one) and trust the node's CA certificate (`spidertron ca-export`). Traffic through the proxy port is recorded in the node's active project.
 
+Proxy traffic is recorded under your name only if you prove it. Put your agent token in the proxy password, with a task id (or nothing) as the user name, for example `curl -x http://127.0.0.1:8080 -U ":$SPIDERTRON_TOKEN" ...` or `HTTP_PROXY=http://task-7:$SPIDERTRON_TOKEN@127.0.0.1:8080`. Those requests are recorded as you with `attribution_basis: proxy_credential`, and the token is not stored or forwarded. Without it, requests are recorded as `unattributed` (`unauthenticated`); a plain `name:task` user and password is recorded as `proxy_claim`, a claim nobody verified. Control API calls made with your token are always recorded as you (`agent_token`), whatever `--actor` says. `spidertron history` prints `actor=`, `src=` and `basis=` for each request, and `--filter-basis proxy_credential` or the HTTPQL field `actor_basis` filters by it.
+
 ## For the operator
 
 - `spidertron pairing list`, `pairing approve <code>`, `pairing reject <code>`: decide agent requests.

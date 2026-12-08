@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use spidertron_core::attribution::{
-    new_id, now_ms, ActorAttribution, ActorKind, ScanArtifactEnvelope, TrafficSource,
+    new_id, now_ms, ActorAttribution, ActorKind, AttributionBasis, ScanArtifactEnvelope, TrafficSource,
 };
 use spidertron_core::auth::{
     authorize_request, check_api_version, hash_token_sha256, ApiTokenPublicView, ApiTokenRole,
@@ -809,7 +809,8 @@ fn attribution_from_headers(
                 headers.get("x-spidertron-task").and_then(|v| v.to_str().ok())
                     .filter(|s| !s.trim().is_empty()).map(|s| s.to_string())
             });
-        return ActorAttribution::new(agent.principal, ActorKind::Agent, task);
+        return ActorAttribution::new(agent.principal, ActorKind::Agent, task)
+            .with_basis(AttributionBasis::AgentToken);
     }
     let actor = actor_override
         .filter(|s| !s.trim().is_empty())
@@ -843,7 +844,14 @@ fn attribution_from_headers(
         })
         .or_else(|| rt.proxy_ctx.current_task_id());
 
-    ActorAttribution::new(actor, kind, task)
+    // Anything else is the caller's claim. With a verified operator credential it is an
+    // operator's claim; on a node without authentication nobody was verified at all.
+    let basis = match crate::runtime::current_auth_context() {
+        None => AttributionBasis::Unknown,
+        Some(auth) if auth.token_id.is_none() && auth.principal == "local-dev" => AttributionBasis::Unauthenticated,
+        Some(_) => AttributionBasis::OperatorClaim,
+    };
+    ActorAttribution::new(actor, kind, task).with_basis(basis)
 }
 
 #[derive(Serialize)]
@@ -1755,6 +1763,7 @@ struct ExchangeQuery {
     content_type: Option<String>,
     source: Option<String>,
     actor_name: Option<String>,
+    attribution_basis: Option<String>,
     task_id: Option<String>,
     in_scope_only: Option<bool>,
     websockets_only: Option<bool>,
@@ -1806,6 +1815,7 @@ fn eval_httpql_for_summary(
         source: summary.source.as_str(),
         actor_name: &summary.actor_name,
         actor_kind: summary.actor_kind.as_str(),
+        actor_basis: summary.attribution_basis.as_str(),
         task_id: summary.task_id.as_deref(),
         tags: &summary.tags,
         note: &summary.notes,
@@ -1859,6 +1869,7 @@ async fn list_exchanges(
         content_type: q.content_type,
         source: q.source,
         actor_name: q.actor_name,
+        attribution_basis: q.attribution_basis,
         task_id: q.task_id,
         in_scope_only: q.in_scope_only.unwrap_or(false),
         websockets_only: q.websockets_only.unwrap_or(false),
@@ -2235,11 +2246,7 @@ async fn export_exchange_artifact(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "exchange not found"))?;
 
-    let attr = ActorAttribution::new(
-        detail.summary.actor_name.clone(),
-        detail.summary.actor_kind.clone(),
-        detail.summary.task_id.clone(),
-    );
+    let attr = detail.summary.attribution();
     let payload = serde_json::json!({
         "scheme": detail.summary.scheme,
         "host": detail.summary.host,
@@ -4972,6 +4979,7 @@ fn export_findings_report(
                     &ex.resp_raw,
                     policy.as_ref(),
                 )
+                .with_sender(&ex.summary.attribution())
             })
         });
         if let Some(ref snap) = snapshot {
@@ -5254,6 +5262,7 @@ async fn export_project_archive(
                     source: d.summary.source.as_str().to_string(),
                     actor_name: d.summary.actor_name,
                     actor_kind: d.summary.actor_kind.as_str().to_string(),
+                    attribution_basis: d.summary.attribution_basis.as_str().to_string(),
                     task_id: d.summary.task_id,
                     parent_exchange_id: d.summary.parent_exchange_id,
                     in_scope: d.summary.in_scope,
@@ -5582,7 +5591,8 @@ async fn import_project_archive(
                 &ex.actor_name,
                 ActorKind::parse(&ex.actor_kind),
                 task_mapped,
-            ),
+            )
+            .with_basis(AttributionBasis::parse(&ex.attribution_basis)),
             parent_exchange_id: parent_mapped,
             in_scope: ex.in_scope,
             intercepted: ex.intercepted,

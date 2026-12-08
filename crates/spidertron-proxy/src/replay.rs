@@ -359,6 +359,7 @@ pub(crate) async fn send_raw_request_direct(
                 source: params.source,
                 actor_name: params.attribution.actor_name,
                 actor_kind: params.attribution.actor_kind,
+                attribution_basis: params.attribution.basis,
                 task_id: params.attribution.task_id,
                 parent_exchange_id: params.parent_exchange_id,
                 in_scope,

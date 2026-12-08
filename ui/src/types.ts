@@ -1,4 +1,14 @@
-export type ActorKind = "human" | "agent" | "browser" | "engine";
+export type ActorKind = "human" | "agent" | "browser" | "engine" | "external";
+
+/** How an exchange's actor was established (see `src/attribution.ts`). */
+export type AttributionBasis =
+  | "unknown"
+  | "unauthenticated"
+  | "proxy_claim"
+  | "operator_claim"
+  | "agent_token"
+  | "proxy_credential"
+  | "rejected_credential";
 
 export interface NodeStatus {
   version: string;
@@ -70,6 +80,8 @@ export interface ExchangeSummary {
   source: string;
   actor_name: string;
   actor_kind: ActorKind;
+  /** Absent from daemons that predate it; treat as "unknown". */
+  attribution_basis?: AttributionBasis;
   task_id: string | null;
   parent_exchange_id: string | null;
   in_scope: boolean;
@@ -771,8 +783,11 @@ export interface AgentProjectActivity {
     status_code?: number | null;
     failure_stage: string;
     created_at_ms: number;
+    attribution_basis?: AttributionBasis;
+    verified?: boolean;
   }[];
   recent_requests_refused_by_scope: number;
+  recent_requests_claimed_not_verified?: number;
 }
 
 export interface AgentActivity {

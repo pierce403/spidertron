@@ -4,7 +4,7 @@ use crate::traits::{ProjectStore, StoreError, StoreResult};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
-use spidertron_core::attribution::{new_id, now_ms, ActorKind, TrafficSource};
+use spidertron_core::attribution::{new_id, now_ms, ActorKind, AttributionBasis, TrafficSource};
 use spidertron_core::fuzzer::AttackMode;
 use spidertron_core::http::RawHeader;
 use spidertron_core::rewrite::{RewriteDirection, RewriteRule, RewriteTarget};
@@ -583,7 +583,8 @@ impl ProjectStore for SqliteStore {
                 req_headers_json, resp_headers_json,
                 source, actor_name, actor_kind, task_id, parent_exchange_id,
                 in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text,
-                attempt_state, failure_stage, transforms_json, truncated, created_at_ms
+                attempt_state, failure_stage, transforms_json, truncated, created_at_ms,
+                attribution_basis
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
@@ -591,7 +592,8 @@ impl ProjectStore for SqliteStore {
                 ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27,
                 ?28, ?29, ?30, ?31, ?32, ?33, ?34,
-                ?35, ?36, ?37, ?38, ?39
+                ?35, ?36, ?37, ?38, ?39,
+                ?40
              )",
             params![
                 ex.id,
@@ -633,6 +635,7 @@ impl ProjectStore for SqliteStore {
                 transforms_json,
                 bool_to_int(ex.truncated),
                 ex.created_at_ms,
+                ex.attribution.basis.as_str(),
             ],
         )
         .map_err(map_db)?;
@@ -658,6 +661,7 @@ impl ProjectStore for SqliteStore {
             source: ex.source.clone(),
             actor_name: ex.attribution.actor_name.clone(),
             actor_kind: ex.attribution.actor_kind.clone(),
+            attribution_basis: ex.attribution.basis,
             task_id: valid_task_id,
             parent_exchange_id: valid_parent_id,
             in_scope: ex.in_scope,
@@ -683,20 +687,20 @@ impl ProjectStore for SqliteStore {
                         status_code, content_type, req_len, resp_len, duration_ms,
                         source, actor_name, actor_kind, task_id, parent_exchange_id,
                         in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
-                        attempt_state, failure_stage, transforms_json, truncated,
+                        attempt_state, failure_stage, transforms_json, truncated, attribution_basis,
                         req_raw, resp_raw, req_original_raw, resp_original_raw, interim_resp_json,
                         req_headers_json, resp_headers_json
                  FROM exchanges WHERE id = ?1 AND project_id = ?2",
                 params![exchange_id, project_id],
                 |r| {
                     let summary = row_to_exchange_summary(r)?;
-                    let req_raw: Vec<u8> = r.get(32)?;
-                    let resp_raw: Vec<u8> = r.get(33)?;
-                    let req_orig: Vec<u8> = r.get(34)?;
-                    let resp_orig: Vec<u8> = r.get(35)?;
-                    let interim_json: String = r.get(36)?;
-                    let req_h_str: String = r.get(37)?;
-                    let resp_h_str: String = r.get(38)?;
+                    let req_raw: Vec<u8> = r.get(33)?;
+                    let resp_raw: Vec<u8> = r.get(34)?;
+                    let req_orig: Vec<u8> = r.get(35)?;
+                    let resp_orig: Vec<u8> = r.get(36)?;
+                    let interim_json: String = r.get(37)?;
+                    let req_h_str: String = r.get(38)?;
+                    let resp_h_str: String = r.get(39)?;
                     let req_headers: Vec<RawHeader> = serde_json::from_str(&req_h_str).unwrap_or_default();
                     let resp_headers: Vec<RawHeader> = serde_json::from_str(&resp_h_str).unwrap_or_default();
                     let interim_b64: Vec<String> = serde_json::from_str(&interim_json).unwrap_or_default();
@@ -765,7 +769,7 @@ impl ProjectStore for SqliteStore {
                         status_code, content_type, req_len, resp_len, duration_ms,
                         source, actor_name, actor_kind, task_id, parent_exchange_id,
                         in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
-                        attempt_state, failure_stage, transforms_json, truncated
+                        attempt_state, failure_stage, transforms_json, truncated, attribution_basis
                  FROM exchanges
                  WHERE project_id = ?1
                  ORDER BY sequence_num DESC
@@ -819,7 +823,7 @@ impl ProjectStore for SqliteStore {
                     status_code, content_type, req_len, resp_len, duration_ms,
                     source, actor_name, actor_kind, task_id, parent_exchange_id,
                     in_scope, intercepted, modified, is_websocket, tags_json, notes, error_text, created_at_ms,
-                    attempt_state, failure_stage, transforms_json, truncated
+                    attempt_state, failure_stage, transforms_json, truncated, attribution_basis
              FROM exchanges
              WHERE project_id = ?1 AND scheme = ?2 AND host = ?3 AND port = ?4
                    {cursor_clause}
@@ -1739,6 +1743,7 @@ fn row_to_exchange_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExchangeSu
         failure_stage: r.get(29)?,
         transforms: serde_json::from_str(&r.get::<_, String>(30)?).unwrap_or_default(),
         truncated: r.get::<_, i64>(31)? != 0,
+        attribution_basis: AttributionBasis::parse(&r.get::<_, String>(32)?),
     })
 }
 

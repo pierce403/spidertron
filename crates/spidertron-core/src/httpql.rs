@@ -78,7 +78,8 @@ pub const HTTPQL_FIELDS: &[HttpqlFieldSpec] = &[
     HttpqlFieldSpec { name: "protocol", field_type: FieldType::String, target: FieldTarget::Http, description: "Wire protocol (HTTP/1.1, HTTP/2, etc.)", needs_raw: false },
     HttpqlFieldSpec { name: "source", field_type: FieldType::String, target: FieldTarget::Http, description: "Generating tool (proxy, intercept, replay, automate, scanner, crawler, cli)", needs_raw: false },
     HttpqlFieldSpec { name: "actor", field_type: FieldType::String, target: FieldTarget::Http, description: "Named actor attribution", needs_raw: false },
-    HttpqlFieldSpec { name: "actor_kind", field_type: FieldType::String, target: FieldTarget::Http, description: "Actor kind (human, agent, browser, engine)", needs_raw: false },
+    HttpqlFieldSpec { name: "actor_kind", field_type: FieldType::String, target: FieldTarget::Http, description: "Actor kind (human, agent, browser, engine, external)", needs_raw: false },
+    HttpqlFieldSpec { name: "actor_basis", field_type: FieldType::String, target: FieldTarget::Http, description: "How the actor was established (unknown, unauthenticated, proxy_claim, operator_claim, agent_token, proxy_credential, rejected_credential)", needs_raw: false },
     HttpqlFieldSpec { name: "task", field_type: FieldType::String, target: FieldTarget::Http, description: "Associated task ID", needs_raw: false },
     HttpqlFieldSpec { name: "tag", field_type: FieldType::String, target: FieldTarget::Http, description: "Exchange tags", needs_raw: false },
     HttpqlFieldSpec { name: "note", field_type: FieldType::String, target: FieldTarget::Http, description: "Operator note text", needs_raw: false },
@@ -104,6 +105,7 @@ pub fn lookup_field(name: &str) -> Option<&'static HttpqlFieldSpec> {
         "req.protocol" => "protocol",
         "resp.status" => "resp.code",
         "resp.roundtrip" => "resp.time",
+        "attribution_basis" => "actor_basis",
         other => other,
     };
     HTTPQL_FIELDS.iter().find(|f| f.name == canonical)
@@ -228,6 +230,8 @@ pub struct HttpExchangeView<'a> {
     pub source: &'a str,
     pub actor_name: &'a str,
     pub actor_kind: &'a str,
+    /// `AttributionBasis::as_str()` of the exchange (`unknown` for legacy rows).
+    pub actor_basis: &'a str,
     pub task_id: Option<&'a str>,
     pub tags: &'a [String],
     pub note: &'a str,
@@ -331,6 +335,7 @@ fn eval_http(expr: &HttpqlExpr, v: &HttpExchangeView<'_>) -> bool {
                 "source" => eval_string_op(op, v.source),
                 "actor" => eval_string_op(op, v.actor_name),
                 "actor_kind" => eval_string_op(op, v.actor_kind),
+                "actor_basis" => eval_string_op(op, v.actor_basis),
                 "task" => eval_string_op(op, v.task_id.unwrap_or("")),
                 "note" => eval_string_op(op, v.note),
                 "state" => eval_string_op(op, v.attempt_state),
@@ -1106,6 +1111,7 @@ mod tests {
             source: "replay",
             actor_name: "fabian",
             actor_kind: "agent",
+            actor_basis: "agent_token",
             task_id: Some("task-99"),
             tags,
             note: "Investigate \"quoted\" token",
@@ -1159,6 +1165,9 @@ mod tests {
         assert!(parse_httpql(r#"req.host.like:"%.example.%" AND req.ext.eq:".json""#).unwrap().matches_http(&v));
         assert!(parse_httpql(r#"req.path.regex:"^/v[0-9]+/users/""#).unwrap().matches_http(&v));
         assert!(parse_httpql(r#"tag.eq:"sqli-lead" AND source.eq:"replay" AND actor.eq:"fabian""#).unwrap().matches_http(&v));
+        assert!(parse_httpql(r#"actor_basis.eq:"agent_token""#).unwrap().matches_http(&v));
+        assert!(parse_httpql(r#"attribution_basis.eq:"agent_token""#).unwrap().matches_http(&v));
+        assert!(!parse_httpql(r#"actor_basis.cont:"claim""#).unwrap().matches_http(&v));
         assert!(parse_httpql(r#"resp.code >= 400 && resp.code < 500 && resp.time > 100"#).unwrap().matches_http(&v));
         let q_raw = parse_httpql(r#"req.header.cont:"x-role: admin" AND resp.raw.cont:"forbidden""#).unwrap();
         assert!(q_raw.needs_raw_bodies());

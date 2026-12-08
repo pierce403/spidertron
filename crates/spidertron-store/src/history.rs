@@ -93,7 +93,8 @@ impl HistoryOrder {
 
 pub(crate) const SUMMARY_COLUMNS: &str = "id,project_id,sequence_num,scheme,host,port,method,path,query,http_version,
     status_code,content_type,req_len,resp_len,duration_ms,source,actor_name,actor_kind,task_id,parent_exchange_id,
-    in_scope,intercepted,modified,is_websocket,tags_json,notes,error_text,created_at_ms,attempt_state,failure_stage,transforms_json,truncated";
+    in_scope,intercepted,modified,is_websocket,tags_json,notes,error_text,created_at_ms,attempt_state,failure_stage,transforms_json,truncated,
+    attribution_basis";
 
 /// Keep cursor and status as direct index predicates. Nullable-parameter OR
 /// clauses force SQLite to revisit newer entries on deep pages.
@@ -345,6 +346,11 @@ fn matches_metadata(s: &ExchangeSummary, f: &ExchangeFilter) -> bool {
     }
     if let Some(ref actor) = f.actor_name {
         if !actor.is_empty() && !s.actor_name.eq_ignore_ascii_case(actor) {
+            return false;
+        }
+    }
+    if let Some(ref basis) = f.attribution_basis {
+        if !basis.is_empty() && !s.attribution_basis.as_str().eq_ignore_ascii_case(basis.trim()) {
             return false;
         }
     }

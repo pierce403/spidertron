@@ -719,6 +719,7 @@ fn synthesize_session_failure(
             source: params.source.clone(),
             actor_name: params.attribution.actor_name.clone(),
             actor_kind: params.attribution.actor_kind.clone(),
+            attribution_basis: params.attribution.basis,
             task_id: params.attribution.task_id.clone(),
             parent_exchange_id: params.parent_exchange_id.clone(),
             in_scope: true,

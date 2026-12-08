@@ -1,7 +1,7 @@
 use crate::api::build_router;
 use crate::identity::{NodeIdentity, PeerLayerStatus};
 use serde::{Deserialize, Serialize};
-use spidertron_core::attribution::{new_id, now_ms, ActorAttribution};
+use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, UNATTRIBUTED_ACTOR};
 use spidertron_core::auth::{
     generate_scoped_token, hash_token_sha256, ApiTokenPublicView, ApiTokenRecord, ApiTokenRole,
     AuthContext,
@@ -17,7 +17,8 @@ use spidertron_core::updater::{
 };
 use spidertron_proxy::{
     AutomateRunner, CertificateAuthority, InterceptController, NodeEvent, OastManager,
-    ProxyContext, ProxyServer, QuickScanRunner, WireReadLimits, WsActiveRegistry,
+    ProxyContext, ProxyCredentialIdentity, ProxyCredentialResolver, ProxyServer, QuickScanRunner,
+    WireReadLimits, WsActiveRegistry,
 };
 use spidertron_store::{open_store, ActionRecord, ProjectStore, SqliteStore, StorageConfig};
 use std::collections::{HashMap, VecDeque};
@@ -50,6 +51,30 @@ pub struct AgentSeen {
 
 pub fn current_auth_context() -> Option<AuthContext> {
     ACTIVE_AUTH_CONTEXT.try_with(|c| c.clone()).ok()
+}
+
+/// Verifies a paired agent's credential presented as the proxy password
+/// (`Proxy-Authorization: Basic <task>:<spdr_ token>`). Only an active (not revoked, not
+/// expired) pairing credential granted `project_id` verifies; the identity is the agent's
+/// principal, exactly as on the Control API. Operator and other scoped tokens do not verify
+/// here, so the proxy never turns a shared credential into a named person.
+fn paired_agent_proxy_resolver(store: Arc<dyn ProjectStore>) -> ProxyCredentialResolver {
+    Arc::new(move |secret: &str, project_id: &str| {
+        let digest = hash_token_sha256(secret);
+        let tokens: Vec<ApiTokenRecord> = store
+            .get_meta(META_API_TOKENS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let rec = tokens.into_iter().find(|t| t.token_sha256 == digest)?;
+        let live = !rec.revoked && !rec.expires_at_ms.is_some_and(|at| at <= now_ms());
+        let granted = rec.project_ids.is_empty() || rec.project_ids.iter().any(|p| p == project_id);
+        (rec.name.starts_with(PAIRED_TOKEN_PREFIX) && live && granted).then(|| ProxyCredentialIdentity {
+            actor_name: rec.principal,
+            actor_kind: ActorKind::Agent,
+        })
+    })
 }
 
 /// Wire-compatible sequenced wrapper around `NodeEvent` (`seq`, `timestamp_ms`, `type`, `data`).
@@ -429,7 +454,9 @@ impl NodeRuntime {
     }
 
     fn pairing_attribution(decided_by: &str) -> ActorAttribution {
-        ActorAttribution::new(decided_by, spidertron_core::attribution::ActorKind::Human, None)
+        // The decision arrives over the Control API from an operator credential.
+        ActorAttribution::new(decided_by, ActorKind::Human, None)
+            .with_basis(spidertron_core::attribution::AttributionBasis::OperatorClaim)
     }
 
     fn pairing_publish(&self, view: &PairingRequestView) {
@@ -569,7 +596,9 @@ impl NodeRuntime {
             .map_err(|e| e.to_string())?;
         for pid in &project_ids {
             self.record_action(
-                pid, &ActorAttribution::new(&new.view.agent_name, spidertron_core::attribution::ActorKind::Agent, None),
+                // The agent has no credential yet: the name is its own unverified claim.
+                pid, &ActorAttribution::new(&new.view.agent_name, ActorKind::Agent, None)
+                    .with_basis(spidertron_core::attribution::AttributionBasis::Unauthenticated),
                 "pairing.request", "pairing", &new.view.id,
                 format!("Agent '{}' asked for access (code {})", new.view.agent_name, new.view.pairing_code),
                 serde_json::json!({ "requested_role": new.view.requested_role, "remote_addr": new.view.remote_addr,
@@ -770,6 +799,9 @@ impl NodeRuntime {
                 actor_name: Some(name.to_string()), limit: limit.min(50), ..Default::default()
             }).unwrap_or_default();
             let refused = exchanges.iter().filter(|e| e.failure_stage == spidertron_proxy::AGENT_SCOPE_STAGE).count();
+            // A proxy client or an operator can put this name on traffic without the agent's
+            // credential. Only `agent_token`/`proxy_credential` rows are the agent's for sure.
+            let claimed = exchanges.iter().filter(|e| !e.attribution_basis.is_verified_identity()).count();
             per_project.push(serde_json::json!({
                 "project_id": project.id, "project_name": project.name, "granted": granted,
                 "scope_enforced": spidertron_proxy::agent_scope_enforced(self.store.as_ref(), &project.id),
@@ -778,8 +810,11 @@ impl NodeRuntime {
                     "id": e.id, "sequence_num": e.sequence_num, "method": e.method, "host": e.host, "path": e.path,
                     "status_code": e.status_code, "source": e.source, "task_id": e.task_id,
                     "failure_stage": e.failure_stage, "created_at_ms": e.created_at_ms,
+                    "attribution_basis": e.attribution_basis,
+                    "verified": e.attribution_basis.is_verified_identity(),
                 })).collect::<Vec<_>>(),
                 "recent_requests_refused_by_scope": refused,
+                "recent_requests_claimed_not_verified": claimed,
             }));
         }
         let seen = self.agent_seen.lock().unwrap();
@@ -1177,6 +1212,10 @@ impl NodeRuntime {
         summary: impl Into<String>,
         mut details: serde_json::Value,
     ) {
+        // The ledger row has no basis column; the details carry it, next to the principal.
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert("attribution_basis".into(), serde_json::json!(attribution.basis.as_str()));
+        }
         if let Some(auth) = current_auth_context() {
             if let Some(obj) = details.as_object_mut() {
                 obj.insert(
@@ -1276,10 +1315,15 @@ impl RunningNode {
             ws_registry: Arc::new(WsActiveRegistry::default()),
             active_project_id: RwLock::new(default_project.id.clone()),
             active_task_id: RwLock::new(None),
-            default_actor_name: RwLock::new("browser".into()),
+            default_actor_name: RwLock::new(UNATTRIBUTED_ACTOR.into()),
             upstream_proxy: RwLock::new(config.upstream_proxy.clone()),
             wire_limits: RwLock::new(WireReadLimits::default()),
+            credential_resolver: RwLock::new(None),
         });
+
+        // A paired agent can present its own credential as the proxy password, so its proxied
+        // traffic carries its forced identity instead of being unattributed.
+        proxy_ctx.set_credential_resolver(Some(paired_agent_proxy_resolver(Arc::clone(&store))));
 
         // Sync optional node-level fallback upstream proxy to store so Replay/Fuzz/Quickscan/Scanner
         // honor the exact same route contract as ProxyServer.

@@ -113,6 +113,10 @@ enum Commands {
         httpql: Option<String>,
         #[arg(long)]
         filter_actor: Option<String>,
+        /// Only exchanges whose actor was established this way: unknown, unauthenticated,
+        /// proxy_claim, operator_claim, agent_token, proxy_credential, rejected_credential
+        #[arg(long)]
+        filter_basis: Option<String>,
         #[arg(long)]
         filter_task: Option<String>,
         #[arg(long, default_value_t = false)]
@@ -2134,6 +2138,7 @@ async fn async_main() -> Result<()> {
             search,
             httpql,
             filter_actor,
+            filter_basis,
             filter_task,
             in_scope,
             limit,
@@ -2155,6 +2160,9 @@ async fn async_main() -> Result<()> {
             if let Some(a) = filter_actor {
                 qs.push(format!("actor_name={}", urlencode(&a)));
             }
+            if let Some(b) = filter_basis {
+                qs.push(format!("attribution_basis={}", urlencode(&b)));
+            }
             if let Some(t) = filter_task {
                 qs.push(format!("task_id={}", urlencode(&t)));
             }
@@ -2173,7 +2181,7 @@ async fn async_main() -> Result<()> {
             } else if let Some(arr) = val.as_array() {
                 for row in arr {
                     println!(
-                        "#{:<4} {:<6} {:<4} {:<24} {:<30} actor={:<12} src={}",
+                        "#{:<4} {:<6} {:<4} {:<24} {:<30} actor={:<12} src={:<8} basis={}",
                         row["sequence_num"].as_i64().unwrap_or(0),
                         row["method"].as_str().unwrap_or(""),
                         row["status_code"].as_u64().map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
@@ -2181,6 +2189,8 @@ async fn async_main() -> Result<()> {
                         row["path"].as_str().unwrap_or(""),
                         row["actor_name"].as_str().unwrap_or(""),
                         row["source"].as_str().unwrap_or(""),
+                        // Rows from a daemon that predates the field have none.
+                        row["attribution_basis"].as_str().unwrap_or("unknown"),
                     );
                 }
             }

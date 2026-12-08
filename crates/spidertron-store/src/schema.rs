@@ -423,6 +423,7 @@ pub(crate) fn exchanges_table(dialect: SqlDialect, name: &str) -> String {
                 source TEXT NOT NULL DEFAULT 'proxy',
                 actor_name TEXT NOT NULL DEFAULT 'proxy',
                 actor_kind TEXT NOT NULL DEFAULT 'browser',
+                attribution_basis TEXT NOT NULL DEFAULT 'unknown',
                 task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
                 parent_exchange_id TEXT REFERENCES exchanges(id) ON DELETE SET NULL,
                 in_scope INTEGER NOT NULL DEFAULT 1,
@@ -451,6 +452,11 @@ pub(crate) fn exchanges_table(dialect: SqlDialect, name: &str) -> String {
 
 /// Additive column upgrades for `exchanges` so pre-PAR-01 SQLite and PostgreSQL databases
 /// migrate cleanly in-place without losing existing records.
+///
+/// Every column here is also declared in [`exchanges_table`], before the message columns and
+/// with the same definition: `ALTER TABLE` appends it after them in an existing SQLite file,
+/// and the one-time rebuild that moves the message columns last refuses a table whose column
+/// set differs from the current definition.
 pub fn exchange_upgrade_columns(dialect: SqlDialect) -> Vec<(&'static str, String)> {
     let (bin, empty_bin) = match dialect {
         SqlDialect::Sqlite => ("BLOB", "X''"),
@@ -473,6 +479,9 @@ pub fn exchange_upgrade_columns(dialect: SqlDialect) -> Vec<(&'static str, Strin
         ("failure_stage", "TEXT NOT NULL DEFAULT ''".to_string()),
         ("transforms_json", "TEXT NOT NULL DEFAULT '[]'".to_string()),
         ("truncated", "INTEGER NOT NULL DEFAULT 0".to_string()),
+        // How the actor of the row was established. Rows written before the column existed
+        // read back as `unknown`; they are never rewritten to look verified.
+        ("attribution_basis", "TEXT NOT NULL DEFAULT 'unknown'".to_string()),
     ]
 }
 

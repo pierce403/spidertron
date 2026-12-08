@@ -53,6 +53,25 @@ pub struct EvidenceSnapshot {
     pub curl_proof: Option<String>,
     pub redacted: bool,
     pub redactions_applied: usize,
+    /// Who sent the evidence exchange (its `actor_name`), which can differ from the finding's
+    /// actor. Empty when the snapshot was built without the exchange's attribution.
+    #[serde(default)]
+    pub sent_by_actor: String,
+    #[serde(default)]
+    pub sent_by_actor_kind: String,
+    /// How that sender was established (`AttributionBasis::as_str()`; `unknown` for legacy rows).
+    #[serde(default)]
+    pub sent_by_basis: String,
+}
+
+impl EvidenceSnapshot {
+    /// Records who sent the evidence exchange and how that was established.
+    pub fn with_sender(mut self, attribution: &crate::attribution::ActorAttribution) -> Self {
+        self.sent_by_actor = attribution.actor_name.clone();
+        self.sent_by_actor_kind = attribution.actor_kind.as_str().to_string();
+        self.sent_by_basis = attribution.basis.as_str().to_string();
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +419,9 @@ pub fn build_evidence_snapshot(
             curl_proof: curl_red,
             redacted: true,
             redactions_applied: c1 + c2 + c3,
+            sent_by_actor: String::new(),
+            sent_by_actor_kind: String::new(),
+            sent_by_basis: String::new(),
         }
     } else {
         EvidenceSnapshot {
@@ -414,6 +436,9 @@ pub fn build_evidence_snapshot(
             curl_proof: curl_raw,
             redacted: false,
             redactions_applied: 0,
+            sent_by_actor: String::new(),
+            sent_by_actor_kind: String::new(),
+            sent_by_basis: String::new(),
         }
     }
 }
@@ -525,6 +550,8 @@ pub fn export_report_sarif(bundle: &ReportBundle) -> String {
                 "task_id": f.task_id,
                 "req_sha256": f.snapshot.as_ref().map(|s| &s.req_sha256),
                 "resp_sha256": f.snapshot.as_ref().map(|s| &s.resp_sha256),
+                "evidence_sent_by": f.snapshot.as_ref().filter(|s| !s.sent_by_actor.is_empty()).map(|s| &s.sent_by_actor),
+                "evidence_sent_by_basis": f.snapshot.as_ref().filter(|s| !s.sent_by_actor.is_empty()).map(|s| &s.sent_by_basis),
                 "redacted": bundle.redacted,
             }
         }));
@@ -739,6 +766,14 @@ pub fn export_report_html(bundle: &ReportBundle) -> String {
                 html_escape(&snap.url),
                 html_escape(&snap.req_sha256),
             ));
+            if !snap.sent_by_actor.is_empty() {
+                out.push_str(&format!(
+                    "<p><strong>Evidence request sent by:</strong> {} ({}; attribution: {})</p>",
+                    html_escape(&snap.sent_by_actor),
+                    html_escape(&snap.sent_by_actor_kind),
+                    html_escape(&snap.sent_by_basis),
+                ));
+            }
             if let Some(ref curl) = snap.curl_proof {
                 out.push_str(&format!(
                     "<p><strong>Reproducible cURL Proof:</strong></p><pre>{}</pre>",
@@ -844,6 +879,8 @@ mod tests {
         assert!(!snap.curl_proof.as_deref().unwrap().contains("SECRET-TOKEN-999"));
         // SHA-256 preserves immutable hash of original wire bytes!
         assert_eq!(snap.req_sha256, sha256_hex(orig_req));
+        // The evidence request was unattributed proxy traffic, whoever recorded the finding.
+        let snap = snap.with_sender(&crate::attribution::ActorAttribution::proxy_default(None));
 
         let bundle = ReportBundle {
             scan_job_id: None,
@@ -887,6 +924,9 @@ mod tests {
             assert!(!txt.contains("SECRET-TOKEN-999"));
             assert!(!txt.contains("PRIVATE-COOKIE"));
         }
+        assert!(html_out.contains("<strong>Evidence request sent by:</strong> unattributed (external; attribution: unauthenticated)"));
+        assert!(json_out.contains("\"sent_by_basis\": \"unauthenticated\""));
+        assert!(sarif_out.contains("\"evidence_sent_by_basis\": \"unauthenticated\""));
         assert!(!json_out.contains("owasp_evidence"));
         assert!(!sarif_out.contains("owasp_evidence"));
         assert!(!html_out.contains("OWASP Top 10 evidence"));

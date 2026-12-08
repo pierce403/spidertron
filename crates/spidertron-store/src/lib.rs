@@ -37,7 +37,7 @@ pub fn open_store(config: &StorageConfig) -> StoreResult<Arc<dyn ProjectStore>> 
 #[cfg(test)]
 pub(crate) mod compliance_tests {
     use super::*;
-    use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, TrafficSource};
+    use spidertron_core::attribution::{new_id, now_ms, ActorAttribution, ActorKind, AttributionBasis, TrafficSource};
     use spidertron_core::scope::{ScopeRule, ScopeRuleType};
 
     pub(crate) fn run_store_compliance(store: &dyn ProjectStore) {
@@ -90,7 +90,8 @@ pub(crate) mod compliance_tests {
                 req_headers: vec![],
                 resp_headers: vec![],
                 source: TrafficSource::Proxy,
-                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task.id.clone())),
+                attribution: ActorAttribution::new("fabian", ActorKind::Agent, Some(task.id.clone()))
+                    .with_basis(AttributionBasis::AgentToken),
                 parent_exchange_id: None,
                 in_scope: true,
                 intercepted: false,
@@ -126,6 +127,24 @@ pub(crate) mod compliance_tests {
         assert_eq!(detail.resp_raw, resp_raw);
         assert_eq!(detail.summary.actor_name, "fabian");
         assert_eq!(detail.summary.task_id.as_deref(), Some(task.id.as_str()));
+        // The attribution basis is stored with the row and read back by the insert, the
+        // detail, every listing shape and the basis filter.
+        assert_eq!(ex.attribution_basis, AttributionBasis::AgentToken);
+        assert_eq!(detail.summary.attribution_basis, AttributionBasis::AgentToken);
+        for listed in [
+            store.list_exchanges(&p1.id, &ExchangeFilter::default()).unwrap(),
+            store.list_exchange_summaries(&p1.id, 5).unwrap(),
+            store.list_ordered_history_page(&p1.id, HistoryOrder::new("host", true), ex.sequence_num, None, 5).unwrap(),
+            store.list_project_exchange_summaries_page(&p1.id, None, 5).unwrap(),
+            store.list_origin_exchange_summaries_page(&p1.id, "https", "demo.local", 443, None, 5).unwrap(),
+        ] {
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].attribution_basis, AttributionBasis::AgentToken);
+        }
+        let by_basis = |basis: &str| store.list_exchanges(&p1.id, &ExchangeFilter {
+            attribution_basis: Some(basis.into()), ..Default::default()
+        }).unwrap().len();
+        assert_eq!((by_basis("agent_token"), by_basis("proxy_claim")), (1, 0));
         assert!(store.list_exchanges(&p2.id, &ExchangeFilter::default()).unwrap().is_empty());
 
         // Exercise both cursor SQL shapes on every configured backend. Cursor
@@ -223,6 +242,8 @@ pub(crate) mod compliance_tests {
         let detail = dst.get_exchange(&p1.id, &list[0].id).unwrap().unwrap();
         assert!(detail.req_raw.ends_with(b"\x00\xffab"));
         assert_eq!(detail.summary.actor_name, "fabian");
+        // Migration copies the attribution basis with the row.
+        assert_eq!(detail.summary.attribution_basis, AttributionBasis::AgentToken);
     }
 
     #[test]
@@ -375,6 +396,101 @@ pub(crate) mod compliance_tests {
         run_store_compliance(&pg);
     }
 
+    /// A plain completed proxy exchange in `project_id`.
+    fn compliance_exchange(project_id: &str) -> NewExchange {
+        NewExchange {
+            id: new_id(),
+            project_id: project_id.into(),
+            scheme: "http".into(),
+            host: "fixture.invalid".into(),
+            port: 80,
+            method: "GET".into(),
+            path: "/after".into(),
+            query: String::new(),
+            http_version: "HTTP/1.1".into(),
+            status_code: Some(200),
+            content_type: "text/plain".into(),
+            duration_ms: 1,
+            req_raw: b"GET /after HTTP/1.1\r\nHost: fixture.invalid\r\n\r\n".to_vec(),
+            resp_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            req_original_raw: Vec::new(),
+            resp_original_raw: Vec::new(),
+            interim_responses_raw: Vec::new(),
+            req_headers: vec![],
+            resp_headers: vec![],
+            source: TrafficSource::Proxy,
+            attribution: ActorAttribution::default(),
+            parent_exchange_id: None,
+            in_scope: true,
+            intercepted: false,
+            modified: false,
+            is_websocket: false,
+            tags: vec![],
+            notes: String::new(),
+            error_text: String::new(),
+            attempt_state: "completed".into(),
+            failure_stage: String::new(),
+            transforms: vec![],
+            truncated: false,
+            created_at_ms: now_ms(),
+        }
+    }
+
+    /// A PostgreSQL database from before the attribution basis gains the column on connect:
+    /// old rows read back as `unknown`, new rows store their basis. It runs in its own
+    /// throwaway database, because dropping a column in the shared one would break the
+    /// compliance tests running beside it.
+    #[test]
+    fn postgres_database_from_before_the_attribution_basis_upgrades_when_url_configured() {
+        let Ok(url) = std::env::var("SPIDERTRON_TEST_PG_URL") else {
+            return;
+        };
+        let name = format!("spidertron_basis_{}", new_id().replace('-', ""));
+        let admin = |sql: &str| {
+            let mut client = ::postgres::Client::connect(&url, ::postgres::NoTls).unwrap();
+            client.batch_execute(sql).unwrap();
+        };
+        admin(&format!("CREATE DATABASE {name}"));
+        let (base, params) = match url.split_once('?') {
+            Some((b, p)) => (b, format!("?{p}")),
+            None => (url.as_str(), String::new()),
+        };
+        let authority = base.find("://").map(|i| i + 3).unwrap_or(0);
+        let path = base[authority..].find('/').map(|i| authority + i).unwrap_or(base.len());
+        let scoped = format!("{}/{name}{params}", &base[..path]);
+
+        let project_id = {
+            let store = PostgresStore::connect(&scoped).unwrap();
+            let project = store.create_project("legacy", "", "operator").unwrap();
+            drop(store);
+            let mut client = ::postgres::Client::connect(&scoped, ::postgres::NoTls).unwrap();
+            client.batch_execute("ALTER TABLE exchanges DROP COLUMN attribution_basis").unwrap();
+            client.execute(
+                "INSERT INTO exchanges (id, project_id, sequence_num, scheme, host, port, method, path, status_code,
+                    req_len, resp_len, source, actor_name, actor_kind, req_raw, resp_raw, created_at_ms)
+                 VALUES ('legacy-1', $1, 1, 'http', 'fixture.invalid', 80, 'GET', '/legacy', 200, 4, 0, 'proxy',
+                    'browser', 'browser', '\\x00ff0102'::bytea, ''::bytea, 1)",
+                &[&project.id],
+            ).unwrap();
+            project.id
+        };
+        let store = PostgresStore::connect(&scoped).unwrap();
+        let old = store.get_exchange(&project_id, "legacy-1").unwrap().unwrap();
+        assert_eq!((old.summary.actor_name.as_str(), old.summary.attribution_basis), ("browser", AttributionBasis::Unknown));
+        assert_eq!(old.req_raw, b"\x00\xff\x01\x02");
+        let new = store.insert_exchange(&NewExchange {
+            attribution: ActorAttribution::proxy_default(None),
+            ..compliance_exchange(&project_id)
+        }).unwrap();
+        assert_eq!(new.attribution_basis, AttributionBasis::Unauthenticated);
+        let listed = store.list_exchanges(&project_id, &ExchangeFilter::default()).unwrap();
+        let bases: Vec<_> = listed.iter().map(|e| (e.id.clone(), e.attribution_basis)).collect();
+        assert!(bases.contains(&("legacy-1".to_string(), AttributionBasis::Unknown)), "{bases:?}");
+        assert!(bases.contains(&(new.id.clone(), AttributionBasis::Unauthenticated)), "{bases:?}");
+        drop(store);
+        admin(&format!("DROP DATABASE {name} WITH (FORCE)"));
+    }
+
     /// The synchronous PostgreSQL client must also work when the node calls
     /// ProjectStore from a Tokio current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
@@ -411,6 +527,8 @@ pub(crate) mod compliance_tests {
         let detail = pg.get_exchange(&p1.id, &exchanges[0].id).unwrap().unwrap();
         assert!(detail.req_raw.ends_with(b"\x00\xffab"));
         assert_eq!(detail.summary.actor_name, "fabian");
+        // Migration copies the attribution basis with the row.
+        assert_eq!(detail.summary.attribution_basis, AttributionBasis::AgentToken);
         assert_eq!(pg.list_findings(&p1.id).unwrap().len(), 1);
     }
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { basisDescription, basisLabel } from "../attribution";
 import { computed, ref, watch } from "vue";
 import { formatTime, SpidertronClient } from "../api";
 import type { ActionRecord, QuickScanJobRecord, TaskRecord } from "../types";
@@ -249,7 +250,14 @@ defineExpose({ reloadActions: loadActions });
             <tr v-for="a in actions" :key="a.id">
               <td class="mono muted">{{ formatTime(a.created_at_ms) }}</td>
               <td class="mono">{{ a.actor_name }}</td>
-              <td class="mono muted">{{ a.actor_kind }}</td>
+              <td class="mono muted">
+                {{ a.actor_kind }}
+                <span
+                  v-if="typeof a.details?.attribution_basis === 'string'"
+                  class="tree-tag"
+                  :title="basisDescription(a.details.attribution_basis as string)"
+                >{{ basisLabel(a.details.attribution_basis as string) }}</span>
+              </td>
               <td class="mono">{{ a.action_type }}</td>
               <td>{{ a.summary }}</td>
             </tr>

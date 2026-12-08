@@ -28,7 +28,7 @@ Spidertron implements a deterministic, typed **HTTPQL-compatible query subset** 
 
 ### HTTP Exchanges
 
-- **Strings**: `req.method`, `req.host`, `req.scheme`, `req.path`, `req.query`, `req.ext`, `req.raw`, `req.header`, `resp.content_type`, `resp.raw`, `resp.header`, `protocol` (alias `req.protocol`), `source`, `actor`, `actor_kind`, `task`, `tag`, `note`, `state`, `failure_stage`
+- **Strings**: `req.method`, `req.host`, `req.scheme`, `req.path`, `req.query`, `req.ext`, `req.raw`, `req.header`, `resp.content_type`, `resp.raw`, `resp.header`, `protocol` (alias `req.protocol`), `source`, `actor`, `actor_kind`, `actor_basis` (alias `attribution_basis`), `task`, `tag`, `note`, `state`, `failure_stage`
 - **Integers**: `req.port`, `req.len`, `resp.code` (alias `resp.status`), `resp.len`, `resp.time` (alias `resp.roundtrip`), `seq`
 - **Booleans**: `req.tls`, `in_scope`, `has_error`, `is_ws`
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { formatTime, SpidertronClient } from "../api";
+import { basisDescription, basisLabel, basisVerified } from "../attribution";
 import type {
   AgentActivity,
   AgentsOverview,
@@ -565,6 +566,11 @@ async function copy(text: string, what: string) {
               <span v-if="!p.granted" class="pill warn">no longer granted</span>
               <span class="pill mono" :class="p.scope_enforced ? 'ok' : 'warn'">{{ p.scope_enforced ? "confined to scope" : "not confined" }}</span>
               <span v-if="p.recent_requests_refused_by_scope" class="pill err">{{ p.recent_requests_refused_by_scope }} recent requests refused by scope</span>
+              <span
+                v-if="p.recent_requests_claimed_not_verified"
+                class="pill"
+                title="Requests that carry this agent's name without its credential: a proxy claim, an operator header, or rows recorded before attribution was kept."
+              >{{ p.recent_requests_claimed_not_verified }} recent requests only claim this name</span>
             </div>
             <div class="muted">Tasks ({{ p.tasks.length }})</div>
             <ul>
@@ -592,7 +598,13 @@ async function copy(text: string, what: string) {
                 <span class="mono muted">#{{ e.sequence_num }}</span>{{ " " }}
                 <span class="mono">{{ e.method }} {{ e.host }}{{ e.path }}</span>{{ " " }}
                 <span v-if="e.failure_stage === 'agent_scope'" class="pill err">refused: out of scope</span>
-                <span v-else class="mono muted">{{ e.status_code ?? "no response" }}</span>
+                <span v-else class="mono muted">{{ e.status_code ?? "no response" }}</span>{{ " " }}
+                <span
+                  class="pill mono"
+                  :class="{ err: !basisVerified(e.attribution_basis) }"
+                  :title="basisDescription(e.attribution_basis)"
+                  :data-basis="e.attribution_basis ?? 'unknown'"
+                >{{ basisLabel(e.attribution_basis) }}</span>
               </li>
               <li v-if="!p.recent_exchanges.length" class="muted">none</li>
             </ul>

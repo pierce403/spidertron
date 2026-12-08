@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { base64ToHexdump, formatTime, SpidertronClient } from "../api";
 import type { ComparerSeed, ExchangeDetail, ExchangeSummary, TaskRecord } from "../types";
 import MessageInspectorPanel from "./MessageInspectorPanel.vue";
+import { basisDescription, basisLabel, basisVerified } from "../attribution";
 
 const props = defineProps<{
   client: SpidertronClient;
@@ -63,6 +64,7 @@ const filterMethod = ref("");
 const filterSearch = ref("");
 const filterHttpql = ref("");
 const filterActor = ref("");
+const filterBasis = ref("");
 const filterSource = ref("");
 const filterTask = ref("");
 const filterRegex = ref(false);
@@ -152,6 +154,7 @@ async function applyFilters() {
     }
   }
   if (filterActor.value.trim()) q.actor_name = filterActor.value.trim();
+  if (filterBasis.value) q.attribution_basis = filterBasis.value;
   if (filterSource.value) q.source = filterSource.value;
   if (filterTask.value) q.task_id = filterTask.value;
   if (filterRegex.value) q.is_regex = "true";
@@ -241,6 +244,16 @@ async function exportArtifact() {
       <option value="cli">cli</option>
     </select>
     <input v-model="filterActor" class="input mono" placeholder="Actor..." style="width: 105px" />
+    <select v-model="filterBasis" class="select" aria-label="Attribution basis" title="How the actor was established">
+      <option value="">Any Attribution</option>
+      <option value="agent_token">verified agent</option>
+      <option value="proxy_credential">verified agent (proxy)</option>
+      <option value="operator_claim">operator claim</option>
+      <option value="proxy_claim">claimed (proxy)</option>
+      <option value="unauthenticated">unauthenticated</option>
+      <option value="rejected_credential">rejected credential</option>
+      <option value="unknown">unknown (older rows)</option>
+    </select>
     <select v-model="filterTask" class="select" style="max-width: 150px">
       <option value="">Any Task</option>
       <option v-for="t in tasks" :key="t.id" :value="t.id">{{ t.title }}</option>
@@ -331,7 +344,16 @@ async function exportArtifact() {
               <td class="mono muted">{{ ex.req_len }} / {{ ex.resp_len }}</td>
               <td class="mono muted">{{ ex.duration_ms }}</td>
               <td class="mono">{{ ex.source }}{{ ex.is_websocket ? "·ws" : "" }}</td>
-              <td class="mono">{{ ex.actor_name }}</td>
+              <td class="mono">
+                {{ ex.actor_name }}
+                <span
+                  class="tree-tag attribution-basis"
+                  :class="{ 'sev-medium': !basisVerified(ex.attribution_basis) && ex.attribution_basis !== 'operator_claim' }"
+                  :title="basisDescription(ex.attribution_basis)"
+                  :data-basis="ex.attribution_basis ?? 'unknown'"
+                  style="margin-left: 4px"
+                >{{ basisLabel(ex.attribution_basis) }}</span>
+              </td>
               <td class="muted">{{ ex.task_id ? taskTitleMap.get(ex.task_id) ?? ex.task_id.slice(0, 8) : "-" }}</td>
             </tr>
             <tr v-if="!exchanges.length">
@@ -348,7 +370,8 @@ async function exportArtifact() {
       <div class="panel">
         <div class="panel-head">
           <span>
-            Request #{{ detail.summary.sequence_num }} · {{ detail.summary.actor_name }} ({{ detail.summary.actor_kind }})
+            Request #{{ detail.summary.sequence_num }} · {{ detail.summary.source }} · {{ detail.summary.actor_name }} ({{ detail.summary.actor_kind }})
+            · <span :title="basisDescription(detail.summary.attribution_basis)">attribution: {{ basisLabel(detail.summary.attribution_basis) }}</span>
           </span>
           <div class="tabs-row">
             <button type="button" class="tab-chip" :class="{ active: reqTab === 'raw' }" @click="reqTab = 'raw'">Transmitted</button>

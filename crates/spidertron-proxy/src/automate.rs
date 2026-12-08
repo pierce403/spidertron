@@ -473,6 +473,8 @@ impl AutomateRunner {
             actor_name: updated_job.actor_name.clone(),
             actor_kind: updated_job.actor_kind.clone(),
             task_id: updated_job.task_id.clone(),
+            // A resumed job does not persist how its launcher was identified.
+            basis: spidertron_core::attribution::AttributionBasis::Unknown,
         };
 
         self.spawn_job_loop(

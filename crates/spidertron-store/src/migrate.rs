@@ -120,7 +120,9 @@ pub fn migrate_store(
                         detail.summary.actor_name,
                         detail.summary.actor_kind,
                         mapped_task,
-                    ),
+                    )
+                    // Copied as stored: rows without a basis stay `unknown`.
+                    .with_basis(detail.summary.attribution_basis),
                     parent_exchange_id: detail.summary.parent_exchange_id,
                     in_scope: detail.summary.in_scope,
                     intercepted: detail.summary.intercepted,

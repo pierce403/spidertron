@@ -55,7 +55,10 @@ pub use pools::{
     global_pool_manager, load_project_pools, save_project_pools, DelayStrategy, PoolBlockReason,
     PoolOutcomeAction, PoolStats, ResourcePoolConfig, ResourcePoolManager,
 };
-pub use proxy::{ProxyConfig, ProxyContext, ProxyServer, WsActiveRegistry};
+pub use proxy::{
+    redact_proxy_credentials, ProxyConfig, ProxyContext, ProxyCredentialIdentity, ProxyCredentialResolver, ProxyServer,
+    WsActiveRegistry,
+};
 pub use quickscan::{AuditLevel, CrawlEngine, QuickScanJobRecord, QuickScanMode, QuickScanOperation, QuickScanRunner, SelectedAuditTarget, StartQuickScanRequest, StartSelectedAuditRequest};
 pub use replay::{
     send_raw_request, send_raw_request_with_limits, ReplayRequestParams, ReplaySendOutcome,

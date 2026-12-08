@@ -574,6 +574,7 @@ function matchesActiveHistoryFilter(ex: ExchangeSummary, q: Record<string, strin
   if (q.method && ex.method.toUpperCase() !== q.method.toUpperCase()) return false;
   if (q.source && ex.source.toLowerCase() !== q.source.toLowerCase()) return false;
   if (q.actor_name && ex.actor_name.toLowerCase() !== q.actor_name.toLowerCase()) return false;
+  if (q.attribution_basis && (ex.attribution_basis ?? "unknown") !== q.attribution_basis) return false;
   if (q.task_id && ex.task_id !== q.task_id) return false;
   return true;
 }
@@ -660,19 +661,15 @@ async function createProject() {
 async function setActiveTask(taskId: string | null) {
   settings.taskId = taskId ?? "";
   saveConnectionSettings(settings);
-  await client.post("/api/tasks/active", {
-    task_id: taskId,
-    default_actor_name: settings.actorName,
-  });
+  // The actor name only names this desktop's own Control API calls (an operator claim).
+  // Proxy traffic without a credential is recorded as "unattributed" by the node.
+  await client.post("/api/tasks/active", { task_id: taskId });
   if (status.value) status.value.active_task_id = taskId;
 }
 
 function updateActorSettings() {
   saveConnectionSettings(settings);
-  client.post("/api/tasks/active", {
-    task_id: settings.taskId || null,
-    default_actor_name: settings.actorName,
-  });
+  client.post("/api/tasks/active", { task_id: settings.taskId || null });
 }
 
 async function toggleInterceptConfig(cfg: {
@@ -1001,6 +998,7 @@ onBeforeUnmount(() => {
         v-model="settings.actorName"
         class="input mono"
         aria-label="Operator / Agent Actor Name"
+        title="Names your own Control API requests (recorded as an operator claim). Proxy traffic without a credential is recorded as 'unattributed'."
         style="width: 105px"
         placeholder="actor"
         @change="updateActorSettings"

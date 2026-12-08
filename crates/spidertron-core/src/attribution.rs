@@ -8,6 +8,9 @@ pub enum ActorKind {
     Agent,
     Browser,
     Engine,
+    /// A client outside Spidertron that presented no usable credential. Nobody can say who it
+    /// is, whatever it calls itself.
+    External,
 }
 
 impl ActorKind {
@@ -17,6 +20,7 @@ impl ActorKind {
             ActorKind::Agent => "agent",
             ActorKind::Browser => "browser",
             ActorKind::Engine => "engine",
+            ActorKind::External => "external",
         }
     }
 
@@ -26,6 +30,7 @@ impl ActorKind {
             "agent" => ActorKind::Agent,
             "browser" => ActorKind::Browser,
             "engine" => ActorKind::Engine,
+            "external" => ActorKind::External,
             _ => ActorKind::Human,
         }
     }
@@ -73,11 +78,95 @@ impl TrafficSource {
     }
 }
 
+/// The actor name recorded for proxy traffic whose sender presented no usable credential.
+pub const UNATTRIBUTED_ACTOR: &str = "unattributed";
+
+/// Prefix of the scoped credentials a node issues (`spdr_...`). A proxy password with this
+/// prefix is treated as a credential to verify, never as a task ID.
+pub const SCOPED_TOKEN_PREFIX: &str = "spdr_";
+
+/// How the actor named on a request was established. `source` says how traffic entered
+/// Spidertron; the basis says why the actor name can, or cannot, be believed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributionBasis {
+    /// Recorded before the basis was kept, or the code path does not state one.
+    #[default]
+    Unknown,
+    /// No credential was presented. For proxy traffic the actor is the `unattributed`
+    /// placeholder; for an API call on a node without authentication the name is the
+    /// caller's unverified claim.
+    Unauthenticated,
+    /// A proxy client named itself with `Proxy-Authorization: Basic actor:task`. No
+    /// credential was checked, so anyone reaching the proxy port can make this claim.
+    ProxyClaim,
+    /// A Control API caller with a valid operator (non-agent) credential named the actor:
+    /// `X-Spidertron-Actor`, a CLI `--actor` flag, a body field, or the default `operator`.
+    /// The credential is verified; the name is the holder's claim.
+    OperatorClaim,
+    /// The actor is the identity bound to the paired-agent API token that authenticated the
+    /// call. Headers naming someone else are ignored.
+    AgentToken,
+    /// The actor is the identity bound to a paired-agent token presented as the proxy
+    /// password (`Proxy-Authorization: Basic task:spdr_...`).
+    ProxyCredential,
+    /// A credential-shaped proxy password (`spdr_...`) failed verification (unknown, revoked,
+    /// expired, not a paired agent, or not granted the active project). The traffic is
+    /// recorded as unattributed.
+    RejectedCredential,
+}
+
+impl AttributionBasis {
+    pub const ALL: [AttributionBasis; 7] = [
+        AttributionBasis::Unknown,
+        AttributionBasis::Unauthenticated,
+        AttributionBasis::ProxyClaim,
+        AttributionBasis::OperatorClaim,
+        AttributionBasis::AgentToken,
+        AttributionBasis::ProxyCredential,
+        AttributionBasis::RejectedCredential,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AttributionBasis::Unknown => "unknown",
+            AttributionBasis::Unauthenticated => "unauthenticated",
+            AttributionBasis::ProxyClaim => "proxy_claim",
+            AttributionBasis::OperatorClaim => "operator_claim",
+            AttributionBasis::AgentToken => "agent_token",
+            AttributionBasis::ProxyCredential => "proxy_credential",
+            AttributionBasis::RejectedCredential => "rejected_credential",
+        }
+    }
+
+    /// Unrecognised and empty values read as `Unknown`, so a row from an older or newer
+    /// release never fails to load.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unauthenticated" => AttributionBasis::Unauthenticated,
+            "proxy_claim" => AttributionBasis::ProxyClaim,
+            "operator_claim" => AttributionBasis::OperatorClaim,
+            "agent_token" => AttributionBasis::AgentToken,
+            "proxy_credential" => AttributionBasis::ProxyCredential,
+            "rejected_credential" => AttributionBasis::RejectedCredential,
+            _ => AttributionBasis::Unknown,
+        }
+    }
+
+    /// Whether the actor identity is bound to a verified credential rather than claimed.
+    pub fn is_verified_identity(&self) -> bool {
+        matches!(self, AttributionBasis::AgentToken | AttributionBasis::ProxyCredential)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActorAttribution {
     pub actor_name: String,
     pub actor_kind: ActorKind,
     pub task_id: Option<String>,
+    /// How `actor_name`/`actor_kind` were established. Defaults to `unknown` when absent.
+    #[serde(default)]
+    pub basis: AttributionBasis,
 }
 
 impl ActorAttribution {
@@ -94,11 +183,24 @@ impl ActorAttribution {
                 let trimmed = t.trim().to_string();
                 if trimmed.is_empty() { None } else { Some(trimmed) }
             }),
+            basis: AttributionBasis::Unknown,
         }
     }
 
+    pub fn with_basis(mut self, basis: AttributionBasis) -> Self {
+        self.basis = basis;
+        self
+    }
+
+    /// Proxy traffic whose sender presented no usable credential: never the operator, never
+    /// an agent.
+    pub fn unattributed(task_id: Option<String>, basis: AttributionBasis) -> Self {
+        Self::new(UNATTRIBUTED_ACTOR, ActorKind::External, task_id).with_basis(basis)
+    }
+
+    /// Default attribution for proxy traffic without credentials.
     pub fn proxy_default(task_id: Option<String>) -> Self {
-        Self::new("proxy", ActorKind::Browser, task_id)
+        Self::unattributed(task_id, AttributionBasis::Unauthenticated)
     }
 
     pub fn engine(name: impl Into<String>, task_id: Option<String>) -> Self {
@@ -123,6 +225,9 @@ pub struct ScanArtifactEnvelope {
     pub project_id: String,
     pub actor_name: String,
     pub task_id: Option<String>,
+    /// How the actor was established; `unknown` for envelopes built before it was kept.
+    #[serde(default)]
+    pub attribution_basis: AttributionBasis,
     pub sanitized: bool,
     pub created_at_ms: i64,
     pub payload: serde_json::Value,
@@ -156,6 +261,7 @@ impl ScanArtifactEnvelope {
             project_id,
             actor_name: attribution.actor_name.clone(),
             task_id: attribution.task_id.clone(),
+            attribution_basis: attribution.basis,
             sanitized,
             created_at_ms,
             payload,
@@ -198,5 +304,27 @@ mod tests {
         );
         assert_eq!(a.content_hash, b.content_hash);
         assert!(a.content_hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn attribution_basis_round_trips_and_defaults_to_unknown() {
+        for basis in AttributionBasis::ALL {
+            assert_eq!(AttributionBasis::parse(basis.as_str()), basis);
+            assert_eq!(serde_json::to_value(basis).unwrap(), basis.as_str());
+        }
+        assert_eq!(AttributionBasis::parse(""), AttributionBasis::Unknown);
+        assert_eq!(AttributionBasis::parse("from-the-future"), AttributionBasis::Unknown);
+        // A record serialized before the basis existed still reads.
+        let legacy: ActorAttribution =
+            serde_json::from_str(r#"{"actor_name":"proxy","actor_kind":"browser","task_id":null}"#).unwrap();
+        assert_eq!(legacy.basis, AttributionBasis::Unknown);
+        assert_eq!(legacy.actor_kind, ActorKind::Browser);
+        let unattributed = ActorAttribution::proxy_default(None);
+        assert_eq!(unattributed.actor_name, UNATTRIBUTED_ACTOR);
+        assert_eq!(unattributed.actor_kind, ActorKind::External);
+        assert_eq!(unattributed.basis, AttributionBasis::Unauthenticated);
+        assert!(!unattributed.basis.is_verified_identity());
+        assert!(AttributionBasis::ProxyCredential.is_verified_identity());
+        assert!(!AttributionBasis::ProxyClaim.is_verified_identity());
     }
 }

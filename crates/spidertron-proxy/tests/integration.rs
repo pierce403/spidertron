@@ -227,6 +227,7 @@ fn setup_ctx() -> (Arc<SqliteStore>, Arc<ProxyContext>, String, String) {
         default_actor_name: RwLock::new("browser-user".into()),
         upstream_proxy: RwLock::new(None),
         wire_limits: RwLock::new(spidertron_proxy::WireReadLimits::default()),
+        credential_resolver: RwLock::new(None),
     });
     (store, ctx, proj.id, task.id)
 }
@@ -478,6 +479,8 @@ async fn end_to_end_http_https_intercept_replay_ws_fuzz_and_scan() {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].actor_name, "fabian");
         assert_eq!(list[0].actor_kind, ActorKind::Agent);
+        // No credential was checked: the name is the client's claim, and stays labelled so.
+        assert_eq!(list[0].attribution_basis, spidertron_core::attribution::AttributionBasis::ProxyClaim);
         assert_eq!(list[0].task_id.as_deref(), Some(task_id.as_str()));
     }
 
@@ -4363,6 +4366,7 @@ async fn par02_shared_routing_dns_sni_socks5_https_proxy_passthrough_mtls_and_li
         default_actor_name: RwLock::new("fabian".into()),
         upstream_proxy: RwLock::new(None),
         wire_limits: RwLock::new(WireReadLimits::default()),
+        credential_resolver: RwLock::new(None),
     });
     let proxy = ProxyServer::start("127.0.0.1:0", Arc::clone(&ctx))
         .await
@@ -5003,6 +5007,7 @@ async fn par03_http2_dual_leg_multiplex_trailers_resets_raw_frames_and_live_sse_
         default_actor_name: RwLock::new("fabian".into()),
         upstream_proxy: RwLock::new(None),
         wire_limits: RwLock::new(WireReadLimits::default()),
+        credential_resolver: RwLock::new(None),
     });
     let proxy = ProxyServer::start("127.0.0.1:0", Arc::clone(&ctx))
         .await
