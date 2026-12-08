@@ -22,7 +22,9 @@ This document is the authoritative contract for Spidertron's local Control API (
 
 | Domain | Action | Control API (`v1`) | Required Role | CLI (`spidertron`) | Desktop/Web GUI | Typed SDK / MCP |
 |---|---|---|---|---|---|---|
-| **Node & Health** | Health probe | `GET /api/health` | Public | — | Auto | Planned |
+| **Node & Health** | Health probe; reports the node's random `instance_id` | `GET /api/health` | Public | `nodes` (confirms each record) | Auto | Planned |
+| **Node & Health** | Find running local nodes (daemon, desktop) and their Control API and proxy addresses | Local discovery records in `SPIDERTRON_NODES_DIR` or `~/.spidertron/nodes` (no token) + `GET /api/health` | None (local files) | `nodes [--json]`; any command without `--api-url` uses the one live node | Node dialog (Control API URL and proxy with Copy) | Planned |
+| **Node & Health** | Reveal or copy the node's bearer token (broad admin credential) | — (desktop IPC `get_node_connection`) | — | — | Node dialog (Reveal, Copy), Agents view (Show, Copy) | — |
 | **Node & Health** | Node status, version, principal & latest seq | `GET /api/status` | `read_only` | `status` | Header bar | Planned |
 | **Node & Health** | Check / apply self-update | `GET /api/update`, `POST /api/update/check`, `POST /api/update/apply` | `read_only` / `admin` | `update [--check]` | About dialog | Planned |
 | **Credentials** | List scoped API tokens | `GET /api/tokens` | Global `admin` | `tokens list` | — (CLI/API) | Planned |
@@ -38,6 +40,7 @@ This document is the authoritative contract for Spidertron's local Control API (
 | **Agents** | One agent's tasks, scans, actions and requests | `GET /api/agents/{name}/activity` | Global `admin` | `agents activity <name>` | Agents view (open an agent) | Planned |
 | **Agents** | Confine agents to a project's scope | `PUT /api/agents/scope` | Global `admin` | `agents scope <project> [--off]` | Agents view (Projects table) | Planned |
 | **Agents** | Take a project away from an agent | `POST /api/agents/{tid}/projects/{pid}/remove` | Global `admin` | `agents remove-project` | Agents view (open an agent) | Planned |
+| **Agents** | Create an agent credential without pairing (same rules as a paired one) | `POST /api/agents` | Global `admin` | `agents create <name> [--projects] [--role] [--expires-in]` | Agents view (Create agent credential) | Planned |
 | **Events** | Poll events from cursor | `GET /api/events?since=&limit=` | `read_only` (project-filtered) | `events --since` | — | Planned |
 | **Events** | Live WS event stream + cursor replay | `GET /api/ws?since=` | `read_only` (project-filtered) | — (use `events`) | Auto cursor reconnect | Planned |
 | **CA & Listeners** | Export / inspect Root CA | `GET /api/ca.pem`, `GET /api/ca.der`, `GET /api/ca/info` | `read_only` | `ca-export`, `ca info` | Scope & TLS tab | Planned |

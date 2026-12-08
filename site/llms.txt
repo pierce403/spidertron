@@ -36,7 +36,23 @@ Check the install with `spidertron --about`. Update later with `spidertron updat
 2. No node is running and the operator wants you to start one: run `spidertrond`. It prints a bearer token at start; that token is the operator's full-access token. You may also choose one with `spidertrond --token <TOKEN>`.
 3. No install is wanted: every command below is also a Control API call, listed in the API and CLI inventory linked at the end.
 
-To see whether a node is reachable, request `GET http://127.0.0.1:8443/api/health`. It needs no token and answers `{"ok": true, ...}`.
+## Find the node
+
+The desktop client's node often runs on other ports than the defaults, because another node may already hold them. Every running node (desktop or daemon) leaves a small record, without any token, in a per-user directory (`~/.spidertron/nodes`, or `SPIDERTRON_NODES_DIR`). List them:
+
+```
+spidertron nodes
+```
+
+It shows each node's kind, version, Control API URL and proxy address, and which one the CLI uses. A record counts only while its process runs and its Control API confirms the record's instance id on `GET /api/health`, so a stale record is ignored.
+
+Without `--api-url` (or `SPIDERTRON_API_URL`) the CLI chooses the node itself:
+
+- One node running: it uses that one, whatever its ports.
+- None: it uses `http://127.0.0.1:8443`.
+- Several: it uses the one on `http://127.0.0.1:8443` and prints a note that others run; if none is on that address it stops and lists them. Then choose with `--api-url <URL>` or `SPIDERTRON_API_URL`.
+
+`--api-url` always wins. To check a node by hand, request `GET <control-api-url>/api/health`; it needs no token and answers `{"ok": true, "instance_id": ...}`.
 
 ## Get access: pair, do not ask for the operator's token
 
@@ -48,18 +64,23 @@ spidertron pair --name <your-agent-name> --projects <project-name>
 
 - The command needs no token. It prints a pairing code such as `CWK8C-VT3C8-VBGS6-9M3ZH-SWYZP-A`.
 - Show that code to the operator and ask them to approve the request with the same code. They approve it in the desktop client (a notice appears, or the Agents view) or with `spidertron pairing approve <code>`.
+- Without `--api-url` it asks the node found as described above, so it reaches the desktop's node on whatever ports it uses.
 - The command waits up to 10 minutes, then prints your token once, together with the ids of the projects it covers. Keep the token; it is not shown again.
+- It also prints which node you paired with, that node's Control API URL when it is not the default (use it with `--api-url` or `SPIDERTRON_API_URL`), and the proxy address to send your HTTP traffic through.
 - Leave out `--projects` to ask for the node's active project. Name several with commas.
 - `--wait-secs 0` returns at once with a request id and a secret; collect later with `spidertron pair --request-id <id> --secret <secret>`.
 - To work in another project later, ask with your own token: `spidertron --token <token> pair --add-to-token --projects <other-project>`. Approval adds the project to the token you already hold.
 
 The operator may have set the node to approve or reject requests automatically; the command reports either outcome.
 
+The operator can also create a credential for you without a pairing request: in the desktop's Agents view (Create agent credential) or with `spidertron agents create <name>`. They then give you three lines, `SPIDERTRON_API_URL`, `SPIDERTRON_TOKEN` and `SPIDERTRON_PROJECT`. That credential works exactly like a paired one: same agent name on everything you do, same project limits, same scope confinement, and it stops working when revoked.
+
 ## Use it correctly
 
 Pass your token and project on every command, or set them once:
 
 ```
+export SPIDERTRON_API_URL=<control-api-url>   # only when several nodes run, or the operator gave you one
 export SPIDERTRON_TOKEN=<token>
 export SPIDERTRON_PROJECT=<project-id>
 ```
@@ -107,7 +128,7 @@ Give secrets as `env:NAME` or `file:PATH` rather than literally, so they stay ou
 
 `spidertron replay` sends the bytes of the file exactly as written, so malformed requests, duplicate headers and unusual casing are preserved. Every command has `--help`, and `spidertron --help` lists all of them (fuzzing, sessions and login macros, authorization matrices, WebSocket replay, discovery, API definition import, out-of-band callbacks, decoding and comparison).
 
-To send a browser or another tool through the proxy, point it at `127.0.0.1:8080` and trust the node's CA certificate (`spidertron ca-export`). Traffic through the proxy port is recorded in the node's active project.
+To send a browser or another tool through the proxy, point it at the node's proxy address (`127.0.0.1:8080` by default; `spidertron nodes` shows the actual one) and trust the node's CA certificate (`spidertron ca-export`). Traffic through the proxy port is recorded in the node's active project.
 
 ## For the operator
 
@@ -115,7 +136,9 @@ To send a browser or another tool through the proxy, point it at `127.0.0.1:8080
 - `spidertron pairing policy --mode ask|auto-approve|auto-reject`: what happens to new requests; `--auto-approve-projects a,b` approves requests for those projects without asking.
 - `spidertron agents list`, `agents activity <name>`: who is paired and what each agent has done.
 - `spidertron agents scope <project>`: confine agents to that project's scope (`--off` to lift it).
-- The desktop client's Agents view does the same and shows the operator token with a copy button.
+- `spidertron agents create <name> --projects <project> --expires-in 8h`: make an agent credential without a pairing request (role `request_gen` and 24 hours by default; `--expires-in never` for no expiry). Only the token goes to stdout, so `TOKEN=$(spidertron agents create <name>)` works; revoke it with `spidertron tokens revoke <token-id>`.
+- The desktop client's Agents view does the same (including Create agent credential) and shows the operator token with a copy button. Its Node dialog shows the node's actual Control API URL and proxy address with Copy buttons, and can reveal or copy the bearer token, which is the node's full administrative credential: give agents their own instead.
+- `spidertrond --no-discovery-record` starts a daemon that the CLI does not find on its own.
 
 ## Reference
 
