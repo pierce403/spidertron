@@ -223,6 +223,17 @@ impl Tags {
         Tags { text: tag(), int }
     }
 
+    /// The second probe must use different values. Short random tags can collide;
+    /// otherwise a real result looks stale and confirmation fails by chance.
+    fn ensure_distinct_from(&mut self, first: &Self) {
+        if self.text == first.text {
+            self.text.replace_range(..1, if self.text.starts_with('g') { "h" } else { "g" });
+        }
+        if self.int == first.int {
+            self.int = if self.int == 9999 { 1000 } else { self.int + 1 };
+        }
+    }
+
     /// The value expected back for `column`, and the SQL expression that produces it.
     pub(crate) fn value(&self, fill: Fill, column: usize) -> String {
         match fill {
@@ -485,7 +496,8 @@ pub async fn run_sql_union_confirmation(
         let Some(exchange) = first_exchange.filter(|_| !returned.is_empty()) else { continue };
 
         // 3. A second, independent set of markers in exactly those columns.
-        let second = Tags::new();
+        let mut second = Tags::new();
+        second.ensure_distinct_from(&first);
         let columns: Vec<String> = (1..=count)
             .map(|column| if returned.contains(&column) { second.expression(kind, column) } else { rest(column) })
             .collect();
@@ -609,7 +621,20 @@ mod tests {
         let fresh = Tags::new();
         assert!((1000..10000).contains(&fresh.int));
         assert_eq!(first_valued_parameter("a=&q=x&z=1"), Some(("q".into(), "x".into())));
-        assert_ne!(tag(), tag());
+    }
+
+    #[test]
+    fn independent_marker_sets_stay_distinct_when_random_values_collide() {
+        let first = Tags { text: "g12".into(), int: 9999 };
+        let mut second = first.clone();
+        second.ensure_distinct_from(&first);
+        assert_ne!(second.text, first.text);
+        assert_ne!(second.int, first.int);
+        let body = format!("{} {}", second.value(Fill::Text, 2), second.value(Fill::Int, 2));
+        assert_eq!(returned_columns(&body, &second, Fill::Text, &[2]), vec![2]);
+        assert!(returned_columns(&body, &first, Fill::Text, &[2]).is_empty());
+        assert_eq!(returned_columns(&body, &second, Fill::Int, &[2]), vec![2]);
+        assert!(returned_columns(&body, &first, Fill::Int, &[2]).is_empty());
     }
 
     #[test]
