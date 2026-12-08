@@ -9,8 +9,8 @@ use spidertron_core::http::{
 use spidertron_core::sessions::{
     apply_cookie_jar_to_request, apply_token_injection, expand_template_bytes,
     expand_template_string, extract_token_from_response, finalize_session_request_bytes,
-    redact_secrets, upsert_raw_header, MacroStep, SessionProfile, SessionRule, SessionWorkspace,
-    SECRET_REDACTED,
+    redact_secrets, upsert_raw_header, EnvVar, EnvironmentProfile, MacroStep, SessionProfile,
+    SessionRule, SessionWorkspace, SECRET_REDACTED,
 };
 use spidertron_store::ProjectStore;
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::broadcast;
 
 const META_SESSIONS_PREFIX: &str = "sessions_workspace:";
+pub const CAPTURED_JWT_KEY_ENV_ID: &str = "captured-jwt-signing-keys";
 
 #[derive(Default)]
 struct RefreshState {
@@ -83,6 +84,74 @@ pub fn load_session_workspace(store: &dyn ProjectStore, project_id: &str) -> Ses
         .unwrap_or_default()
 }
 
+fn load_session_workspace_checked(store: &dyn ProjectStore, project_id: &str) -> Result<SessionWorkspace, String> {
+    let key = format!("{META_SESSIONS_PREFIX}{project_id}");
+    let json = store.get_meta(&key).map_err(|_| "project secret storage is unavailable")?;
+    json.map(|text| serde_json::from_str(&text).map_err(|_| "project secret storage is malformed".to_string()))
+        .unwrap_or_else(|| Ok(SessionWorkspace::default()))
+}
+
+/// Import one captured PEM into the existing redacted project workspace. The dedicated
+/// environment is disabled, so a session template cannot accidentally expand the key.
+pub fn save_captured_jwt_key(
+    store: &dyn ProjectStore,
+    project_id: &str,
+    name: &str,
+    key: &[u8],
+) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return Err("key name must be 1-64 ASCII letters, digits, underscores or dashes".into());
+    }
+    if key.len() > 64 * 1024 {
+        return Err("captured private key exceeds 64 KiB".into());
+    }
+    let value = std::str::from_utf8(key).map_err(|_| "captured key is not UTF-8 PEM")?;
+    let coord = global_session_coordinator();
+    let _guard = coord.store_mu.lock().unwrap();
+    let mut workspace = load_session_workspace_checked(store, project_id)?;
+    if workspace.environments.iter().filter(|e| e.id == CAPTURED_JWT_KEY_ENV_ID).count() > 1 {
+        return Err("project signing-key environment is ambiguous".into());
+    }
+    if !workspace.environments.iter().any(|e| e.id == CAPTURED_JWT_KEY_ENV_ID) {
+        workspace.environments.push(EnvironmentProfile {
+            id: CAPTURED_JWT_KEY_ENV_ID.into(),
+            name: "Captured JWT signing keys".into(),
+            enabled: false,
+            priority: 1000,
+            vars: Vec::new(),
+        });
+    }
+    let environment = workspace.environments.iter_mut().find(|e| e.id == CAPTURED_JWT_KEY_ENV_ID).expect("created above");
+    environment.enabled = false;
+    for saved in &mut environment.vars {
+        saved.is_secret = true;
+    }
+    if environment.vars.iter().any(|v| v.key == name) {
+        return Err("a captured signing key with that name already exists".into());
+    }
+    if environment.vars.len() >= 64 {
+        return Err("project captured signing-key limit reached".into());
+    }
+    environment.vars.push(EnvVar { key: name.into(), value: value.into(), is_secret: true });
+    save_session_workspace_raw(store, project_id, &workspace)
+}
+
+/// Resolve a project key only for signing. API reads continue to use `redacted()`.
+pub fn captured_jwt_key(store: &dyn ProjectStore, project_id: &str, name: &str) -> Result<Vec<u8>, String> {
+    let workspace = load_session_workspace_checked(store, project_id)?;
+    let mut environments = workspace.environments.iter().filter(|e| e.id == CAPTURED_JWT_KEY_ENV_ID);
+    let environment = environments.next().ok_or("captured signing key not found")?;
+    if environments.next().is_some() {
+        return Err("project signing-key environment is ambiguous".into());
+    }
+    let mut keys = environment.vars.iter().filter(|v| v.key == name && v.is_secret);
+    let key = keys.next().ok_or("captured signing key not found")?;
+    if keys.next().is_some() || key.value.len() > 64 * 1024 || key.value == SECRET_REDACTED {
+        return Err("project signing key is invalid or ambiguous".into());
+    }
+    Ok(key.value.as_bytes().to_vec())
+}
+
 pub fn save_session_workspace_raw(
     store: &dyn ProjectStore,
     project_id: &str,
@@ -105,6 +174,14 @@ pub fn save_session_workspace_preserving_secrets(
     let existing = load_session_workspace(store, project_id);
 
     for env in &mut incoming.environments {
+        if env.id == CAPTURED_JWT_KEY_ENV_ID {
+            // This dedicated project key store must never become an active template source or
+            // have its secret flag cleared by a workspace round trip.
+            env.enabled = false;
+            for key in &mut env.vars {
+                key.is_secret = true;
+            }
+        }
         if let Some(prev_env) = existing.environments.iter().find(|e| e.id == env.id) {
             for v in &mut env.vars {
                 if v.value == SECRET_REDACTED {

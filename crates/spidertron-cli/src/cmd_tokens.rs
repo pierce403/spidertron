@@ -62,6 +62,12 @@ enum JwtCmd {
     /// Forge the Bearer JWT in a captured request and send it to Replay in the same project.
     /// Prints only source/replay exchange IDs and status; the token and key stay out of output.
     ForgeReplay(Box<JwtForgeReplayArgs>),
+    /// Save one RSA private key from a captured response as a redacted project secret.
+    ImportKey {
+        source_exchange_id: String,
+        #[arg(long)]
+        name: String,
+    },
     /// Check a token's signature with a secret or a public or private key
     Verify {
         #[arg(help = VALUE_HELP)]
@@ -81,6 +87,9 @@ struct JwtForgeReplayArgs {
     /// Signing key value spec. file: keeps exact bytes; @ drops one final line ending.
     #[arg(long, help = VALUE_HELP)]
     key: Option<String>,
+    /// Name of a captured RSA private key saved in this project.
+    #[arg(long, conflicts_with = "key")]
+    key_name: Option<String>,
     /// Set a payload value (path=value)
     #[arg(long = "set", value_name = "PATH=VALUE")]
     set: Vec<String>,
@@ -115,6 +124,7 @@ async fn forge_replay(cli: &crate::Cli, args: JwtForgeReplayArgs) -> Result<()> 
             "source_exchange_id": args.source_exchange_id,
             "alg": args.alg,
             "key_base64": key_base64,
+            "key_name": args.key_name,
             "set": args.set,
             "unset": args.unset,
             "header_set": args.header_set,
@@ -179,6 +189,17 @@ pub(crate) async fn run_jwt(cli: &crate::Cli, args: JwtArgs) -> Result<()> {
             }
         }
         JwtCmd::ForgeReplay(args) => forge_replay(cli, *args).await?,
+        JwtCmd::ImportKey { source_exchange_id, name } => {
+            let client = crate::ApiClient::new(cli)?;
+            let pid = client.resolve_project_id(&cli.project).await?;
+            let result = client.request_json("POST", &format!("/api/projects/{pid}/replay/jwt/keys/import"),
+                Some(serde_json::json!({ "source_exchange_id": source_exchange_id, "name": name }))).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("saved RSA signing key {} from exchange {}", result["name"].as_str().unwrap_or("?"), result["source_exchange_id"].as_str().unwrap_or("?"));
+            }
+        }
         JwtCmd::Verify { token, key } => {
             let result = jwt_forge::verify(read_value_text(&token)?.trim(), &read_value(&key)?).map_err(|e| anyhow!(e))?;
             if cli.json {

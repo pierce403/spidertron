@@ -78,6 +78,9 @@ const httpqlError = ref("");
 
 const detail = ref<ExchangeDetail | null>(null);
 const jwtEditorOpen = ref(false);
+const jwtKeyImportOpen = ref(false);
+const jwtKeyName = ref("");
+const savingJwtKey = ref(false);
 const hasBearerJwt = computed(() => detail.value?.summary.http_version === "HTTP/1.1"
   && !detail.value.summary.truncated
   && !detail.value.summary.is_websocket
@@ -199,6 +202,8 @@ async function loadDetail(id: string | null) {
   const version = ++detailLoadVersion;
   const projectId = props.projectId;
   detail.value = null;
+  jwtKeyImportOpen.value = false;
+  jwtKeyName.value = "";
   artifactPreview.value = "";
   sseReport.value = null;
   sseError.value = "";
@@ -236,6 +241,33 @@ watch(
 function onJwtReplayed(exchangeId: string) {
   jwtEditorOpen.value = false;
   emit("jwt-replayed", exchangeId);
+}
+
+async function saveCapturedJwtKey() {
+  const source = detail.value;
+  const projectId = props.projectId;
+  const name = jwtKeyName.value.trim();
+  if (!source || savingJwtKey.value) return;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+    emit("notify", "Key name must use 1–64 letters, digits, underscores or dashes.");
+    return;
+  }
+  savingJwtKey.value = true;
+  try {
+    await props.client.post(`/api/projects/${projectId}/replay/jwt/keys/import`, {
+      source_exchange_id: source.summary.id,
+      name,
+    });
+    if (props.projectId === projectId && detail.value?.summary.id === source.summary.id) {
+      jwtKeyName.value = "";
+      jwtKeyImportOpen.value = false;
+      emit("notify", `Saved ${name} as a redacted project signing key.`);
+    }
+  } catch {
+    emit("notify", "Could not save a single RSA private key from this captured response.");
+  } finally {
+    savingJwtKey.value = false;
+  }
 }
 
 async function saveAnnotation() {
@@ -607,8 +639,15 @@ async function exportArtifact() {
               Analyse body
             </button>
             <button type="button" class="btn" @click="exportArtifact">Artifact JSON</button>
+            <button v-if="detail.resp_raw_base64 && !detail.summary.truncated" type="button" class="btn" @click="jwtKeyImportOpen = !jwtKeyImportOpen">Save RSA key…</button>
           </div>
         </div>
+        <form v-if="jwtKeyImportOpen && detail.resp_raw_base64 && !detail.summary.truncated" class="toolbar" @submit.prevent="saveCapturedJwtKey">
+          <label class="muted" for="captured-jwt-key-name">Captured RSA key</label>
+          <input id="captured-jwt-key-name" v-model="jwtKeyName" class="input mono" aria-label="Captured JWT key name" placeholder="project-key-name" maxlength="64" />
+          <button type="submit" class="btn" :disabled="savingJwtKey">{{ savingJwtKey ? "Saving…" : "Save as project key" }}</button>
+          <span class="muted">Select a response with one RSA private PEM block. The saved value is redacted in the project workspace.</span>
+        </form>
         <pre v-if="artifactPreview" class="code-view">{{ artifactPreview }}</pre>
         <pre v-else-if="respTab === 'raw'" class="code-view">{{ detail.resp_text || detail.summary.error_text || "(empty response)" }}</pre>
         <pre v-else-if="respTab === 'original'" class="code-view">{{ detail.resp_original_text }}</pre>

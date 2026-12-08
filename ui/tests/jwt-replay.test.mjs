@@ -161,3 +161,49 @@ test("History discards a source detail that arrives after its project changed", 
   assert.ok(!textContent(view.root).includes("Request #7"));
   view.unmount();
 });
+
+test("captured RSA key import keeps response bytes out of the API request and exposes only a saved name", async () => {
+  const calls = [];
+  const notices = [];
+  const source = { ...detail, summary: { ...detail.summary, id: "key-source", sequence_num: 10 },
+    resp_raw_base64: Buffer.from("HTTP/1.1 200 OK\r\n\r\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----").toString("base64"),
+    resp_text: "HTTP/1.1 200 OK\r\n\r\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----" };
+  const client = {
+    get: async path => path.endsWith("/queries") ? [] : source,
+    post: async (path, body) => { calls.push({ path, body }); return { name: "captured-rsa" }; },
+  };
+  const view = mount({ render: () => h(HistoryView, { client, projectId: "project-a", exchanges: [source.summary],
+    tasks: [], selectedId: "key-source", onNotify: msg => notices.push(msg) }) });
+  await settle();
+  button(view.root, "Save RSA key…").props.onClick();
+  await settle();
+  await set(view.root, "Captured JWT key name", "captured-rsa");
+  findNodes(view.root, el => el.type === "form" && textContent(el).includes("Save as project key"))[0].props.onSubmit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "/api/projects/project-a/replay/jwt/keys/import");
+  assert.deepEqual(calls[0].body, { source_exchange_id: "key-source", name: "captured-rsa" });
+  assert.ok(!JSON.stringify(calls).includes("secret"));
+  assert.match(notices.join(" "), /redacted project signing key/);
+  view.unmount();
+});
+
+test("JWT editor signs with a redacted project key name without loading key bytes", async () => {
+  const calls = [];
+  const client = {
+    get: async () => ({ environments: [{ id: "captured-jwt-signing-keys", vars: [{ key: "captured-rsa", value: "<REDACTED>", is_secret: true }] }] }),
+    post: async (_path, body) => { calls.push(body); return { replay_exchange_id: "saved-key-result" }; },
+  };
+  const view = mount({ render: () => h(JwtReplayEditor, { client, projectId: "project-a", exchange: detail }) });
+  await settle();
+  await set(view.root, "Saved JWT signing key", "captured-rsa");
+  button(view.root, "Forge & Replay").props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].key_name, "captured-rsa");
+  assert.equal(calls[0].key_base64, undefined);
+  assert.ok(!JSON.stringify(calls).includes("<REDACTED>"));
+  view.unmount();
+});

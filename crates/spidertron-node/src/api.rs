@@ -28,7 +28,7 @@ use spidertron_core::discovery::{
     extract_passive_surface, find_resource_references, DiscoveryExchangeInput,
 };
 use spidertron_core::fuzzer::AttackMode;
-use spidertron_core::http::DEFAULT_MAX_DECODED_BYTES;
+use spidertron_core::http::{find_header_end, inspected_body_view_bounded, DEFAULT_MAX_DECODED_BYTES};
 use spidertron_core::httpql::{
     parse_httpql, CapturePolicy, HttpExchangeView, SavedQueryPreset, WsFrameView,
     HTTPQL_FIELDS, HTTPQL_GRAMMAR_VERSION,
@@ -88,7 +88,7 @@ use spidertron_proxy::{
     ContentDiscoveryReport, ContentDiscoveryRequest, FuzzCheckpoint, PoolStats, QuickScanJobRecord,
     QuickScanMode, QuickScanOperation, ReplayRequestParams, ResourcePoolConfig, SelectedAuditTarget, StartFuzzRequest,
     StartQuickScanRequest, StartSelectedAuditRequest,
-    WsConversation, WsReplayResult,
+    WsConversation, WsReplayResult, captured_jwt_key, save_captured_jwt_key,
 };
 use spidertron_store::{
     ActionFilter, ExchangeFilter, FindingRecord, ReplayEntry, ReplaySession, TaskRecord,
@@ -241,6 +241,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         )
         .route("/api/projects/{pid}/replay/oneshot", post(replay_oneshot))
         .route("/api/projects/{pid}/replay/jwt", post(replay_captured_jwt))
+        .route("/api/projects/{pid}/replay/jwt/keys/import", post(import_captured_jwt_key))
         .route(
             "/api/projects/{pid}/replay/{sid}",
             put(update_replay_session).delete(delete_replay_session),
@@ -2951,6 +2952,7 @@ struct CapturedJwtReplayReq {
     source_exchange_id: String,
     alg: String,
     key_base64: Option<String>,
+    key_name: Option<String>,
     #[serde(default)]
     set: Vec<String>,
     #[serde(default)]
@@ -2963,6 +2965,45 @@ struct CapturedJwtReplayReq {
     keep_alg: bool,
 }
 
+#[derive(Deserialize)]
+struct ImportCapturedJwtKeyReq {
+    source_exchange_id: String,
+    name: String,
+}
+
+async fn import_captured_jwt_key(
+    State(rt): State<Arc<NodeRuntime>>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ImportCapturedJwtKeyReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if body.source_exchange_id.len() > 128 || body.name.is_empty() || body.name.len() > 64 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "captured signing-key input is invalid"));
+    }
+    let detail = rt.store.get_exchange(&pid, &body.source_exchange_id)
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "could not read captured exchange"))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "source exchange not found in this project"))?;
+    if detail.summary.truncated || detail.resp_raw.len() > 1024 * 1024 || detail.resp_raw.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "captured response is absent, truncated or too large"));
+    }
+    let (_, body_start, _) = find_header_end(&detail.resp_raw)
+        .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "captured response has no complete headers"))?;
+    let decoded = inspected_body_view_bounded(&detail.resp_raw, &detail.resp_headers, body_start, 512 * 1024)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "captured response encoding is unsupported"))?;
+    if decoded.decoding_failed || decoded.truncated {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "captured response body is incomplete"));
+    }
+    let key = jwt_forge::extract_rsa_private_pem(&decoded.bytes)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "captured response has no single usable RSA private key"))?;
+    save_captured_jwt_key(rt.store.as_ref(), &pid, &body.name, &key)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "could not save captured signing key; check its name or choose another"))?;
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    rt.record_action(&pid, &attr, "jwt.key_import", "exchange", &body.source_exchange_id,
+        "Saved captured RSA private key as a redacted project secret",
+        serde_json::json!({ "source_exchange_id": body.source_exchange_id, "key_name": body.name }));
+    Ok(Json(serde_json::json!({ "source_exchange_id": detail.summary.id, "name": body.name })))
+}
+
 async fn replay_captured_jwt(
     State(rt): State<Arc<NodeRuntime>>,
     Path(pid): Path<String>,
@@ -2973,12 +3014,16 @@ async fn replay_captured_jwt(
     if body.source_exchange_id.len() > 128
         || body.alg.len() > 32
         || body.key_base64.as_ref().is_some_and(|key| key.len() > JWT_REPLAY_MAX_KEY_B64)
+        || body.key_name.as_ref().is_some_and(|name| name.len() > 64)
         || body.set.len() + body.unset.len() + body.header_set.len() > JWT_REPLAY_MAX_EDIT_ITEMS
         || edits.map(|part| part.len()).sum::<usize>() > JWT_REPLAY_MAX_EDIT_BYTES
         || body.header_json.as_ref().is_some_and(|text| text.len() > JWT_REPLAY_MAX_EDIT_BYTES)
         || body.payload_json.as_ref().is_some_and(|text| text.len() > JWT_REPLAY_MAX_EDIT_BYTES)
     {
         return Err(err_resp(StatusCode::BAD_REQUEST, "JWT replay input exceeds its size limit"));
+    }
+    if body.key_base64.is_some() && body.key_name.is_some() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "choose either a key file or a saved project key"));
     }
     let detail = rt
         .store
@@ -3000,11 +3045,14 @@ async fn replay_captured_jwt(
     }
     let token = std::str::from_utf8(&detail.req_raw[range.clone()])
         .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "the captured Bearer token is malformed"))?;
-    let key = body
-        .key_base64
-        .as_deref()
-        .map(|encoded| STANDARD.decode(encoded).map_err(|_| err_resp(StatusCode::BAD_REQUEST, "key_base64 is invalid")))
-        .transpose()?;
+    let key = if let Some(name) = body.key_name.as_deref() {
+        Some(captured_jwt_key(rt.store.as_ref(), &pid, name)
+            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "saved project signing key not found or invalid"))?)
+    } else {
+        body.key_base64.as_deref()
+            .map(|encoded| STANDARD.decode(encoded).map_err(|_| err_resp(StatusCode::BAD_REQUEST, "key_base64 is invalid")))
+            .transpose()?
+    };
     if key.as_ref().is_some_and(|bytes| bytes.len() > JWT_REPLAY_MAX_KEY_BYTES) {
         return Err(err_resp(StatusCode::BAD_REQUEST, "JWT replay key exceeds the size limit"));
     }

@@ -78,8 +78,8 @@ pub use scanner_registry::{
     CheckCoverageStatus, ACTIVE_CHECK_REGISTRY_VERSION,
 };
 pub use sessions::{
-    global_session_coordinator, load_session_workspace, save_session_workspace_preserving_secrets,
-    save_session_workspace_raw,
+    captured_jwt_key, global_session_coordinator, load_session_workspace, save_captured_jwt_key,
+    save_session_workspace_preserving_secrets, save_session_workspace_raw, CAPTURED_JWT_KEY_ENV_ID,
 };
 pub use transport::{
     connect_target, connect_target_tcp, load_project_routing_config, save_project_routing_config,

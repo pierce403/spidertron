@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { bytesToBase64, SpidertronClient } from "../api";
-import type { ExchangeDetail } from "../types";
+import type { ExchangeDetail, SessionWorkspace } from "../types";
 
 const props = defineProps<{
   client: SpidertronClient;
@@ -28,10 +28,26 @@ const payloadDraft = ref("");
 const algorithm = ref("");
 const keepAlg = ref(false);
 const keyFile = shallowRef<File | null>(null);
+const savedKeys = ref<string[]>([]);
+const keyName = ref("");
 const sending = ref(false);
 const error = ref("");
 let disposed = false;
 onBeforeUnmount(() => { disposed = true; });
+
+watch(() => props.projectId, async projectId => {
+  savedKeys.value = [];
+  keyName.value = "";
+  try {
+    const workspace = await props.client.get<SessionWorkspace>(`/api/projects/${projectId}/sessions/workspace`);
+    if (!disposed && props.projectId === projectId) {
+      savedKeys.value = workspace.environments.find(env => env.id === "captured-jwt-signing-keys")?.vars
+        .filter(variable => variable.is_secret).map(variable => variable.key) ?? [];
+    }
+  } catch {
+    // A file remains usable when the project workspace cannot be listed.
+  }
+}, { immediate: true });
 
 function decodedSegment(segment: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]*$/.test(segment)) throw new Error("invalid base64url");
@@ -116,8 +132,12 @@ async function forgeAndReplay() {
     return;
   }
   const needsKey = !/^(none|keep)$/i.test(mode);
-  if (needsKey && !keyFile.value) {
-    error.value = "Choose a signing key file for this mode.";
+  if (needsKey && !keyFile.value && !keyName.value) {
+    error.value = "Choose a signing key file or saved project key for this mode.";
+    return;
+  }
+  if (needsKey && keyFile.value && keyName.value) {
+    error.value = "Choose either a file or a saved project key.";
     return;
   }
   sending.value = true;
@@ -141,6 +161,7 @@ async function forgeAndReplay() {
         source_exchange_id: sourceId,
         alg: mode,
         key_base64: keyBase64,
+        key_name: needsKey && keyName.value ? keyName.value : undefined,
         header_json: JSON.stringify(header) === JSON.stringify(preview.value.header) ? undefined : JSON.stringify(header),
         payload_json: JSON.stringify(payload) === JSON.stringify(preview.value.payload) ? undefined : JSON.stringify(payload),
         keep_alg: keepAlg.value,
@@ -187,6 +208,12 @@ async function forgeAndReplay() {
         </label>
         <label>Signing key file
           <input class="input" type="file" aria-label="JWT signing key file" @change="onKeyChange" />
+        </label>
+        <label v-if="savedKeys.length">Saved project key
+          <select v-model="keyName" class="input mono" aria-label="Saved JWT signing key">
+            <option value="">Choose a saved key</option>
+            <option v-for="name in savedKeys" :key="name" :value="name">{{ name }}</option>
+          </select>
         </label>
         <label class="check-label" title="Preserve the alg value written in Header JSON instead of replacing it with the signing mode">
           <input v-model="keepAlg" type="checkbox" /> Keep edited header alg

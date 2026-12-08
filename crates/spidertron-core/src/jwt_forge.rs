@@ -23,6 +23,7 @@ pub fn bearer_token_range(raw_request: &[u8]) -> Result<Range<usize>, String> {
     let mut start = 0;
     let mut first = true;
     let mut found = None;
+    let mut preceding_authorization = false;
     while start < headers_end {
         let newline = raw_request[start..headers_end]
             .iter()
@@ -34,9 +35,12 @@ pub fn bearer_token_range(raw_request: &[u8]) -> Result<Range<usize>, String> {
         if first {
             first = false;
         } else if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
-            return Err("folded request headers are unsupported for JWT Replay".into());
+            if preceding_authorization {
+                return Err("folded Authorization headers are unsupported for JWT Replay".into());
+            }
         } else if let Some(colon) = line.iter().position(|b| *b == b':') {
-            if line[..colon].eq_ignore_ascii_case(b"Authorization") {
+            preceding_authorization = line[..colon].eq_ignore_ascii_case(b"Authorization");
+            if preceding_authorization {
                 if found.is_some() {
                     return Err("the captured request has multiple Authorization headers".into());
                 }
@@ -70,6 +74,8 @@ pub fn bearer_token_range(raw_request: &[u8]) -> Result<Range<usize>, String> {
                 }
                 found = Some(token_start..token_end);
             }
+        } else {
+            preceding_authorization = false;
         }
         start = newline.map_or(headers_end, |offset| offset + 1);
     }
@@ -83,6 +89,39 @@ pub fn replace_bearer_token(raw_request: &[u8], range: Range<usize>, token: &str
     result.extend_from_slice(token.as_bytes());
     result.extend_from_slice(&raw_request[range.end..]);
     result
+}
+
+/// Extract one PEM private key from a captured text body. Terraform-style `\\n` line escapes
+/// are accepted inside the PEM block; all surrounding artifact text is discarded.
+pub fn extract_rsa_private_pem(body: &[u8]) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "captured key artifact is not UTF-8 text")?;
+    let mut match_block = None;
+    for label in ["RSA PRIVATE KEY", "PRIVATE KEY"] {
+        let begin = format!("-----BEGIN {label}-----");
+        let end = format!("-----END {label}-----");
+        for (at, _) in text.match_indices(&begin) {
+            if match_block.is_some() {
+                return Err("captured artifact has more than one private key block".into());
+            }
+            let after = at + begin.len();
+            let tail = text[after..].find(&end).ok_or("captured private key block has no end marker")?;
+            match_block = Some((at, after + tail + end.len()));
+        }
+    }
+    let (start, end) = match_block.ok_or("captured artifact has no RSA private key block")?;
+    let block = text[start..end].replace("\\n", "\n");
+    if block.len() > 64 * 1024 {
+        return Err("captured private key exceeds 64 KiB".into());
+    }
+    // A successful signature proves the selected PEM is a usable RSA private key and the
+    // existing ring minimum-size rule is met. The synthetic token is never returned or stored.
+    let mode = SignMode::from_alg("RS256", Some(block.as_bytes().to_vec()))?;
+    forge(
+        &ForgeRequest { token: "eyJhbGciOiJSUzI1NiJ9.e30.x".into(), ..Default::default() },
+        &mode,
+    )
+    .map_err(|_| "captured private key cannot sign RS256".to_string())?;
+    Ok(block.into_bytes())
 }
 
 /// How the rebuilt token is signed.
@@ -593,6 +632,28 @@ mod tests {
         ] {
             assert!(bearer_token_range(raw).is_err(), "{raw:?}");
         }
+    }
+
+    #[test]
+    fn captured_bearer_allows_unrelated_folded_header_without_normalizing_it() {
+        let raw = b"POST /login HTTP/1.1\r\nUser-Agent: first\r\n second\r\nAuthorization: Bearer aaa.bbb.ccc\r\nX-Note: first\r\n\tsecond\r\nContent-Length: 1\r\n\r\n\xff";
+        let range = bearer_token_range(raw).unwrap();
+        let edited = replace_bearer_token(raw, range, "xxx.yyy.");
+        let expected = b"POST /login HTTP/1.1\r\nUser-Agent: first\r\n second\r\nAuthorization: Bearer xxx.yyy.\r\nX-Note: first\r\n\tsecond\r\nContent-Length: 1\r\n\r\n\xff";
+        assert_eq!(edited, expected);
+    }
+
+    #[test]
+    fn captured_rsa_pem_extraction_is_bounded_and_unambiguous() {
+        let pem = fixture("rfc7515_a2_private_pkcs8.pem");
+        let wrapped = [b"resource \"key\" {\n".as_slice(), pem.as_slice(), b"\n}\n"].concat();
+        assert_eq!(extract_rsa_private_pem(&wrapped).unwrap(), pem.strip_suffix(b"\n").unwrap());
+        let escaped = String::from_utf8(pem.clone()).unwrap().replace('\n', "\\n");
+        let wrapped = format!("private_key = \"{escaped}\"");
+        assert_eq!(extract_rsa_private_pem(wrapped.as_bytes()).unwrap(), pem.strip_suffix(b"\n").unwrap());
+        assert!(extract_rsa_private_pem([pem.as_slice(), pem.as_slice()].concat().as_slice()).is_err());
+        assert!(extract_rsa_private_pem(b"-----BEGIN PRIVATE KEY-----\\nnot-a-key\\n-----END PRIVATE KEY-----").is_err());
+        assert!(extract_rsa_private_pem(&vec![b'a'; 64 * 1024 + 1]).is_err());
     }
 
     const A1: &str = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
