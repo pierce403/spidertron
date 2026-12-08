@@ -1174,21 +1174,31 @@ impl ApiClient {
         if let Some(ref secret) = self.pairing_secret {
             req.push_str(&format!("X-Spidertron-Pairing-Secret: {secret}\r\n"));
         }
-        if let Some(b) = body {
-            req.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                b.len()
-            ));
-            stream.write_all(req.as_bytes()).await?;
-            stream.write_all(b).await?;
-        } else {
-            req.push_str("\r\n");
-            stream.write_all(req.as_bytes()).await?;
+        let mut wire = req.into_bytes();
+        match body {
+            Some(b) => {
+                wire.extend_from_slice(format!("Content-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len()).as_bytes());
+                wire.extend_from_slice(b);
+            }
+            None => wire.extend_from_slice(b"\r\n"),
         }
-        stream.flush().await?;
+        // The node may answer (for example 401 or 403) and close before it has read the whole
+        // request body. Writing the rest then fails with a reset or abort (Windows: os error
+        // 10053), but the answer is already waiting to be read, so read it before giving up.
+        let write_result = async {
+            stream.write_all(&wire).await?;
+            stream.flush().await
+        }
+        .await;
 
         let mut leftover = Vec::new();
-        let raw = read_raw_http_response(&mut stream, &mut leftover, method).await?;
+        let raw = match read_raw_http_response(&mut stream, &mut leftover, method).await {
+            Ok(raw) => raw,
+            Err(read_err) => return Err(match write_result {
+                Err(write_err) => anyhow::Error::from(write_err),
+                Ok(()) => anyhow::Error::from(read_err),
+            }),
+        };
         let parsed = parse_raw_response(&raw).map_err(|e| anyhow!("{e}"))?;
         let offset = find_header_end(&raw).map(|(_, o, _)| o).unwrap_or(raw.len());
         let body_bytes = decoded_body_view(&raw, &parsed.headers, offset);

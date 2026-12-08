@@ -723,6 +723,27 @@ async fn agent_remove_project(
     Ok(Json(view))
 }
 
+/// Reads (and discards) a small request body before an early rejection is sent. A client that
+/// sent `Connection: close` gets the connection closed after the response; closing with unread
+/// request bytes makes the OS send a reset, which can discard the 401/403 before the client reads
+/// it (seen as "connection aborted" on Windows). Bodies over the limit are left unread.
+async fn drain_then_reject(req: Request, resp: Response) -> Response {
+    const DRAIN_LIMIT: usize = 64 * 1024;
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    if declared.is_some_and(|len| len > 0 && len <= DRAIN_LIMIT) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            axum::body::to_bytes(req.into_body(), DRAIN_LIMIT),
+        )
+        .await;
+    }
+    resp
+}
+
 async fn auth_middleware(
     State(rt): State<Arc<NodeRuntime>>,
     mut req: Request,
@@ -751,7 +772,7 @@ async fn auth_middleware(
             HeaderName::from_static("x-spidertron-api-version"),
             HeaderValue::from_static(CONTROL_API_VERSION),
         );
-        return resp;
+        return drain_then_reject(req, resp).await;
     }
 
     // 2. Credential resolution (root admin token OR scoped/revocable token)
@@ -782,7 +803,7 @@ async fn auth_middleware(
                 HeaderName::from_static("x-spidertron-api-version"),
                 HeaderValue::from_static(CONTROL_API_VERSION),
             );
-            return resp;
+            return drain_then_reject(req, resp).await;
         }
     };
 
@@ -796,7 +817,7 @@ async fn auth_middleware(
             HeaderName::from_static("x-spidertron-api-version"),
             HeaderValue::from_static(CONTROL_API_VERSION),
         );
-        return resp;
+        return drain_then_reject(req, resp).await;
     }
 
     if let Some(agent) = auth_ctx.token_id.as_deref().and_then(|id| rt.paired_agent_token(id)) {
