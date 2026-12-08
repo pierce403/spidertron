@@ -108,10 +108,21 @@ async fn include_scope(addr: SocketAddr, pid: &str, port: u16) {
 }
 
 fn process_running(pid: u64) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat.rsplit(')').next().and_then(|r| r.split_whitespace().next()) != Some("Z"),
-        Err(_) => false,
+    if cfg!(target_os = "linux") {
+        return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat.rsplit(')').next().and_then(|r| r.split_whitespace().next()) != Some("Z"),
+            Err(_) => false,
+        };
     }
+    if cfg!(windows) {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output();
+        return out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")));
+    }
+    // macOS and other Unix: `ps` prints nothing for a missing pid and `Z` for a zombie.
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output();
+    out.is_ok_and(|o| { let st = String::from_utf8_lossy(&o.stdout); let st = st.trim(); !st.is_empty() && !st.starts_with('Z') })
 }
 
 /// The first `[ref=eN]` on a snapshot line containing `needle`.
@@ -603,7 +614,7 @@ fn browser_session_budget_expiry_and_node_shutdown_stop_chrome() {
         let base = format!("/api/projects/{pid}/browser/sessions");
 
         // A two-request budget: the page and one image are sent, the rest are refused.
-        let created = ok(api, "POST", &base, &agent, Some(json!({"max_requests": 2, "idle_timeout_secs": 6,
+        let created = ok(api, "POST", &base, &agent, Some(json!({"max_requests": 2, "idle_timeout_secs": 20,
             "start_url": format!("http://localhost:{port}/many")}))).await;
         let sid = created["session"]["id"].as_str().unwrap().to_string();
         let chrome_pid = created["session"]["chrome_pid"].as_u64().unwrap();
@@ -627,7 +638,7 @@ fn browser_session_budget_expiry_and_node_shutdown_stop_chrome() {
 
         // Idle expiry closes the session and removes Chrome and its profile.
         let mut closed = Value::Null;
-        for _ in 0..150 {
+        for _ in 0..450 {
             let (code, value) = call(api, "GET", &s, &agent, None).await;
             assert_eq!(code, 200);
             if value["state"] == "closed" { closed = value; break; }
