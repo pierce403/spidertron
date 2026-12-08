@@ -63,7 +63,7 @@ async fn par28_authenticated_cli_workflow_parity_end_to_end() {
         auth_token: Some(root_token.into()),
         upstream_proxy: None,
         default_project_name: "cli-proj".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -318,7 +318,7 @@ async fn cli_pairing_prints_a_code_the_operator_approves_and_collects_the_token(
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(root.into()),
-        upstream_proxy: None, default_project_name: "cli-pairing".into(), no_auto_update: true,
+        upstream_proxy: None, default_project_name: "cli-pairing".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let api_url = format!("http://{}", node.api_addr);
     let field = |out: &str, label: &str| out.lines().find_map(|line| line.strip_prefix(label)).map(|v| v.trim().to_string());

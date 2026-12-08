@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 
 mod cmd_tokens;
 mod input;
+mod nodes;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -27,9 +28,11 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = false)]
     about: bool,
 
-    /// Control API base URL
-    #[arg(long, env = "SPIDERTRON_API_URL", default_value = "http://127.0.0.1:8443")]
-    api_url: String,
+    /// Control API base URL. When neither this nor SPIDERTRON_API_URL is given, the CLI
+    /// uses the one running local node it finds (see `spidertron nodes`), else
+    /// http://127.0.0.1:8443
+    #[arg(long, env = "SPIDERTRON_API_URL")]
+    api_url: Option<String>,
 
     /// Control API bearer token
     #[arg(long, env = "SPIDERTRON_TOKEN")]
@@ -220,6 +223,9 @@ enum Commands {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+    /// Running local Spidertron nodes (daemon and desktop) with their Control API and proxy
+    /// addresses, and which one this CLI uses without --api-url. Needs no token.
+    Nodes,
     /// Ask the operator for access as a new agent: prints a pairing code to show the
     /// operator, waits for their decision, then prints the scoped token. Needs no token.
     Pair {
@@ -867,6 +873,22 @@ enum AgentsCmd {
     },
     /// Take a project away from an agent; taking its last project revokes the credential
     RemoveProject { agent: String, project: String },
+    /// Make an agent credential without a pairing request. It behaves exactly like a paired
+    /// one. Prints only the token on stdout (the whole result with --json); revoke it with
+    /// `spidertron tokens revoke <token id>`
+    Create {
+        /// Name the agent is attributed as
+        name: String,
+        /// Projects by name or id, comma separated; the node's active project when absent
+        #[arg(long = "projects", value_delimiter = ',')]
+        projects: Vec<String>,
+        /// request_gen or read_only
+        #[arg(long, default_value = "request_gen")]
+        role: String,
+        /// Lifetime such as 1h, 8h, 24h, 7d, a number of seconds, or never
+        #[arg(long, default_value = "24h")]
+        expires_in: String,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1099,11 +1121,11 @@ async fn resolve_pairing_request(client: &ApiClient, code_or_id: &str) -> Result
 
 impl ApiClient {
     pub(crate) fn new(cli: &Cli) -> Result<Self> {
-        let stripped = cli
-            .api_url
+        let api_url = nodes::resolve_api(cli)?.url;
+        let stripped = api_url
             .trim()
             .strip_prefix("http://")
-            .unwrap_or(cli.api_url.trim());
+            .unwrap_or(api_url.trim());
         let authority = stripped.split('/').next().unwrap_or("127.0.0.1:8443");
         let (host, port) = spidertron_core::http::split_host_port(authority, 8443);
         Ok(Self {
@@ -1178,6 +1200,54 @@ impl ApiClient {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .ok_or_else(|| anyhow!("could not determine active project id"))
+    }
+}
+
+/// Which node an agent just paired with and the addresses it should use from now on.
+/// Never carries a token.
+async fn paired_node_summary(cli: &Cli, token: Option<&str>) -> Value {
+    let Ok(resolved) = nodes::resolve_api(cli) else { return Value::Null };
+    let record = resolved.record.clone().or_else(|| nodes::record_for_url(&resolved.url));
+    let mut proxy = record.as_ref().and_then(|r| r.primary_proxy().map(str::to_string));
+    if proxy.is_none() {
+        if let (Some(token), Ok(mut probe)) = (token, ApiClient::new(cli)) {
+            probe.token = Some(token.to_string());
+            probe.pairing_secret = None;
+            if let Ok(status) = probe.request_json("GET", "/api/status", None).await {
+                proxy = status["proxy_addr"].as_str().map(str::to_string);
+            }
+        }
+    }
+    json!({
+        "api_url": resolved.url,
+        "api_url_is_default": spidertron_core::node_discovery::same_api_address(&resolved.url, spidertron_core::node_discovery::DEFAULT_API_URL),
+        "api_url_chosen_by": if resolved.explicit { "api_url_option" } else if resolved.record.is_some() { "discovery" } else { "default" },
+        "proxy_addr": proxy,
+        "node": record.map(|r| json!({ "kind": r.kind, "version": r.version, "instance_id": r.instance_id, "pid": r.pid })),
+    })
+}
+
+fn merge_node_summary(out: &mut Value, node: &Value) {
+    if let (Some(obj), Some(extra)) = (out.as_object_mut(), node.as_object()) {
+        for (key, value) in extra {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn print_node_summary(node: &Value) {
+    let api_url = node["api_url"].as_str().unwrap_or_default();
+    match node["node"].as_object() {
+        Some(n) => println!("Paired with: {} node v{} (instance {}) at {api_url}",
+            n.get("kind").and_then(Value::as_str).unwrap_or("?"), n.get("version").and_then(Value::as_str).unwrap_or("?"),
+            n.get("instance_id").and_then(Value::as_str).unwrap_or("?")),
+        None => println!("Paired with: the node at {api_url}"),
+    }
+    if node["api_url_is_default"] != true {
+        println!("Control API: {api_url} (pass --api-url {api_url} or set SPIDERTRON_API_URL={api_url})");
+    }
+    if let Some(proxy) = node["proxy_addr"].as_str() {
+        println!("Proxy: {proxy} (send HTTP traffic through it to have it recorded in the same project)");
     }
 }
 
@@ -1739,6 +1809,10 @@ async fn async_main() -> Result<()> {
         _ => {}
     }
 
+    if let Commands::Nodes = command {
+        return nodes::run_nodes(&cli);
+    }
+
     let mut client = ApiClient::new(&cli)?;
 
     match command {
@@ -1796,10 +1870,14 @@ async fn async_main() -> Result<()> {
                 let state = client.request_json("GET", &path, None).await?;
                 match state["status"].as_str().unwrap_or("") {
                     "approved" if state["adds_to_existing_credential"] == true => {
+                        let node = paired_node_summary(&cli, cli.token.as_deref()).await;
                         if cli.json {
-                            print_output(true, &state);
+                            let mut out = state.clone();
+                            merge_node_summary(&mut out, &node);
+                            print_output(true, &out);
                         } else {
                             println!("Approved. Your existing token now also covers: {}", pairing_project_list(&state));
+                            print_node_summary(&node);
                         }
                         return Ok(());
                     }
@@ -1807,13 +1885,17 @@ async fn async_main() -> Result<()> {
                         if state["token"].is_null() {
                             return Err(anyhow!("pairing was approved but the token has already been collected; ask to pair again"));
                         }
+                        let node = paired_node_summary(&cli, state["token"].as_str()).await;
                         if cli.json {
-                            print_output(true, &state);
+                            let mut out = state.clone();
+                            merge_node_summary(&mut out, &node);
+                            print_output(true, &out);
                         } else {
                             println!("Approved as {}.", state["granted_role"].as_str().unwrap_or("?"));
                             println!("Token: {}", state["token"].as_str().unwrap_or_default());
                             println!("Projects: {}", pairing_project_list(&state));
                             println!("Use it with --token or SPIDERTRON_TOKEN, and name the project with --project <id>. It is shown once.");
+                            print_node_summary(&node);
                         }
                         return Ok(());
                     }
@@ -1892,6 +1974,31 @@ async fn async_main() -> Result<()> {
                 let val = client.request_json("PUT", "/api/agents/scope",
                     Some(json!({ "project_id": project, "enforced": !off }))).await?;
                 print_output(cli.json, &val);
+            }
+            AgentsCmd::Create { name, projects, role, expires_in } => {
+                let lifetime = nodes::parse_lifetime(&expires_in)?;
+                let val = client.request_json("POST", "/api/agents", Some(json!({
+                    "name": name, "role": role, "projects": projects, "expires_in_secs": lifetime.unwrap_or(0),
+                }))).await?;
+                if cli.json {
+                    let mut out = val.clone();
+                    let api_url = nodes::resolve_api(&cli)?.url;
+                    out["api_url"] = json!(api_url);
+                    print_output(true, &out);
+                } else {
+                    // stdout carries the token alone so `TOKEN=$(spidertron agents create x)` works.
+                    println!("{}", val["token"].as_str().unwrap_or_default());
+                    let api_url = nodes::resolve_api(&cli)?.url;
+                    let project = val["project_ids"][0].as_str().unwrap_or_default();
+                    let expires = if lifetime.is_some() { format!("valid for {}", expires_in.trim()) } else { "does not expire".to_string() };
+                    eprintln!("Created a {} credential for agent '{}' ({expires}); the token above is shown once.",
+                        val["role"].as_str().unwrap_or("?"), val["name"].as_str().unwrap_or(&name));
+                    eprintln!("Give the agent: SPIDERTRON_API_URL={api_url} SPIDERTRON_PROJECT={project} SPIDERTRON_TOKEN=<the token above>");
+                    if let Some(proxy) = val["proxy_addr"].as_str() {
+                        eprintln!("Proxy for its HTTP traffic: {proxy}");
+                    }
+                    eprintln!("Revoke with: spidertron tokens revoke {}", val["token_id"].as_str().unwrap_or_default());
+                }
             }
             AgentsCmd::RemoveProject { agent, project } => {
                 let overview = client.request_json("GET", "/api/agents", None).await?;
@@ -3696,6 +3803,7 @@ async fn async_main() -> Result<()> {
         Commands::Decode { .. }
         | Commands::Update { .. }
         | Commands::Jwt(_)
+        | Commands::Nodes
         | Commands::Totp(_) => unreachable!(),
     }
 

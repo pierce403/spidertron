@@ -157,7 +157,7 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/pairing/policy", put(pairing_set_policy))
         .route("/api/pairing/requests/{rid}/approve", post(pairing_approve))
         .route("/api/pairing/requests/{rid}/reject", post(pairing_reject))
-        .route("/api/agents", get(agents_overview))
+        .route("/api/agents", get(agents_overview).post(agents_create_credential))
         .route("/api/agents/scope", put(agents_set_scope))
         .route("/api/agents/{name}/activity", get(agent_activity))
         .route("/api/agents/{tid}/projects/{pid}/remove", post(agent_remove_project))
@@ -442,8 +442,12 @@ pub fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .with_state(runtime)
 }
 
-async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "service": "spidertrond", "pairing": "/api/pair/request" }))
+async fn health(State(rt): State<Arc<NodeRuntime>>) -> impl IntoResponse {
+    // `instance_id` matches this node's local discovery record, so a client can confirm the
+    // port belongs to that node before it sends a credential. It is random and not a secret.
+    Json(serde_json::json!({
+        "ok": true, "service": "spidertrond", "pairing": "/api/pair/request", "instance_id": rt.instance_id,
+    }))
 }
 
 // --- Agent pairing ---
@@ -599,6 +603,49 @@ async fn pairing_reject(
 
 async fn agents_overview(State(rt): State<Arc<NodeRuntime>>) -> Json<serde_json::Value> {
     Json(rt.agents_overview())
+}
+
+/// Default lifetime of an operator-made agent credential when the request names none.
+const DEFAULT_AGENT_CREDENTIAL_SECS: i64 = 24 * 60 * 60;
+
+#[derive(Deserialize)]
+struct AgentCredentialBody {
+    name: String,
+    #[serde(default)]
+    role: Option<String>,
+    /// Project names or ids; none means the active project.
+    #[serde(default)]
+    projects: Vec<String>,
+    /// Lifetime in seconds; absent means 24 hours and `0` means no expiry.
+    #[serde(default)]
+    expires_in_secs: Option<i64>,
+}
+
+/// The operator makes an agent credential directly. The token is in this response only.
+async fn agents_create_credential(
+    State(rt): State<Arc<NodeRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<AgentCredentialBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let lifetime = match body.expires_in_secs {
+        None => Some(DEFAULT_AGENT_CREDENTIAL_SECS),
+        Some(0) => None,
+        Some(secs) => Some(secs),
+    };
+    let attr = attribution_from_headers(&headers, &rt, None, None, None);
+    let (view, token) = rt.mint_agent_credential(&body.name, body.role.as_deref(), &body.projects, lifetime, &attr)
+        .map_err(|text| {
+            if text.starts_with("unknown project") {
+                typed_err(StatusCode::NOT_FOUND, "unknown_project", text)
+            } else {
+                err_resp(StatusCode::BAD_REQUEST, text)
+            }
+        })?;
+    Ok(Json(serde_json::json!({
+        "name": view.principal, "token_id": view.id, "token_prefix": view.token_prefix, "role": view.role,
+        "project_ids": view.project_ids, "expires_at_ms": view.expires_at_ms, "token": token,
+        "proxy_addr": rt.proxy_listen_addr.read().unwrap().clone(),
+    })))
 }
 
 #[derive(Deserialize)]

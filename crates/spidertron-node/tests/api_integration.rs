@@ -52,7 +52,7 @@ async fn control_api_enforces_auth_isolates_projects_and_audits_attributed_actio
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "default".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -237,7 +237,7 @@ async fn check_job_progress_checkpoints(database_url: Option<String>) {
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url, auth_token: Some(token.into()), upstream_proxy: None,
-        default_project_name: "progress-fixture".into(), no_auto_update: true,
+        default_project_name: "progress-fixture".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let store = &node.runtime.store;
     let pid = store.create_project(&format!("progress-fixture-{}", new_id()), "", "fixture").unwrap().id;
@@ -307,7 +307,7 @@ async fn check_deep_history(database_url: Option<String>) {
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url, auth_token: Some(token.into()), upstream_proxy: None,
-        default_project_name: "history-fixture".into(), no_auto_update: true,
+        default_project_name: "history-fixture".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let store = &node.runtime.store;
     let project = store.create_project(&new_id(), "", "fixture").unwrap();
@@ -412,7 +412,7 @@ async fn check_saved_site_map(database_url: Option<String>) {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "sitemap-proj".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -637,7 +637,7 @@ async fn quickscan_reports_null_byte_extension_filter_bypass_only_on_vulnerable_
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
-        upstream_proxy: None, default_project_name: "extension-filter".into(), no_auto_update: true,
+        upstream_proxy: None, default_project_name: "extension-filter".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     for (level, expect_probes) in [("passive", false), ("basic_active", true)] {
@@ -769,7 +769,7 @@ async fn static_quickscan_reaches_application_page_before_terminal_metadata() {
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
-        upstream_proxy: None, default_project_name: "crawl-priority".into(), no_auto_update: true,
+        upstream_proxy: None, default_project_name: "crawl-priority".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     for (mode, expected_status) in [("crawl", "completed"), ("crawl_and_audit", "incomplete")] {
@@ -1177,7 +1177,7 @@ async fn quickscan_auto_scopes_crawls_populates_sitemap_and_detects_basic_issues
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "quickscan-proj".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -1488,7 +1488,7 @@ async fn quickscan_discovers_unlinked_openapi_get_paths_without_state_changing_r
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "openapi-crawl".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let request = serde_json::json!({
@@ -1555,7 +1555,7 @@ async fn quickscan_follows_linked_nested_openapi_without_spending_another_depth(
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "nested-openapi-crawl".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let request = serde_json::json!({
@@ -1621,7 +1621,7 @@ async fn quickscan_reads_renamed_json_spec_listed_in_sitemap() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "renamed-spec-crawl".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let request = serde_json::json!({
@@ -1689,7 +1689,7 @@ async fn quickscan_discovers_service_description_from_link_header() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "service-desc-crawl".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let request = serde_json::json!({
@@ -1754,7 +1754,7 @@ async fn static_quickscan_reaches_inline_script_endpoint_at_navigation_depth_one
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "inline-script-crawl".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let request = serde_json::json!({
@@ -1846,7 +1846,7 @@ async fn sitemap_indexes_seed_pages_without_spending_navigation_depth_and_report
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "sitemap-depth".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
 
@@ -1962,7 +1962,7 @@ async fn quickscan_follows_json_next_urls_without_html_or_link_headers() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "json-next-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     for depth in [0, 1, 2] {
@@ -2063,7 +2063,7 @@ async fn static_quickscan_follows_safe_get_submitter_overrides() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "static-form-override-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
@@ -2152,7 +2152,7 @@ async fn quickscan_follows_next_link_header_with_depth_and_scope_gates() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "link-next-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     for depth in [0, 1] {
@@ -2245,7 +2245,7 @@ async fn quickscan_follows_web_manifest_entries_with_depth_and_scope() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "manifest-start-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     for depth in [1, 2] {
@@ -2332,7 +2332,7 @@ async fn quickscan_crawls_large_sitemap_with_configured_page_budget() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "large-sitemap".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let target = format!("http://127.0.0.1:{target_port}/");
@@ -2510,7 +2510,7 @@ async fn browser_quickscan_image_submitters_use_zero_coordinates_with_post_opt_i
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "image-submitters-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     for opt_in in [false, true] {
@@ -2631,7 +2631,7 @@ async fn browser_quickscan_post_submitters_require_opt_in_and_preserve_button_va
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "post-submitters-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
@@ -2782,7 +2782,7 @@ async fn browser_quickscan_follows_distinct_get_submitters_without_post_override
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "get-submitters-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
@@ -2871,7 +2871,7 @@ async fn browser_quickscan_revisits_form_after_a_handler_reveals_it() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "reveal-form-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/quickscan"),
@@ -3030,7 +3030,7 @@ async fn browser_quickscan_discovers_rendered_spa_routes_and_confines_requests()
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "browser-quickscan".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let request = format!(r#"{{"target":"http://127.0.0.1:{target_port}/","mode":"crawl","engine":"browser","max_depth":1,"max_pages":40}}"#);
@@ -3266,7 +3266,7 @@ async fn quickscan_follows_www_redirect_within_single_domain() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "www-redirect".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -3384,7 +3384,7 @@ async fn quickscan_modes_and_request_rate_are_observable() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "quickscan-modes".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -3520,7 +3520,7 @@ async fn quickscan_audit_request_budget_covers_large_synthetic_sitemap_and_selec
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "audit-budget".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let target = format!("http://127.0.0.1:{target_port}/");
@@ -3704,7 +3704,7 @@ async fn extended_active_level_runs_from_quickscan_and_selected_sitemap_audit() 
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "extended-active".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
 
@@ -3905,7 +3905,7 @@ async fn http_oast_url_fetch_runs_from_quickscan_and_selected_sitemap_audit() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "oast-scan".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (code, body) = http_call(node.api_addr, "POST", "/api/oast/start", Some(token),
@@ -4029,7 +4029,7 @@ async fn large_bundle_endpoints_are_crawled_audited_and_reported_as_agent_findin
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "agent-findings".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4168,7 +4168,7 @@ async fn quickscan_without_a_page_limit_crawls_everything_and_is_tracked_as_task
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "scan-tasks".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4269,7 +4269,7 @@ async fn intrusive_pg_timing_runs_from_quickscan_and_selected_sitemap_audit() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "timing-scan".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4398,7 +4398,7 @@ async fn intrusive_host_and_forwarded_redirects_run_from_quickscan_and_selected_
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "host-redirect".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4558,7 +4558,7 @@ async fn selected_sitemap_post_form_audit_requires_opt_in_and_records_body_probe
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "selected-form-audit".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (scope_code, scope_body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scope"),
@@ -4827,7 +4827,7 @@ async fn selected_sitemap_json_post_audit_requires_opt_in_and_records_field_prob
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "selected-json-audit".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scope"),
@@ -5012,7 +5012,7 @@ async fn sitemap_retains_old_endpoint_past_snapshot_limit_and_audits_it() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "old-sitemap-endpoint".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let (code, body) = http_call(node.api_addr, "POST", &format!("/api/projects/{pid}/scope"),
@@ -5198,7 +5198,7 @@ async fn sitemap_selected_audit_targets_endpoint_directory_and_host() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "selected-audit".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -5345,7 +5345,7 @@ async fn sitemap_branch_crawl_seeds_recorded_gets_and_stays_in_selected_tree() {
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
-        upstream_proxy: None, default_project_name: "branch-crawl".into(), no_auto_update: true,
+        upstream_proxy: None, default_project_name: "branch-crawl".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
 
@@ -5488,7 +5488,7 @@ async fn par05_inspector_span_edit_smart_decode_and_comparer_api() {
         auth_token: Some(token.to_string()),
         upstream_proxy: None,
         default_project_name: "par05-proj".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -5643,7 +5643,7 @@ async fn par02_routing_listeners_and_ca_api() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par02-api".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -5813,7 +5813,7 @@ async fn par28_scoped_tokens_event_cursor_reconnect_idempotency_and_version_nego
         auth_token: Some(root_token.into()),
         upstream_proxy: None,
         default_project_name: "proj-a".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -6273,7 +6273,7 @@ async fn par04_httpql_saved_presets_live_parity_and_capture_policy() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par04-proj".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -6499,7 +6499,7 @@ async fn par21_sequencer_live_collection_and_jwt_saml_inspection() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par21".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -6588,7 +6588,7 @@ async fn par22_manual_findings_collections_redacted_exports_and_sarif_parity() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par22-app".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -6767,7 +6767,7 @@ async fn par26_archive_roundtrip_har_burp_xml_and_corrupt_rejection() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par26-app".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -7087,7 +7087,7 @@ async fn par20_passive_surface_extraction_and_active_discovery_filters_soft404_w
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par20-app".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -7233,7 +7233,7 @@ async fn par12_openapi_postman_graphql_import_and_replay_materialization() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par12-app".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -7336,7 +7336,7 @@ async fn par18_local_oast_callback_correlator_survives_restart_tracks_duplicates
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "project-a".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -7473,7 +7473,7 @@ async fn par18_local_oast_callback_correlator_survives_restart_tracks_duplicates
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "project-a".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -7529,7 +7529,7 @@ async fn par24_declarative_workflows_cycle_guard_secret_redaction_and_rewrite_pr
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "par24-app".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -7677,7 +7677,7 @@ async fn update_restart_endpoint_enforces_admin_role_invokes_hook_and_audits() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "restart-test".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
@@ -7775,7 +7775,7 @@ async fn sql_union_confirmation_api_reports_a_template_and_an_agent_finding() {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
         upstream_proxy: None, default_project_name: "sql-union".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7873,7 +7873,7 @@ async fn agent_pairing_needs_an_operator_decision_and_hands_the_token_to_the_req
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(token.into()),
-        upstream_proxy: None, default_project_name: "pairing".into(), no_auto_update: true,
+        upstream_proxy: None, default_project_name: "pairing".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let pid = node.runtime.proxy_ctx.current_project_id();
     let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap_or_else(|_| panic!("{text}"));
@@ -8058,7 +8058,7 @@ async fn paired_agents_get_projects_keep_their_identity_and_stay_in_scope_where_
     let node = RunningNode::start(NodeConfig {
         api_addr: "127.0.0.1:0".into(), proxy_addr: "127.0.0.1:0".into(),
         db_path: None, database_url: None, auth_token: Some(root.into()),
-        upstream_proxy: None, default_project_name: "alpha".into(), no_auto_update: true,
+        upstream_proxy: None, default_project_name: "alpha".into(), no_auto_update: true, discovery: None,
     }).await.unwrap();
     let addr = node.api_addr;
     let alpha = node.runtime.proxy_ctx.current_project_id();

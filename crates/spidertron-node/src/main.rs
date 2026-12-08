@@ -59,9 +59,32 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_auto_update: bool,
 
+    /// Do not write the local discovery record that lets `spidertron` find this node
+    /// (in $SPIDERTRON_NODES_DIR, else a `nodes` directory beside the default database)
+    #[arg(long, default_value_t = false)]
+    no_discovery_record: bool,
+
     /// Internal: wait for a previous spidertrond PID to exit before binding listeners
     #[arg(long, hide = true)]
     wait_pid: Option<u32>,
+}
+
+/// Resolves when the process is asked to terminate (SIGTERM on Unix; never elsewhere, where
+/// Ctrl+C is the stop signal).
+async fn terminate_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::future::pending::<()>().await
+    }
 }
 
 fn default_db_path() -> PathBuf {
@@ -137,6 +160,10 @@ async fn async_main(launch_exe: Option<PathBuf>, launch_args: Vec<String>) -> an
         upstream_proxy: args.upstream_proxy,
         default_project_name: args.project,
         no_auto_update: args.no_auto_update,
+        discovery: (!args.no_discovery_record).then(|| spidertron_core::node_discovery::DiscoveryConfig {
+            dir: spidertron_core::node_discovery::default_nodes_dir(),
+            kind: spidertron_core::node_discovery::NodeKind::Daemon,
+        }),
     })
     .await?;
 
@@ -166,6 +193,10 @@ async fn async_main(launch_exe: Option<PathBuf>, launch_args: Vec<String>) -> an
     tokio::select! {
         res = tokio::signal::ctrl_c() => {
             res?;
+            node.shutdown();
+        }
+        _ = terminate_signal() => {
+            // A clean stop on SIGTERM too, so the discovery record is withdrawn.
             node.shutdown();
         }
         _ = restart_notify.notified() => {

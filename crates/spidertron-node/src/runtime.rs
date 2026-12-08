@@ -10,6 +10,7 @@ use spidertron_core::pairing::{
     grant_role, NewPairing, PairingBook, PairingError, PairingPolicy, PairingPoll,
     PairingRequestView,
 };
+use spidertron_core::node_discovery::{DiscoveryConfig, NodeRecord};
 use spidertron_core::routing::ListenerSpec;
 use spidertron_core::updater::{
     self, ApplyOutcome, CheckOutcome, UpdateEvent, UpdatePhase, UpdateStatusSnapshot,
@@ -284,6 +285,10 @@ pub struct NodeConfig {
     pub default_project_name: String,
     /// Explicitly disable background automatic update checks even if `.spidertron-auto-update` exists.
     pub no_auto_update: bool,
+    /// Where to publish this node's local discovery record (see
+    /// `spidertron_core::node_discovery`). `None` writes nothing, which is what in-process
+    /// test nodes use; `spidertrond` and the desktop set it.
+    pub discovery: Option<DiscoveryConfig>,
 }
 
 impl Default for NodeConfig {
@@ -297,6 +302,7 @@ impl Default for NodeConfig {
             upstream_proxy: None,
             default_project_name: "default".into(),
             no_auto_update: true,
+            discovery: None,
         }
     }
 }
@@ -319,6 +325,11 @@ pub struct NodeRuntime {
     /// Last authenticated request of each paired agent, by credential id. In memory only.
     pub agent_seen: Mutex<HashMap<String, AgentSeen>>,
     pub update_target_exe: Option<PathBuf>,
+    /// Random per start; `/api/health` reports it so a client can tell this node's port from
+    /// a port that another program took over.
+    pub instance_id: String,
+    /// The published discovery record and its file, when this node publishes one.
+    discovery_record: Mutex<Option<(PathBuf, NodeRecord)>>,
     update_mutex: Arc<tokio::sync::Mutex<()>>,
     restart_hook: RwLock<Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>>,
 }
@@ -664,6 +675,40 @@ impl NodeRuntime {
         Ok(poll)
     }
 
+    /// An agent credential the operator makes directly, without a pairing request. It is
+    /// named like a paired one (`paired:<name>`), so it appears in the agents list, its holder
+    /// is always attributed as that agent, project scope confinement applies and revoking it
+    /// works the same way. No projects means the active project; `lifetime_secs` `None` means
+    /// it does not expire.
+    pub fn mint_agent_credential(
+        &self, agent_name: &str, role: Option<&str>, project_refs: &[String], lifetime_secs: Option<i64>,
+        by: &ActorAttribution,
+    ) -> Result<(ApiTokenPublicView, String), String> {
+        let name = spidertron_core::pairing::validate_agent_name(agent_name).map_err(|e| e.to_string())?;
+        let role = match role.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => ApiTokenRole::parse(text)?,
+            None => ApiTokenRole::RequestGen,
+        };
+        if role == ApiTokenRole::Admin {
+            return Err("an agent credential never has the admin role; create an admin token explicitly".into());
+        }
+        let project_ids = self.resolve_project_refs(project_refs)?;
+        spidertron_core::pairing::validate_lifetime(lifetime_secs)?;
+        let expires_at_ms = lifetime_secs.map(|secs| now_ms().saturating_add(secs.saturating_mul(1000)));
+        let (view, plaintext) = self.create_api_token(
+            format!("{PAIRED_TOKEN_PREFIX}{name}"), name.clone(), role, project_ids.clone(), expires_at_ms,
+        )?;
+        for pid in &project_ids {
+            self.record_action(
+                pid, by, "agents.create_credential", "token", &view.id,
+                format!("Created an agent credential for '{name}' as {}", role.as_str()),
+                serde_json::json!({ "token_id": view.id, "role": role, "project_ids": project_ids,
+                    "expires_at_ms": expires_at_ms }),
+            );
+        }
+        Ok((view, plaintext))
+    }
+
     /// Every paired agent with its credential, when it was last seen and where.
     pub fn agents_overview(&self) -> serde_json::Value {
         let now = now_ms();
@@ -846,6 +891,8 @@ impl NodeRuntime {
         if let Some(prev) = map.insert(active_spec.id.clone(), srv) {
             prev.shutdown();
         }
+        drop(map);
+        self.refresh_discovery_record();
         Ok(active_spec)
     }
 
@@ -857,9 +904,69 @@ impl NodeRuntime {
         match map.remove(id) {
             Some(srv) => {
                 srv.shutdown();
+                drop(map);
+                self.refresh_discovery_record();
                 Ok(())
             }
             None => Err(format!("listener '{id}' not found")),
+        }
+    }
+
+    /// Proxy addresses an HTTP client can use, primary first; invisible-mode listeners
+    /// redirect to a fixed target and are left out.
+    fn discovery_proxy_addrs(&self) -> Vec<String> {
+        self.list_listeners().into_iter()
+            .filter(|spec| !spec.invisible_mode)
+            .map(|spec| match spec.listen_addr.parse::<SocketAddr>() {
+                Ok(addr) => spidertron_core::node_discovery::connectable_addr(addr).to_string(),
+                Err(_) => spec.listen_addr,
+            })
+            .collect()
+    }
+
+    fn publish_discovery_record(&self, discovery: &DiscoveryConfig, api_addr: SocketAddr) {
+        let record = NodeRecord {
+            format: spidertron_core::node_discovery::RECORD_FORMAT,
+            instance_id: self.instance_id.clone(),
+            pid: std::process::id(),
+            kind: discovery.kind,
+            version: spidertron_core::build_info::VERSION.to_string(),
+            started_at_ms: now_ms(),
+            api_url: spidertron_core::node_discovery::api_url_for(api_addr),
+            proxy_addrs: self.discovery_proxy_addrs(),
+        };
+        match spidertron_core::node_discovery::write_record(&discovery.dir, &record) {
+            Ok(path) => {
+                info!("published local discovery record {}", path.display());
+                *self.discovery_record.lock().unwrap() = Some((path, record));
+            }
+            // Discovery is a convenience; the node works without it.
+            Err(err) => warn!("could not write the local discovery record in {}: {err}", discovery.dir.display()),
+        }
+    }
+
+    /// Rewrites the record after the proxy listeners change.
+    fn refresh_discovery_record(&self) {
+        let proxy_addrs = self.discovery_proxy_addrs();
+        let mut guard = self.discovery_record.lock().unwrap();
+        if let Some((path, record)) = guard.as_mut() {
+            record.proxy_addrs = proxy_addrs;
+            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            if let Err(err) = spidertron_core::node_discovery::write_record(&dir, record) {
+                warn!("could not update the local discovery record: {err}");
+            }
+        }
+    }
+
+    /// The published discovery record, if any.
+    pub fn discovery_record(&self) -> Option<(PathBuf, NodeRecord)> {
+        self.discovery_record.lock().unwrap().clone()
+    }
+
+    /// Removes the record on a clean shutdown.
+    pub fn withdraw_discovery_record(&self) {
+        if let Some((path, _)) = self.discovery_record.lock().unwrap().take() {
+            spidertron_core::node_discovery::remove_record(&path);
         }
     }
 
@@ -1222,6 +1329,8 @@ impl RunningNode {
             pairing: Mutex::new(PairingBook::default()),
             agent_seen: Mutex::new(HashMap::new()),
             update_target_exe: current_exe,
+            instance_id: new_id(),
+            discovery_record: Mutex::new(None),
             update_mutex: Arc::new(tokio::sync::Mutex::new(())),
             restart_hook: RwLock::new(None),
         });
@@ -1250,6 +1359,9 @@ impl RunningNode {
         let api_listener = TcpListener::bind(&config.api_addr).await?;
         let api_addr = api_listener.local_addr()?;
         let (api_shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        if let Some(discovery) = &config.discovery {
+            runtime.publish_discovery_record(discovery, api_addr);
+        }
 
         info!(
             "spidertrond ready | node_id={} | api=http://{} | proxy=http://{} | project={} | auto_update={}",
@@ -1277,6 +1389,7 @@ impl RunningNode {
     }
 
     pub fn shutdown(mut self) {
+        self.runtime.withdraw_discovery_record();
         // Crawl progress newer than its last checkpoint would otherwise be lost to recovery.
         self.runtime.quickscan.checkpoint_pending_reports();
         self.runtime.oast.stop_listener();

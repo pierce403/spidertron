@@ -13,6 +13,7 @@ pub mod httpql;
 pub mod inspector;
 pub mod interchange;
 pub mod jwt_forge;
+pub mod node_discovery;
 pub mod pairing;
 pub mod payloads;
 pub mod replay_groups;

@@ -107,6 +107,15 @@ fn default_db_path() -> PathBuf {
     spidertron_core::build_info::default_db_path()
 }
 
+/// The embedded node publishes a discovery record so `spidertron` finds it on whatever
+/// ports it ended up with. The record holds no token.
+fn desktop_discovery() -> spidertron_core::node_discovery::DiscoveryConfig {
+    spidertron_core::node_discovery::DiscoveryConfig {
+        dir: spidertron_core::node_discovery::default_nodes_dir(),
+        kind: spidertron_core::node_discovery::NodeKind::Desktop,
+    }
+}
+
 fn start_embedded_node(
     no_auto_update: bool,
     launch_exe: Option<PathBuf>,
@@ -154,6 +163,7 @@ fn start_embedded_node(
                 upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
                 default_project_name: "default".into(),
                 no_auto_update,
+                discovery: Some(desktop_discovery()),
             };
             match RunningNode::start(primary).await {
                 Ok(n) => n,
@@ -171,6 +181,7 @@ fn start_embedded_node(
                         upstream_proxy: std::env::var("SPIDERTRON_UPSTREAM_PROXY").ok(),
                         default_project_name: "default".into(),
                         no_auto_update,
+                        discovery: Some(desktop_discovery()),
                     };
                     RunningNode::start(fallback)
                         .await

@@ -68,7 +68,7 @@ async fn totp_placeholder_is_computed_at_send_time_and_the_seed_stays_local() {
         auth_token: Some(token.into()),
         upstream_proxy: None,
         default_project_name: "totp".into(),
-        no_auto_update: true,
+        no_auto_update: true, discovery: None,
     })
     .await
     .unwrap();
