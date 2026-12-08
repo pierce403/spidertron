@@ -2049,25 +2049,54 @@ mod tests {
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .expect("spawn the group leader");
+        // A bystander in another group must survive. No stdio of its own, so a failing run
+        // cannot hold the harness output open.
+        let mut bystander = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the bystander");
         let mut line = String::new();
-        std::io::BufReader::new(group.stdout.take().expect("leader stdout")).read_line(&mut line).expect("member pid");
-        let member: u32 = line.trim().parse().expect("numeric member pid");
-        // A bystander in another group must survive.
-        let mut bystander = Command::new("sleep").arg("30").process_group(0).spawn().expect("spawn the bystander");
+        let member: Option<u32> = std::io::BufReader::new(group.stdout.take().expect("leader stdout"))
+            .read_line(&mut line)
+            .ok()
+            .and_then(|_| line.trim().parse().ok());
 
         kill_process_group(Some(group.id()));
 
-        let status = group.wait().expect("reap the leader");
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        // Observe everything first and clean up before asserting, so a failure leaves nothing behind.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while process_alive(member) && std::time::Instant::now() < deadline {
+        let leader_signal = loop {
+            match group.try_wait() {
+                Ok(Some(status)) => break status.signal(),
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                _ => break None,
+            }
+        };
+        while member.is_some_and(process_alive) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!process_alive(member), "a member of the group outlived the group kill");
-        assert!(matches!(bystander.try_wait(), Ok(None)), "a process outside the group was killed");
+        let member_alive = member.is_some_and(process_alive);
+        let bystander_alive = matches!(bystander.try_wait(), Ok(None));
         let _ = bystander.kill();
         let _ = bystander.wait();
+        if leader_signal.is_none() {
+            let _ = group.kill();
+            let _ = group.wait();
+        }
+        if let (true, Some(pid)) = (member_alive, member) {
+            kill_process(pid);
+        }
+
+        assert!(member.is_some(), "the group leader did not report its member's pid");
+        assert_eq!(leader_signal, Some(libc::SIGKILL), "the group leader was not killed by SIGKILL");
+        assert!(!member_alive, "a member of the group outlived the group kill");
+        assert!(bystander_alive, "a process outside the group was killed");
     }
 }
