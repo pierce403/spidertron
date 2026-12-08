@@ -801,6 +801,18 @@ export interface PairingRequestView {
   collected?: boolean;
 }
 
+/** `POST /api/agents`: an operator-made agent credential. `token` is in this response only. */
+export interface MintedAgentCredential {
+  name: string;
+  token_id: string;
+  token_prefix: string;
+  role: string;
+  project_ids: string[];
+  expires_at_ms: number | null;
+  token: string;
+  proxy_addr: string;
+}
+
 export interface ApiTokenView {
   id: string;
   name: string;

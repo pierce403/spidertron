@@ -5,6 +5,7 @@ import type {
   AgentActivity,
   AgentsOverview,
   ApiTokenView,
+  MintedAgentCredential,
   PairedAgent,
   PairingPolicy,
   PairingRequestView,
@@ -196,6 +197,81 @@ function tokenState(t: ApiTokenView): string {
   return "active";
 }
 
+// --- Operator-made agent credentials ---
+// Same naming and rules as a paired credential; the token is shown once, here.
+const MINT_LIFETIMES = [
+  { secs: 3600, label: "1 hour" },
+  { secs: 28800, label: "8 hours" },
+  { secs: 86400, label: "24 hours" },
+  { secs: 604800, label: "7 days" },
+  { secs: 0, label: "no expiry" },
+];
+const mintForm = ref({ name: "", role: "request_gen", projectIds: [] as string[], lifetime: 86400 });
+const minting = ref(false);
+const mintError = ref("");
+const minted = ref<MintedAgentCredential | null>(null);
+const showMinted = ref(false);
+watch(
+  () => overview.value?.active_project_id,
+  (id) => {
+    if (id && !mintForm.value.projectIds.length) mintForm.value.projectIds = [id];
+  },
+  { immediate: true }
+);
+function toggleMintProject(id: string, on: boolean) {
+  const rest = mintForm.value.projectIds.filter((p) => p !== id);
+  mintForm.value.projectIds = on ? [...rest, id] : rest;
+}
+
+async function mintCredential() {
+  minting.value = true;
+  mintError.value = "";
+  try {
+    minted.value = await props.client.post<MintedAgentCredential>("/api/agents", {
+      name: mintForm.value.name.trim(),
+      role: mintForm.value.role,
+      projects: mintForm.value.projectIds,
+      expires_in_secs: mintForm.value.lifetime,
+    });
+    showMinted.value = false;
+    emit("notify", `Created a credential for '${minted.value.name}'; copy it now, it is shown once`);
+    mintForm.value.name = "";
+  } catch (err) {
+    mintError.value = String(err);
+  } finally {
+    minting.value = false;
+  }
+  await load();
+}
+
+const mintedEnv = computed(() => {
+  const m = minted.value;
+  if (!m) return "";
+  return [
+    `SPIDERTRON_API_URL=${props.client.settings.apiUrl}`,
+    `SPIDERTRON_TOKEN=${m.token}`,
+    `SPIDERTRON_PROJECT=${m.project_ids[0] ?? ""}`,
+  ].join("\n");
+});
+const mintedRevokeCommand = computed(() => (minted.value ? `spidertron tokens revoke ${minted.value.token_id}` : ""));
+
+async function copyMinted(text: string, what: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    emit("notify", `Copied ${what}`);
+  } catch {
+    showMinted.value = true;
+    emit("notify", `Could not reach the clipboard; ${what} is shown so you can select it`);
+  }
+}
+
+async function revokeMinted() {
+  const m = minted.value;
+  if (!m) return;
+  await revoke(m.token_id, m.name);
+  minted.value = null;
+}
+
 // The operator's own bearer token, for use with the CLI.
 const operatorToken = computed(() => props.client.settings.token || "");
 const showToken = ref(false);
@@ -341,6 +417,76 @@ async function copy(text: string, what: string) {
     </section>
 
     <section class="panel agents-column">
+      <div class="panel-head">
+        <span>Create agent credential</span>
+        <span class="muted">Without a pairing request; works exactly like a paired one</span>
+      </div>
+      <form class="toolbar" style="border-radius: 0; border-inline: 0; flex-wrap: wrap" aria-label="Create agent credential" @submit.prevent="mintCredential">
+        <input
+          v-model="mintForm.name"
+          class="input"
+          style="flex: 1; min-width: 140px"
+          required
+          maxlength="64"
+          placeholder="Agent name, e.g. daybreak"
+          aria-label="Agent name"
+        />
+        <select v-model="mintForm.role" class="select" aria-label="Role of the agent credential">
+          <option value="request_gen">request_gen</option>
+          <option value="read_only">read_only</option>
+        </select>
+        <select v-model.number="mintForm.lifetime" class="select" aria-label="Lifetime of the agent credential">
+          <option v-for="l in MINT_LIFETIMES" :key="l.secs" :value="l.secs">{{ l.label }}</option>
+        </select>
+        <button type="submit" class="btn btn-primary" :disabled="minting || !mintForm.name.trim() || !mintForm.projectIds.length">Create</button>
+      </form>
+      <div class="panel-body" role="group" aria-label="Projects of the agent credential">
+        <span class="muted">Projects: </span>
+        <label v-for="p in overview?.projects ?? []" :key="p.id" class="check" style="margin-right: 10px">
+          <input
+            type="checkbox"
+            :checked="mintForm.projectIds.includes(p.id)"
+            @change="toggleMintProject(p.id, ($event.target as HTMLInputElement).checked)"
+          />
+          {{ p.name }}<span v-if="p.id === overview?.active_project_id" class="muted"> (active)</span>
+        </label>
+        <div v-if="mintError" class="muted">Could not create the credential: {{ mintError }}</div>
+      </div>
+      <div v-if="minted" class="panel-body pairing-card" aria-live="polite">
+        <div>
+          <strong>{{ minted.name }}</strong>
+          <span class="muted">
+            {{ minted.role }} in {{ projectNames(minted.project_ids) }},
+            {{ minted.expires_at_ms ? `valid until ${formatDateTime(minted.expires_at_ms)}` : "does not expire" }}.
+            Shown once: copy it now.
+          </span>
+        </div>
+        <div class="pairing-alert-actions">
+          <input
+            class="input mono"
+            style="flex: 1; min-width: 180px"
+            readonly
+            aria-label="New agent token"
+            :type="showMinted ? 'text' : 'password'"
+            :value="minted.token"
+            @focus="($event.target as HTMLInputElement).select()"
+          />
+          <button type="button" class="btn" @click="showMinted = !showMinted">{{ showMinted ? "Hide" : "Show" }}</button>
+          <button type="button" class="btn btn-primary" @click="copyMinted(minted.token, 'the agent token')">Copy token</button>
+        </div>
+        <pre class="mono" style="margin: 0; white-space: pre-wrap; overflow-wrap: anywhere">{{ showMinted ? mintedEnv : mintedEnv.replace(minted.token, "•".repeat(12)) }}</pre>
+        <div class="pairing-alert-actions">
+          <button type="button" class="btn" @click="copyMinted(mintedEnv, 'the environment lines')">Copy environment lines</button>
+          <span v-if="minted.proxy_addr" class="muted">Proxy for its HTTP traffic: <span class="mono">{{ minted.proxy_addr }}</span></span>
+        </div>
+        <div class="pairing-alert-actions">
+          <span class="mono muted">{{ mintedRevokeCommand }}</span>
+          <button type="button" class="btn" @click="copyMinted(mintedRevokeCommand, 'the revoke command')">Copy</button>
+          <button type="button" class="btn btn-danger" @click="revokeMinted">Revoke now</button>
+          <button type="button" class="btn" @click="minted = null">Done</button>
+        </div>
+      </div>
+
       <div class="panel-head">
         <span>Operator token</span>
         <span class="muted">Full access; for your own CLI use</span>

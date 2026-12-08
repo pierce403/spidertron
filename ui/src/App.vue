@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
+  desktopNodeConnection,
   hydrateFromTauriIfAvailable,
   isTauriDesktop,
   openEmbeddedBrowser,
@@ -287,12 +288,36 @@ function notify(msg: string) {
   }, 3200);
 }
 
+// What the Node dialog shows as this connection's actual addresses. In the desktop they come
+// from the embedded node (`get_node_connection`); in a browser, from the URL in use and
+// the node's reported proxy address.
+const connectedApiUrl = ref("");
+const desktopProxyAddr = ref("");
+const nodeProxyAddr = computed(() => desktopProxyAddr.value || status.value?.proxy_addr || "");
+const showNodeToken = ref(false);
+
+async function copyText(text: string, what: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    notify(`Copied ${what}`);
+  } catch {
+    notify(`Could not reach the clipboard; select ${what} and copy it by hand`);
+  }
+}
+
+function openAgentsFromNodeDialog() {
+  connDialog.value?.close();
+  activeView.value = "agents";
+}
+
 async function bootstrap() {
   historyQueryVersion += 1;
   historyRefresh.cancel();
   const hydrated = await hydrateFromTauriIfAvailable({ ...settings });
   Object.assign(settings, hydrated);
   saveConnectionSettings(settings);
+  connectedApiUrl.value = settings.apiUrl;
+  desktopProxyAddr.value = desktopNodeConnection()?.proxyAddr ?? "";
 
   if (disconnectWs) disconnectWs();
   disconnectWs = client.connectEvents(onNodeEvent, (ok) => {
@@ -1340,17 +1365,50 @@ onBeforeUnmount(() => {
       </form>
     </dialog>
 
-    <dialog ref="connDialog" class="modal">
+    <dialog ref="connDialog" class="modal" @close="showNodeToken = false">
       <form class="form-grid" @submit.prevent="saveConnection">
         <h2 style="margin: 0 0 6px; font-size: 16px">Spidertron Node Connection</h2>
+        <div class="form-grid" aria-label="Addresses of the connected node">
+          <span class="muted">Connected node</span>
+          <div class="form-row">
+            <span class="muted" style="min-width: 92px">Control API</span>
+            <code class="mono" style="flex: 1; overflow-wrap: anywhere">{{ connectedApiUrl || "-" }}</code>
+            <button type="button" class="btn" :disabled="!connectedApiUrl" @click="copyText(connectedApiUrl, 'the Control API URL')">Copy</button>
+          </div>
+          <div class="form-row">
+            <span class="muted" style="min-width: 92px">Proxy</span>
+            <code class="mono" style="flex: 1; overflow-wrap: anywhere">{{ nodeProxyAddr || "-" }}</code>
+            <button type="button" class="btn" :disabled="!nodeProxyAddr" @click="copyText(nodeProxyAddr, 'the proxy address')">Copy</button>
+          </div>
+          <span class="muted">The <code>spidertron</code> CLI finds this node without --api-url when it is the only one running (<code>spidertron nodes</code>).</span>
+        </div>
         <label class="form-grid">
           <span class="muted">Control API URL</span>
           <input v-model="settings.apiUrl" class="input mono" required />
         </label>
-        <label class="form-grid">
-          <span class="muted">Bearer Token (optional if --no-auth)</span>
-          <input v-model="settings.token" class="input mono" type="password" />
-        </label>
+        <div class="form-grid">
+          <label class="muted" for="node-bearer-token">Bearer Token (optional if --no-auth)</label>
+          <div class="form-row">
+            <input
+              id="node-bearer-token"
+              v-model="settings.token"
+              class="input mono"
+              style="flex: 1"
+              :type="showNodeToken ? 'text' : 'password'"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="btn" :aria-pressed="showNodeToken" @click="showNodeToken = !showNodeToken">
+              {{ showNodeToken ? "Hide" : "Reveal" }}
+            </button>
+            <button type="button" class="btn" :disabled="!settings.token" @click="copyText(settings.token, 'the bearer token')">Copy</button>
+          </div>
+          <span class="muted">
+            This is the node's broad administrative credential: whoever holds it can do anything in every project.
+            Give an agent its own scoped, revocable credential instead, in the
+            <button type="button" class="btn" @click="openAgentsFromNodeDialog">Agents view</button>.
+          </span>
+        </div>
         <div class="form-row" style="justify-content: flex-end">
           <button type="button" class="btn" @click="connDialog?.close()">Cancel</button>
           <button type="submit" class="btn btn-primary">Reconnect</button>

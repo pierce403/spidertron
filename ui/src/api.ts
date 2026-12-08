@@ -45,6 +45,18 @@ export function saveConnectionSettings(cfg: ConnectionSettings): void {
   }
 }
 
+/** The desktop's embedded node as `get_node_connection` reported it; null in a browser. */
+export interface DesktopNodeConnection {
+  apiUrl: string;
+  proxyAddr: string;
+}
+
+let desktopConnection: DesktopNodeConnection | null = null;
+
+export function desktopNodeConnection(): DesktopNodeConnection | null {
+  return desktopConnection;
+}
+
 /**
  * When hosted inside the Tauri v2 desktop wrapper, query the embedded local node's
  * runtime API URL and generated session token via Tauri IPC automatically.
@@ -56,9 +68,11 @@ export async function hydrateFromTauriIfAvailable(
     try {
       const info = (await window.__TAURI_INTERNALS__.invoke("get_node_connection")) as {
         api_url: string;
+        proxy_addr?: string;
         token: string;
       };
       if (info?.api_url) {
+        desktopConnection = { apiUrl: info.api_url, proxyAddr: info.proxy_addr ?? "" };
         return {
           ...cfg,
           apiUrl: info.api_url,
