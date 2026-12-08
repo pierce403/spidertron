@@ -43,6 +43,7 @@ fn ledger_append_lock() -> &'static tokio::sync::Mutex<()> {
 pub struct ResearchRequest {
     /// Must be true on every run; there is no ambient or project-wide opt-in.
     pub enabled: bool,
+    /// Exact domains for this run, each also requiring operator approval on the node.
     pub allowed_domains: Vec<String>,
     pub sources: Vec<String>,
     #[serde(default = "default_source_bytes")]
@@ -51,7 +52,7 @@ pub struct ResearchRequest {
     pub max_total_bytes: usize,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
-    /// Disabled by default. Intended for operator-approved intranet research and local fixtures.
+    /// Disabled by default; also requires the node operator's independent opt-in.
     #[serde(default)]
     pub allow_private_networks: bool,
 }
@@ -296,6 +297,38 @@ fn validate_request(req: &ResearchRequest) -> Result<(Vec<String>, Vec<SourceUrl
     Ok((allowed, urls))
 }
 
+/// The request's own allowlist cannot authorize egress from a paired agent credential.
+/// An operator supplies exact domains in the node's environment and must separately
+/// opt into private/local destinations. No suffix or wildcard matching is used.
+fn require_operator_scope(
+    req: &ResearchRequest,
+    requested_domains: &[String],
+    configured_domains: Option<&str>,
+    configured_private: Option<&str>,
+) -> Result<(), String> {
+    let configured_domains = configured_domains
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("node operator has not configured SPIDERTRON_RESEARCH_DOMAINS")?;
+    let mut approved = Vec::new();
+    for domain in configured_domains.split_ascii_whitespace() {
+        approved.push(normalize_domain(domain).map_err(|_| {
+            "node operator's SPIDERTRON_RESEARCH_DOMAINS contains an invalid domain"
+        })?);
+    }
+    if requested_domains
+        .iter()
+        .any(|domain| !approved.contains(domain))
+    {
+        return Err("requested research domain is not approved by the node operator".into());
+    }
+    if req.allow_private_networks
+        && !configured_private.is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    {
+        return Err("private-network research is not approved by the node operator".into());
+    }
+    Ok(())
+}
+
 async fn fetch_source(
     url: &SourceUrl,
     limit: usize,
@@ -499,6 +532,15 @@ async fn run_research(
 ) -> Result<Json<ResearchRun>, (StatusCode, Json<serde_json::Value>)> {
     let (allowed, urls) = validate_request(&req)
         .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_research_scope", e))?;
+    let operator_domains = std::env::var("SPIDERTRON_RESEARCH_DOMAINS").ok();
+    let operator_private = std::env::var("SPIDERTRON_RESEARCH_ALLOW_PRIVATE_NETWORKS").ok();
+    require_operator_scope(
+        &req,
+        &allowed,
+        operator_domains.as_deref(),
+        operator_private.as_deref(),
+    )
+    .map_err(|e| error(StatusCode::FORBIDDEN, "research_scope_not_approved", e))?;
     let mut attribution = attribution_from_headers(&headers, &rt, None, None, None);
     if attribution
         .task_id
@@ -624,6 +666,31 @@ mod tests {
         assert!(validate_request(&disabled)
             .unwrap_err()
             .contains("enabled=true"));
+    }
+
+    #[test]
+    fn caller_cannot_approve_its_own_research_egress() {
+        let public = request("https://example.com/advisory");
+        let (domains, _) = validate_request(&public).unwrap();
+        assert!(require_operator_scope(&public, &domains, None, None).is_err());
+        assert!(require_operator_scope(&public, &domains, Some("other.example"), None).is_err());
+        assert!(require_operator_scope(&public, &domains, Some("example.com"), None).is_ok());
+        assert!(require_operator_scope(&public, &domains, Some("EXAMPLE.COM."), None).is_ok());
+
+        let mut subdomain = request("https://sub.example.com/advisory");
+        subdomain.allowed_domains = vec!["sub.example.com".into()];
+        let (domains, _) = validate_request(&subdomain).unwrap();
+        assert!(require_operator_scope(&subdomain, &domains, Some("example.com"), None).is_err());
+
+        let mut local = request("http://127.0.0.1/advisory");
+        local.allowed_domains = vec!["127.0.0.1".into()];
+        local.allow_private_networks = true;
+        let (domains, _) = validate_request(&local).unwrap();
+        assert!(require_operator_scope(&local, &domains, Some("127.0.0.1"), None).is_err());
+        assert!(
+            require_operator_scope(&local, &domains, Some("127.0.0.1"), Some("false")).is_err()
+        );
+        assert!(require_operator_scope(&local, &domains, Some("127.0.0.1"), Some("true")).is_ok());
     }
 
     #[test]

@@ -9,6 +9,34 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+struct OperatorResearchEnv {
+    domains: Option<std::ffi::OsString>,
+    private: Option<std::ffi::OsString>,
+}
+
+impl OperatorResearchEnv {
+    fn reset() -> Self {
+        let domains = std::env::var_os("SPIDERTRON_RESEARCH_DOMAINS");
+        let private = std::env::var_os("SPIDERTRON_RESEARCH_ALLOW_PRIVATE_NETWORKS");
+        std::env::remove_var("SPIDERTRON_RESEARCH_DOMAINS");
+        std::env::remove_var("SPIDERTRON_RESEARCH_ALLOW_PRIVATE_NETWORKS");
+        Self { domains, private }
+    }
+}
+
+impl Drop for OperatorResearchEnv {
+    fn drop(&mut self) {
+        match &self.domains {
+            Some(value) => std::env::set_var("SPIDERTRON_RESEARCH_DOMAINS", value),
+            None => std::env::remove_var("SPIDERTRON_RESEARCH_DOMAINS"),
+        }
+        match &self.private {
+            Some(value) => std::env::set_var("SPIDERTRON_RESEARCH_ALLOW_PRIVATE_NETWORKS", value),
+            None => std::env::remove_var("SPIDERTRON_RESEARCH_ALLOW_PRIVATE_NETWORKS"),
+        }
+    }
+}
+
 async fn http_call(
     addr: std::net::SocketAddr,
     method: &str,
@@ -106,6 +134,7 @@ fn empty_exchanges(value: &Value) -> bool {
 
 #[tokio::test]
 async fn research_is_scoped_durable_and_never_enters_target_history() {
+    let _operator_env = OperatorResearchEnv::reset();
     let (source_port, requests, fixture_task) = fixture().await;
     let temp = std::env::temp_dir().join(format!(
         "spidertron-c1-research-{}",
@@ -190,6 +219,57 @@ async fn research_is_scoped_durable_and_never_enters_target_history() {
     })
     .to_string();
     let route = format!("/api/projects/{pid}/research/runs");
+    let (status, unapproved) = http_call(
+        node.api_addr,
+        "POST",
+        &route,
+        &request_token,
+        Some(&run_body),
+    )
+    .await;
+    assert_eq!(status, 403, "caller self-approved research: {unapproved}");
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "unapproved source was fetched"
+    );
+
+    std::env::set_var("SPIDERTRON_RESEARCH_DOMAINS", "other.example");
+    let (status, unapproved) = http_call(
+        node.api_addr,
+        "POST",
+        &route,
+        &request_token,
+        Some(&run_body),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "operator-approved domain was bypassed: {unapproved}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "unapproved domain was fetched"
+    );
+
+    std::env::set_var("SPIDERTRON_RESEARCH_DOMAINS", "127.0.0.1");
+    let (status, unapproved) = http_call(
+        node.api_addr,
+        "POST",
+        &route,
+        &request_token,
+        Some(&run_body),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "private-network approval was bypassed: {unapproved}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "unapproved private source was fetched"
+    );
+    std::env::set_var("SPIDERTRON_RESEARCH_ALLOW_PRIVATE_NETWORKS", "true");
+
     let (status, denied) =
         http_call(node.api_addr, "POST", &route, &read_token, Some(&run_body)).await;
     assert_eq!(

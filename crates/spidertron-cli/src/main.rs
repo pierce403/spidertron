@@ -1079,7 +1079,7 @@ enum ResearchCmd {
         /// Required acknowledgement; research never runs implicitly
         #[arg(long, default_value_t = false)]
         enable: bool,
-        /// Exact domain to allow; repeat for multiple domains
+        /// Exact domain for this run; must also be in the node operator's research allowlist
         #[arg(long = "allow-domain", required = true)]
         allowed_domains: Vec<String>,
         /// Exact HTTP(S) source URL; repeat for multiple sources
@@ -1091,7 +1091,7 @@ enum ResearchCmd {
         max_total_bytes: usize,
         #[arg(long, default_value_t = 10_000)]
         timeout_ms: u64,
-        /// Second opt-in for localhost, IP literals, and non-public hostnames
+        /// Second opt-in for private/local sources; the node operator must also opt in
         #[arg(long, default_value_t = false)]
         allow_private_networks: bool,
     },
