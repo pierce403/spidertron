@@ -219,7 +219,7 @@ async fn proxied_responses_match_origin_bytes_across_framings_sizes_and_split_wr
         let body: Vec<u8> = (0..size).map(|i| b"abcdefghij<>/\r\n"[i % 15]).collect();
         cases.push((format!("/size-{size}"), Script::close(cl_response("text/plain", "", &body))));
     }
-    let listing = listing_html("/ftp/", 24, true);
+    let listing = listing_html("/files/", 24, true);
     cases.push((
         "/listing".into(),
         Script::close(cl_response("text/html; charset=utf-8", "X-Content-Type-Options: nosniff\r\nETag: W/\"2c50-abc\"\r\n", listing.as_bytes())),
@@ -328,7 +328,7 @@ async fn proxy_forwards_accept_encoding_exactly_as_the_client_sent_it() {
 async fn keep_alive_client_connection_frames_head_and_304_without_desync() {
     let (store, ctx, pid) = setup_ctx();
     let proxy = ProxyServer::start("127.0.0.1:0", ctx).await.unwrap();
-    let listing = listing_html("/ftp/", 20, true);
+    let listing = listing_html("/files/", 20, true);
     let full = cl_response("text/html; charset=utf-8", "Connection: keep-alive\r\n", listing.as_bytes());
     let head = full[..full.len() - listing.len()].to_vec();
     let not_modified = b"HTTP/1.1 304 Not Modified\r\nETag: W/\"1\"\r\nContent-Length: 11344\r\n\r\n".to_vec();
@@ -374,8 +374,8 @@ async fn keep_alive_client_connection_frames_head_and_304_without_desync() {
 async fn origin_declared_content_length_longer_than_body_is_mirrored_and_flagged() {
     let (store, ctx, pid) = setup_ctx();
     let proxy = ProxyServer::start("127.0.0.1:0", ctx).await.unwrap();
-    let rendered = listing_html("/ftp/", 12, true);
-    let sent_body = listing_html("/ftp/", 12, false);
+    let rendered = listing_html("/files/", 12, true);
+    let sent_body = listing_html("/files/", 12, false);
     assert!(sent_body.len() < rendered.len());
     let mut wire = format!(
         "HTTP/1.1 200 OK\r\nX-Content-Type-Options: nosniff\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n",
@@ -388,14 +388,14 @@ async fn origin_declared_content_length_longer_than_body_is_mirrored_and_flagged
     let (port, _) = spawn_origin(Arc::new(move |_: &str| s.clone())).await;
     let origin: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
-    let direct = roundtrip_to_eof(origin, &direct_get(port, "/ftp/")).await;
-    let proxied = roundtrip_to_eof(proxy.local_addr(), &proxied_get(port, "/ftp/")).await;
+    let direct = roundtrip_to_eof(origin, &direct_get(port, "/files/")).await;
+    let proxied = roundtrip_to_eof(proxy.local_addr(), &proxied_get(port, "/files/")).await;
     assert_eq!(direct, wire);
     assert_eq!(proxied, direct, "proxy must mirror the origin's short body byte for byte");
     assert!(body_of(&proxied).ends_with(b"</html>"));
     let shortfall = rendered.len() - sent_body.len();
 
-    let ex = stored(&store, &pid, "/ftp/").await;
+    let ex = stored(&store, &pid, "/files/").await;
     assert_eq!(ex.resp_raw, wire);
     assert!(ex.resp_original_raw.is_empty());
     assert_eq!(ex.summary.status_code, Some(200));
