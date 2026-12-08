@@ -1090,3 +1090,70 @@ export interface ArtifactReport {
   strings?: { strings: { offset: number; encoding: string; text: string }[]; truncated: boolean };
   extracted?: { name: string; size: number; crc_ok?: boolean; data_base64?: string; error?: string };
 }
+
+// --- Interactive browser sessions (R2) ---
+
+export interface BrowserDialog {
+  seq: number;
+  kind: string;
+  message: string;
+  url: string;
+  opened_at_ms: number;
+  outcome: string;
+}
+
+export interface BrowserSessionSummary {
+  id: string;
+  project_id: string;
+  name: string;
+  state: "live" | "crashed" | "closed";
+  owner: { principal: string; token_id: string | null; actor_name: string; actor_kind: string };
+  created_at_ms: number;
+  last_activity_ms: number;
+  idle_timeout_secs: number;
+  url: string;
+  title: string;
+  viewport: { width: number; height: number };
+  allow_script: boolean;
+  identity_session_id: string | null;
+  max_requests: number;
+  requests_used: number;
+  requests_sent: number;
+  requests_blocked: number;
+  requests_failed: number;
+  blocked_by_reason: Record<string, number>;
+  pending_dialog: BrowserDialog | null;
+  has_screenshot: boolean;
+  screenshot_at_ms: number | null;
+  authenticators: { authenticator_id: string; protocol: string; transport: string }[];
+  crashed: string | null;
+  close_reason: string | null;
+}
+
+export interface BrowserNetworkEntry {
+  seq: number;
+  action_id: string;
+  method: string;
+  url: string;
+  resource_type: string;
+  status: "sent" | "blocked" | "failed";
+  reason?: string;
+  exchange_id?: string;
+  status_code?: number;
+  started_at_ms: number;
+  duration_ms: number;
+}
+
+export interface BrowserActionEntry {
+  action_id: string;
+  op: string;
+  summary: string;
+  actor_name: string;
+  actor_kind: string;
+  attribution_basis: string;
+  task_id?: string;
+  started_at_ms: number;
+  finished_at_ms?: number;
+  ok?: boolean;
+  error?: string;
+}

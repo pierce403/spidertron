@@ -15,6 +15,7 @@ import ComparerView from "./components/ComparerView.vue";
 import DecoderView from "./components/DecoderView.vue";
 import ArtifactView from "./components/ArtifactView.vue";
 import BuildersView from "./components/BuildersView.vue";
+import BrowserSessionsView from "./components/BrowserSessionsView.vue";
 import HistoryView from "./components/HistoryView.vue";
 import InterceptView from "./components/InterceptView.vue";
 import ReplayView from "./components/ReplayView.vue";
@@ -56,6 +57,7 @@ type NavView =
   | "decoder"
   | "artifacts"
   | "builders"
+  | "browser"
   | "comparer"
   | "tasks"
   | "agents";
@@ -76,6 +78,7 @@ const VALID_VIEWS: NavView[] = [
   "decoder",
   "artifacts",
   "builders",
+  "browser",
   "comparer",
   "tasks",
   "agents",
@@ -861,6 +864,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => [
   { id: "nav-scope", category: "View", label: "Go to Scope, Rewrite & Routing", shortcut: "Alt+7", run: () => (activeView.value = "scope") },
   { id: "nav-decoder", category: "View", label: "Go to Decoder & Inspector", shortcut: "Alt+8", run: () => (activeView.value = "decoder") },
   { id: "nav-artifacts", category: "View", label: "Go to Artifact Analysis (files, images, archives, KeePass)", shortcut: "Alt+F", run: () => (activeView.value = "artifacts") },
+  { id: "nav-browser", category: "View", label: "Go to Browser Sessions (headless, project-bound)", shortcut: "Alt+W", run: () => (activeView.value = "browser") },
   { id: "nav-builders", category: "View", label: "Go to Upload Builders (multipart, ZIP, tar)", shortcut: "Alt+U", run: () => (activeView.value = "builders") },
   { id: "nav-comparer", category: "View", label: "Go to Comparer", shortcut: "Alt+C", run: () => (activeView.value = "comparer") },
   { id: "nav-tasks", category: "View", label: "Go to Tasks & Audit Ledger", shortcut: "Alt+9", run: () => (activeView.value = "tasks") },
@@ -972,6 +976,8 @@ function onGlobalKeydown(e: KeyboardEvent) {
     "F": "artifacts",
     "u": "builders",
     "U": "builders",
+    "w": "browser",
+    "W": "browser",
     "c": "comparer",
     "C": "comparer",
     "9": "tasks",
@@ -1123,6 +1129,9 @@ onBeforeUnmount(() => {
         </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'builders' }" :aria-current="activeView === 'builders' ? 'page' : undefined" title="U. Upload builders (Alt+U)" @click="activeView = 'builders'">
           <span>U<span class="nav-label">. Builders</span></span>
+        </button>
+        <button type="button" class="nav-btn" :class="{ active: activeView === 'browser' }" :aria-current="activeView === 'browser' ? 'page' : undefined" title="W. Browser sessions (Alt+W)" @click="activeView = 'browser'">
+          <span>W<span class="nav-label">. Browser Sessions</span></span>
         </button>
         <button type="button" class="nav-btn" :class="{ active: activeView === 'comparer' }" :aria-current="activeView === 'comparer' ? 'page' : undefined" title="C. Comparer (Alt+C)" @click="activeView = 'comparer'">
           <span>C<span class="nav-label">. Comparer</span></span>
@@ -1304,6 +1313,14 @@ onBeforeUnmount(() => {
           :client="client"
           @notify="notify"
           @open-in-replay="openRawInReplay"
+        />
+
+        <BrowserSessionsView
+          v-else-if="activeView === 'browser'"
+          :client="client"
+          :project-id="activeProjectId"
+          @notify="notify"
+          @open-exchange="openExchangeFromChild"
         />
 
         <ArtifactView
