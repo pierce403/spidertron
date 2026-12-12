@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **About dialog reflow (2026-12-11)** — A 320px viewport leaves about 260px inside the dialog after padding and borders. Avoid fixed minimum widths in the About grid. Check narrow layouts with long unbroken values and enlarged text. Run `cd ui && node --test tests/about-build-info.test.mjs` to check the read-only component with sample data.
+
 - **Homepage accessibility (2026-12-11)** — Keep `tabindex="-1"` on the skip link's destination. Without it, pressing Enter on the link scrolled the page in Chrome but left focus on the body. Run `python3 tools/check-site.py` and check the heading at 320px and 701px, where the two-column layout starts. DejaVu Sans Bold exposed wrapping at both widths.
 
 - **Windows PEM fixture line endings (2026-12-08):** GitHub's Windows checkout converts the RFC JWT PEM text fixture to CRLF. A test that strips only `\n` leaves a trailing `\r`, while `extract_rsa_private_pem` correctly stops at the END marker. Accept either terminal newline in the expected bytes and exercise a synthetic CRLF PEM locally; both Windows architectures failed the old test despite successful extraction.

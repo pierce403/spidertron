@@ -8,7 +8,7 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
-    "test": "pnpm test:performance && node --test tests/findings.test.mjs tests/history-keys.test.mjs tests/attribution.test.mjs tests/local-image-preview.test.mjs tests/artifact-preview.test.mjs tests/jwt-replay.test.mjs && node tests/crawl-depth.mjs",
+    "test": "pnpm test:performance && node --test tests/about-build-info.test.mjs tests/findings.test.mjs tests/history-keys.test.mjs tests/attribution.test.mjs tests/local-image-preview.test.mjs tests/artifact-preview.test.mjs tests/jwt-replay.test.mjs && node tests/crawl-depth.mjs",
     "test:performance": "node --test tests/performance.test.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },

@@ -42,9 +42,11 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 - **Properties**:
   - `spidertron`, `spidertrond`, and `spidertron-desktop` expose consistent `--version` (`<bin> <major.minor.patch>`) and `--about` (version, commit hash, UTC compile timestamp honoring `SOURCE_DATE_EPOCH`)
   - Control API `/api/status` and the desktop UI surface live running build version, revision, and compile time
+  - The About dialog uses its heading as its accessible name and initial focus target. Read-only build details use label/value pairs that stack in narrow windows and wrap long identifiers without shortening them.
   - `.github/workflows/ci.yml` verifies Rust workspace tests/binaries, `site/` strict-CSP checks, `pnpm --frozen-lockfile` Vue build, and native Linux Tauri v2 compilation on every push
 - **Test Criteria**:
   - [x] `spidertron`, `spidertrond`, and `spidertron-desktop` print valid `--version` and `--about` locally (with `SOURCE_DATE_EPOCH` override)
+  - [x] `cd ui && node --test tests/about-build-info.test.mjs` checks the rendered labels, complete revision and node ID, and enabled, disabled, and unknown preference states.
   - [x] `python3 tools/check-site.py`, `cargo test --workspace`, `pnpm --dir ui build`, and `cargo build --manifest-path src-tauri/Cargo.toml` pass locally
   - [x] GitHub Actions `CI — Build & Verify` workflow completes green on `main` (run `46268659333`: UI/site 13s, Rust workspace 1m8s, Linux Tauri desktop 2m55s)
 

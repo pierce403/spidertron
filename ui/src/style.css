@@ -468,6 +468,29 @@ dialog.modal::backdrop {
   align-items: center;
 }
 
+.about-content {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.about-content > h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.about-content > h2:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 3px;
+}
+
+.about-content > .form-row {
+  flex-wrap: wrap;
+}
+
+.about-content > .form-row > .btn {
+  white-space: normal;
+}
+
 .muted {
   color: var(--muted);
 }

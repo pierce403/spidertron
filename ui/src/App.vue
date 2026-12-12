@@ -10,6 +10,7 @@ import {
   SpidertronClient,
   triggerDesktopRestart,
 } from "./api";
+import AboutBuildInfo from "./components/AboutBuildInfo.vue";
 import AutomateView from "./components/AutomateView.vue";
 import ComparerView from "./components/ComparerView.vue";
 import DecoderView from "./components/DecoderView.vue";
@@ -1503,18 +1504,17 @@ onBeforeUnmount(() => {
       </form>
     </dialog>
 
-    <dialog ref="aboutDialog" class="modal">
-      <div class="form-grid" style="min-width: 360px">
-        <h2 style="margin: 0 0 6px; font-size: 16px">About Spidertron &amp; Updates</h2>
-        <div v-if="status" class="mono" style="font-size: 12px; line-height: 1.6">
-          <div>Version: <strong>v{{ status.version }}</strong></div>
-          <div>Commit:  {{ status.build_revision }}</div>
-          <div>Built:   {{ status.build_compiled_utc }}</div>
-          <div>Node ID: {{ status.node_id }}</div>
-          <div v-if="updateInfo">
-            Auto-update: <strong>{{ updateInfo.auto_update_enabled ? "enabled" : "disabled" }}</strong>
-          </div>
-        </div>
+    <dialog ref="aboutDialog" class="modal" aria-labelledby="about-title">
+      <div class="form-grid about-content">
+        <h2 id="about-title" tabindex="-1" autofocus>About Spidertron &amp; Updates</h2>
+        <AboutBuildInfo
+          v-if="status"
+          :version="status.version"
+          :revision="status.build_revision"
+          :compiled-utc="status.build_compiled_utc"
+          :node-id="status.node_id"
+          :auto-update-enabled="updateInfo?.auto_update_enabled ?? null"
+        />
         <div
           v-if="updateInfo"
           class="pill mono"
