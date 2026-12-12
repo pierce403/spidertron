@@ -96,6 +96,7 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
 - **Description**: Zero-dependency static project homepage hosted via Cloudflare (`wrangler.jsonc` Static Assets / Pages-compatible `site/`) for `spidertron.org`, with a short factual product description, current capabilities, Linux installation, and source/documentation links.
 - **Properties**:
   - Serves semantic, accessible, responsive static HTML/CSS/SVG from `site/`; the source has no third-party runtime dependencies or trackers and is portable across Cloudflare Workers Static Assets, Cloudflare Pages, and any standard static host
+  - The first link skips to the main landmark with a visible keyboard focus ring. Header and footer navigation links have a minimum target size of 44 × 44 CSS pixels.
   - Uses the approved orange spider icon and graphite/orange palette across the website, favicons, and desktop UI/native icon exports; `site/assets/spidertron.svg` is the editable master
   - Features the detailed robotic mascot on the homepage with responsive WebP images and in the 1200x630 PNG referenced by Open Graph and Twitter metadata
   - Keeps the homepage to product, features, and installation sections; no marketing quips, interactive demo, roadmap narrative, or repeated pitches
@@ -104,6 +105,7 @@ Priorities are sequencing guidance, not dates or claims of equal implementation 
   - Configures Cloudflare deployment via root `wrangler.jsonc` pointing directly at `./site` for `spidertron.org/*`
 - **Test Criteria**:
   - [x] `wrangler.jsonc`, `site/index.html`, `site/404.html`, `site/_headers`, `site/robots.txt`, `site/sitemap.xml`, and `site/assets/*` pass JSON/XML/HTML/strict-CSP checks
+  - [x] `python3 tools/check-site.py` verifies that the first homepage link targets the main landmark and that the landmark accepts focus without adding a tab stop.
   - [x] Native icon exports and the website/UI master SVG are synchronized; the social card is a 1200x630 PNG whose SVG source embeds the current robot (`tools/check-site.py`)
   - [x] Desktop and narrow-screen renders inspected; static checks verify local links, heading structure, and compliance with the site's strict CSP
   - [ ] Cloudflare deployment is live and `https://spidertron.org` serves over HTTPS with security headers verified

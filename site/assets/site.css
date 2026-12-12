@@ -104,9 +104,14 @@ button {
   text-decoration: none;
 }
 
-.skip-link:focus-visible {
+.skip-link:focus {
   transform: translateY(0);
   color: var(--bg);
+}
+
+/* Keep the skip destination's focus ring inside the viewport. */
+#main-content:focus-visible {
+  outline-offset: -4px;
 }
 
 /* Header and product overview. */
@@ -124,6 +129,7 @@ button {
 
 .brand {
   display: inline-flex;
+  min-height: 44px;
   flex-shrink: 0;
   align-items: center;
   gap: 10px;
@@ -146,13 +152,19 @@ button {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 28px;
+  gap: 8px 28px;
+}
+
+.site-header nav a,
+.site-footer nav a {
+  display: inline-flex;
+  min-width: 44px;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
 }
 
 .site-header nav a {
-  display: inline-flex;
-  min-height: 44px;
-  align-items: center;
   color: var(--text);
   font-size: 14px;
   font-weight: 550;
@@ -197,6 +209,7 @@ button {
 .hero h1 {
   margin-top: 20px;
   font-size: clamp(56px, 5.6vw, 80px);
+  overflow-wrap: anywhere;
   font-weight: 800;
   line-height: 1.055;
   letter-spacing: -0.06em;
@@ -513,7 +526,7 @@ p code {
 
 @media (max-width: 1000px) {
   .hero h1 {
-    font-size: clamp(48px, 6.2vw, 60px);
+    font-size: clamp(2.5rem, 6vw, 3.5rem);
   }
 
   .hero-description {
@@ -561,12 +574,12 @@ p code {
     height: 37px;
   }
 
-  .site-header nav {
-    gap: 20px;
+  .site-header nav,
+  .site-footer nav {
+    column-gap: min(5vw, 20px);
   }
 
   .site-header nav a {
-    min-height: 38px;
     font-size: 13px;
   }
 
@@ -582,7 +595,7 @@ p code {
 
   .hero h1 {
     margin-top: 17px;
-    font-size: clamp(46px, 11.5vw, 64px);
+    font-size: clamp(2.5rem, 11.5vw, 4rem);
   }
 
   .hero-description {
@@ -670,10 +683,6 @@ p code {
     align-items: flex-start;
     flex-direction: column;
     gap: 7px;
-  }
-
-  .site-footer nav {
-    gap: 23px;
   }
 
   .card-404 {

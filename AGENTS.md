@@ -141,6 +141,8 @@ SPIDERTRON_TEST_RELEASE="$PWD/tmp/release/spidertron-linux-x86_64.tar.gz" \
 
 ## Known Issues & Solutions
 
+- **Homepage accessibility (2026-12-11)** — Keep `tabindex="-1"` on the skip link's destination. Without it, pressing Enter on the link scrolled the page in Chrome but left focus on the body. Run `python3 tools/check-site.py` and check the heading at 320px and 701px, where the two-column layout starts. DejaVu Sans Bold exposed wrapping at both widths.
+
 - **Windows PEM fixture line endings (2026-12-08):** GitHub's Windows checkout converts the RFC JWT PEM text fixture to CRLF. A test that strips only `\n` leaves a trailing `\r`, while `extract_rsa_private_pem` correctly stops at the END marker. Accept either terminal newline in the expected bytes and exercise a synthetic CRLF PEM locally; both Windows architectures failed the old test despite successful extraction.
 
 - **pnpm in linked worktrees (2026-12-08):** In a managed workspace sandbox, `pnpm install --frozen-lockfile --offline` can fail with `EROFS` while registering a new linked worktree under the shared pnpm store's `projects/` directory. Give that install write access to the existing store; the cached packages were sufficient and no network fetch was needed. `pnpm build` and `pnpm test` then ran normally. Keep using pnpm.

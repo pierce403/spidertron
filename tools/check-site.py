@@ -25,6 +25,8 @@ class AuditParser(HTMLParser):
         self.inline_scripts = 0
         self.inline_attrs = 0
         self.landmarks: list[str] = []
+        self.first_link: str | None = None
+        self.main_target: str | None = None
         self.metadata: dict[str, str] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -33,6 +35,10 @@ class AuditParser(HTMLParser):
             self.headings.append(int(tag[1]))
         if tag in ("header", "nav", "main", "footer"):
             self.landmarks.append(tag)
+        if tag == "a" and "href" in d and self.first_link is None:
+            self.first_link = d["href"] or ""
+        if tag == "main" and d.get("id") and d.get("tabindex") == "-1":
+            self.main_target = "#" + d["id"]
         if tag == "style":
             self.inline_styles += 1
         if tag == "script" and "src" not in d:
@@ -156,6 +162,9 @@ def main() -> int:
         assert p.inline_scripts == 0, f"{page_name}: inline <script> breaks strict CSP"
         assert p.inline_attrs == 0, f"{page_name}: inline style/on* attribute breaks strict CSP"
         if page_name == "index.html":
+            assert p.main_target and p.first_link == p.main_target, (
+                "The first homepage link must skip to <main> with tabindex=-1"
+            )
             card_url = "https://spidertron.org/assets/og-card.png"
             assert p.metadata.get("og:image") == card_url
             assert p.metadata.get("twitter:image") == card_url
